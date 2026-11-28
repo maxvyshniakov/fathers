@@ -1,0 +1,547 @@
+"""OC-3 unit tests: T3 SQLite & tool-call attribution, 1:1 LaneIndex, causal cache-miss classifier, and --rebuild."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+from tokenfather import cli
+from tokenfather.adapters.antigravity import AntigravityAdapter, T3WorkspaceIndex
+from tokenfather.adapters.claude_code import ClaudeCodeAdapter
+from tokenfather.adapters.codex import CodexAdapter
+from tokenfather.attribution import LaneIndex, load_lanes
+from tokenfather.pricing import load_provider_cache_policies, policy_for_provider
+from tokenfather.schema import RequestRecord, detect_cache_miss
+from tokenfather.store import RollupStore
+
+
+def _create_t3_sqlite(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                workspace_root TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?, ?)",
+            ("proj-dg", "/Users/test/data-grid"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+            (
+                "thread-main-1",
+                "proj-dg",
+                json.dumps({"worktreePath": None, "lineage": {"relationshipToParent": None}}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+            (
+                "thread:delegated-task:sub-1",
+                "proj-dg",
+                json.dumps({
+                    "worktreePath": "/Users/test/data-grid/.claude/worktrees/lane-dg1",
+                    "lineage": {"relationshipToParent": "subagent"},
+                }),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+            (
+                "pt-1",
+                "thread-main-1",
+                "antigravity",
+                json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": "conv-main-1"}}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+            (
+                "pt-2",
+                "thread:delegated-task:sub-1",
+                "antigravity",
+                json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": "conv-sub-1"}}),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class OC3AttributionAndCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="tokenfather-oc3-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_t3_workspace_index_resolves_threads_and_degrades_gracefully(self) -> None:
+        missing = T3WorkspaceIndex.from_sqlite(self.tmp / "missing.sqlite")
+        self.assertIsNone(missing.lookup("conv-main-1"))
+
+        corrupt = self.tmp / "corrupt.sqlite"
+        corrupt.write_text("not-a-sqlite-db", encoding="utf-8")
+        self.assertIsNone(T3WorkspaceIndex.from_sqlite(corrupt).lookup("conv-main-1"))
+
+        db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+        idx = T3WorkspaceIndex.from_sqlite(db_path)
+
+        main_info = idx.lookup("conv-main-1")
+        self.assertIsNotNone(main_info)
+        assert main_info is not None
+        self.assertEqual("thread-main-1", main_info.thread_id)
+        self.assertEqual("/Users/test/data-grid", main_info.workspace)
+        self.assertFalse(main_info.is_subagent)
+
+        sub_info = idx.lookup("conv-sub-1")
+        self.assertIsNotNone(sub_info)
+        assert sub_info is not None
+        self.assertEqual("thread:delegated-task:sub-1", sub_info.thread_id)
+        self.assertEqual("/Users/test/data-grid/.claude/worktrees/lane-dg1", sub_info.workspace)
+        self.assertTrue(sub_info.is_subagent)
+
+    def test_antigravity_sqlite_unwrapped_args_full_join_and_dynamic_worktree_cwd(self) -> None:
+        db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+
+        # Create real git/worktree markers so _infer_repo_root resolves enclosing roots.
+        repo_a = self.tmp / "repos" / "sid-kit"
+        wt_a = repo_a / ".claude" / "worktrees" / "lane-sk1"
+        (wt_a / "src").mkdir(parents=True)
+        (wt_a / ".git").write_text("gitdir: ../../.git/worktrees/lane-sk1\n", encoding="utf-8")
+        file_a = wt_a / "src" / "button.ts"
+        file_a.write_text("export const x = 1;\n", encoding="utf-8")
+
+        repo_b = self.tmp / "repos" / "data-grid"
+        wt_b = repo_b / ".claude" / "worktrees" / "lane-dg2"
+        (wt_b / "pkg").mkdir(parents=True)
+        (wt_b / ".git").write_text("gitdir: ../../.git/worktrees/lane-dg2\n", encoding="utf-8")
+
+        logs_dir = (
+            self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+            / "antigravity-acp" / "brain" / "conv-main-1" / ".system_generated" / "logs"
+        )
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        full_transcript = logs_dir / "transcript_full.jsonl"
+
+        compact_lines = [
+            # Turn 1: JSON-stringified tool_calls[].args + ignored /.t3/ path -> T3 SQLite workspace.
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 35_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [
+                    {"name": "run_command", "args": json.dumps({"CommandLine": "sleep 5"})},
+                    {"name": "read_file", "args": {"Path": json.dumps("/home/u/.t3/scratch/notes.md")}},
+                ],
+            }),
+            # Turn 2: truncated tool_calls -> joined from transcript_full.jsonl by step_index; switches to wt_a.
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:01:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 5_000,
+                "cache_read_tokens": 35_000, "output_tokens": 250,
+                "truncated_fields": ["tool_calls"],
+                "tool_calls": [],
+            }),
+            # Turn 3: git -C into wt_b with JSON-encoded string arg -> switches cwd to wt_b + small-read.
+            json.dumps({
+                "step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:02:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 4_000,
+                "cache_read_tokens": 38_000, "output_tokens": 200,
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": json.dumps(f"git -C {wt_b} status; rg foo pkg/")},
+                    },
+                ],
+            }),
+            # Settings change -> prefix_mutated on turn 4.
+            json.dumps({
+                "step_index": 4, "type": "USER_SETTINGS_CHANGE", "created_at": "2026-11-28T10:02:30Z",
+            }),
+            json.dumps({
+                "step_index": 5, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:03:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 42_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [],
+            }),
+        ]
+        full_lines = [
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:01:00Z",
+                "tool_calls": [{"name": "read_file", "args": {"Path": str(file_a)}}],
+            }),
+        ]
+        transcript.write_text("\n".join(compact_lines) + "\n", encoding="utf-8")
+        full_transcript.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+
+        adapter = AntigravityAdapter()
+        recs = adapter.parse_lines(transcript, compact_lines, {}, "testhost")
+        self.assertEqual(4, len(recs))
+
+        # Turn 1: resolved from statev2.sqlite (no metadata.json on disk).
+        self.assertEqual("thread-main-1", recs[0].session_id)
+        self.assertEqual("conv-main-1", recs[0].agent_id)
+        self.assertEqual("/Users/test/data-grid", recs[0].project)
+
+        # Turn 2: joined from transcript_full.jsonl -> inferred wt_a root + small-read.
+        self.assertEqual(str(wt_a), recs[1].project)
+        self.assertEqual(["read_file"], recs[1].tools)
+        self.assertTrue(recs[1].is_small_read_turn)
+
+        # Turn 3: git -C unwrapped -> switched project to wt_b + small-read shell cmd recovered.
+        self.assertEqual(str(wt_b), recs[2].project)
+        self.assertTrue(recs[2].is_small_read_turn)
+
+        # Turn 4: USER_SETTINGS_CHANGE -> prefix_mutated.
+        self.assertTrue(recs[3].cache_miss)
+        self.assertEqual("prefix_mutated", recs[3].cache_miss_reason)
+
+    def test_antigravity_system_message_worktree_header_and_truncated_content(self) -> None:
+        logs_dir = (
+            self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+            / "brain" / "conv-sys" / ".system_generated" / "logs"
+        )
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        full_transcript = logs_dir / "transcript_full.jsonl"
+
+        wt_dir = "/Users/test/fathers/.claude/worktrees/lane-oc3"
+        compact_lines = [
+            json.dumps({
+                "step_index": 0, "type": "SYSTEM_MESSAGE", "created_at": "2026-11-28T10:00:00Z",
+                "truncated_fields": ["content"], "content": "Role: implement ...",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 10_000, "cache_read_tokens": 0, "output_tokens": 100,
+                "tool_calls": [],
+            }),
+        ]
+        full_lines = [
+            json.dumps({
+                "step_index": 0, "type": "SYSTEM_MESSAGE", "created_at": "2026-11-28T10:00:00Z",
+                "content": f"You are running as a subagent.\nWorktree: {wt_dir}\n",
+            }),
+        ]
+        transcript.write_text("\n".join(compact_lines) + "\n", encoding="utf-8")
+        full_transcript.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+
+        recs = AntigravityAdapter().parse_lines(transcript, compact_lines, {}, "testhost")
+        self.assertEqual(1, len(recs))
+        self.assertEqual(wt_dir, recs[0].project)
+        self.assertEqual("subagent", recs[0].agent_role)
+
+    def test_lane_index_enforces_1_to_1_uniqueness_and_indexes_review_sessions_and_checkouts(self) -> None:
+        lanes_dir = self.tmp / "lanes"
+        lanes_dir.mkdir()
+        wt1 = self.tmp / "wt" / "lane-alpha"
+        wt2 = self.tmp / "wt" / "lane-zeta"
+        wt1.mkdir(parents=True)
+        wt2.mkdir(parents=True)
+
+        shared_tp = str(self.tmp / "coordinator-transcript.jsonl")
+        (lanes_dir / "alpha.json").write_text(json.dumps({
+            "id": "alpha", "status": "active", "common_dir": "/Users/test/data-grid/.git",
+            "worktree": str(wt1),
+            "agents": [{
+                "kind": "antigravity",
+                "session_id": "coord-sess",
+                "thread_id": "coord-thread",
+                "subagent_id": "shared-sub",
+                "transcript_path": shared_tp,
+            }],
+        }), encoding="utf-8")
+        (lanes_dir / "zeta.json").write_text(json.dumps({
+            "id": "zeta", "status": "active", "common_dir": "/Users/test/data-grid/.git",
+            "worktree": str(wt2),
+            "agents": [{
+                "kind": "antigravity",
+                "session_id": "coord-sess",
+                "thread_id": "coord-thread",
+                "subagent_id": "shared-sub",
+                "transcript_path": shared_tp,
+            }],
+        }), encoding="utf-8")
+        # Review sidecar with top-level, panel, and delta sessions + checkout.
+        (lanes_dir / "alpha.review.json").write_text(json.dumps({
+            "lane": "alpha",
+            "session": "rev-top-sess",
+            "checkout": "/tmp/reviews/alpha-checkout-111",
+            "panel": [
+                {"member": "fable", "session": "rev-fable-sess"},
+                {"member": "carbon", "session": "rev-carbon-sess"},
+            ],
+            "delta": {
+                "session": "rev-delta-sess",
+                "checkout": "/tmp/reviews/alpha-delta-checkout-222",
+            },
+        }), encoding="utf-8")
+
+        idx = LaneIndex(load_lanes([lanes_dir]))
+        # Shared coordinator identifiers must NOT enter by_transcript, by_subagent, or by_session.
+        self.assertNotIn(shared_tp, idx.by_transcript)
+        self.assertNotIn("shared-sub", idx.by_subagent)
+        self.assertNotIn("coord-sess", idx.by_session)
+        self.assertNotIn("coord-thread", idx.by_session)
+
+        # Reviewer sessions from top-level, panel, and delta ARE indexed.
+        for rev_sess in ("rev-top-sess", "rev-fable-sess", "rev-carbon-sess", "rev-delta-sess"):
+            self.assertIn(rev_sess, idx.by_session)
+            self.assertEqual("alpha", idx.by_session[rev_sess].lane_id)
+
+        def _rec(
+            *,
+            project: str = "",
+            session_id: str = "coord-sess",
+            agent_id: str = "shared-sub",
+            tp: str = shared_tp,
+        ) -> RequestRecord:
+            return RequestRecord(
+                provider="antigravity", request_id="r", time="2026-11-28T10:00:00Z", day="2026-11-28",
+                host="h", project=project, session_id=session_id, agent_id=agent_id,
+                agent_role="main", agent_type="antigravity", transcript_path=tp,
+                model="gemini-4-neon", effort="medium",
+                input_tokens=100, output_tokens=50, cache_read_tokens=0, cache_write_tokens=0,
+            )
+
+        # Coordinator turn in wt1 attributes to alpha (not overwritten onto zeta!).
+        m1 = idx.match(_rec(project=str(wt1)))
+        self.assertIsNotNone(m1)
+        assert m1 is not None
+        self.assertEqual("alpha", m1.lane_id)
+
+        # Coordinator turn in unrelated repo stays unattributed (None).
+        self.assertIsNone(idx.match(_rec(project="/Users/test/unrelated")))
+
+        # Reviewer session matches alpha directly.
+        m_rev = idx.match(_rec(project="", session_id="rev-carbon-sess", agent_id="rev-carbon-sess", tp=""))
+        self.assertIsNotNone(m_rev)
+        assert m_rev is not None
+        self.assertEqual("alpha", m_rev.lane_id)
+
+        # Detached review checkout paths (with -delta, audit-, _audit. affixes) map back to owning lane.
+        for co_path in (
+            "/var/reviews/zeta-checkout-99999/src/file.ts",
+            "/var/reviews/zeta-delta-checkout-12345",
+            "/var/reviews/audit-zeta-checkout-45678",
+            "/var/reviews/_audit.zeta-checkout-78901",
+        ):
+            m_co = idx.match(_rec(project=co_path, session_id="other", agent_id="other", tp=""))
+            self.assertIsNotNone(m_co, f"expected match for {co_path}")
+            assert m_co is not None
+            self.assertEqual("zeta", m_co.lane_id)
+            self.assertEqual("data-grid", m_co.project)
+
+    def test_detect_cache_miss_table_and_models_toml_provider_ttls(self) -> None:
+        models_toml = self.tmp / "models.toml"
+        models_toml.write_text(
+            "[providers.anthropic]\ncache_ttl_minutes = 60\nsubagent_cache_ttl_minutes = 5\n"
+            "[providers.google]\ncache_ttl_minutes = 60\nsubagent_cache_ttl_minutes = 60\n",
+            encoding="utf-8",
+        )
+        policies = load_provider_cache_policies(models_toml)
+        anth = policy_for_provider("claude-code", policies)
+        goog = policy_for_provider("antigravity", policies)
+        self.assertEqual(3600.0, anth.main_ttl_seconds)
+        self.assertEqual(300.0, anth.subagent_ttl_seconds)
+        self.assertEqual(3600.0, goog.main_ttl_seconds)
+        self.assertEqual(3600.0, goog.subagent_ttl_seconds)
+
+        # Warm prefix hit (>= 80% of prev_context_tokens read from cache) + huge fresh tool output -> NOT a miss.
+        self.assertEqual(
+            (False, ""),
+            detect_cache_miss(
+                is_first=False, context_tokens=100_000, prev_context_tokens=50_000,
+                input_tokens=60_000, cache_read_tokens=40_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=10.0,
+                prev_model="m", model="m", compacted=False, policy=goog,
+            ),
+        )
+        # Implicit compaction (context < 75% of prev_context_tokens) -> compaction.
+        self.assertEqual(
+            (True, "compaction"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=100_000,
+                input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=10.0,
+                prev_model="m", model="m", compacted=False, policy=goog,
+            ),
+        )
+        # Unexplained cold hit on Google subagent at 600s (< 3600s) -> honest "unknown" (no implicit_cache_eviction).
+        self.assertEqual(
+            (True, "unknown"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=55_000,
+                input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="subagent", gap_seconds=600.0,
+                prev_model="m", model="m", compacted=False, policy=goog,
+            ),
+        )
+        # Same 600s gap on Anthropic subagent (> 300s) -> wake_after_ttl.
+        self.assertEqual(
+            (True, "wake_after_ttl"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=55_000,
+                input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="subagent", gap_seconds=600.0,
+                prev_model="m", model="m", compacted=False, policy=anth,
+            ),
+        )
+        # Main agent after > main_ttl_seconds -> resume.
+        self.assertEqual(
+            (True, "resume"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=55_000,
+                input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=4000.0,
+                prev_model="m", model="m", compacted=False, policy=goog,
+            ),
+        )
+
+    def test_warm_prefix_payload_spike_not_counted_as_miss_across_all_three_adapters(self) -> None:
+        # 1. Antigravity across two incremental batches
+        ag_path = self.tmp / "ag.jsonl"
+        ag_b1 = [json.dumps({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:00:00Z",
+            "model": "gemini-4-neon", "input_tokens": 40_000, "cache_read_tokens": 0, "output_tokens": 100,
+        })]
+        ag_b2 = [json.dumps({
+            "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:00:15Z",
+            "model": "gemini-4-neon", "input_tokens": 50_000, "cache_read_tokens": 38_000, "output_tokens": 100,
+        })]
+        ag_cursor: dict[str, object] = {}
+        ag_adapter = AntigravityAdapter()
+        ag_adapter.parse_lines(ag_path, ag_b1, ag_cursor, "h")
+        ag_r2 = ag_adapter.parse_lines(ag_path, ag_b2, ag_cursor, "h")
+        self.assertFalse(ag_r2[0].cache_miss)
+
+        # 2. Claude Code across two incremental batches
+        cc_path = self.tmp / "cc.jsonl"
+        cc_b1 = [json.dumps({
+            "type": "assistant", "sessionId": "s1", "cwd": "/repo", "timestamp": "2026-11-28T10:00:00.000Z",
+            "message": {"id": "m1", "model": "claude-opus-5-5",
+                        "usage": {"input_tokens": 1_000, "output_tokens": 100,
+                                  "cache_read_input_tokens": 0, "cache_creation_input_tokens": 39_000},
+                        "content": []},
+        })]
+        cc_b2 = [json.dumps({
+            "type": "assistant", "sessionId": "s1", "cwd": "/repo", "timestamp": "2026-11-28T10:00:15.000Z",
+            "message": {"id": "m2", "model": "claude-opus-5-5",
+                        "usage": {"input_tokens": 1_000, "output_tokens": 100,
+                                  "cache_read_input_tokens": 36_000, "cache_creation_input_tokens": 50_000},
+                        "content": []},
+        })]
+        cc_cursor: dict[str, object] = {}
+        cc_adapter = ClaudeCodeAdapter()
+        cc_adapter.parse_lines(cc_path, cc_b1, cc_cursor, "h")
+        cc_r2 = cc_adapter.parse_lines(cc_path, cc_b2, cc_cursor, "h")
+        self.assertFalse(cc_r2[0].cache_miss)
+
+        # 3. Codex across two incremental batches
+        cx_path = self.tmp / "rollout-1.jsonl"
+        cx_b1 = [
+            json.dumps({"timestamp": "2026-11-28T10:00:00.000Z", "type": "session_meta",
+                        "payload": {"session_id": "cx1", "cwd": "/repo"}}),
+            json.dumps({
+                "timestamp": "2026-11-28T10:00:05.000Z",
+                "type": "token_usage_record",
+                "payload": {
+                    "response_id": "r1",
+                    "usage": {"input_tokens": 40_000, "cached_input_tokens": 0, "output_tokens": 100},
+                },
+            }),
+        ]
+        cx_b2 = [
+            json.dumps({
+                "timestamp": "2026-11-28T10:00:20.000Z",
+                "type": "token_usage_record",
+                "payload": {
+                    "response_id": "r2",
+                    "usage": {"input_tokens": 90_000, "cached_input_tokens": 36_000, "output_tokens": 100},
+                },
+            }),
+        ]
+        cx_cursor: dict[str, object] = {}
+        cx_adapter = CodexAdapter()
+        cx_adapter.parse_lines(cx_path, cx_b1, cx_cursor, "h")
+        cx_r2 = cx_adapter.parse_lines(cx_path, cx_b2, cx_cursor, "h")
+        self.assertFalse(cx_r2[0].cache_miss)
+
+    def test_collect_rebuild_resets_cursors_rewrites_atomically_and_is_idempotent(self) -> None:
+        home = self.tmp / "home"
+        state = self.tmp / "state"
+        lanes_dir = self.tmp / "lanes"
+        lanes_dir.mkdir(parents=True)
+        events_log = self.tmp / "events.jsonl"
+
+        ag_dir = (
+            home / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+            / "brain" / "conv-rb" / ".system_generated" / "logs"
+        )
+        ag_dir.mkdir(parents=True)
+        (ag_dir / "transcript.jsonl").write_text(json.dumps({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T12:00:00Z",
+            "model": "gemini-4-neon", "input_tokens": 10_000, "cache_read_tokens": 0, "output_tokens": 100,
+        }) + "\n", encoding="utf-8")
+
+        store = RollupStore(state, events_log=events_log)
+        first = store.collect(home=home, lane_dirs=[lanes_dir])
+        self.assertEqual(1, first.new_requests)
+
+        # Plant a stale daily file and add a lane record after initial collection.
+        stale_day = state / "daily" / "2020-01-01.jsonl"
+        stale_day.write_text('{"provider":"codex","request_id":"stale"}\n', encoding="utf-8")
+        (lanes_dir / "rb-lane.json").write_text(json.dumps({
+            "id": "rb-lane", "status": "active", "common_dir": "/Users/test/fathers/.git",
+            "agents": [{"kind": "antigravity", "session_id": "conv-rb"}],
+        }), encoding="utf-8")
+
+        rb1 = store.collect(home=home, lane_dirs=[lanes_dir], rebuild=True)
+        self.assertEqual(1, rb1.new_requests)
+        self.assertFalse(stale_day.exists())
+        day_file = state / "daily" / "2026-11-28.jsonl"
+        snap1 = day_file.read_text(encoding="utf-8")
+        self.assertIn('"lane_id":"rb-lane"', snap1)
+
+        # Consecutive rebuild produces byte-identical output.
+        rb2 = store.collect(home=home, lane_dirs=[lanes_dir], rebuild=True)
+        self.assertEqual(1, rb2.new_requests)
+        snap2 = day_file.read_text(encoding="utf-8")
+        self.assertEqual(snap1, snap2)
+
+        # CLI accepts --rebuild cleanly (isolated to test HOME).
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HOME": str(home), "LANEFATHER_STATE": str(lanes_dir)}),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = cli.main(["collect", "--rebuild", "--state-dir", str(self.tmp / "cli-state"), "--json"])
+        self.assertEqual(0, rc)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(1, payload["new_requests"])
+
+
+if __name__ == "__main__":
+    unittest.main()

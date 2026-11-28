@@ -1,6 +1,7 @@
 """Incremental daily rollup store under ~/.local/state/tokenfather/."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import fcntl
 import json
@@ -140,12 +141,43 @@ class RollupStore:
             updated_days.append(day)
         return updated_days
 
+    def _rewrite_daily(self, records: list[RequestRecord]) -> list[str]:
+        """Atomically rewrite all daily/*.jsonl files from scratch (for collect --rebuild)."""
+        self.daily_dir.mkdir(parents=True, exist_ok=True)
+        by_day: dict[str, dict[tuple[str, str], RequestRecord]] = {}
+        for rec in records:
+            day_map = by_day.setdefault(rec.day, {})
+            key = (rec.provider, rec.request_id)
+            prev = day_map.get(key)
+            if prev is None or rec.output_tokens > prev.output_tokens or len(rec.tools) > len(prev.tools):
+                day_map[key] = rec
+
+        updated_days: list[str] = []
+        for day, day_map in sorted(by_day.items()):
+            day_path = self.daily_dir / f"{day}.jsonl"
+            ordered = sorted(day_map.values(), key=lambda r: (r.time, r.provider, r.request_id))
+            payload = "".join(
+                json.dumps(rec.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
+                for rec in ordered
+            )
+            atomic_write(day_path, payload, mode=0o600)
+            updated_days.append(day)
+
+        # Remove stale daily files for days no longer present after rebuild.
+        for existing in sorted(self.daily_dir.glob("*.jsonl")):
+            if existing.stem not in by_day:
+                with contextlib.suppress(OSError):
+                    existing.unlink()
+        return updated_days
+
     def collect(
         self,
         *,
         home: Path | None = None,
         adapters: list[ProviderAdapter] | None = None,
         lane_dirs: list[Path] | None = None,
+        rebuild: bool = False,
+        models_path: Path | None = None,
     ) -> CollectSummary:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self.state_dir / "collect.lock"
@@ -153,8 +185,8 @@ class RollupStore:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             try:
                 root_home = (home or Path.home()).expanduser()
-                active_adapters = adapters if adapters is not None else default_adapters()
-                cursors = self.load_cursors()
+                active_adapters = adapters if adapters is not None else default_adapters(models_path=models_path)
+                cursors: dict[str, dict[str, Any]] = {} if rebuild else self.load_cursors()
                 host = host_name()
 
                 discovered_lane_dirs = discover_lane_dirs(root_home, lane_dirs)
@@ -188,7 +220,7 @@ class RollupStore:
                             all_new.extend(new_records)
                             by_provider[adapter.name] = by_provider.get(adapter.name, 0) + len(new_records)
 
-                days_updated = self._append_daily(all_new)
+                days_updated = self._rewrite_daily(all_new) if rebuild else self._append_daily(all_new)
                 self.save_cursors(cursors)
 
                 summary = CollectSummary(

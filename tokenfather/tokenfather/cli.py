@@ -37,7 +37,7 @@ class Command:
 COMMANDS: dict[str, Command] = {
     "collect": Command(
         "incrementally collect transcripts into the daily rollup",
-        "[--state-dir DIR] [--json]",
+        "[--rebuild] [--state-dir DIR] [--json]",
         "--json",
     ),
     "report": Command(
@@ -111,7 +111,7 @@ def _add(root: Parser, commands: Any, name: str, details: str = "") -> Parser:
 
 def cmd_collect(args: Any) -> int:
     store = RollupStore(Path(args.state_dir) if args.state_dir else None)
-    summary = store.collect()
+    summary = store.collect(rebuild=bool(args.rebuild))
     payload = {
         "v": 1,
         "files_scanned": summary.files_scanned,
@@ -200,6 +200,8 @@ def parser() -> Parser:
     commands = root.add_subparsers(dest="command", required=True, metavar="<command>", title="commands")
 
     p = _add(root, commands, "collect", "Reads only newly appended transcript lines and updates daily rollups.")
+    p.add_argument("--rebuild", action="store_true",
+                   help="reset cursors and atomically rewrite daily rollups from scratch")
     p.add_argument("--state-dir", metavar="DIR",
                    help="override the state directory (default ~/.local/state/tokenfather)")
     p.add_argument("--json", action="store_true", help="print the collection summary as JSON")

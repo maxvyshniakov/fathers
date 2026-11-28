@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..pricing import policy_for_provider
 from ..schema import (
+    ProviderCachePolicy,
     RequestRecord,
     as_dict,
     as_list,
@@ -22,6 +24,9 @@ def _as_int(value: Any) -> int:
 
 class CodexAdapter:
     name = "codex"
+
+    def __init__(self, *, cache_policy: ProviderCachePolicy | None = None):
+        self.cache_policy = cache_policy or policy_for_provider(self.name)
 
     def discover(self, home: Path) -> list[Path]:
         sessions_dir = home / ".codex" / "sessions"
@@ -47,6 +52,7 @@ class CodexAdapter:
         prev_time_str: str | None = cursor.get("prev_time")
         prev_time = parse_timestamp(prev_time_str) if prev_time_str else None
         prev_model: str | None = cursor.get("prev_model")
+        prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
         compacted = bool(cursor.get("compacted", False))
         cwd = str(cursor.get("cwd") or "")
         session_id = str(cursor.get("session_id") or path.stem)
@@ -208,6 +214,9 @@ class CodexAdapter:
             miss, reason = detect_cache_miss(
                 is_first=is_first,
                 context_tokens=context_tokens,
+                prev_context_tokens=prev_context_tokens,
+                input_tokens=non_cached_input,
+                cache_read_tokens=cache_read,
                 cache_write_tokens=cache_write,
                 cache_write_ttl_buckets=buckets,
                 agent_role="main",
@@ -215,7 +224,7 @@ class CodexAdapter:
                 prev_model=prev_model,
                 model=model,
                 compacted=compacted,
-                input_tokens=non_cached_input,
+                policy=self.cache_policy,
             )
             compacted = False
             is_wait, is_small_read = classify_tools(pending_tools, pending_cmds)
@@ -252,6 +261,7 @@ class CodexAdapter:
             pending_cmds.clear()
             prev_time = moment
             prev_time_str = ts_str
+            prev_context_tokens = context_tokens
             if model:
                 prev_model = model
 
@@ -260,6 +270,7 @@ class CodexAdapter:
         cursor["emitted_tc"] = emitted_tc[-50:]
         cursor["prev_time"] = prev_time_str
         cursor["prev_model"] = prev_model
+        cursor["prev_context_tokens"] = prev_context_tokens
         cursor["compacted"] = compacted
         cursor["cwd"] = cwd
         cursor["session_id"] = session_id

@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..pricing import policy_for_provider
 from ..schema import (
+    ProviderCachePolicy,
     RequestRecord,
     as_dict,
     as_list,
@@ -31,6 +33,9 @@ def _read_subagent_meta(path: Path) -> dict[str, Any]:
 
 class ClaudeCodeAdapter:
     name = "claude-code"
+
+    def __init__(self, *, cache_policy: ProviderCachePolicy | None = None):
+        self.cache_policy = cache_policy or policy_for_provider(self.name)
 
     def discover(self, home: Path) -> list[Path]:
         projects_dir = home / ".claude" / "projects"
@@ -60,6 +65,7 @@ class ClaudeCodeAdapter:
         last_entry = as_dict(cursor.get("last_entry"))
         prev_time_str: str | None = cursor.get("prev_time")
         prev_model: str | None = cursor.get("prev_model")
+        prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
         compacted = bool(cursor.get("compacted", False))
         cwd = str(cursor.get("cwd") or "")
         session_id = str(cursor.get("session_id") or (path.parent.parent.name if is_subagent else path.stem))
@@ -126,6 +132,7 @@ class ClaudeCodeAdapter:
                         "_updated": False,
                         "_prev_time": last_entry.get("prev_time"),
                         "_prev_model": last_entry.get("prev_model"),
+                        "_prev_context_tokens": _as_int(last_entry.get("prev_context_tokens")),
                     }
                     order.append(msg_id)
 
@@ -217,6 +224,7 @@ class ClaudeCodeAdapter:
             ref_prev_time_str: str | None = entry.get("_prev_time") if from_prev else prev_time_str
             ref_prev_time = parse_timestamp(ref_prev_time_str) if ref_prev_time_str else None
             ref_prev_model: str | None = entry.get("_prev_model") if from_prev else prev_model
+            ref_prev_context = _as_int(entry.get("_prev_context_tokens")) if from_prev else prev_context_tokens
 
             gap_seconds: float | None = None
             is_first = ref_prev_time is None
@@ -227,6 +235,9 @@ class ClaudeCodeAdapter:
             miss, reason = detect_cache_miss(
                 is_first=is_first,
                 context_tokens=context_tokens,
+                prev_context_tokens=ref_prev_context,
+                input_tokens=input_tokens,
+                cache_read_tokens=cache_read,
                 cache_write_tokens=cache_write_total,
                 cache_write_ttl_buckets=buckets,
                 agent_role=agent_role,
@@ -234,7 +245,7 @@ class ClaudeCodeAdapter:
                 prev_model=ref_prev_model,
                 model=str(entry["model"]),
                 compacted=bool(entry["compacted"]),
-                input_tokens=input_tokens,
+                policy=self.cache_policy,
             )
             is_wait, is_small_read = classify_tools(entry["tools"], entry["shell_commands"])
 
@@ -279,8 +290,10 @@ class ClaudeCodeAdapter:
                 "compacted": bool(entry["compacted"]),
                 "prev_time": ref_prev_time_str,
                 "prev_model": ref_prev_model,
+                "prev_context_tokens": ref_prev_context,
             }
             prev_time_str = ts_str
+            prev_context_tokens = context_tokens
             if entry["model"]:
                 prev_model = str(entry["model"])
 
@@ -288,6 +301,7 @@ class ClaudeCodeAdapter:
         cursor["last_entry"] = last_entry
         cursor["prev_time"] = prev_time_str
         cursor["prev_model"] = prev_model
+        cursor["prev_context_tokens"] = prev_context_tokens
         cursor["compacted"] = compacted
         cursor["cwd"] = cwd
         cursor["session_id"] = session_id
