@@ -27,7 +27,7 @@ class LandingLockTests(LaneCase):
         shutil.copy2(ROOT / "hooks" / "reference-transaction", hooks / "reference-transaction")
         self.git(self.repo, "config", "core.hooksPath", str(hooks))
         self.env = {k: v for k, v in self.env.items()
-                    if not k.startswith(("CODEX_", "LANDING_")) or k == "CODEX_HOME"}
+                    if not k.startswith(("CODEX_", "ANTIGRAVITY_", "T3CODE_", "T3_", "LANDING_")) or k == "CODEX_HOME"}
         self.env["CLAUDECODE"] = "1"
         self.landing = self.repo / ".git" / "landing.lock"
         self.lane("start", "into-dev", "--ticket", "404", "--base", "dev", "--claims", "src/**", "--create")

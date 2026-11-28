@@ -685,14 +685,14 @@ process CPU and child-process activity), and any reliably observed test name wit
 ## Reviewer configuration
 
 Authenticate the reviewer CLIs you intend to use according to their own documentation. Without a models file
-Lanefather prefers Codex (`gpt-6.1-sol`, medium effort) when it can determine at least 15% weekly quota remains;
-otherwise it tries Claude (`claude-opus-5-5`, medium effort). A models file's review role sets the order across
-Codex, Claude and Antigravity / Google (`gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`, `gemini-3.8-flash`).
-A failed or empty reviewer run can fall back to the next choice in the role. Quota,
-provider availability and account charges remain outside Lanefather.
+Lanefather defaults to Antigravity (`gemini-4-carbon`, medium effort) followed by Claude (`claude-fable-5-2`, high
+effort). A models file's review role sets the order across Antigravity / Google (`gemini-4-neon`, `gemini-4-argon`,
+`gemini-4-carbon`, `gemini-3.8-flash`) and Claude (`claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`).
+A failed or empty reviewer run falls back to the next choice in the role; legacy `cli = "codex"` entries are skipped
+offline with zero `codex` subprocesses. Quota, provider availability and account charges remain outside Lanefather.
 
-Set `LANEFATHER_CODEX`, `LANEFATHER_CLAUDE` and `LANEFATHER_ANTIGRAVITY` (or `LANEFATHER_AGY`) to explicit executable
-paths if PATH discovery (`codex`, `claude`, `agy` or `antigravity`) is unsuitable; a set but empty value turns that
+Set `LANEFATHER_CLAUDE` and `LANEFATHER_ANTIGRAVITY` (or `LANEFATHER_AGY`) to explicit executable
+paths if PATH discovery (`claude`, `agy` or `antigravity`) is unsuitable; a set but empty value turns that
 reviewer off. Antigravity is also found through `ANTIGRAVITY_CLI_PATH` or `AGY_CLI_PATH`, then on PATH, then where
 its installer puts it (`~/.gemini/bin/agy`), then as the binary T3 Code bundles
 (`~/.t3/tools/antigravity-acp/<platform>/versions/<release>/antigravity`, the release `active.json` names).
@@ -715,31 +715,29 @@ since an implementing command need not be read-only.
 schema = 1
 
 [models.primary]
-cli = "codex"
-id = "gpt-6.1-sol"
+cli = "antigravity"
+id = "gemini-4-carbon"
 
 [models.fallback]
 cli = "claude"
-id = "claude-opus-5-5"
+id = "claude-fable-5-2"
 
 [roles.review]
 choices = [
-  { model = "primary", effort = "medium", when = { limit = { codex_weekly = 15 } } },
-  { model = "fallback", effort = "medium" },
+  { model = "primary", effort = "medium", when = { not_family = true } },
+  { model = "fallback", effort = "high" },
 ]
 ```
 
 `roles.review.choices` is a priority list (fathers#155): the first choice whose conditions hold reviews, and the
 next one that holds (of another model) is its fallback when the run fails or answers empty, in either direction:
-listing Opus first makes Opus the reviewer and Sol its fallback. A choice's conditions: its CLI is there; its
-`when.limit.codex_weekly` share of the weekly Codex limit is left (a Codex choice that names no limit needs 15%,
-so no review runs on credits unread); `when.not_family` holds when the implementer's family is known and differs.
+listing Fable first makes Fable the reviewer and Carbon its fallback. A choice's conditions: its CLI is supported and
+present, and `when.not_family` holds when the implementer's family is known and differs.
 The receipt's `fallback` says why the first choice did not review (its skip reasons, or the failed run).
 
 With Mastack's `role` command beside the models file (`<models dir>/bin/role`), Lanefather asks `role review
 [--implementer-family F] --json` for the reviewer and uses its model id, effort and skip reasons, printed and kept in
-the receipt's `role` (fathers#150); the choices after role's are its fallbacks. `role` reads the Codex limit with the
-CLI the review runs (`MASTACK_CODEX`) and the same models file (`MASTACK_MODELS`); Lanefather reuses that read. The
+the receipt's `role` (fathers#150); the choices after role's are its fallbacks. The
 implementer's family is that of the lane's builder as its last `check` recorded it in the receipt's `agent`:
 `check --agent claude-code|codex|antigravity|t3-code`, else the agent session the check runs in
 (`ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `T3CODE_THREAD_ID`). The model that
@@ -751,14 +749,14 @@ A review panel runs several reviewers on every lane at once:
 
 ```toml
 [review]
-panel = ["sol", "opus"]   # model aliases of the models file
+panel = ["carbon", "fable"]   # model aliases of the models file
 panel_required = false    # true: a member that should have answered and did not holds the gate
 ```
 
 Every member gets the same prompt, with the diff inline, on the same frozen checkout, each in its own process; the
 receipt keeps the prompt's `prompt_sha256`. Answers are written to a private temporary directory and move beside
 the receipt (`reviews/<label>.<reviewer>.md`) only once every member finished, so no member can read another's. A
-member whose conditions fail (the Codex limit, judged on role's read when role made one, or its CLI) is replaced by
+member whose conditions fail (its CLI or active family) is replaced by
 the first choice that holds (role's choice when present), or skipped when that one is already on the panel; the
 reason is in its entry, and role's model id and effort are used for the model role chose. `not_family` never takes a
 member off the panel (owner decision 2026-11-16): the panel exists to compare reviewers on the same diff, and a
@@ -778,10 +776,9 @@ findings with their marks, and `stats --json` gives per-reviewer totals.
 
 `lanefather review ID --reviewer ALIAS|both` (also with `--overall`) chooses the reviewer of that one review:
 an alias of the models file (`carbon`, `fable`, `opus`, `neon`, `argon`, `flash`), a provider or CLI name (`antigravity`,
-`google`, `agy`, `claude`, `codex`) or a model spec (`gemini-4-carbon`, `gemini-4-argon:high`) runs with no stand-in (a
+`google`, `agy`, `claude`) or a model spec (`gemini-4-carbon`, `gemini-4-argon:high`) runs with no stand-in (a
 missing CLI fails it), and `both` runs the configured panel (Carbon and Fable without one) the same way. Only then does
-the receipt carry `forced` (`{"by": "flag", "reviewers": [...]}`), which `review` shows. The receipt records the reviewer's actual `provider`, `cli`, `model`, `effort` and `options` (`effort`,
-`model_reasoning_effort` or `thought_level`). `--reviewer` does not combine with `--mark`, `--compare` or `--fix-lane`.
+the receipt carry `forced` (`{"by": "flag", "reviewers": [...]}`), which `review` shows. The receipt records the reviewer's actual `provider`, `cli`, `model`, `effort` and `options` (`effort` or `thought_level`). `--reviewer` does not combine with `--mark`, `--compare` or `--fix-lane`.
 
 For a large overall review (fathers#155), `lanefather review --overall <sha> --since <base>` accepts `--paths GLOB...`
 (repeatable) to restrict the reviewed diff and file list to paths matching those globs (using the same glob syntax as
@@ -1001,7 +998,7 @@ fathers#151). It reads lane records, check and review receipts, `<state>/history
 Slotfather is available. Currently `active` and `planned` lanes are included in the window alongside lanes with
 activity in the last `N` days.
 
-Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tables alongside four structured blocks:
+Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tables alongside five structured blocks:
 
 - `lane_flow`: `lanes` count, `to_first_green`, `to_land`, and `to_promote` (`{"count", "p50", "p90"}` in seconds from
   lane `created` to its earliest green `lane.checked` event in `events.jsonl` — falling back to a green check receipt
@@ -1016,8 +1013,12 @@ Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tab
   `promote_reasons`, per-batch `batches` (grouped by promote SHA or `"unpromoted"`, with override counts, reasons, and
   fix lanes), and `fix_lanes` (`total`, `single`, `batch`, `lanes` with `id`, `fix_of`, `batch`).
 - `review`: `reviewed_lanes`, `findings` (plus `p1`, `p2`, `p3`, `fixed`, `rejected`, `unmarked`), `findings_per_lane`,
-  `fixed_share`, `rejected_share`, `unmarked_share`, and `gate` (`held`, `overridden`) counting held items and override
-  events recorded in review-gate `override` events.
+  `fixed_share`, `rejected_share`, `unmarked_share`, `promoted_lanes`, `promoted_without_finished_review`,
+  `promoted_without_finished_review_share`, `unreadable_answers`, and `gate` (`held`, `overridden`) counting held items
+  and override events recorded in review-gate `override` events.
+- `health`: `ok`, `warnings`, `promoted_lanes` (excluding exempt `docs_only`, fix, `none`, and `evidence` lanes),
+  `promoted_without_finished_review`, `promoted_without_finished_review_share` (counting batch-covered promoted lanes as
+  reviewed), and `unreadable_review_answers` (fathers#272).
 
 ## Machine settings
 

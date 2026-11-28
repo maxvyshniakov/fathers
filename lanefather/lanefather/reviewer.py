@@ -1,18 +1,17 @@
 """The configured reviewer: model choice, real CLI adapters and the fallback, without lane state or GitHub writes.
 
 Review receipts and their lifecycle belong to review.py. This module needs a Project config, the frozen checkout
-and a request; it owns how Codex, Claude and Antigravity receive that request and how their answer is interpreted.
+and a request; it owns how Claude and Antigravity receive that request and how their answer is interpreted.
 
-One pipeline serves a single review and a panel (fathers#151): `Conditions` says whether a model may review now
-(Mastack's `role` answer when present, fathers#150, else the review role's own conditions), `_candidates` orders the
-review role's choices whose conditions hold (fathers#155), and `_execute` runs every member's next candidate at
-once, each on the same prompt, until each has an answer or no candidate left. A single review is a panel of one
-whose candidates are its primary choice and the next ones, its fallbacks.
+One pipeline serves a single review and a panel (fathers#151, fathers#272): `Conditions` says whether a model may
+review now (Mastack's `role` answer when present, fathers#150, else the review role's own conditions), `_candidates`
+orders the review role's choices whose conditions hold (fathers#155), and `_execute` runs every member's next
+candidate at once, each on the same prompt, until each has an answer or no candidate left. A single review is a panel
+of one whose candidates are its primary choice and the next ones, its fallbacks.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
-import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
@@ -34,10 +33,7 @@ from .config import Config
 from .errors import LaneError
 from .gitops import git
 
-WEEK_MINUTES = 10080
-LIMIT_TIMEOUT = 20
-# `role` reads the limit itself, within its own 20 s.
-ROLE_TIMEOUT = LIMIT_TIMEOUT + 15
+ROLE_TIMEOUT = 15
 REVIEW_TIMEOUT = 30 * 60
 OPUS_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
 MAX_INLINE_DIFF = 400_000
@@ -47,26 +43,20 @@ SEVERITIES = ("P0", "P1", "P2", "P3")
 # package-misuse: a use of a dependency package against its documented API; the friction journal counts these.
 # design: a change bolted on beside the structure it lands in, or a copy of behaviour the repository already has.
 CATEGORIES = ("bug", "standards", "docs", "package-misuse", "design")
-# The share of the weekly Codex limit a Codex choice needs when the models file names none (the 2026-11-13
-# incident: a review on credits); a Codex review never runs without a limit read.
-DEFAULT_MIN_LEFT = 15
 # `agy --print-timeout`: the turn ends with a result a minute before Lanefather stops the run (fathers#201).
 AGY_PRINT_TIMEOUT = REVIEW_TIMEOUT - 60
 
-# Provider/CLI option names and known model presets matching Mastack's models.toml (fathers#201).
+# Provider/CLI option names and known model presets matching Mastack's two-family models.toml (fathers#272).
 CLI_OPTIONS: dict[str, str] = {
-    "codex": "model_reasoning_effort",
     "claude": "effort",
     "antigravity": "thought_level",
 }
 PROVIDER_OPTIONS: dict[str, str] = {
-    "openai": "model_reasoning_effort",
     "anthropic": "effort",
     "google": "thought_level",
     "antigravity": "thought_level",
 }
 CLI_FAMILIES: dict[str, str] = {
-    "codex": "openai",
     "claude": "anthropic",
     "antigravity": "google",
 }
@@ -80,7 +70,7 @@ class Request:
     tip: str
     # The implementer's model family (anthropic, openai, google) for `not_family`; None when not known.
     family: str | None = None
-    # `review --reviewer` (fathers#155): the reviewers this review must run, whatever the Codex limit; () chooses.
+    # `review --reviewer` (fathers#155): the reviewers this review must run; () chooses.
     reviewers: tuple[str, ...] = ()
     # `review --overall --paths/--areas` (fathers#155): restrict the diff to matched repo-relative file paths.
     paths: tuple[str, ...] = ()
@@ -94,17 +84,15 @@ class Answer:
 
 @dataclass(frozen=True)
 class Model:
-    """One review choice: the model's alias in the models file, its id, CLI (codex, claude or antigravity) and effort,
-    the share of the weekly Codex limit it needs (`when.limit.codex_weekly`), its family, `when.not_family`, the
-    choice's `note` for the person reading the review ("same family as the implementer: fresh context only"), its
-    provider option name (`effort`, `model_reasoning_effort`, `thought_level`; the receipt's `options` key, which
-    for Antigravity is Mastack's `thought_level` while `agy` takes `--effort`), and an optional
+    """One review choice: the model's alias in the models file, its id, CLI (claude or antigravity) and effort,
+    its family, `when.not_family`, the choice's `note` for the person reading the review ("same family as the
+    implementer: fresh context only"), its provider option name (`effort`, `thought_level`; the receipt's `options`
+    key, which for Antigravity is Mastack's `thought_level` while `agy` takes `--effort`), and an optional
     `[cli.antigravity].review` command template."""
     alias: str
     id: str
     cli: str
     effort: str
-    min_left: int | None = None
     family: str | None = None
     not_family: bool = False
     note: str | None = None
@@ -128,17 +116,16 @@ class Model:
 
 
 DEFAULTS = (
-    Model("carbon", "gemini-4-carbon", "antigravity", "medium", None, "google", option="thought_level"),
-    Model("fable", "claude-fable-5-2", "claude", "high", None, "anthropic", option="effort"),
+    Model("carbon", "gemini-4-carbon", "antigravity", "medium", "google", option="thought_level"),
+    Model("fable", "claude-fable-5-2", "claude", "high", "anthropic", option="effort"),
 )
 KNOWN_MODELS: tuple[Model, ...] = (
     *DEFAULTS,
-    Model("opus", "claude-opus-5-5", "claude", "medium", None, "anthropic", option="effort"),
-    Model("sonnet", "claude-sonnet-5-5", "claude", "medium", None, "anthropic", option="effort"),
-    Model("neon", "gemini-4-neon", "antigravity", "medium", None, "google", option="thought_level"),
-    Model("argon", "gemini-4-argon", "antigravity", "medium", None, "google", option="thought_level"),
-    Model("flash", "gemini-3.8-flash", "antigravity", "medium", None, "google", option="thought_level"),
-    Model("sol", "gpt-6.1-sol", "codex", "medium", DEFAULT_MIN_LEFT, "openai", option="model_reasoning_effort"),
+    Model("opus", "claude-opus-5-5", "claude", "medium", "anthropic", option="effort"),
+    Model("sonnet", "claude-sonnet-5-5", "claude", "medium", "anthropic", option="effort"),
+    Model("neon", "gemini-4-neon", "antigravity", "medium", "google", option="thought_level"),
+    Model("argon", "gemini-4-argon", "antigravity", "medium", "google", option="thought_level"),
+    Model("flash", "gemini-3.8-flash", "antigravity", "medium", "google", option="thought_level"),
 )
 REVIEWER_ALIASES: dict[str, str] = {
     "antigravity": "carbon",
@@ -146,8 +133,6 @@ REVIEWER_ALIASES: dict[str, str] = {
     "agy": "carbon",
     "claude": "fable",
     "anthropic": "fable",
-    "codex": "sol",
-    "openai": "sol",
 }
 
 
@@ -204,84 +189,57 @@ def _resolve_reviewer(spec: str, models: dict[str, Model], choices: list[Model])
     for sep in ("/", ":"):
         if sep in target:
             left, right = target.split(sep, 1)
-            if left.lower() in ("antigravity", "google", "agy", "claude", "anthropic", "codex", "openai"):
+            if left.lower() in ("antigravity", "google", "agy", "claude", "anthropic"):
                 provider_prefix, target = left.lower(), right
                 break
 
     base = (_resolve_reviewer(target, models, choices) if target != raw else None)
     if base is not None:
-        return Model(base.alias, base.id, base.cli, effort_override or base.effort, base.min_left,
+        return Model(base.alias, base.id, base.cli, effort_override or base.effort,
                      base.family, base.not_family, base.note, base.option, base.review_argv)
 
     if provider_prefix in ("antigravity", "google", "agy") or target.lower().startswith("gemini-"):
         model_id = target if target.lower() not in ("antigravity", "google", "agy") else "gemini-4-neon"
         alias = next((m.alias for m in (*models.values(), *KNOWN_MODELS) if m.id == model_id),
                      "neon" if model_id == "gemini-4-neon" else model_id)
-        return Model(alias, model_id, "antigravity", effort_override or "medium", None, "google",
+        return Model(alias, model_id, "antigravity", effort_override or "medium", "google",
                      option="thought_level")
     if provider_prefix in ("claude", "anthropic") or target.lower().startswith("claude-"):
         model_id = target if target.lower() not in ("claude", "anthropic") else "claude-opus-5-5"
         alias = next((m.alias for m in (*models.values(), *KNOWN_MODELS) if m.id == model_id), model_id)
-        return Model(alias, model_id, "claude", effort_override or "medium", None, "anthropic",
+        return Model(alias, model_id, "claude", effort_override or "medium", "anthropic",
                      option="effort")
-    if provider_prefix in ("codex", "openai") or target.lower().startswith("gpt-"):
-        model_id = target if target.lower() not in ("codex", "openai") else "gpt-6.1-sol"
-        alias = next((m.alias for m in (*models.values(), *KNOWN_MODELS) if m.id == model_id), model_id)
-        return Model(alias, model_id, "codex", effort_override or "medium", DEFAULT_MIN_LEFT, "openai",
-                     option="model_reasoning_effort")
     return None
 
 
 @dataclass(frozen=True)
 class Role:
-    """Mastack's `role review` answer: its choice (id and effort as role gives them), the models it skipped with
-    the reason (a model it chose at a later choice is not skipped), and the Codex limit it read, if it read one."""
+    """Mastack's `role review` answer: its choice (id and effort as role gives them) and the models it skipped with
+    the reason (a model it chose at a later choice is not skipped)."""
     chosen: Model
     skipped: dict[str, str]
-    quota: dict[str, Any] | None
 
 
 class Conditions:
     """Whether a model may review now, the one evaluation of the single reviewer and every panel member: its CLI,
-    then (unless forced) role's skip reason, `not_family` against a known implementer family and the weekly Codex
-    limit, read at most once (role's read when it made one)."""
+    then (unless forced) role's skip reason and `not_family` against a known implementer family."""
 
-    def __init__(self, project: Config, family: str | None, role: Role | None, *, need_codex: bool = True):
+    def __init__(self, project: Config, family: str | None, role: Role | None):
         self.project, self.family, self.role = project, family, role
-        self._codex_checked = False
-        self._codex: str | None = None
-        if need_codex:
-            self._codex = _codex_cli(project)
-            self._codex_checked = True
         self.claude = _claude_cli(project)
         self.antigravity = _antigravity_cli(project)
-        self.quota: dict[str, Any] | None = role.quota if role else None
-
-    @property
-    def codex(self) -> str | None:
-        if not self._codex_checked:
-            self._codex = _codex_cli(self.project)
-            self._codex_checked = True
-        return self._codex
-
-    def limit(self) -> dict[str, Any]:
-        if self.quota is None:
-            self.quota = _codex_limit(self.codex) if self.codex else {"left": None, "blocked": None}
-        return self.quota
 
     def reason(self, model: Model, forced: bool = False, panel: bool = False) -> str | None:
         """Why the model may not review now, or None. A panel member (`panel`) is never kept off for its family
-        (owner decision 2026-11-16, fathers#151: the panel compares reviewers on the same diff): only its CLI and
-        the Codex limit count, so role's skip reasons, which mix both, are not read for it."""
-        if model.cli == "codex" and not self.codex:
-            return f"no Codex CLI ({self.project.env_names('CODEX')}, CODEX_CLI_PATH, codex on PATH)"
+        (owner decision 2026-11-16, fathers#151: the panel compares reviewers on the same diff): only its CLI counts,
+        so role's skip reasons, which include family, are not read for it."""
         if model.cli == "claude" and not self.claude:
             return f"no claude CLI on PATH ({self.project.env_names('CLAUDE')})"
         if model.cli == "antigravity" and not self.antigravity and not model.review_argv:
             return (f"no Antigravity CLI ({self.project.env_names('ANTIGRAVITY')}, "
                     f"{self.project.env_names('AGY')}, ANTIGRAVITY_CLI_PATH, AGY_CLI_PATH, "
                     "agy or antigravity on PATH, ~/.gemini/bin/agy, T3 Code's bundled antigravity)")
-        if model.cli not in ("codex", "claude", "antigravity"):
+        if model.cli not in ("claude", "antigravity"):
             return f"{model.alias} runs on {model.cli}, which Lanefather cannot start"
         if forced:
             return None
@@ -289,13 +247,6 @@ class Conditions:
             return self.role.skipped[model.alias]
         if not panel and model.not_family and self.family and model.family == self.family:
             return f"same family as the implementer ({self.family})"
-        if model.min_left is not None:
-            limit = self.limit()
-            if limit.get("blocked"):
-                return str(limit["blocked"])
-            left = limit.get("left")
-            if not isinstance(left, int) or left < model.min_left:
-                return f"Codex has {left}% of the weekly limit left, under {model.min_left}%"
         return None
 
 
@@ -349,23 +300,12 @@ class Reviewer:
             evidence["forced"] = {"by": "flag", "reviewers": list(request.reviewers)}
         try:
             forced = bool(request.reviewers)
-            uses_codex = any(c.cli == "codex" for c in self.choices) or any(
-                (
-                    self.models.get(alias)
-                    or _resolve_reviewer(alias, self.models, self.choices)
-                    or Model("", "", "", "")
-                ).cli
-                == "codex"
-                for alias in panel
-            )
-            codex_bin = _codex_cli(self.project) if uses_codex else None
-            role = None if forced else _role(self.project, codex_bin, request.family, evidence)
-            conditions = Conditions(self.project, request.family, role, need_codex=uses_codex)
+            role = None if forced else _role(self.project, request.family, evidence)
+            conditions = Conditions(self.project, request.family, role)
             models = dict(self.models)
             if role is not None:
                 models[role.chosen.alias] = role.chosen
-            evidence["codex"] = conditions.codex if uses_codex else None
-            # A forced panel takes no stand-in, so it needs no choice evaluated (and no limit read).
+            # A forced panel takes no stand-in, so it needs no choice evaluated.
             ordered, skipped = ([], []) if forced else _candidates(self.choices, conditions, role, bool(panel))
             slots = (self._panel(panel, models, ordered, conditions, forced) if panel
                      else [Slot({"member": None, "reason": "; ".join(skipped) or None}, ordered[:3])])
@@ -373,7 +313,6 @@ class Reviewer:
                 if slot.entry["member"] and (slot.entry.get("reason") or slot.entry.get("error")):
                     print(f"lane: review {label}: panel member {slot.entry['member']}: "
                           f"{slot.entry.get('reason') or slot.entry.get('error')}", flush=True)
-            evidence["codex_left"] = (conditions.quota or {}).get("left")
             answer = self._execute(label, checkout, request, slots, output, log, evidence)
             if not panel:
                 entry = slots[0].entry
@@ -392,9 +331,9 @@ class Reviewer:
                conditions: Conditions, forced: bool) -> list[Slot]:
         """Each member, or what reviews in its place. A configured member reviews on its first choice whose
         conditions hold under the panel's family policy (_pick: a member of the implementer's family stays, on the
-        table's choice for that case); one with none (a used-up Codex week, no CLI) is replaced by the first
+        table's choice for that case); one with none (no CLI or inactive family) is replaced by the first
         candidate (role's choice when role answered), or skipped when that is on the panel already (fathers#151). A
-        forced member (`--reviewer`) runs whatever the limit, or fails. Each entry's note is its actual reviewer's.
+        forced member (`--reviewer`) runs directly, or fails. Each entry's note is its actual reviewer's.
         Unless forced, the members that run share one pool of stand-ins, the candidates not on the panel, in order: a
         member whose run fails takes the next one nobody else reviews with (fathers#201)."""
         slots: list[Slot] = []
@@ -479,10 +418,8 @@ class Reviewer:
                     if slot.entry.get("member"):
                         _noted(slot.entry, model, request.family)
                     why = slot.entry.get("fallback") or slot.entry.get("reason")
-                    left = evidence.get("codex_left")
                     print(f"lane: review {label}: {model.id} {model.effort}"
-                          + (f" ({left}% of the weekly Codex limit left)" if model.cli == "codex" and left is not None
-                             else f" ({why})" if why else "")
+                          + (f" ({why})" if why else "")
                           + f" on {request.base[:10]}...{request.tip[:10]}", flush=True)
                     job, answer_path = self._job(model, checkout, prompt_path, private / f"{attempt}-{model.alias}")
                     runs.append((slot, job, answer_path))
@@ -584,9 +521,6 @@ class Reviewer:
         evidence["findings"] = findings
         return Answer(evidence)
 
-    def codex(self) -> str:
-        return _codex_cli(self.project) or "codex"
-
     def claude(self) -> str:
         return _claude_cli(self.project) or "claude"
 
@@ -594,13 +528,11 @@ class Reviewer:
         return _antigravity_cli(self.project) or "agy"
 
     def _job(self, model: Model, checkout: str, prompt: Path, stem: Path) -> tuple[Job, Path]:
-        """The process that runs one candidate, and the file its answer ends in. Codex and Claude read the prompt
-        on stdin and write the answer (to -o, to stdout); Antigravity reads it as one stream-json message and its
-        answer is decoded from the stream (fathers#201), unless `[cli.antigravity].review` names a command."""
+        """The process that runs one candidate, and the file its answer ends in. Claude reads the prompt on stdin
+        and writes the answer to stdout; Antigravity reads it as one stream-json message and its answer is decoded
+        from the stream (fathers#201), unless `[cli.antigravity].review` names a command."""
         answer, log = Path(f"{stem}.md"), Path(f"{stem}.log")
         log.write_text("")
-        if model.cli == "codex":
-            return Job(_codex_argv(self.codex(), model, checkout, answer), prompt, log, log), answer
         if model.cli == "claude":
             return Job(_claude_argv(self.claude(), model), prompt, answer, log), answer
         if model.review_argv:
@@ -686,11 +618,6 @@ def _candidates(choices: list[Model], conditions: Conditions, role: Role | None,
                 if found is not None:
                     ordered.append(found)
     return ordered, skipped
-
-
-def _codex_argv(codex: str, model: Model, checkout: str, output: Path) -> list[str]:
-    return [codex, "exec", "-C", checkout, "-s", "read-only", "-m", model.id, "-c",
-            f'model_reasoning_effort="{model.effort}"', "--ephemeral", "-o", str(output), "-"]
 
 
 def _claude_argv(claude: str, model: Model) -> list[str]:
@@ -880,20 +807,13 @@ def _models(project: Config) -> tuple[dict[str, Model], list[Model]]:
                 family = raw_family if isinstance(raw_family, str) else CLI_FAMILIES.get(cli)
                 option = _cli_option(data, cli, family)
                 review_argv = _cli_review_template(data, cli) if cli == "antigravity" else ()
-                found[alias] = Model(alias, entry["id"], cli, "medium",
-                                     DEFAULT_MIN_LEFT if cli == "codex" else None,
-                                     family, option=option, review_argv=review_argv)
+                found[alias] = Model(alias, entry["id"], cli, "medium", family, option=option, review_argv=review_argv)
         choices: list[Model] = []
         for choice in data["roles"]["review"]["choices"]:
             base = found[choice["model"]]
             when: dict[str, Any] = choice.get("when") or {}
-            limits: dict[str, Any] = when.get("limit") or {}
-            limit = limits.get("codex_weekly")
-            # A Codex choice without a limit still needs DEFAULT_MIN_LEFT: no review runs on credits unread.
-            min_left = (int(limit) if isinstance(limit, (int, float))
-                        else DEFAULT_MIN_LEFT if base.cli == "codex" else None)
             note = choice.get("note")
-            choices.append(Model(base.alias, base.id, base.cli, str(choice.get("effort", "medium")), min_left,
+            choices.append(Model(base.alias, base.id, base.cli, str(choice.get("effort", "medium")),
                                  base.family, bool(when.get("not_family")), note if isinstance(note, str) else None,
                                  base.option, base.review_argv))
         if not choices:
@@ -915,16 +835,16 @@ def _role_command(project: Config) -> tuple[str, Path] | None:
     return (str(command), path) if command.is_file() and os.access(command, os.X_OK) else None
 
 
-def _role(project: Config, codex: str | None, family: str | None, evidence: dict[str, Any]) -> Role | None:
-    """`role review [--implementer-family F] --json` (fathers#150): its choice, its skip reasons and the limit it
-    read, also in evidence["role"]; None without the command, or when it gives no choice (evidence["role_error"]
-    says why), so the review role read here decides. The role reads the Codex limit with the CLI this review runs."""
+def _role(project: Config, family: str | None, evidence: dict[str, Any]) -> Role | None:
+    """`role review [--implementer-family F] --json` (fathers#150): its choice and its skip reasons, also in
+    evidence["role"]; None without the command, or when it gives no choice (evidence["role_error"] says why), so the
+    review role read here decides."""
     found = _role_command(project)
     if found is None:
         return None
     command, models = found
     argv = [command, "review", *(["--implementer-family", family] if family else []), "--json"]
-    env = dict(os.environ, MASTACK_MODELS=str(models), **({"MASTACK_CODEX": codex} if codex else {}))
+    env = dict(os.environ, MASTACK_MODELS=str(models))
     try:
         done = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=ROLE_TIMEOUT,
                               stdin=subprocess.DEVNULL)
@@ -946,15 +866,6 @@ def _role(project: Config, codex: str | None, family: str | None, evidence: dict
     raw: list[Any] = chosen.get("skipped") or []
     skips = [cast(dict[str, Any], s) for s in raw if isinstance(s, dict)]
     skipped = {str(s.get("model")): str(s.get("reason")) for s in skips if s.get("model") != alias}
-    quotas: Any = chosen.get("quotas") or {}
-    weekly: Any = cast(dict[str, Any], quotas).get("codex_weekly") if isinstance(quotas, dict) else None
-    quota: dict[str, Any] | None = None
-    if isinstance(weekly, dict):
-        read = cast(dict[str, Any], weekly)
-        quota = {"left": read.get("left"),
-                 "blocked": (f"Codex reports {read['reached']}" if read.get("reached")
-                             else f"the Codex limit could not be read: {read['error']}" if read.get("error")
-                             else None if isinstance(read.get("left"), int) else "the Codex limit could not be read")}
     reasons = [str(s.get("reason")) for s in skips]
     evidence["role"] = {"command": command, "family": family, "chose": alias, "skipped": reasons,
                         "caution": chosen.get("caution"), "note": chosen.get("note")}
@@ -974,101 +885,9 @@ def _role(project: Config, codex: str | None, family: str | None, evidence: dict
         if isinstance(candidate, list) and candidate and all(isinstance(x, str) for x in candidate):  # pyright: ignore[reportUnknownVariableType]
             review_argv = tuple(str(x) for x in cast(list[Any], candidate))
     model = Model(alias, str(chosen["id"]), cli, str(chosen.get("effort") or "medium"),
-                  None, chosen_family, note=note if isinstance(note, str) else None,
+                  chosen_family, note=note if isinstance(note, str) else None,
                   option=chosen_option, review_argv=review_argv)
-    return Role(model, skipped, quota)
-
-
-def _configured_codex() -> str | None:
-    """CODEX_CLI_PATH from the Codex config ($CODEX_HOME/config.toml), wherever the ChatGPT app put it."""
-    try:
-        path = Path(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")) / "config.toml"
-        stack: list[dict[str, Any]] = [tomllib.loads(path.read_text())]
-    except Exception:
-        return None
-    while stack:
-        table = stack.pop()
-        if isinstance(table.get("CODEX_CLI_PATH"), str):
-            return table["CODEX_CLI_PATH"]
-        stack += [value for value in table.values() if isinstance(value, dict)]
-    return None
-
-
-
-def _codex_cli(project: Config) -> str | None:
-    """The Codex CLI the review runs: LANEFATHER_CODEX; else CODEX_CLI_PATH from the environment or the Codex
-    config, as the ChatGPT app sets it; else codex on PATH. A CLI that cannot run the model fails its run, and Opus
-    reviews."""
-    explicit = project.env("CODEX")
-    if explicit is not None:
-        return explicit if explicit and os.access(explicit, os.X_OK) else None
-    for candidate in (os.environ.get("CODEX_CLI_PATH"), _configured_codex()):
-        if candidate and os.access(candidate, os.X_OK):
-            return candidate
-    return shutil.which("codex")
-
-
-
-def _codex_limit(codex: str) -> dict[str, Any]:
-    """The live weekly Codex limit, from `codex app-server` (initialize, initialized, account/rateLimits/read):
-    {"left": percent or None, "blocked": why Sol may not run or None}."""
-    try:
-        child = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, text=True)
-    except OSError as error:
-        return {"left": None, "blocked": f"codex app-server did not start: {error}"}
-    answer: dict[str, Any] = {}
-
-    def read() -> None:
-        assert child.stdout is not None
-        with child.stdout as stream:
-            for line in stream:
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(message, dict) and message.get("id") == 2:  # pyright: ignore[reportUnknownMemberType]
-                    answer.update(message)  # pyright: ignore[reportUnknownArgumentType]
-                    return
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
-    try:
-        assert child.stdin is not None
-        for message in ({"id": 1, "method": "initialize",
-                         "params": {"clientInfo": {"name": "lanefather-review", "version": "1"}}},
-                        {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
-            child.stdin.write(json.dumps(message) + "\n")
-        child.stdin.flush()
-        reader.join(LIMIT_TIMEOUT)
-    except OSError:
-        pass
-    finally:
-        try:
-            child.kill()
-            child.wait()
-        finally:
-            if child.stdin is not None:
-                with contextlib.suppress(OSError):
-                    child.stdin.close()
-            reader.join(timeout=1)
-            if child.stdout is not None and not child.stdout.closed:
-                with contextlib.suppress(OSError):
-                    child.stdout.close()
-    if not answer:
-        return {"left": None, "blocked": f"codex app-server gave no rate limits within {LIMIT_TIMEOUT} s"}
-    if answer.get("error"):
-        return {"left": None, "blocked": f"codex app-server: {answer['error'].get('message', answer['error'])}"}
-    result: dict[str, Any] = answer.get("result") or {}
-    limits: dict[str, Any] = result.get("rateLimits") or {}
-    windows = [cast(dict[str, Any], w) for w in (limits.get("primary"), limits.get("secondary"))
-               if isinstance(w, dict)]
-    weekly = next((w for w in windows if w.get("windowDurationMins") == WEEK_MINUTES), windows[0] if windows else {})
-    used = weekly.get("usedPercent")
-    left = int(100 - used) if isinstance(used, (int, float)) else None
-    blocked = (f"Codex reports {limits['rateLimitReachedType']}" if limits.get("rateLimitReachedType")
-               else "Codex spend control is reached" if limits.get("spendControlReached")
-               else "the Codex limit could not be read" if left is None else None)
-    return {"left": left, "blocked": blocked, "rate_limits": limits}
+    return Role(model, skipped)
 
 
 
@@ -1312,8 +1131,10 @@ def resolve_reviewer(spec: str, project: Config) -> Model | None:
 
 
 def _unreadable_answer(text: str) -> list[dict[str, Any]]:
+    from .review_record import UNREADABLE_FINDING_TITLE
+
     return [{"n": 1, "severity": "P2", "category": None, "package": None, "file": None, "line": None, "mark": None,
-             "title": "the review answer has no readable findings block: read it and mark it",
+             "title": UNREADABLE_FINDING_TITLE,
              "detail": text.strip()[:4000]}]
 
 

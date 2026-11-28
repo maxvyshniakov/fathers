@@ -152,6 +152,15 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertIn("antigravity:", text)
         self.assertIn("claude-code:", text)
         self.assertIn("codex:", text)
+        self.assertIn("Health: unattributed 0.0% WU (0/4 reqs)", text)
+        self.assertEqual(0, rep["health"]["unattributed_requests"])
+        self.assertEqual(0.0, rep["health"]["unattributed_wu_pct"])
+        self.assertEqual(
+            ["claude-opus-5-5", "gemini-4-neon-medium", "gpt-6.1-sol"],
+            rep["health"]["default_priced_models"],
+        )
+        self.assertFalse(rep["health"]["ok"])
+        self.assertTrue(any("built-in" in w for w in rep["health"]["warnings"]))
 
     def test_pricing_loads_models_toml_weights_and_tiers(self) -> None:
         models_toml = self.tmp / "models.toml"
@@ -173,6 +182,64 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertEqual(1.0, pricing.for_model("gpt-6-astra").input)
         # Standalone [pricing.<model>] entry loads even without [models.<alias>].
         self.assertEqual(0.5, pricing.for_model("gemini-4-standalone-high").input)
+        self.assertFalse(pricing.uses_default("claude-opus-5-5"))
+        self.assertFalse(pricing.uses_default("gemini-4-neon-flash-medium"))
+        self.assertFalse(pricing.uses_default("gemini-4-standalone-high"))
+        self.assertTrue(pricing.uses_default("gpt-6-astra"))
+        self.assertTrue(pricing.uses_default(""))
+
+    def test_report_health_surfaces_unattributed_wu_unknown_cache_misses_and_default_priced_models(self) -> None:
+        from tokenfather.schema import RequestRecord
+
+        models_toml = self.tmp / "models.toml"
+        models_toml.write_text(
+            '[models.fable]\nid = "claude-fable-5-2"\ntier = "frontier"\n'
+            '[pricing.default]\ninput = 1.0\noutput = 5.0\ncache_read = 0.1\n'
+            'cache_write_short = 1.25\ncache_write_long = 2.0\n',
+            encoding="utf-8",
+        )
+        pricing = load_pricing(models_toml)
+        recs = [
+            RequestRecord(
+                provider="claude-code", request_id="r1", time="2026-11-28T10:00:00Z", day="2026-11-28",
+                host="h", project="/repo/a", session_id="s1", agent_id="a1", agent_role="main",
+                agent_type="main", transcript_path="", model="claude-fable-5-2", effort="high",
+                input_tokens=100, output_tokens=20, cache_read_tokens=0, cache_write_tokens=0,
+                lane_id="lane-1", lane_project="a", cache_miss=True, cache_miss_reason="ttl_expired",
+            ),
+            RequestRecord(
+                provider="antigravity", request_id="r2", time="2026-11-28T10:05:00Z", day="2026-11-28",
+                host="h", project="/repo/a", session_id="s2", agent_id="a2", agent_role="main",
+                agent_type="main", transcript_path="", model="gemini-4-unlisted", effort="medium",
+                input_tokens=400, output_tokens=80, cache_read_tokens=0, cache_write_tokens=0,
+                lane_id="", lane_project="", cache_miss=True, cache_miss_reason="unknown",
+            ),
+            RequestRecord(
+                provider="antigravity", request_id="r3", time="2026-11-28T10:06:00Z", day="2026-11-28",
+                host="h", project="/repo/a", session_id="s2", agent_id="a2", agent_role="main",
+                agent_type="main", transcript_path="", model="gemini-4-unlisted", effort="medium",
+                input_tokens=400, output_tokens=80, cache_read_tokens=0, cache_write_tokens=0,
+                lane_id="", lane_project="", cache_miss=True, cache_miss_reason="",
+            ),
+        ]
+        rep = build_report(recs, pricing)
+        health = rep["health"]
+        # r1 = 200 WU (attributed), r2 = 800 WU (unattributed), r3 = 800 WU (unattributed) -> 1600/1800 = 88.89%
+        self.assertFalse(health["ok"])
+        self.assertEqual(2, health["unattributed_requests"])
+        self.assertEqual(88.89, health["unattributed_wu_pct"])
+        self.assertEqual(2, health["unknown_cache_misses"])
+        self.assertEqual(66.67, health["unknown_cache_miss_pct"])
+        self.assertEqual(["gemini-4-unlisted"], health["default_priced_models"])
+        self.assertEqual(2, health["default_priced_requests"])
+        self.assertEqual(3, len(health["warnings"]))
+        rendered = format_report(rep)
+        self.assertIn(
+            "Health: unattributed 88.89% WU (2/3 reqs), unknown cache misses 2/3 (66.67%), "
+            "default-priced models: gemini-4-unlisted",
+            rendered,
+        )
+        self.assertIn("warning: 1 model(s) fell back to [pricing.default]: gemini-4-unlisted", rendered)
 
     def test_ambiguous_session_id_and_cross_project_lane_disambiguation(self) -> None:
         from tokenfather.schema import RequestRecord

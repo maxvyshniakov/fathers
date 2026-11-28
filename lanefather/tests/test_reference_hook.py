@@ -17,7 +17,10 @@ class ReferenceHookTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix='lanefather-hook-')
         self.addCleanup(self.temporary.cleanup)
         self.repo = Path(self.temporary.name)
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith('CODEX_')}
+        self.env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(('CODEX_', 'ANTIGRAVITY_', 'T3CODE_', 'T3_'))
+        }
         self.env.pop('CLAUDECODE', None)
         self.env.pop('LANDING_TOKEN', None)
         self.git('init', '-q', '-b', 'dev')
@@ -75,6 +78,35 @@ class ReferenceHookTests(unittest.TestCase):
 
     def test_non_agent_transactions_do_not_require_a_landing_token(self) -> None:
         self.env.pop('CLAUDECODE')
+        self.assertEqual(self.git('update-ref', 'refs/heads/main', self.tip).returncode, 0)
+
+    def test_antigravity_and_t3_agent_sessions_are_refused_while_empty_variables_pass(self) -> None:
+        self.env.pop('CLAUDECODE')
+        for var, value in (
+            ('ANTIGRAVITY_AGENT', '1'),
+            ('ANTIGRAVITY_CONVERSATION_ID', 'conv-1'),
+            ('T3CODE_THREAD_ID', 'thread-1'),
+            ('T3_ACP_MCP_ENDPOINT', 'http://127.0.0.1:0/mcp'),
+        ):
+            with self.subTest(var=var):
+                saved = dict(self.env)
+                try:
+                    self.env[var] = value
+                    result = self.git('update-ref', 'refs/heads/main', self.tip)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f'from an agent session ({var} set)', result.stderr)
+                    self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), self.before)
+                finally:
+                    self.env = saved
+        # Set-but-empty agent variables and static config/service variables pass in plain human shells.
+        self.env['ANTIGRAVITY_AGENT'] = ''
+        self.env['T3CODE_THREAD_ID'] = ''
+        self.env['ANTIGRAVITY_CLI_PATH'] = '/usr/local/bin/agy'
+        self.env['T3CODE_HOME'] = '/tmp/t3'
+        self.env['CODEX_HOME'] = '/tmp/codex'
+        self.env['T3CODE_LAN'] = '1'
+        self.env['T3_BOOT_SERVICE_UNIT'] = 't3.service'
+        self.env['T3_SERVICE_LAUNCHER_CONTEXT'] = 'systemd'
         self.assertEqual(self.git('update-ref', 'refs/heads/main', self.tip).returncode, 0)
 
     def test_pack_refs_succeeds_silently_in_agent_sessions(self) -> None:

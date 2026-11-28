@@ -1,43 +1,16 @@
 {
-  "about": "fathers#150: the review role of Mastack's models.toml, stand-in weekly Codex limit answers (percent used, rateLimitReachedType), the implementer's family and the reviewer each case must give. Lanefather's own choice (no bin/role) and Mastack's bin/role read the same cases, so the two cannot drift; Mastack's tests are to read this file too.",
-  "table": "schema = 1\n[models.opus]\nid = \"claude-opus-5-5\"\nfamily = \"anthropic\"\ncli = \"claude\"\n[models.sol]\nid = \"gpt-6.1-sol\"\nfamily = \"openai\"\ncli = \"codex\"\n[roles.review]\nchoices = [\n  { model = \"sol\", effort = \"medium\", when = { not_family = true, limit = { codex_weekly = 15 } } },\n  { model = \"opus\", effort = \"medium\", when = { not_family = true } },\n  { model = \"opus\", effort = \"medium\", note = \"same family as the implementer: fresh context only\" },\n]\n",
+  "about": "fathers#150, fathers#272: the two-family review role of Mastack's models.toml, the implementer's family and the reviewer each case must give. Lanefather's own choice (no bin/role) and Mastack's bin/role read the same cases, so the two cannot drift.",
+  "table": "schema = 1\nactive_families = [\"anthropic\", \"google\"]\n[models.carbon]\nid = \"gemini-4-carbon\"\nfamily = \"google\"\ncli = \"antigravity\"\n[models.fable]\nid = \"claude-fable-5-2\"\nfamily = \"anthropic\"\ncli = \"claude\"\n[roles.review]\nchoices = [\n  { model = \"carbon\", effort = \"medium\", when = { not_family = true } },\n  { model = \"fable\", effort = \"high\", when = { not_family = true } },\n  { model = \"fable\", effort = \"high\", note = \"same family as the implementer: fresh context only\" },\n]\n",
   "cases": [
     {
-      "name": "room on the week",
-      "used": 27,
-      "expect": "sol",
-      "family": "anthropic"
+      "name": "an Anthropic implementer gets the Google reviewer",
+      "family": "anthropic",
+      "expect": "carbon"
     },
     {
-      "name": "exactly the threshold left",
-      "used": 85,
-      "expect": "sol",
-      "family": "anthropic"
-    },
-    {
-      "name": "under the threshold",
-      "used": 86,
-      "expect": "opus",
-      "family": "anthropic"
-    },
-    {
-      "name": "used up",
-      "used": 100,
-      "expect": "opus",
-      "family": "anthropic"
-    },
-    {
-      "name": "limit reached despite room",
-      "used": 10,
-      "reached": "rate_limit_reached",
-      "expect": "opus",
-      "family": "anthropic"
-    },
-    {
-      "name": "an OpenAI implementer gets the other family",
-      "used": 27,
-      "family": "openai",
-      "expect": "opus"
+      "name": "a Google implementer gets the Anthropic reviewer",
+      "family": "google",
+      "expect": "fable"
     }
   ]
 }

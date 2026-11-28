@@ -8,6 +8,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `lanefather stats` includes a `health` diagnostics block (JSON and text, plus corresponding fields under `review`)
+  reporting promoted lanes that bypassed finished review via `--override` (excluding exempt `docs_only`, fix, `none`,
+  and `evidence` lanes from `promoted_lanes`, and counting batch-covered promoted lanes as reviewed) and the count of
+  unreadable JSON review answers (`fathers#272`).
 - `P0` review severity, finding `id`/`falsifier` fields, `done` promoted-branch ancestry fallback, and post-promote
   auto-pruning (fathers#262):
   - `SEVERITIES` and `[review] blocks` validation now support `P0` alongside `P1`, `P2`, and `P3` (`P0` always blocks);
@@ -378,6 +382,13 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- Retired the Codex reviewer CLI driver (`codex exec`) and `codex app-server` JSON-RPC weekly-quota polling in
+  `lanefather.reviewer`, and updated `fathers/.lanefather.toml`'s review panel from `["sol", "opus"]` to
+  `["carbon", "fable"]`; legacy `cli = "codex"` entries in `models.toml` are skipped offline with zero `codex`
+  subprocesses (`fathers#272`).
+- `hooks/reference-transaction` now refuses unlocked `main` and `dev` ref updates in Antigravity (`ANTIGRAVITY_*`)
+  and T3 Code (`T3CODE_*`, `T3_*`) agent sessions alongside `CLAUDECODE=1` and `CODEX_*`, ignoring set-but-empty
+  variables and naming the matched variable in the refusal message (`maxvyshniakov/package-kit#29`).
 - Pre-land review closure, report-file recording, two-family reviewer defaults, and 1-slot ceilings (fathers#262):
   - `pre_land_review_problem` (`lanefather land`) now refuses non-exempt, non-fix lanes whose review is `Absent`,
     `Died`, `Failed`, or `PartialEvidence` (in addition to `Running`, `PartialPanel`, `Stale`, and unmarked findings

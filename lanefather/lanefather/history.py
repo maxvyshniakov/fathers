@@ -23,7 +23,7 @@ import statistics
 from typing import Any, TypeGuard, cast
 from xml.etree import ElementTree
 
-from . import events, gitops, lifecycle, receipts, review_record, slots, state
+from . import events, gitops, lifecycle, receipts, review_gate, review_record, slots, state
 from .errors import LaneError
 from .journal import now, parse_time
 
@@ -610,7 +610,7 @@ def _lane_flow_stats(
     slotfather_available: bool,
     by_lease: dict[str, dict[str, float | None]],
     by_run: dict[str, dict[str, float | None]],
-) -> tuple[dict[str, Any], dict[str, str]]:
+) -> tuple[dict[str, Any], dict[str, str], set[str]]:
     events_by_lane: dict[str, list[dict[str, Any]]] = {}
     promote_events: list[dict[str, Any]] = []
     for ev in flow_events:
@@ -630,6 +630,7 @@ def _lane_flow_stats(
     to_land: list[float] = []
     to_promote: list[float] = []
     lane_batches: dict[str, str] = {}
+    promoted_lanes: set[str] = set()
 
     for record in window_records:
         lane_id = _as_str(record.get("id"))
@@ -650,6 +651,8 @@ def _lane_flow_stats(
             to_land.append(land_dur)
 
         promoted_at, batch_sha = _promote_info(record, landed_at, created, sorted_promotes, ancestor_cache)
+        if promoted_at is not None:
+            promoted_lanes.add(lane_id)
         if batch_sha is not None:
             lane_batches[lane_id] = batch_sha
         promote_dur = _duration_seconds(created, promoted_at)
@@ -667,6 +670,7 @@ def _lane_flow_stats(
             "slotfather_available": slotfather_available,
         },
         lane_batches,
+        promoted_lanes,
     )
 
 
@@ -903,30 +907,112 @@ def _override_stats(
     }
 
 
+def _is_exempt_from_lane_review(record: state.Record) -> bool:
+    if _fix_parents_strict(record) or record.get("kind") == "fix":
+        return True
+    landed_info = _as_dict(record.get("landed")) or {}
+    if landed_info.get("docs_only") is True:
+        return True
+    eff_cls = landed_info.get("review_class")
+    if isinstance(eff_cls, str) and eff_cls in ("none", "evidence"):
+        return True
+    declared = record.get("review_class")
+    return eff_cls is None and isinstance(declared, str) and declared in ("none", "evidence")
+
+
+def _count_unreadable_findings(findings: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> int:
+    return sum(1 for item in findings if item.get("title") == review_record.UNREADABLE_FINDING_TITLE)
+
+
+def _has_batch_coverage(store: state.Store, record: state.Record, lane_id: str, unanchored: set[str]) -> bool:
+    raw_landed = _as_dict(record.get("landed"))
+    common = _as_str(record.get("common_dir"))
+    if (
+        raw_landed is not None
+        and _as_str(raw_landed.get("merge"))
+        and _as_str(raw_landed.get("previous"))
+        and common is not None
+        and os.path.isdir(common)
+    ):
+        batch_rev = review_gate.covering_batch_review(store, record)
+        return (
+            batch_rev is not None
+            and batch_rev.has_finished_receipt
+            and not batch_rev.is_recovered
+            and not isinstance(batch_rev.verdict, review_record.PartialEvidence)
+        )
+    return lane_id in unanchored
+
+
 def _review_stats(
     store: state.Store,
     cutoff: datetime.datetime | None,
     lane: str | None,
     override_entries: list[dict[str, Any]],
-) -> dict[str, Any]:
+    window_records: list[state.Record],
+    promoted_lanes: set[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
     reviewed_lanes = 0
+    unreadable_answers = 0
+    unanchored_batch_covered: set[str] = set()
     totals: dict[str, int] = dict.fromkeys(review_record.mark_counts(()), 0)
     for rev in review_record.ReviewRecord.all(store):
         raw = _as_dict(rev.raw)
-        if raw is None or not rev.has_finished_receipt or rev.is_recovered:
+        if raw is None or not rev.has_finished_receipt:
             continue
-        if raw.get("overall") is True or rev.label.startswith("overall-"):
+        is_overall = raw.get("overall") is True or raw.get("kind") == "overall" or rev.label.startswith("overall-")
+        if is_overall and not rev.is_recovered and not isinstance(rev.verdict, review_record.PartialEvidence):
+            raw_covered = _as_list(raw.get("covers")) or []
+            for item in raw_covered:
+                if isinstance(item, str) and item:
+                    unanchored_batch_covered.add(item)
+        if rev.is_recovered:
             continue
         rev_lane = _as_str(raw.get("lane")) or rev.label
-        if lane is not None and rev_lane != lane:
+        if lane is not None and (is_overall or rev_lane != lane):
             continue
         if cutoff is not None:
             finished = _parse_iso(raw.get("finished"))
             if finished is None or finished < cutoff:
                 continue
+        unreadable_answers += _count_unreadable_findings(rev.findings)
+        if rev.delta_raw is not None and rev.delta_raw.get("status") == "finished":
+            unreadable_answers += _count_unreadable_findings(review_record.extract_findings(rev.delta_raw))
+        if is_overall:
+            continue
         reviewed_lanes += 1
         for key, count in review_record.mark_counts(rev.findings).items():
             totals[key] += count
+
+    eligible_promoted = 0
+    bypassed_promoted = 0
+    records_by_id = {lid: rec for rec in window_records if (lid := _as_str(rec.get("id"))) is not None}
+    for lane_id in sorted(promoted_lanes):
+        record = records_by_id.get(lane_id)
+        if record is None or _is_exempt_from_lane_review(record):
+            continue
+        rev = review_record.ReviewRecord.load(store, lane_id, record=record)
+        if isinstance(rev.verdict, review_record.Exempt):
+            continue
+        eligible_promoted += 1
+        has_valid_review = (
+            (rev.has_finished_receipt and not isinstance(rev.verdict, review_record.PartialEvidence))
+            or _has_batch_coverage(store, record, lane_id, unanchored_batch_covered)
+        )
+        if not has_valid_review:
+            bypassed_promoted += 1
+
+    bypass_share = round(bypassed_promoted / eligible_promoted, 3) if eligible_promoted else None
+    health_warnings: list[str] = []
+    if bypassed_promoted > 0:
+        health_warnings.append(
+            f"{bypassed_promoted}/{eligible_promoted} promoted lane(s) ({_fmt_share(bypass_share)}) "
+            "bypassed finished review"
+        )
+    if unreadable_answers > 0:
+        health_warnings.append(
+            f"{unreadable_answers} review answer(s) had no readable JSON findings block"
+        )
 
     gate_overridden = 0
     gate_held = 0
@@ -938,7 +1024,7 @@ def _review_stats(
             gate_held += len(refusals) if refusals else 1
 
     total_findings = totals["findings"]
-    return {
+    review_block = {
         "reviewed_lanes": reviewed_lanes,
         "findings": total_findings,
         "p1": totals["p1"],
@@ -951,11 +1037,24 @@ def _review_stats(
         "fixed_share": round(totals["fixed"] / total_findings, 3) if total_findings else None,
         "rejected_share": round(totals["rejected"] / total_findings, 3) if total_findings else None,
         "unmarked_share": round(totals["unmarked"] / total_findings, 3) if total_findings else None,
+        "promoted_lanes": eligible_promoted,
+        "promoted_without_finished_review": bypassed_promoted,
+        "promoted_without_finished_review_share": bypass_share,
+        "unreadable_answers": unreadable_answers,
         "gate": {
             "held": gate_held,
             "overridden": gate_overridden,
         },
     }
+    health_block = {
+        "ok": not health_warnings,
+        "promoted_lanes": eligible_promoted,
+        "promoted_without_finished_review": bypassed_promoted,
+        "promoted_without_finished_review_share": bypass_share,
+        "unreadable_review_answers": unreadable_answers,
+        "warnings": health_warnings,
+    }
+    return review_block, health_block
 
 
 def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -> dict[str, Any]:
@@ -1017,13 +1116,13 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
             window_records.append(record)
 
     slotfather_available, by_lease, by_run = slots.lease_history()
-    lane_flow, lane_batches = _lane_flow_stats(
+    lane_flow, lane_batches, promoted_lanes = _lane_flow_stats(
         store, window_records, all_events, lines, cutoff, slotfather_available, by_lease, by_run
     )
     outcomes = _outcome_stats(window_records)
     override_entries = _collect_overrides(window_records, window_events, cutoff, lane)
     overrides = _override_stats(window_records, override_entries, lane_batches)
-    review = _review_stats(store, cutoff, lane, override_entries)
+    review, health = _review_stats(store, cutoff, lane, override_entries, window_records, promoted_lanes)
 
     return {
         "v": VERSION,
@@ -1036,6 +1135,7 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
         "outcomes": outcomes,
         "overrides": overrides,
         "review": review,
+        "health": health,
     }
 
 
@@ -1152,4 +1252,14 @@ def command(args: Any, store: state.Store) -> int:
         print(f"  {row['reviewer']} ({', '.join(row['models'])}): {row['reviews']} reviews, {row['findings']} findings "
               f"(p1 {row['p1']}, p2 {row['p2']}, p3 {row['p3']}), {row['fixed']} fixed, {row['rejected']} rejected, "
               f"{row['unmarked']} unmarked" + (f", {row['failed']} failed" if row["failed"] else ""))
+
+    health = report["health"]
+    print(
+        f"Health: promoted without finished review "
+        f"{health['promoted_without_finished_review']}/{health['promoted_lanes']} "
+        f"({_fmt_share(health['promoted_without_finished_review_share'])}), "
+        f"unreadable review answers {health['unreadable_review_answers']}"
+    )
+    for warning in health["warnings"]:
+        print(f"  warning: {warning}")
     return 0

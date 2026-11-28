@@ -317,6 +317,18 @@ class StatsMetricsTests(ScratchCase):
             self.assertEqual(rev["rejected_share"], round(1 / 3, 3))
             self.assertEqual(rev["unmarked_share"], 0.0)
             self.assertEqual(rev["gate"], {"held": 2, "overridden": 1})
+            self.assertEqual(rev["promoted_lanes"], 1)
+            self.assertEqual(rev["promoted_without_finished_review"], 0)
+            self.assertEqual(rev["promoted_without_finished_review_share"], 0.0)
+            self.assertEqual(rev["unreadable_answers"], 0)
+            self.assertEqual(report["health"], {
+                "ok": True,
+                "promoted_lanes": 1,
+                "promoted_without_finished_review": 0,
+                "promoted_without_finished_review_share": 0.0,
+                "unreadable_review_answers": 0,
+                "warnings": [],
+            })
 
             # Human-readable rendering
             buf = io.StringIO()
@@ -333,12 +345,78 @@ class StatsMetricsTests(ScratchCase):
             self.assertIn("fix lanes: 1 (1 single, 0 batch)", text)
             self.assertIn("Review:", text)
             self.assertIn("gate: 2 held, 1 overridden", text)
+            self.assertIn("Health: promoted without finished review 0/1 (0%), unreadable review answers 0", text)
 
             # Lane filter scopes cleanly to alpha
             alpha_only = history.stats(store, days=7, lane="alpha")
             self.assertEqual(alpha_only["outcomes"]["total"], 1)
             self.assertEqual(alpha_only["outcomes"]["landed"], 1)
             self.assertEqual(alpha_only["lane_flow"]["to_promote"], {"count": 1, "p50": 900.0, "p90": 900.0})
+
+    def test_stats_health_flags_promoted_lanes_without_finished_review_and_unreadable_answers(self) -> None:
+        import contextlib
+        import io
+        import os
+        import types
+        from unittest import mock
+
+        from lanefather import history, review_record, reviewer
+
+        self.assertEqual(
+            reviewer._unreadable_answer("prose")[0]["title"],  # pyright: ignore[reportPrivateUsage]
+            review_record.UNREADABLE_FINDING_TITLE,
+        )
+        store, events_file, base = self._setup_fixture_store()
+        state_dir = store.directory
+        # Promote beta (no review receipt -> bypassed!), add an exempt docs-only promoted lane (must NOT count as
+        # bypassed), and give alpha an unreadable finding block.
+        (state_dir / "docs-lane.json").write_text(json.dumps({
+            "id": "docs-lane", "ticket": "105", "status": "done", "outcome": "landed",
+            "created": self._iso(base, 0),
+            "landed": {"at": self._iso(base, 250), "merge": "eeee5555", "docs_only": True},
+            "promoted": {"at": self._iso(base, 900), "sha": "eeee5555"},
+        }))
+        beta_raw = json.loads((state_dir / "beta.json").read_text())
+        beta_raw["promoted"] = {"at": self._iso(base, 950), "sha": "bbbb2222"}
+        (state_dir / "beta.json").write_text(json.dumps(beta_raw))
+        alpha_rev = json.loads((state_dir / "alpha.review.json").read_text())
+        alpha_rev["findings"] = reviewer._unreadable_answer("not json")  # pyright: ignore[reportPrivateUsage]
+        (state_dir / "alpha.review.json").write_text(json.dumps(alpha_rev))
+
+        with (
+            mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(events_file)}),
+            mock.patch("lanefather.slots.command", return_value=None),
+        ):
+            report = history.stats(store, days=7)
+            health = report["health"]
+            self.assertFalse(health["ok"])
+            self.assertEqual(health["promoted_lanes"], 2)  # alpha + beta (docs-lane is exempt)
+            self.assertEqual(health["promoted_without_finished_review"], 1)  # beta
+            self.assertEqual(health["promoted_without_finished_review_share"], 0.5)
+            self.assertEqual(health["unreadable_review_answers"], 1)
+            self.assertEqual(len(health["warnings"]), 2)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                history.command(types.SimpleNamespace(days=7, lane=None, json=False), store)
+            out = buf.getvalue()
+            self.assertIn("Health: promoted without finished review 1/2 (50%), unreadable review answers 1", out)
+            self.assertIn("warning: 1/2 promoted lane(s) (50%) bypassed finished review", out)
+            self.assertIn("warning: 1 review answer(s) had no readable JSON findings block", out)
+
+            # A finished overall batch review with `covers: ["beta"]` satisfies beta without a per-lane receipt.
+            (state_dir / "batch-beta.review.json").write_text(json.dumps({
+                "kind": "overall",
+                "status": "finished",
+                "finished": self._iso(base, 920),
+                "base": "00000000",
+                "tip": "bbbb2222",
+                "covers": ["beta"],
+                "findings": [],
+            }))
+            covered_report = history.stats(store, days=7)
+            self.assertEqual(covered_report["health"]["promoted_lanes"], 2)
+            self.assertEqual(covered_report["health"]["promoted_without_finished_review"], 0)
+            self.assertEqual(covered_report["health"]["promoted_without_finished_review_share"], 0.0)
 
     def test_stats_joins_slotfather_lease_wait_by_lease_id(self) -> None:
         import os
