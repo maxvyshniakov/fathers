@@ -5,9 +5,12 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from .schema import RequestRecord, as_dict, as_list
+
+CHECKOUT_DIR_RE = re.compile(r"^(.+)-checkout-\d+$")
 
 
 @dataclass(frozen=True)
@@ -17,6 +20,8 @@ class LaneMeta:
     status: str
     worktree: str
     agents: tuple[dict[str, Any], ...]
+    review_sessions: tuple[str, ...] = ()
+    review_checkouts: tuple[str, ...] = ()
 
 
 def _project_from_common_dir(common_dir: str) -> str:
@@ -24,6 +29,84 @@ def _project_from_common_dir(common_dir: str) -> str:
         return ""
     p = Path(common_dir)
     return p.parent.name if p.name == ".git" else p.name
+
+
+def _normalize_review_label(label: str) -> list[str]:
+    """Return candidate lane IDs from a review checkout or review.json label.
+
+    Strips `-delta` suffixes and leading `_audit.` prefixes while preserving the raw label first.
+    """
+    candidates: list[str] = []
+
+    def _add(val: str) -> None:
+        cleaned = val.strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+
+    _add(label)
+    cur = label
+    if cur.endswith("-delta"):
+        cur = cur[: -len("-delta")]
+        _add(cur)
+    if cur.startswith("_audit."):
+        _add(cur[len("_audit.") :])
+    if label.startswith("_audit."):
+        stripped = label[len("_audit.") :]
+        _add(stripped)
+        if stripped.endswith("-delta"):
+            _add(stripped[: -len("-delta")])
+    return candidates
+
+
+def _collect_review_entries(data: dict[str, Any], sessions: list[str], checkouts: list[str]) -> None:
+    """Collect reviewer session IDs and checkout paths from a review receipt (including delta and panel)."""
+    sess = data.get("session")
+    if isinstance(sess, str) and sess.strip():
+        sessions.append(sess.strip())
+    co = data.get("checkout")
+    if isinstance(co, str) and co.strip():
+        checkouts.append(co.strip())
+    panel = as_list(data.get("panel"))
+    if panel is not None:
+        for raw_member in panel:
+            member = as_dict(raw_member)
+            if member is not None:
+                _collect_review_entries(member, sessions, checkouts)
+    delta = as_dict(data.get("delta"))
+    if delta is not None:
+        _collect_review_entries(delta, sessions, checkouts)
+
+
+def _load_review_sidecars(
+    directory: Path,
+    known_lane_ids: set[str],
+) -> dict[str, tuple[list[str], list[str]]]:
+    """Read `<label>.review.json` files in a lane directory, returning lane_id -> (sessions, checkouts)."""
+    by_lane: dict[str, tuple[list[str], list[str]]] = {}
+    for path in sorted(directory.glob("*.review.json")):
+        try:
+            data = as_dict(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        if data is None:
+            continue
+        sessions: list[str] = []
+        checkouts: list[str] = []
+        _collect_review_entries(data, sessions, checkouts)
+        if not sessions and not checkouts:
+            continue
+        lane_ref = data.get("lane")
+        if isinstance(lane_ref, str) and lane_ref.strip():
+            target_key = lane_ref.strip()
+        else:
+            stem = path.name[: -len(".review.json")]
+            candidates = _normalize_review_label(stem)
+            target_key = next((c for c in candidates if c in known_lane_ids), candidates[0] if candidates else "")
+        if target_key:
+            bucket = by_lane.setdefault(target_key, ([], []))
+            bucket[0].extend(sessions)
+            bucket[1].extend(checkouts)
+    return by_lane
 
 
 def discover_lane_dirs(home: Path | None = None, extra_dirs: list[Path] | None = None) -> list[Path]:
@@ -69,9 +152,11 @@ def discover_lane_dirs(home: Path | None = None, extra_dirs: list[Path] | None =
 
 
 def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
-    """Read lane JSON records from the given Lanefather state directories."""
+    """Read lane JSON records and sibling `<label>.review.json` receipts from Lanefather state directories."""
     found: list[LaneMeta] = []
     for directory in lane_dirs:
+        raw_lanes: list[dict[str, Any]] = []
+        known_ids: set[str] = set()
         for path in sorted(directory.glob("*.json")):
             if path.name.count(".") != 1 or path.name in {"projects.json", "settings.json"}:
                 continue
@@ -81,6 +166,11 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
                 continue
             if data is None or not isinstance(data.get("id"), str):
                 continue
+            raw_lanes.append(data)
+            known_ids.add(data["id"])
+        reviews = _load_review_sidecars(directory, known_ids)
+        for data in raw_lanes:
+            lane_id = data["id"]
             worktree = str(data.get("worktree") or "")
             if worktree:
                 worktree = os.path.realpath(worktree)
@@ -91,12 +181,17 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
                 else ()
             )
             project = str(data.get("project") or _project_from_common_dir(str(data.get("common_dir") or "")))
+            rev_sessions, rev_checkouts = reviews.get(lane_id, ([], []))
+            unique_sessions = tuple(dict.fromkeys(rev_sessions))
+            unique_checkouts = tuple(dict.fromkeys(rev_checkouts))
             found.append(LaneMeta(
-                lane_id=data["id"],
+                lane_id=lane_id,
                 project=project,
                 status=str(data.get("status") or ""),
                 worktree=worktree,
                 agents=agents,
+                review_sessions=unique_sessions,
+                review_checkouts=unique_checkouts,
             ))
     return found
 
@@ -113,32 +208,59 @@ class LaneIndex:
         self.by_session: dict[str, LaneMeta] = {}
         self.by_worktree: list[tuple[str, LaneMeta]] = []
 
+        transcript_claims: dict[str, dict[tuple[str, str], LaneMeta]] = {}
+        subagent_claims: dict[str, dict[tuple[str, str], LaneMeta]] = {}
         session_claims: dict[str, dict[tuple[str, str], LaneMeta]] = {}
+        seen_worktrees: set[tuple[str, str, str]] = set()
+
         for lane in lanes:
             lane_key = (lane.project, lane.lane_id)
             self._by_bare_id.setdefault(lane.lane_id, []).append(lane)
             for agent in lane.agents:
                 tp = agent.get("transcript_path")
                 if isinstance(tp, str) and tp:
-                    self.by_transcript[os.path.realpath(tp)] = lane
-                    self.by_transcript[tp] = lane
+                    transcript_claims.setdefault(tp, {})[lane_key] = lane
+                    resolved_tp = os.path.realpath(tp)
+                    transcript_claims.setdefault(resolved_tp, {})[lane_key] = lane
                 sub = agent.get("subagent_id")
                 if isinstance(sub, str) and sub:
-                    self.by_subagent[sub] = lane
+                    subagent_claims.setdefault(sub, {})[lane_key] = lane
                 sess = agent.get("session_id")
                 if isinstance(sess, str) and sess:
                     session_claims.setdefault(sess, {})[lane_key] = lane
                 tid = agent.get("thread_id")
                 if isinstance(tid, str) and tid:
                     session_claims.setdefault(tid, {})[lane_key] = lane
+            for rev_sess in lane.review_sessions:
+                if rev_sess:
+                    session_claims.setdefault(rev_sess, {})[lane_key] = lane
             if lane.worktree:
-                self.by_worktree.append((lane.worktree, lane))
-        # Only attribute by session_id/thread_id when unambiguous (unique to one lane); shared coordinator
-        # sessions fall back to transcript_path, subagent_id, or worktree match.
+                wt_key = (lane.worktree, lane.project, lane.lane_id)
+                if wt_key not in seen_worktrees:
+                    seen_worktrees.add(wt_key)
+                    self.by_worktree.append((lane.worktree, lane))
+            for checkout in lane.review_checkouts:
+                if not checkout:
+                    continue
+                for candidate in (checkout, os.path.realpath(checkout)):
+                    co_key = (candidate, lane.project, lane.lane_id)
+                    if co_key not in seen_worktrees:
+                        seen_worktrees.add(co_key)
+                        self.by_worktree.append((candidate, lane))
+
+        # Enforce uniform 1:1 lane uniqueness across transcript_path, subagent_id, session_id, and thread_id:
+        # multi-lane coordinator sessions/transcripts fall through to per-request worktree/checkout matching.
+        for tp_key, claimed in transcript_claims.items():
+            if len(claimed) == 1:
+                self.by_transcript[tp_key] = next(iter(claimed.values()))
+        for sub_key, claimed in subagent_claims.items():
+            if len(claimed) == 1:
+                self.by_subagent[sub_key] = next(iter(claimed.values()))
         for sess_id, claimed in session_claims.items():
             if len(claimed) == 1:
                 self.by_session[sess_id] = next(iter(claimed.values()))
-        # Longest worktree path first so nested paths match the most specific worktree.
+
+        # Longest worktree/checkout path first so nested paths match the most specific worktree.
         self.by_worktree.sort(key=lambda item: len(item[0]), reverse=True)
 
     def get_lane(self, lane_id: str, project: str = "") -> LaneMeta | None:
@@ -150,8 +272,29 @@ class LaneIndex:
                 return matches[0]
         return None
 
+    def _match_review_checkout_path(self, raw_path: str) -> LaneMeta | None:
+        """Map a detached `<label>-checkout-<pid>` review checkout path back to its owning lane."""
+        parts = Path(raw_path).parts
+        for part in reversed(parts):
+            m = CHECKOUT_DIR_RE.match(part)
+            if not m:
+                continue
+            label = m.group(1)
+            for candidate_id in _normalize_review_label(label):
+                matches = self._by_bare_id.get(candidate_id)
+                if not matches:
+                    continue
+                if len(matches) == 1:
+                    return matches[0]
+                # Disambiguate when multiple projects share a lane_id by matching project name in path.
+                lower_path = raw_path.lower()
+                proj_matches = [lane for lane in matches if lane.project and lane.project.lower() in lower_path]
+                if len(proj_matches) == 1:
+                    return proj_matches[0]
+        return None
+
     def match(self, record: RequestRecord) -> LaneMeta | None:
-        # 1. Exact fathers#200 agent metadata matches (transcript_path -> subagent_id -> session_id).
+        # 1. Exact 1:1 agent/reviewer metadata matches (transcript_path -> subagent_id -> session_id/thread_id).
         if record.transcript_path:
             if record.transcript_path in self.by_transcript:
                 return self.by_transcript[record.transcript_path]
@@ -162,12 +305,26 @@ class LaneIndex:
             return self.by_subagent[record.agent_id]
         if record.session_id and record.session_id in self.by_session:
             return self.by_session[record.session_id]
-        # 2. Fallback: lane's worktree path against the request's project/cwd.
+        if record.agent_id and record.agent_id != record.session_id and record.agent_id in self.by_session:
+            return self.by_session[record.agent_id]
+        # 2. Fallback: lane's worktree or recorded review checkout path against the request's project/cwd.
         if record.project:
             resolved_cwd = os.path.realpath(record.project)
             for wt, lane in self.by_worktree:
-                if resolved_cwd == wt or resolved_cwd.startswith(wt + os.sep):
+                if (
+                    resolved_cwd == wt
+                    or resolved_cwd.startswith(wt + os.sep)
+                    or record.project == wt
+                    or record.project.startswith(wt + os.sep)
+                ):
                     return lane
+            checkout_lane = self._match_review_checkout_path(record.project)
+            if checkout_lane is not None:
+                return checkout_lane
+            if resolved_cwd != record.project:
+                checkout_lane = self._match_review_checkout_path(resolved_cwd)
+                if checkout_lane is not None:
+                    return checkout_lane
         return None
 
     def attribute(self, records: list[RequestRecord]) -> None:

@@ -140,12 +140,71 @@ class RollupStore:
             updated_days.append(day)
         return updated_days
 
+    def _rewrite_daily(self, records: list[RequestRecord]) -> list[str]:
+        """Atomically rewrite daily/*.jsonl for rebuilt days while preserving deleted-transcript history."""
+        self.daily_dir.mkdir(parents=True, exist_ok=True)
+        by_day: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+        for rec in records:
+            day_map = by_day.setdefault(rec.day, {})
+            key = (rec.provider, rec.request_id)
+            prev = day_map.get(key)
+            if prev is None:
+                day_map[key] = rec.to_dict()
+            else:
+                raw_out = prev.get("output_tokens")
+                prev_out = raw_out if isinstance(raw_out, int) and not isinstance(raw_out, bool) else 0
+                prev_tools = as_list(prev.get("tools")) or []
+                if rec.output_tokens > prev_out or len(rec.tools) > len(prev_tools):
+                    day_map[key] = rec.to_dict()
+
+        updated_days: list[str] = []
+        for day, day_map in sorted(by_day.items()):
+            day_path = self.daily_dir / f"{day}.jsonl"
+            # Preserve rows on this day whose source transcripts no longer exist on disk.
+            if day_path.is_file():
+                with open(day_path, encoding="utf-8", errors="replace") as handle:
+                    for raw_line in handle:
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            obj = as_dict(json.loads(stripped))
+                        except ValueError:
+                            continue
+                        if obj is None:
+                            continue
+                        key = (str(obj.get("provider", "")), str(obj.get("request_id", "")))
+                        if key in day_map:
+                            continue
+                        tp = obj.get("transcript_path")
+                        if not isinstance(tp, str) or not tp or not Path(tp).exists():
+                            day_map[key] = obj
+
+            ordered = sorted(
+                day_map.values(),
+                key=lambda row: (
+                    str(row.get("time", "")),
+                    str(row.get("provider", "")),
+                    str(row.get("request_id", "")),
+                ),
+            )
+            payload = "".join(
+                json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+                for row in ordered
+            )
+            atomic_write(day_path, payload, mode=0o600)
+            updated_days.append(day)
+
+        return updated_days
+
     def collect(
         self,
         *,
         home: Path | None = None,
         adapters: list[ProviderAdapter] | None = None,
         lane_dirs: list[Path] | None = None,
+        rebuild: bool = False,
+        models_path: Path | None = None,
     ) -> CollectSummary:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self.state_dir / "collect.lock"
@@ -153,8 +212,8 @@ class RollupStore:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             try:
                 root_home = (home or Path.home()).expanduser()
-                active_adapters = adapters if adapters is not None else default_adapters()
-                cursors = self.load_cursors()
+                active_adapters = adapters if adapters is not None else default_adapters(models_path=models_path)
+                cursors: dict[str, dict[str, Any]] = {} if rebuild else self.load_cursors()
                 host = host_name()
 
                 discovered_lane_dirs = discover_lane_dirs(root_home, lane_dirs)
@@ -188,7 +247,7 @@ class RollupStore:
                             all_new.extend(new_records)
                             by_provider[adapter.name] = by_provider.get(adapter.name, 0) + len(new_records)
 
-                days_updated = self._append_daily(all_new)
+                days_updated = self._rewrite_daily(all_new) if rebuild else self._append_daily(all_new)
                 self.save_cursors(cursors)
 
                 summary = CollectSummary(
@@ -198,7 +257,8 @@ class RollupStore:
                     days_updated=days_updated,
                     by_provider=by_provider,
                 )
-                self._emit_event(summary, all_new)
+                if not rebuild:
+                    self._emit_event(summary, all_new)
                 return summary
             finally:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)

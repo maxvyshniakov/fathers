@@ -7,7 +7,34 @@ from pathlib import Path
 import tomllib
 from typing import Any
 
-from .schema import RequestRecord, as_dict
+from .schema import LONG_TTL_SECONDS, SHORT_TTL_SECONDS, ProviderCachePolicy, RequestRecord, as_dict
+
+ADAPTER_FAMILY: dict[str, str] = {
+    "claude-code": "anthropic",
+    "antigravity": "google",
+    "codex": "openai",
+}
+
+DEFAULT_PROVIDER_CACHE_POLICIES: dict[str, ProviderCachePolicy] = {
+    "anthropic": ProviderCachePolicy(
+        main_ttl_seconds=LONG_TTL_SECONDS,
+        subagent_ttl_seconds=SHORT_TTL_SECONDS,
+        short_bucket_ttl_seconds=SHORT_TTL_SECONDS,
+        long_bucket_ttl_seconds=LONG_TTL_SECONDS,
+    ),
+    "google": ProviderCachePolicy(
+        main_ttl_seconds=LONG_TTL_SECONDS,
+        subagent_ttl_seconds=LONG_TTL_SECONDS,
+        short_bucket_ttl_seconds=SHORT_TTL_SECONDS,
+        long_bucket_ttl_seconds=LONG_TTL_SECONDS,
+    ),
+    "openai": ProviderCachePolicy(
+        main_ttl_seconds=LONG_TTL_SECONDS,
+        subagent_ttl_seconds=LONG_TTL_SECONDS,
+        short_bucket_ttl_seconds=SHORT_TTL_SECONDS,
+        long_bucket_ttl_seconds=LONG_TTL_SECONDS,
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -180,3 +207,46 @@ def load_pricing(models_path: Path | None = None) -> PricingTable:
             )
 
     return PricingTable(default=default, by_model=by_model, source=str(path), aliases=aliases)
+
+
+def load_provider_cache_policies(models_path: Path | None = None) -> dict[str, ProviderCachePolicy]:
+    """Load per-family prompt-cache TTL policies from [providers.<family>] in models.toml."""
+    policies: dict[str, ProviderCachePolicy] = dict(DEFAULT_PROVIDER_CACHE_POLICIES)
+    path = models_path or default_models_path()
+    if not path.is_file():
+        return policies
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return policies
+
+    providers_section = as_dict(data.get("providers"))
+    if providers_section is None:
+        return policies
+    for family, raw_entry in providers_section.items():
+        entry = as_dict(raw_entry)
+        if entry is None:
+            continue
+        base = policies.get(family, ProviderCachePolicy())
+        main_min = _float(entry, "cache_ttl_minutes", base.main_ttl_seconds / 60.0)
+        main_sec = max(0.0, main_min * 60.0)
+        default_sub_min = base.subagent_ttl_seconds / 60.0 if family in policies else main_min
+        sub_min = _float(entry, "subagent_cache_ttl_minutes", default_sub_min)
+        sub_sec = max(0.0, sub_min * 60.0)
+        policies[family] = ProviderCachePolicy(
+            main_ttl_seconds=main_sec,
+            subagent_ttl_seconds=sub_sec,
+            short_bucket_ttl_seconds=base.short_bucket_ttl_seconds,
+            long_bucket_ttl_seconds=main_sec,
+        )
+    return policies
+
+
+def policy_for_provider(
+    provider: str,
+    policies: dict[str, ProviderCachePolicy] | None = None,
+) -> ProviderCachePolicy:
+    """Resolve a ProviderCachePolicy by adapter provider name or model family."""
+    table = policies if policies is not None else DEFAULT_PROVIDER_CACHE_POLICIES
+    family = ADAPTER_FAMILY.get(provider, provider)
+    return table.get(family, table.get(provider, ProviderCachePolicy()))

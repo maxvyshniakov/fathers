@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..pricing import load_provider_cache_policies, policy_for_provider
 from ..schema import RequestRecord
 from .antigravity import AntigravityAdapter
 from .claude_code import ClaudeCodeAdapter
@@ -24,5 +25,10 @@ class ProviderAdapter(Protocol):
     ) -> list[RequestRecord]: ...
 
 
-def default_adapters() -> list[ProviderAdapter]:
-    return [ClaudeCodeAdapter(), CodexAdapter(), AntigravityAdapter()]
+def default_adapters(*, models_path: Path | None = None) -> list[ProviderAdapter]:
+    policies = load_provider_cache_policies(models_path)
+    return [
+        ClaudeCodeAdapter(cache_policy=policy_for_provider("claude-code", policies)),
+        CodexAdapter(cache_policy=policy_for_provider("codex", policies)),
+        AntigravityAdapter(cache_policy=policy_for_provider("antigravity", policies)),
+    ]

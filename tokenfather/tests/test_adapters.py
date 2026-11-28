@@ -321,6 +321,11 @@ class AdapterFixtureTests(unittest.TestCase):
                 "model": "gemini-4-neon-medium", "input_tokens": 45_000, "cache_read_tokens": 5_000,
                 "output_tokens": 200,
             }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "created_at": "2026-11-21T05:15:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 48_000, "cache_read_tokens": 2_000,
+                "output_tokens": 200,
+            }),
         ]
         adapter = AntigravityAdapter()
         cursor: dict[str, object] = {}
@@ -329,8 +334,12 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual("subagent", r1[0].agent_role)
         self.assertEqual("conv-sub:step:1", r1[0].request_id)
         self.assertEqual("conv-sub:step:2", r2[0].request_id)
+        # 10m gap is within Google's 60m subagent TTL -> honest "unknown" (not Anthropic's 5m TTL).
         self.assertTrue(r2[0].cache_miss)
-        self.assertEqual("wake_after_ttl", r2[0].cache_miss_reason)
+        self.assertEqual("unknown", r2[0].cache_miss_reason)
+        # 65m gap exceeds Google's 60m subagent TTL -> "wake_after_ttl".
+        self.assertTrue(r2[1].cache_miss)
+        self.assertEqual("wake_after_ttl", r2[1].cache_miss_reason)
 
 
 if __name__ == "__main__":

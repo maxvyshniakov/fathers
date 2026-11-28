@@ -9,8 +9,22 @@ from typing import Any, cast
 
 CACHE_MISS_MIN_CONTEXT = 30_000
 CACHE_MISS_WRITE_RATIO = 0.5
+CACHE_MISS_WARM_READ_RATIO = 0.8
 SHORT_TTL_SECONDS = 300.0
 LONG_TTL_SECONDS = 3600.0
+
+
+@dataclass(frozen=True)
+class ProviderCachePolicy:
+    """Provider prompt-cache TTL policy used by detect_cache_miss."""
+
+    main_ttl_seconds: float = LONG_TTL_SECONDS
+    subagent_ttl_seconds: float = LONG_TTL_SECONDS
+    short_bucket_ttl_seconds: float = SHORT_TTL_SECONDS
+    long_bucket_ttl_seconds: float = LONG_TTL_SECONDS
+
+
+DEFAULT_CACHE_POLICY = ProviderCachePolicy()
 
 WAIT_TOOLS = frozenset({
     "Monitor",
@@ -98,32 +112,45 @@ def detect_cache_miss(
     *,
     is_first: bool,
     context_tokens: int,
-    cache_write_tokens: int,
+    prev_context_tokens: int = 0,
+    input_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
     cache_write_ttl_buckets: dict[str, int],
     agent_role: str,
     gap_seconds: float | None,
     prev_model: str | None,
     model: str,
     compacted: bool,
-    input_tokens: int = 0,
+    prefix_mutated: bool = False,
+    policy: ProviderCachePolicy = DEFAULT_CACHE_POLICY,
 ) -> tuple[bool, str]:
-    """Classify whether a request suffered a cache miss and why (fathers#199).
+    """Classify whether a request suffered a cache miss and why (fathers#199, fathers#261).
 
-    Rule: not the agent's first request, context > 30K, and uncached context (input + cache write) > 50% of context.
+    Rule: not the agent's first request, context > 30K, uncached context (input + cache write) > 50% of context,
+    and prior context was not mostly served from cache (< 80% of prev_context_tokens).
     """
     if is_first or context_tokens <= CACHE_MISS_MIN_CONTEXT:
         return False, ""
     if (input_tokens + cache_write_tokens) <= context_tokens * CACHE_MISS_WRITE_RATIO:
         return False, ""
+    # Warm prefix hit (>= 80% of prior context read from cache) + large fresh tool/user append is NOT a cache miss.
+    if prev_context_tokens > 0 and cache_read_tokens >= prev_context_tokens * CACHE_MISS_WARM_READ_RATIO:
+        return False, ""
     if prev_model and model and prev_model != model:
         return True, "model_switch"
     if compacted:
         return True, "compaction"
+    if prefix_mutated:
+        return True, "prefix_mutated"
     short_tokens = cache_write_ttl_buckets.get("short", 0)
     long_tokens = cache_write_ttl_buckets.get("long", 0)
-    ttl = SHORT_TTL_SECONDS if (short_tokens > long_tokens or agent_role == "subagent") else LONG_TTL_SECONDS
+    if short_tokens or long_tokens:
+        ttl = policy.short_bucket_ttl_seconds if short_tokens > long_tokens else policy.long_bucket_ttl_seconds
+    else:
+        ttl = policy.subagent_ttl_seconds if agent_role == "subagent" else policy.main_ttl_seconds
     if gap_seconds is not None and gap_seconds > ttl:
-        if agent_role == "main" and gap_seconds > LONG_TTL_SECONDS:
+        if agent_role == "main" and gap_seconds > policy.main_ttl_seconds:
             return True, "resume"
         return True, "wake_after_ttl"
     return True, "unknown"
