@@ -1,16 +1,16 @@
 """The independent review (#570): one review per lane beside its land, gating the move of dev; one overall review on
 promote --ship, whose findings become one ticket.
 
-The reviewer is the `review` role of the shared models.toml (mastack): today Sol 6.1 at medium effort while Codex
-has at least 15% of its weekly limit left, else Opus 5.5 at medium effort. The lane review gets the lane's diff
-against the last integration commit it merged, its accepted scope (fathers#192: its tickets without their comments,
-its decisions, its specs at the base) and the coding standards, never the lane's report, in a checkout detached at
-the lane tip. It asks `codex app-server` for the weekly limit and runs `codex exec` in a
-read-only sandbox; under the limit, a reached limit, no Codex CLI, a failed Sol run or an empty answer runs `claude
--p` instead. A lane that changes only *.md and docs/**, none of them a steering file, and a fix lane are exempt.
-LANEFATHER_REVIEW_START=manual makes land and promote --ship print the review command instead of starting it.
-Mastack's `role` command, beside the models file, chooses the reviewer when present (fathers#150); `[review] panel`
-runs several reviewers at once, their findings numbered in one list for marks and the gate (fathers#151).
+The reviewer is the `review` role of the shared models.toml (mastack): today Carbon (`gemini-4-carbon`) on
+Antigravity (`agy`) or Fable (`claude-fable-5-2`) on `claude -p`, cross-family against the implementer. The lane
+review gets the lane's diff against the last integration commit it merged, its accepted scope (fathers#192: its
+tickets without their comments, its decisions, its specs at the base) and the coding standards, never the lane's
+report, in a checkout detached at the lane tip. A failed reviewer run or an empty answer falls back to the next
+choice in `roles.review.choices`. A lane that changes only *.md and docs/**, none of them a steering file, and a
+fix lane are exempt. LANEFATHER_REVIEW_START=manual makes land and promote --ship print the review command instead
+of starting it. Mastack's `role` command, beside the models file, chooses the reviewer when present (fathers#150);
+`[review] panel` runs several reviewers at once, their findings numbered in one list for marks and the gate
+(fathers#151, fathers#272).
 """
 from __future__ import annotations
 

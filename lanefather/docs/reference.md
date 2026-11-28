@@ -685,14 +685,14 @@ process CPU and child-process activity), and any reliably observed test name wit
 ## Reviewer configuration
 
 Authenticate the reviewer CLIs you intend to use according to their own documentation. Without a models file
-Lanefather prefers Codex (`gpt-6.1-sol`, medium effort) when it can determine at least 15% weekly quota remains;
-otherwise it tries Claude (`claude-opus-5-5`, medium effort). A models file's review role sets the order across
-Codex, Claude and Antigravity / Google (`gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`, `gemini-3.8-flash`).
-A failed or empty reviewer run can fall back to the next choice in the role. Quota,
-provider availability and account charges remain outside Lanefather.
+Lanefather defaults to Antigravity (`gemini-4-carbon`, medium effort) followed by Claude (`claude-fable-5-2`, high
+effort). A models file's review role sets the order across Antigravity / Google (`gemini-4-neon`, `gemini-4-argon`,
+`gemini-4-carbon`, `gemini-3.8-flash`) and Claude (`claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`).
+A failed or empty reviewer run falls back to the next choice in the role; legacy `cli = "codex"` entries are skipped
+offline with zero `codex` subprocesses. Quota, provider availability and account charges remain outside Lanefather.
 
-Set `LANEFATHER_CODEX`, `LANEFATHER_CLAUDE` and `LANEFATHER_ANTIGRAVITY` (or `LANEFATHER_AGY`) to explicit executable
-paths if PATH discovery (`codex`, `claude`, `agy` or `antigravity`) is unsuitable; a set but empty value turns that
+Set `LANEFATHER_CLAUDE` and `LANEFATHER_ANTIGRAVITY` (or `LANEFATHER_AGY`) to explicit executable
+paths if PATH discovery (`claude`, `agy` or `antigravity`) is unsuitable; a set but empty value turns that
 reviewer off. Antigravity is also found through `ANTIGRAVITY_CLI_PATH` or `AGY_CLI_PATH`, then on PATH, then where
 its installer puts it (`~/.gemini/bin/agy`), then as the binary T3 Code bundles
 (`~/.t3/tools/antigravity-acp/<platform>/versions/<release>/antigravity`, the release `active.json` names).
@@ -715,31 +715,29 @@ since an implementing command need not be read-only.
 schema = 1
 
 [models.primary]
-cli = "codex"
-id = "gpt-6.1-sol"
+cli = "antigravity"
+id = "gemini-4-carbon"
 
 [models.fallback]
 cli = "claude"
-id = "claude-opus-5-5"
+id = "claude-fable-5-2"
 
 [roles.review]
 choices = [
-  { model = "primary", effort = "medium", when = { limit = { codex_weekly = 15 } } },
-  { model = "fallback", effort = "medium" },
+  { model = "primary", effort = "medium", when = { not_family = true } },
+  { model = "fallback", effort = "high" },
 ]
 ```
 
 `roles.review.choices` is a priority list (fathers#155): the first choice whose conditions hold reviews, and the
 next one that holds (of another model) is its fallback when the run fails or answers empty, in either direction:
-listing Opus first makes Opus the reviewer and Sol its fallback. A choice's conditions: its CLI is there; its
-`when.limit.codex_weekly` share of the weekly Codex limit is left (a Codex choice that names no limit needs 15%,
-so no review runs on credits unread); `when.not_family` holds when the implementer's family is known and differs.
+listing Fable first makes Fable the reviewer and Carbon its fallback. A choice's conditions: its CLI is supported and
+present, and `when.not_family` holds when the implementer's family is known and differs.
 The receipt's `fallback` says why the first choice did not review (its skip reasons, or the failed run).
 
 With Mastack's `role` command beside the models file (`<models dir>/bin/role`), Lanefather asks `role review
 [--implementer-family F] --json` for the reviewer and uses its model id, effort and skip reasons, printed and kept in
-the receipt's `role` (fathers#150); the choices after role's are its fallbacks. `role` reads the Codex limit with the
-CLI the review runs (`MASTACK_CODEX`) and the same models file (`MASTACK_MODELS`); Lanefather reuses that read. The
+the receipt's `role` (fathers#150); the choices after role's are its fallbacks. The
 implementer's family is that of the lane's builder as its last `check` recorded it in the receipt's `agent`:
 `check --agent claude-code|codex|antigravity|t3-code`, else the agent session the check runs in
 (`ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `T3CODE_THREAD_ID`). The model that
@@ -751,7 +749,7 @@ A review panel runs several reviewers on every lane at once:
 
 ```toml
 [review]
-panel = ["sol", "opus"]   # model aliases of the models file
+panel = ["carbon", "fable"]   # model aliases of the models file
 panel_required = false    # true: a member that should have answered and did not holds the gate
 ```
 

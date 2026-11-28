@@ -67,6 +67,13 @@ def build_report(
     miss_weighted = 0.0
     miss_by_reason: dict[str, int] = {}
     miss_by_role: dict[str, int] = {}
+    unknown_miss_wu = 0.0
+
+    unattributed_requests = 0
+    unattributed_wu = 0.0
+    default_priced_models: set[str] = set()
+    default_priced_requests = 0
+    default_priced_wu = 0.0
 
     wait_turns = 0
     wait_by_tool: dict[str, int] = {}
@@ -148,6 +155,14 @@ def build_report(
             tbr: dict[str, int] = lane_row["turns_by_role"]
             tbr[rec.agent_role] = tbr.get(rec.agent_role, 0) + 1
             lane_row["providers"].add(rec.provider)
+        else:
+            unattributed_requests += 1
+            unattributed_wu += comp["total"]
+
+        if pricing.uses_default(rec.model):
+            default_priced_models.add(rec.model or "unknown")
+            default_priced_requests += 1
+            default_priced_wu += comp["total"]
 
         # Cache misses
         if rec.cache_miss:
@@ -156,6 +171,8 @@ def build_report(
             reason = rec.cache_miss_reason or "unknown"
             miss_by_reason[reason] = miss_by_reason.get(reason, 0) + 1
             miss_by_role[rec.agent_role] = miss_by_role.get(rec.agent_role, 0) + 1
+            if reason == "unknown":
+                unknown_miss_wu += comp["total"]
 
         # Turn patterns
         if rec.is_wait_turn:
@@ -223,6 +240,29 @@ def build_report(
 
     # Validate timestamp ordering for time bounds metadata.
     times = [t for r in records if (t := parse_timestamp(r.time)) is not None]
+    unknown_misses = miss_by_reason.get("unknown", 0)
+    unattributed_wu_pct = _pct(unattributed_wu, w_total)
+    unknown_miss_pct = _pct(unknown_misses, miss_count)
+    default_models_sorted = sorted(default_priced_models)
+    health_warnings: list[str] = []
+    if pricing.source == "built-in" and total_requests > 0:
+        health_warnings.append(
+            "pricing_source is built-in (models.toml missing or unreadable); all models used default weights"
+        )
+    elif default_models_sorted:
+        health_warnings.append(
+            f"{len(default_models_sorted)} model(s) fell back to [pricing.default]: {', '.join(default_models_sorted)}"
+        )
+    if w_total > 0 and unattributed_wu_pct >= 50.0:
+        health_warnings.append(
+            f"{unattributed_wu_pct}% of weighted usage "
+            f"({unattributed_requests}/{total_requests} requests) has no lane attribution"
+        )
+    if miss_count > 0 and unknown_miss_pct >= 50.0:
+        health_warnings.append(
+            f"{unknown_miss_pct}% of cache misses ({unknown_misses}/{miss_count}) have reason 'unknown'"
+        )
+
     return {
         "v": 1,
         "filters": {"since": since, "until": until, "project": project},
@@ -272,6 +312,19 @@ def build_report(
             "small_read_turns": small_read_turns,
             "small_read_pct": _pct(small_read_turns, total_requests),
         },
+        "health": {
+            "ok": not health_warnings,
+            "unattributed_requests": unattributed_requests,
+            "unattributed_weighted_units": round(unattributed_wu, 2),
+            "unattributed_wu_pct": unattributed_wu_pct,
+            "unknown_cache_misses": unknown_misses,
+            "unknown_cache_miss_pct": unknown_miss_pct,
+            "unknown_cache_miss_wu_pct": _pct(unknown_miss_wu, w_total),
+            "default_priced_models": default_models_sorted,
+            "default_priced_requests": default_priced_requests,
+            "default_priced_wu_pct": _pct(default_priced_wu, w_total),
+            "warnings": health_warnings,
+        },
     }
 
 
@@ -313,4 +366,16 @@ def format_report(report: dict[str, Any]) -> str:
             f"Per landed lane ({landed['count']}): avg {landed['avg_weighted_units']:,.1f} units, "
             f"avg {landed['avg_turns']} turns"
         )
+    if "health" in report:
+        health = report["health"]
+        default_models = ", ".join(health["default_priced_models"]) if health["default_priced_models"] else "none"
+        lines.append(
+            f"Health: unattributed {health['unattributed_wu_pct']}% WU "
+            f"({health['unattributed_requests']}/{totals['requests']} reqs), "
+            f"unknown cache misses {health['unknown_cache_misses']}/{misses['count']} "
+            f"({health['unknown_cache_miss_pct']}%), "
+            f"default-priced models: {default_models}"
+        )
+        for warning in health["warnings"]:
+            lines.append(f"  warning: {warning}")
     return "\n".join(lines)

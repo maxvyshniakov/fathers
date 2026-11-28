@@ -28,6 +28,7 @@ from .state import Record
 Receipt = dict[str, Any]
 SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
+UNREADABLE_FINDING_TITLE = "the review answer has no readable findings block: read it and mark it"
 
 
 class ReceiptPhase(StrEnum):

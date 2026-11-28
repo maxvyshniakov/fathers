@@ -527,7 +527,7 @@ class SyncTests(LaneCase):
         shutil.copy2(ROOT / "hooks" / "reference-transaction", hooks / "reference-transaction")
         self.git(self.repo, "config", "core.hooksPath", str(hooks))
         self.env = {k: v for k, v in self.env.items()
-                    if not k.startswith(("CODEX_", "LANDING_")) or k == "CODEX_HOME"}
+                    if not k.startswith(("CODEX_", "ANTIGRAVITY_", "T3CODE_", "T3_", "LANDING_")) or k == "CODEX_HOME"}
         self.env["CLAUDECODE"] = "1"
         self.landing = self.repo / ".git" / "landing.lock"
         self.other = self.tmp / "elsewhere"
@@ -537,8 +537,10 @@ class SyncTests(LaneCase):
 
     def owner(self, cwd: Any, *args: str) -> str:
         """git as the owner in a terminal: no agent session, so the guard lets it through."""
-        environment = {k: v for k, v in os.environ.items()
-                       if k != "CLAUDECODE" and not k.startswith(("CODEX_", "LANDING_", "GIT_"))}
+        environment = {
+            k: v for k, v in os.environ.items()
+            if k != "CLAUDECODE" and not k.startswith(("CODEX_", "ANTIGRAVITY_", "T3CODE_", "T3_", "LANDING_", "GIT_"))
+        }
         return subprocess.run(["git", *args], cwd=cwd, env=environment, check=True, capture_output=True,
                               text=True).stdout.strip()
 

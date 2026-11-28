@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # One writer for main and dev (audit 2026-10-21, barrier B2). In an agent session
-# (CLAUDECODE=1, or any CODEX_* variable set), refuses a ref transaction that moves
-# refs/heads/main or refs/heads/dev unless LANDING_TOKEN matches the token of the
-# landing lock, $(git rev-parse --git-common-dir)/landing.lock, taken less than 2 h
-# ago. lanefather land, promote and sync take the lock and set the token;
+# (CLAUDECODE=1, or any non-empty CODEX_*, ANTIGRAVITY_*, T3CODE_* or T3_* variable),
+# refuses a ref transaction that moves refs/heads/main or refs/heads/dev unless
+# LANDING_TOKEN matches the token of the landing lock, $(git rev-parse
+# --git-common-dir)/landing.lock, taken less than 2 h ago. lanefather land, promote and
+# sync take the lock and set the token;
 # the refusal names the lane command for each legal move (#666). It also refuses
 # writing ORIG_HEAD while main or dev is checked out, the first ref a merge or pull
 # writes, so a refused fast-forward leaves the worktree untouched.
@@ -15,7 +16,19 @@
 
 # Fast path, builtins only: this runs for every ref transaction in every worktree.
 [[ "$1" == prepared ]] || exit 0
-[[ "${CLAUDECODE:-}" == 1 || -n "${!CODEX_@}" ]] || exit 0
+agent=""
+if [[ "${CLAUDECODE:-}" == 1 ]]; then
+  agent="CLAUDECODE=1"
+else
+  for _var in ${!CODEX_@} ${!ANTIGRAVITY_@} ${!T3CODE_@} ${!T3_@}; do
+    if [[ -n "${!_var}" ]]; then
+      agent="$_var set"
+      break
+    fi
+  done
+  unset _var
+fi
+[[ -n "$agent" ]] || exit 0
 
 protected=()
 common=""
@@ -63,7 +76,6 @@ fi
 [[ ${#protected[@]} -gt 0 ]] || exit 0
 
 ttl=7200
-if [[ "${CLAUDECODE:-}" == 1 ]]; then agent="CLAUDECODE=1"; else agent="${!CODEX_@}"; agent="${agent%% *} set"; fi
 
 [[ -n "$common" ]] || common="$(git rev-parse --git-common-dir 2>/dev/null)" || {
   echo "reference-transaction: warning: cannot find the Git directory; not checking the landing lock" >&2

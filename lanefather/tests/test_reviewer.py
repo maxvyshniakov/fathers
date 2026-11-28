@@ -91,7 +91,7 @@ THREE_FAMILY_TABLE = textwrap.dedent("""\
 
     [roles.review]
     choices = [
-      { model = "sol", effort = "medium", when = { not_family = true, limit = { codex_weekly = 15 } } },
+      { model = "sol", effort = "medium", when = { not_family = true } },
       { model = "opus", effort = "medium", when = { not_family = true } },
       { model = "neon", effort = "medium", when = { not_family = true } },
       { model = "opus", effort = "medium", note = "same family as the implementer: fresh context only" },
@@ -194,10 +194,9 @@ class AntigravityReviewerTests(LaneCase):
                 # Clean up findings so next lane in the same repo is not blocked at land.
                 self.lane("review", lane_id, "--mark", "1", "rejected:test", "--mark", "2", "rejected:test")
 
-    def test_cross_family_not_family_routes_to_antigravity_for_anthropic_and_openai_authors(self) -> None:
+    def test_cross_family_not_family_routes_to_antigravity_and_claude_without_codex(self) -> None:
         self.table()
-        # 1. Anthropic implementer + Codex quota exhausted -> skips Sol (limit), skips Opus (same family), picks Neon.
-        self.env["FIXTURE_CODEX_USED"] = "95"
+        # 1. Anthropic implementer -> skips legacy Sol (unsupported codex CLI), skips Opus (same family), picks Neon.
         self.landed("from-claude", "lib/from-claude.txt", "baz\n", agent="claude-code")
         self.lane("review", "from-claude")
         receipt = self.review("from-claude")
@@ -206,50 +205,26 @@ class AntigravityReviewerTests(LaneCase):
              receipt["cli"], receipt["options"]),
             ("finished", "neon", "gemini-4-neon", "google", "antigravity", {"thought_level": "medium"}),
         )
-        self.assertIn("5% of the weekly limit left", receipt["fallback"])
+        self.assertIn("sol runs on codex, which Lanefather cannot start", receipt["fallback"])
         self.assertIn("same family as the implementer (anthropic)", receipt["fallback"])
+        self.assertEqual(self.codex_calls(), [])
 
-        # 2. OpenAI implementer + Claude CLI unavailable (or failed) -> skips Sol (same family), falls back to Neon.
-        self.env["FIXTURE_CODEX_USED"] = "20"
-        self.env["LANEFATHER_CLAUDE"] = str(self.tmp / "no-such-claude")
-        self.landed("from-codex", "lib/from-codex.txt", "baz\n", agent="codex")
-        self.lane("review", "from-codex")
-        receipt2 = self.review("from-codex")
-        self.assertEqual(
-            (receipt2["status"], receipt2["reviewer"], receipt2["model"], receipt2["provider"],
-             receipt2["cli"], receipt2["options"]),
-            ("finished", "neon", "gemini-4-neon", "google", "antigravity", {"thought_level": "medium"}),
-        )
-        self.assertIn("same family as the implementer (openai)", receipt2["fallback"])
-        self.assertIn("no claude CLI", receipt2["fallback"])
-        del self.env["LANEFATHER_CLAUDE"]
-
-        # 3. Google / Antigravity implementer (`antigravity` or `t3-code`) -> Sol when Codex has quota, Opus when low.
-        self.env["FIXTURE_CODEX_USED"] = "20"
+        # 2. Google / Antigravity implementer (`antigravity` or `t3-code`) -> skips Sol, picks Opus (anthropic).
         self.landed("from-ag", "lib/from-ag.txt", "baz\n", agent="antigravity")
         self.lane("review", "from-ag")
-        receipt3 = self.review("from-ag")
+        receipt2 = self.review("from-ag")
         self.assertEqual(
-            (receipt3["reviewer"], receipt3["provider"], receipt3["cli"], receipt3["options"]),
-            ("sol", "openai", "codex", {"model_reasoning_effort": "medium"}),
-        )
-
-        self.env["FIXTURE_CODEX_USED"] = "95"
-        self.landed("from-t3", "lib/from-t3.txt", "baz\n", agent="t3-code")
-        self.lane("review", "from-t3")
-        receipt4 = self.review("from-t3")
-        self.assertEqual(
-            (receipt4["reviewer"], receipt4["provider"], receipt4["cli"], receipt4["options"]),
+            (receipt2["reviewer"], receipt2["provider"], receipt2["cli"], receipt2["options"]),
             ("opus", "anthropic", "claude", {"effort": "medium"}),
         )
+        self.assertEqual(self.codex_calls(), [])
 
-    def test_runtime_failure_falls_back_across_codex_claude_and_antigravity(self) -> None:
+    def test_runtime_failure_falls_back_across_claude_and_antigravity(self) -> None:
         self.table()
-        self.env["FIXTURE_CODEX_EXEC"] = "model-error"
         self.env["FIXTURE_CLAUDE_FAIL"] = "1"
         self.landed("chain", "lib/chain.txt", "baz\n")
         output = self.lane("review", "chain")
-        del self.env["FIXTURE_CODEX_EXEC"], self.env["FIXTURE_CLAUDE_FAIL"]
+        del self.env["FIXTURE_CLAUDE_FAIL"]
         receipt = self.review("chain")
         self.assertEqual(
             (receipt["status"], receipt["reviewer"], receipt["model"], receipt["provider"],
@@ -258,6 +233,7 @@ class AntigravityReviewerTests(LaneCase):
         )
         self.assertIn("the Opus run failed", receipt["fallback"])
         self.assertIn("gemini-4-neon medium", output)
+        self.assertEqual(self.codex_calls(), [])
 
     def test_custom_antigravity_cli_review_template_and_output_placeholder(self) -> None:
         """`[cli.antigravity].review` stays the escape hatch: its own command, the raw prompt on stdin, the answer
@@ -296,7 +272,7 @@ class AntigravityReviewerTests(LaneCase):
         """`status: ERROR` (a used-up Gemini quota) fails the run with its error even when the stream is readable;
         the next choice reviews and the receipt says why."""
         self.table(THREE_FAMILY_TABLE.replace(
-            '{ model = "sol", effort = "medium", when = { not_family = true, limit = { codex_weekly = 15 } } },',
+            '{ model = "sol", effort = "medium", when = { not_family = true } },',
             '{ model = "neon", effort = "minimal" },'))
         self.env["FIXTURE_ANTIGRAVITY_MODE"] = "error"
         self.landed("quota", "lib/quota.txt", "baz\n")
@@ -333,37 +309,36 @@ class AntigravityReviewerTests(LaneCase):
         self.assertIn("+line 005999 of a large generated file", prompt)
         self.assertEqual(self.review("big")["status"], "finished")
 
-    def test_three_family_panel_records_provider_model_and_options_per_member(self) -> None:
+    def test_two_family_panel_records_provider_model_and_options_per_member(self) -> None:
         self.table()
         config_file = self.integration / ".lanefather.toml"
         self.commit(
             self.integration,
-            {".lanefather.toml": config_file.read_text() + '\n[review]\npanel = ["sol", "opus", "neon"]\n'},
-            "configure 3-family panel",
+            {".lanefather.toml": config_file.read_text() + '\n[review]\npanel = ["opus", "neon"]\n'},
+            "configure 2-family panel",
         )
-        self.landed("panel3", "lib/panel3.txt", "baz\n", agent="antigravity")
-        self.lane("review", "panel3")
-        receipt = self.review("panel3")
+        self.landed("panel2", "lib/panel2.txt", "baz\n", agent="antigravity")
+        self.lane("review", "panel2")
+        receipt = self.review("panel2")
         self.assertEqual(receipt["status"], "finished")
-        self.assertEqual(receipt["reviewer"], "sol+opus+neon")
-        self.assertEqual(receipt["provider"], "openai+anthropic+google")
-        self.assertEqual(receipt["cli"], "codex+claude+antigravity")
+        self.assertEqual(receipt["reviewer"], "opus+neon")
+        self.assertEqual(receipt["provider"], "anthropic+google")
+        self.assertEqual(receipt["cli"], "claude+antigravity")
         self.assertEqual(
             receipt["options"],
-            {"model_reasoning_effort": "medium", "effort": "medium", "thought_level": "medium"},
+            {"effort": "medium", "thought_level": "medium"},
         )
         panel = receipt["panel"]
         self.assertEqual(
             [(e["member"], e["reviewer"], e["provider"], e["cli"], e["model"], e["options"], e["status"])
              for e in panel],
             [
-                ("sol", "sol", "openai", "codex", "gpt-6.1-sol", {"model_reasoning_effort": "medium"}, "finished"),
                 ("opus", "opus", "anthropic", "claude", "claude-opus-5-5", {"effort": "medium"}, "finished"),
                 ("neon", "neon", "google", "antigravity", "gemini-4-neon", {"thought_level": "medium"}, "finished"),
             ],
         )
-        # Neon is the same family as the implementer (google), so it carries the same-family note on the panel.
-        self.assertEqual(panel[2]["note"], "same family as the implementer (google)")
+        self.assertEqual(panel[1]["note"], "same family as the implementer (google)")
+        self.assertEqual(self.codex_calls(), [])
 
     def panel(self, *members: str) -> None:
         config_file = self.integration / ".lanefather.toml"
@@ -371,11 +346,10 @@ class AntigravityReviewerTests(LaneCase):
                                        + f"\n[review]\npanel = {json.dumps(list(members))}\n"}, "configure the panel")
 
     def test_a_panel_member_that_fails_at_runtime_takes_a_stand_in_off_the_panel(self) -> None:
-        """Both quotas out (2026-11-21): Sol is skipped for the Codex week, Opus fails on Claude's, and Neon, the
-        next candidate nobody on the panel reviews with, reviews in Opus's place."""
+        """Legacy Sol is skipped offline; Opus fails on Claude's quota; Neon, the next candidate nobody on the panel
+        reviews with, reviews in Opus's place."""
         self.table()
         self.panel("sol", "opus")
-        self.env["FIXTURE_CODEX_USED"] = "95"
         self.env["FIXTURE_CLAUDE_FAIL"] = "1"
         self.landed("both", "lib/both.txt", "baz\n")
         output = self.lane("review", "both")
@@ -394,11 +368,11 @@ class AntigravityReviewerTests(LaneCase):
         compared = self.lane("review", "both", "--compare")
         self.assertIn("for opus: the Opus run failed", compared)
         self.assertNotIn("for opus: None", compared)
+        self.assertEqual(self.codex_calls(), [])
 
     def test_two_failing_members_never_take_the_same_stand_in(self) -> None:
         self.table()
         self.panel("opus", "fable")
-        self.env["FIXTURE_CODEX_USED"] = "95"
         self.env["FIXTURE_CLAUDE_FAIL"] = "1"
         self.landed("pool", "lib/pool.txt", "baz\n")
         self.lane("review", "pool")

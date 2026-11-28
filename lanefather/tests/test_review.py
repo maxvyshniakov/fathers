@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import shutil
 from typing import Any
 import unittest
 
@@ -28,89 +27,100 @@ class LaneReviewTests(LaneCase):
         self.lane("land", lane_id, *extra, *force)
         return worktree
 
-    def test_sol_reviews_the_lane_diff_against_its_base_in_a_detached_checkout(self):
+    def test_carbon_reviews_the_lane_diff_against_its_base_in_a_detached_checkout(self):
         self.review_text.write_text(TWO_FINDINGS)
         previous = self.tip()
         self.landed("a")
         tip = self.record("a")["landed"]["tip"]
         output = self.lane("review", "a")
-        for text in ("gpt-6.1-sol", "medium", "73% of the weekly Codex limit left", "1. P1 lib/api.txt:2",
+        for text in ("gemini-4-carbon", "medium", "1. P1 lib/api.txt:2",
                      "baz is defined but nothing calls it", "2. P2 lib/api.txt:1",
                      "lanefather review a --mark <n> fixed:<merge>|rejected:<reason>"):
             self.assertIn(text, output)
-        calls = self.codex_calls()
-        self.assertEqual([c[2] for c in calls], ["app-server", "exec"])
-        execution = calls[1]
-        checkout = execution[execution.index("-C") + 1]
-        self.assertEqual(execution[2:], ["exec", "-C", checkout, "-s", "read-only", "-m", "gpt-6.1-sol", "-c",
-                                         'model_reasoning_effort="medium"', "--ephemeral", "-o",
-                                         execution[execution.index("-o") + 1], "-"])
+        self.assertEqual(self.codex_calls(), [])
+        calls = self.antigravity_calls()
+        self.assertEqual(len(calls), 1)
+        checkout = calls[0][1]
         self.assertNotEqual(checkout, self.record("a")["worktree"])
         self.assertFalse(os.path.exists(checkout), "the detached review checkout is removed")
-        # The stand-in's transcript says "rate limit" and "usage limit": Sol's availability comes from its exit
-        # status and its -o answer, never from transcript text, so Opus does not run.
         self.assertEqual(self.claude_calls(), [])
-        prompt = (self.tmp / "codex.log.prompt").read_text()
+        prompt = (self.tmp / "antigravity.log.prompt").read_text()
         for text in ("Fixture rule: a shortcut keeps every check it skips", "Fixture ticket title",
                      "The fixture ticket body.", f"git diff {previous}...{tip}", '"findings"'):
             self.assertIn(text, prompt)
         receipt = self.review("a")
         self.assertEqual((receipt["status"], receipt["reviewer"], receipt["model"], receipt["effort"],
-                          receipt["codex_left"], receipt["base"], receipt["tip"], receipt["fallback"]),
-                         ("finished", "sol", "gpt-6.1-sol", "medium", 73, previous, tip, None))
+                          receipt["base"], receipt["tip"], receipt["fallback"]),
+                         ("finished", "carbon", "gemini-4-carbon", "medium", previous, tip, None))
         self.assertEqual(receipt["tree"], self.git(self.repo, "rev-parse", tip + "^{tree}"))
         self.assertIsInstance(receipt["seconds"], (int, float))
         self.assertEqual([(f["n"], f["severity"], f["file"], f["line"], f["mark"]) for f in receipt["findings"]],
                          [(1, "P1", "lib/api.txt", 2, None), (2, "P2", "lib/api.txt", 1, None)])
         ledger = (self.state / "ledger.log").read_text()
-        self.assertRegex(ledger, r"review a finished reviewer=sol model=gpt-6\.1-sol effort=medium left=73 "
+        self.assertRegex(ledger, r"review a finished reviewer=carbon model=gemini-4-carbon effort=medium left=- "
                                  r"seconds=\d+ findings=2 p0=0 p1=1 p2=1 p3=0")
         # Exactly one review per lane: a second run shows the first.
         self.assertIn("already reviewed", self.lane("review", "a"))
-        self.assertEqual(len(self.codex_calls()), 2)
+        self.assertEqual(len(self.antigravity_calls()), 1)
 
-    def test_opus_reviews_when_codex_has_under_15_percent_left_or_hit_its_limit(self):
-        for index, (variable, value, why) in enumerate((("FIXTURE_CODEX_USED", "90", "10% of the weekly limit left"),
-                                                        ("FIXTURE_CODEX_REACHED", "rate_limit_reached",
-                                                         "rate_limit_reached"))):
-            with self.subTest(variable):
+    def test_fable_reviews_when_antigravity_is_unavailable_or_legacy_codex_choice_is_listed(self):
+        legacy_codex_table = (
+            'schema = 1\n'
+            '[models.sol]\nid = "gpt-6.1-sol"\nfamily = "openai"\ncli = "codex"\n'
+            '[models.fable]\nid = "claude-fable-5-2"\nfamily = "anthropic"\ncli = "claude"\n'
+            '[roles.review]\nchoices = [\n'
+            '  { model = "sol", effort = "medium" },\n'
+            '  { model = "fable", effort = "high" },\n'
+            ']\n'
+        )
+        for index, (mode, why) in enumerate((
+            ("no-agy", "no Antigravity CLI"),
+            ("legacy-codex", "sol runs on codex, which Lanefather cannot start"),
+        )):
+            with self.subTest(mode):
                 lane_id = f"low{index}"
                 self.landed(lane_id, f"lib/low{index}.txt", "baz\n")
-                calls = len(self.codex_calls())
-                self.env[variable] = value
-                output = self.lane("review", lane_id)
-                del self.env[variable]
-                self.assertIn("claude-opus-5-5", output)
-                self.assertEqual([c[2] for c in self.codex_calls()[calls:]], ["app-server"], "Sol does not run")
+                saved_models = self.env["LANEFATHER_MODELS"]
+                try:
+                    if mode == "no-agy":
+                        self.env["LANEFATHER_ANTIGRAVITY"] = ""
+                    else:
+                        legacy_path = self.write(self.tmp / "legacy", "models.toml", legacy_codex_table)
+                        self.env["LANEFATHER_MODELS"] = str(legacy_path)
+                    output = self.lane("review", lane_id)
+                finally:
+                    self.env.pop("LANEFATHER_ANTIGRAVITY", None)
+                    self.env["LANEFATHER_MODELS"] = saved_models
+                self.assertIn("claude-fable-5-2", output)
+                self.assertEqual(self.codex_calls(), [], "retired codex driver never starts")
                 claude = self.claude_calls()[-1]
-                self.assertEqual(claude[1:8], ["-p", "--model", "claude-opus-5-5", "--effort", "medium",
+                self.assertEqual(claude[1:8], ["-p", "--model", "claude-fable-5-2", "--effort", "high",
                                                "--allowedTools",
                                                "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"])
-                # The same prompt, and the diff itself, since Opus gets no shell beyond git.
                 prompt = (self.tmp / "claude.log.prompt").read_text()
                 self.assertIn("Fixture rule", prompt)
                 self.assertIn("+baz", prompt)
                 receipt = self.review(lane_id)
                 self.assertEqual((receipt["reviewer"], receipt["model"], receipt["effort"]),
-                                 ("opus", "claude-opus-5-5", "medium"))
+                                 ("fable", "claude-fable-5-2", "high"))
                 self.assertIn(why, receipt["fallback"])
 
-    def test_a_model_error_an_empty_answer_or_a_limit_hit_mid_run_falls_back_to_opus_once(self):
-        for index, mode in enumerate(("model-error", "limit", "empty")):
+    def test_an_error_an_empty_answer_or_a_failed_run_falls_back_to_fable_once(self):
+        for index, mode in enumerate(("error", "fail", "empty")):
             with self.subTest(mode):
                 lane_id = f"mid{index}"
                 self.landed(lane_id, f"lib/mid{index}.txt", "baz\n")
-                calls, opus = len(self.codex_calls()), len(self.claude_calls())
-                self.env["FIXTURE_CODEX_EXEC"] = mode
+                agy_before, claude_before = len(self.antigravity_calls()), len(self.claude_calls())
+                self.env["FIXTURE_ANTIGRAVITY_MODE"] = mode
                 output = self.lane("review", lane_id)
-                del self.env["FIXTURE_CODEX_EXEC"]
-                self.assertEqual([c[2] for c in self.codex_calls()[calls:]], ["app-server", "exec"])
-                self.assertEqual(len(self.claude_calls()) - opus, 1)
+                del self.env["FIXTURE_ANTIGRAVITY_MODE"]
+                self.assertEqual(len(self.antigravity_calls()) - agy_before, 1)
+                self.assertEqual(len(self.claude_calls()) - claude_before, 1)
+                self.assertEqual(self.codex_calls(), [])
                 receipt = self.review(lane_id)
-                self.assertEqual((receipt["status"], receipt["reviewer"], receipt["codex_left"]),
-                                 ("finished", "opus", 73))
-                self.assertIn("Sol", receipt["fallback"])
-                self.assertIn("claude-opus-5-5", output)
+                self.assertEqual((receipt["status"], receipt["reviewer"]), ("finished", "fable"))
+                self.assertIn("Carbon", receipt["fallback"])
+                self.assertIn("claude-fable-5-2", output)
 
     def test_findings_that_are_not_objects_leave_one_finding_to_read(self):
         self.review_text.write_text('No findings.\n\n```json\n{"findings": ["baz is dead", 3]}\n```\n')
@@ -136,41 +146,36 @@ class LaneReviewTests(LaneCase):
                          [("package-misuse", "@acme/kit"), (None, None), (None, None)])
         self.assertIn("P2 [package-misuse] a.css:3", output)
 
-    def test_a_stale_answer_of_an_earlier_run_never_stands_in_for_sol(self):
+    def test_a_stale_answer_of_an_earlier_run_never_stands_in_for_carbon(self):
         self.review_text.write_text(TWO_FINDINGS)
         self.landed("a")
         self.lane("review", "a")
-        self.env["FIXTURE_CODEX_EXEC"] = "no-output"
+        self.env["FIXTURE_ANTIGRAVITY_MODE"] = "empty"
         self.lane("review", "a", "--force-reason", "reviewer answer lost")
         receipt = self.review("a")
-        self.assertEqual(receipt["reviewer"], "opus")
-        self.assertEqual(receipt["fallback"], "Sol returned an empty review")
+        self.assertEqual(receipt["reviewer"], "fable")
+        self.assertIn("Carbon returned an empty review", receipt["fallback"])
         self.assertIn("override review a: reviewer answer lost", (self.state / "ledger.log").read_text())
 
-    def test_without_a_codex_cli_opus_reviews_and_a_failed_opus_leaves_the_review_failed(self):
+    def test_without_an_antigravity_cli_fable_reviews_and_a_failed_fable_leaves_the_review_failed(self):
         self.landed("a")
-        self.env["LANEFATHER_CODEX"] = str(self.tmp / "no-such-codex")
+        self.env["LANEFATHER_ANTIGRAVITY"] = ""
         self.env["FIXTURE_CLAUDE_FAIL"] = "1"
         output = self.lane("review", "a", ok=False)
         self.assertIn("review failed", output)
         receipt = self.review("a")
         self.assertEqual(receipt["status"], "failed")
-        self.assertIn("no Codex CLI", receipt["fallback"])
+        self.assertIn("no Antigravity CLI", receipt["fallback"])
         self.assertIn("overloaded", receipt["error"])
         # A failed review runs again without an override.
         del self.env["FIXTURE_CLAUDE_FAIL"]
         self.lane("review", "a")
         self.assertEqual(self.review("a")["status"], "finished")
 
-    def test_the_codex_cli_comes_from_codex_cli_path_in_the_codex_config(self):
-        app = self.tmp / "ChatGPT.app" / "codex"
-        app.parent.mkdir()
-        shutil.copy2(self.tmp / "bin" / "codex", app)
-        self.write(self.tmp / "codex-home", "config.toml",
-                   f'model = "gpt-6.1-sol"\n[mcp_servers.node_repl.env]\nCODEX_CLI_PATH = "{app}"\n')
+    def test_codex_cli_is_never_probed_or_spawned_even_when_present_on_path(self):
         self.landed("a")
         self.lane("review", "a")
-        self.assertEqual({c[0] for c in self.codex_calls()}, {str(app.resolve())})
+        self.assertEqual(self.codex_calls(), [])
 
     def test_land_starts_the_review_in_the_background_and_keeps_the_lane_until_it_is_marked(self):
         self.review_text.write_text(TWO_FINDINGS)
@@ -360,7 +365,7 @@ class ReviewGateTests(ReviewGateCase):
         receipt = self.review("a-review-fixes")
         self.assertEqual(receipt["status"], "exempt")
         self.assertIn("fix round of a's review", receipt["exempt"])
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), 1, "nobody reviews the fix")
+        self.assertEqual(len(self.antigravity_calls()), 1, "nobody reviews the fix")
         self.assertIn("Lane a-review-fixes done", output)
         merge = self.record("a-review-fixes")["landed"]["merge"]
         self.lane("review", "a", "--mark", "1", "fixed:a-review-fixes", "--mark", "2", "rejected:out of scope")
@@ -392,7 +397,7 @@ class ReviewGateTests(ReviewGateCase):
         receipt = self.review("review-fixes-r3")
         self.assertEqual(receipt["status"], "exempt")
         self.assertIn("the fix round of the reviews of a and b", receipt["exempt"])
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), 2, "nobody reviews the fix")
+        self.assertEqual(len(self.antigravity_calls()), 2, "nobody reviews the fix")
         self.assertIn("Lane review-fixes-r3 done", output)
         self.assertEqual(self.record("review-fixes-r3")["review_fix_of"], "a")
         self.assertEqual(self.record("review-fixes-r3")["review_fix_of_all"], ["a", "b"])
@@ -552,8 +557,8 @@ class ReviewGateTests(ReviewGateCase):
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip, "the review does not hold the ship")
         receipt = self.wait_review(f"ship-{tip[:12]}")
         self.assertEqual((receipt["status"], receipt["kind"], receipt["base"], receipt["tip"], receipt["reviewer"]),
-                         ("finished", "overall", main, tip, "sol"))
-        self.assertIn(f"git diff {main}...{tip}", (self.tmp / "codex.log.prompt").read_text())
+                         ("finished", "overall", main, tip, "carbon"))
+        self.assertIn(f"git diff {main}...{tip}", (self.tmp / "antigravity.log.prompt").read_text())
         # One issue that lists every finding as a checklist (owner decision on #570).
         log = (self.tmp / "gh.log").read_text()
         self.assertEqual(log.count("issue create"), 1)
@@ -566,9 +571,9 @@ class ReviewGateTests(ReviewGateCase):
         # Once: shipping the same SHA again starts no second review.
         self.assertIn("ticket https://github.com/fixture/", self.lane("promote", tip, "--ship", "--no-push", "--wait",
                                                                       "0"))
-        execs = sum(1 for c in self.codex_calls() if c[2] == "exec")
+        execs = len(self.antigravity_calls())
         self.assertIn("already ran", self.lane("promote", tip, "--ship", "--no-push", "--wait", "0"))
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), execs)
+        self.assertEqual(len(self.antigravity_calls()), execs)
 
 
 class ReviewFixRoundTests(ReviewGateCase):
@@ -594,11 +599,11 @@ class ReviewFixRoundTests(ReviewGateCase):
         self.landed("a", "lib/api.txt", "foo\nbaz\n")
         self.lane("review", "a")
         main, tip = self.git(self.repo, "rev-parse", "main"), self.tip()
-        self.env.update(LANEFATHER_REVIEW_START="", FIXTURE_CODEX_EXEC="model-error", FIXTURE_CLAUDE_FAIL="1")
+        self.env.update(LANEFATHER_REVIEW_START="", FIXTURE_ANTIGRAVITY_MODE="fail", FIXTURE_CLAUDE_FAIL="1")
         self.ship(tip)
         self.assertEqual(self.wait_review(f"ship-{tip[:12]}")["status"], "failed")
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
-        del self.env["FIXTURE_CODEX_EXEC"], self.env["FIXTURE_CLAUDE_FAIL"]
+        del self.env["FIXTURE_ANTIGRAVITY_MODE"], self.env["FIXTURE_CLAUDE_FAIL"]
         # main now holds the SHA; the rerun reviews main's old tip..SHA, as the first run did.
         self.assertIn("started in the background", self.ship(tip))
         receipt = self.wait_review(f"ship-{tip[:12]}")
@@ -614,14 +619,14 @@ class ReviewFixRoundTests(ReviewGateCase):
         receipt = self.wait_review(f"ship-{tip[:12]}")
         self.assertIn("HTTP 502", receipt["issue_error"])
         self.assertRegex((self.state / "ledger.log").read_text(), rf"review-ticket ship-{tip[:12]} failed: HTTP 502")
-        execs = sum(1 for c in self.codex_calls() if c[2] == "exec")
+        execs = len(self.antigravity_calls())
         self.assertIn("not filed", self.lane("review", "--overall", tip, ok=False))
         del self.env["FAKE_GH_FAIL_CREATE"]
         self.assertIn("ticket https://github.com/fixture/", self.ship(tip))
         receipt = self.review(f"ship-{tip[:12]}")
         self.assertTrue(receipt["issue"].startswith("https://github.com/fixture/"))
         self.assertNotIn("issue_error", receipt)
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), execs, "the reviewer ran once")
+        self.assertEqual(len(self.antigravity_calls()), execs, "the reviewer ran once")
         self.assertIn(f"review-ticket ship-{tip[:12]} filed https://", (self.state / "ledger.log").read_text())
 
     def test_only_documentation_outside_the_steering_files_is_exempt(self):
@@ -686,7 +691,7 @@ class ReviewFixRoundTests(ReviewGateCase):
         self.assertEqual(self.review("a")["findings"][0]["mark"]["merge"], fix_sha)
         land_out = self.lane("land", "a")
         self.assertIn("review kept", land_out)
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), 1, "no second blind review")
+        self.assertEqual(len(self.antigravity_calls()), 1, "no second blind review")
         self.assertEqual(self.record("a")["status"], "done")
         # promote passes gate_report because fix_sha is an ancestor of the landed merge.
         self.lane("promote", self.tip(), "--no-push", "--wait", "0")

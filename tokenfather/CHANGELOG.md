@@ -7,6 +7,9 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Added
 
+- `tokenfather report` includes a `health` diagnostics block (JSON and text) reporting unattributed-lane weighted-unit
+  and request shares, `unknown` cache-miss share, model IDs falling back to `[pricing.default]`, and actionable
+  telemetry warnings (`fathers#272`).
 - `tokenfather collect --rebuild` resets cursors and atomically rewrites `daily/*.jsonl` for rebuilt days under
   `collect.lock` idempotently while preserving historical days/records whose source transcripts were deleted
   (`fathers#261`).

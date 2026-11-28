@@ -374,14 +374,13 @@ else:
         print(json.dumps({"comments": json.loads(handle.read())}))
 '''
 
-# Stand-ins for the two reviewers (#570). codex answers `app-server` JSON-RPC with the weekly limit
-# (FIXTURE_CODEX_USED percent used, FIXTURE_CODEX_REACHED a rateLimitReachedType) and `exec` with the
-# review in FIXTURE_REVIEW_TEXT; FIXTURE_CODEX_EXEC=model-error|limit|empty|no-output fails the run as Sol can.
-# Both log their argv and keep the prompt they were given; FIXTURE_REVIEW_HOLD holds a run until it exists.
-# FIXTURE_PANEL_MEET (a FIFO) makes codex open it for reading and claude for writing, so each blocks until the
+# Stand-ins for the two active reviewers (Antigravity / `agy` and Claude, fathers#201, fathers#272), plus a `codex`
+# spy that logs and fails if anything tries to spawn a retired `codex` subprocess. Both reviewers log their argv and
+# keep the prompt they were given; FIXTURE_REVIEW_HOLD holds a run until it exists.
+# FIXTURE_PANEL_MEET (a FIFO) makes antigravity open it for reading and claude for writing, so each blocks until the
 # other has started (fathers#151): a panel that ran them one after the other never meets, and the stand-in exits 3
-# after 60 s. Codex writes its answer before it meets; FIXTURE_MEET_LIST (a directory) makes claude record what that
-# directory holds once both met, in FIXTURE_MEET_LIST + ".seen". FIXTURE_CLAUDE_TEXT gives Claude another answer.
+# after 60 s. FIXTURE_MEET_LIST (a directory) makes claude record what that directory holds once both met, in
+# FIXTURE_MEET_LIST + ".seen". FIXTURE_CLAUDE_TEXT / FIXTURE_ANTIGRAVITY_TEXT give each reviewer its own answer.
 MEET = r'''
 def meet(name):
     fifo = os.environ.get("FIXTURE_PANEL_MEET")
@@ -392,7 +391,7 @@ def meet(name):
         os._exit(3)
     signal.signal(signal.SIGALRM, late)
     signal.alarm(60)
-    with open(fifo, "r" if name == "codex" else "w"):
+    with open(fifo, "r" if name != "claude" else "w"):
         pass
     signal.alarm(0)
     listed = os.environ.get("FIXTURE_MEET_LIST")
@@ -400,58 +399,24 @@ def meet(name):
         pathlib.Path(listed + ".seen").write_text(json.dumps(sorted(os.listdir(listed))))
 '''
 FAKE_CODEX = r'''#!/usr/bin/env python3
-import json, os, pathlib, signal, sys, time
-''' + MEET + r'''
-args = sys.argv[1:]
+import json, os, sys
 log = os.environ["FIXTURE_CODEX_LOG"]
 with open(log, "a") as handle:
-    handle.write(json.dumps([os.path.realpath(sys.argv[0]), os.path.realpath(os.getcwd()), *args]) + "\n")
-if args[:1] == ["app-server"]:
-    used = float(os.environ.get("FIXTURE_CODEX_USED", "27"))
-    while True:
-        line = sys.stdin.readline()
-        if not line:
-            break
-        message = json.loads(line)
-        if "id" not in message:
-            continue
-        result = {}
-        if message.get("method") == "account/rateLimits/read":
-            result = {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": used, "windowDurationMins": 10080},
-                                     "secondary": None,
-                                     "rateLimitReachedType": os.environ.get("FIXTURE_CODEX_REACHED") or None,
-                                     "spendControlReached": False}}
-        print(json.dumps({"id": message["id"], "result": result}), flush=True)
-    sys.exit(0)
-if args[:1] == ["exec"]:
-    pathlib.Path(log + ".prompt").write_text(sys.stdin.read())
-    hold = os.environ.get("FIXTURE_REVIEW_HOLD")
-    while hold and not os.path.exists(hold):
-        time.sleep(0.05)
-    mode = os.environ.get("FIXTURE_CODEX_EXEC", "ok")
-    out = pathlib.Path(args[args.index("-o") + 1])
-    if mode in ("ok", "empty"):
-        out.write_text("" if mode == "empty" else pathlib.Path(os.environ["FIXTURE_REVIEW_TEXT"]).read_text())
-    meet("codex")
-    if mode == "model-error":
-        print("ERROR: The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.", file=sys.stderr)
-        sys.exit(1)
-    if mode == "limit":
-        print("ERROR: You've hit your usage limit. Try again later.", file=sys.stderr)
-        sys.exit(1)
-    if mode == "ok":
-        print("codex exec transcript: rate limit and usage limit are words a lane diff may contain")
-    sys.exit(0)
-sys.exit(2)
+    handle.write(json.dumps([os.path.realpath(sys.argv[0]), os.path.realpath(os.getcwd()), *sys.argv[1:]]) + "\n")
+print("unexpected codex invocation: codex reviewer driver is retired", file=sys.stderr)
+sys.exit(99)
 '''
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
-import json, os, pathlib, signal, sys
+import json, os, pathlib, signal, sys, time
 ''' + MEET + r'''
 log = os.environ["FIXTURE_CLAUDE_LOG"]
 with open(log, "a") as handle:
     handle.write(json.dumps([os.path.realpath(os.getcwd()), *sys.argv[1:]]) + "\n")
 pathlib.Path(log + ".prompt").write_text(sys.stdin.read())
+hold = os.environ.get("FIXTURE_REVIEW_HOLD")
+while hold and not os.path.exists(hold):
+    time.sleep(0.05)
 meet("claude")
 if os.environ.get("FIXTURE_CLAUDE_FAIL"):
     print("claude: API Error: overloaded", file=sys.stderr)
@@ -465,7 +430,8 @@ sys.stdout.write(pathlib.Path(os.environ.get("FIXTURE_CLAUDE_TEXT") or os.enviro
 # conversation id and usage), error (a result with status ERROR, as a used-up quota), empty (exit 0, no output),
 # fail (exit 1, stderr only), write (changes a file in the checkout, then answers).
 FAKE_ANTIGRAVITY = r'''#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, signal, sys, time
+''' + MEET + r'''
 args = sys.argv[1:]
 log = os.environ["FIXTURE_ANTIGRAVITY_LOG"]
 with open(log, "a") as handle:
@@ -514,15 +480,21 @@ messages = [json.loads(line) for line in sys.stdin if line.strip()]
 if len(messages) != 1 or messages[0].get("event") != "user":
     refuse(f"expected one user message on stdin, got {messages!r:.200}")
 pathlib.Path(log + ".prompt").write_text(messages[0]["message"]["content"])
+hold = os.environ.get("FIXTURE_REVIEW_HOLD")
+while hold and not os.path.exists(hold):
+    time.sleep(0.05)
 mode = os.environ.get("FIXTURE_ANTIGRAVITY_MODE", "ok")
 if mode == "fail":
+    meet("antigravity")
     print("agy: backend unavailable", file=sys.stderr)
     sys.exit(1)
 if mode == "empty":
+    meet("antigravity")
     sys.exit(0)
 print("not json: a status line between events")
 print(json.dumps({"event": "init", "conversation_id": "conv-fixture-1"}))
 if mode == "error":
+    meet("antigravity")
     print(json.dumps({"event": "result", "result": {"status": "ERROR", "conversation_id": "conv-fixture-1",
                       "error": "RESOURCE_EXHAUSTED: the Gemini quota is used up"}}))
     sys.exit(1)
@@ -532,46 +504,40 @@ text = pathlib.Path(os.environ.get("FIXTURE_ANTIGRAVITY_TEXT") or os.environ["FI
 print(json.dumps({"event": "result", "result": {
     "status": "SUCCESS", "response": text, "conversation_id": "conv-fixture-1",
     "usage": {"input_tokens": 1200, "output_tokens": 80, "thinking_tokens": 40, "cache_read_tokens": 0,
-              "total_tokens": 1320}}}))
+              "total_tokens": 1320}}}), flush=True)
+meet("antigravity")
 '''
 
-# A stand-in for Mastack's `bin/role` (fathers#150), installed beside a models file by LaneCase.with_role: it logs
-# its argv and the MASTACK_ variables and answers from the review role of the models file MASTACK_MODELS names, its
-# choices in order (when.not_family, when.limit), with FIXTURE_CODEX_USED and FIXTURE_CODEX_REACHED as the weekly
-# Codex limit; it never reads a real limit. FIXTURE_ROLE_EFFORT overrides its choice's effort; FIXTURE_ROLE_EXIT=2
-# fails it as an unreadable table does. The shared cases also run Mastack's own bin/role (test_review_panel.REAL_ROLE, when present).
+# A stand-in for Mastack's `bin/role` (fathers#150, fathers#272), installed beside a models file by LaneCase.with_role:
+# it logs its argv and the MASTACK_ variables and answers from the review role of the models file MASTACK_MODELS names,
+# its choices in order (active_families, when.not_family). FIXTURE_ROLE_EFFORT overrides its choice's effort;
+# FIXTURE_ROLE_EXIT=2 fails it as an unreadable table does. The shared cases also run Mastack's own bin/role
+# (test_review_panel.REAL_ROLE, when present).
 FAKE_ROLE = r'''#!/usr/bin/env python3
 import json, os, sys, tomllib
 args = sys.argv[1:]
 with open(os.environ["FIXTURE_ROLE_LOG"], "a") as handle:
-    handle.write(json.dumps({"argv": args, "models": os.environ.get("MASTACK_MODELS"),
-                             "codex": os.environ.get("MASTACK_CODEX")}) + "\n")
+    handle.write(json.dumps({"argv": args, "models": os.environ.get("MASTACK_MODELS")}) + "\n")
 if os.environ.get("FIXTURE_ROLE_EXIT"):
     print("role: cannot read the table", file=sys.stderr)
     sys.exit(int(os.environ["FIXTURE_ROLE_EXIT"]))
 with open(os.environ["MASTACK_MODELS"]) as handle:
     table = tomllib.loads(handle.read())
 family = args[args.index("--implementer-family") + 1] if "--implementer-family" in args else None
-left = int(100 - float(os.environ.get("FIXTURE_CODEX_USED", "27")))
-reached = os.environ.get("FIXTURE_CODEX_REACHED") or None
+active = set(table.get("active_families") or ())
 unknown = "implementer family not given (pass --implementer-family)"
-skipped, quotas = [], {}
+skipped = []
 for choice in table["roles"]["review"]["choices"]:
     name = choice["model"]
     model = table["models"][name]
     when = choice.get("when") or {}
     reason = None
-    if when.get("not_family") and family is None:
+    if active and model.get("family") not in active:
+        reason = f"family {model.get('family')} is not in active_families"
+    elif when.get("not_family") and family is None:
         reason = unknown
     elif when.get("not_family") and model.get("family") == family:
         reason = f"same family as the implementer ({family})"
-    else:
-        for quota, need in (when.get("limit") or {}).items():
-            quotas[quota] = {"left": left, "reached": reached, "error": None, "resets_at": None}
-            if left < need:
-                reason = f"{quota} {left}% left, needs {need:g}%"
-            elif reached:
-                reason = f"{quota} {left}% left, but Codex reports {reached}"
     if reason:
         skipped.append({"model": name, "reason": f"{name}: {reason}"})
         continue
@@ -579,28 +545,29 @@ for choice in table["roles"]["review"]["choices"]:
                if any(s["reason"].endswith(unknown) for s in skipped) else None)
     print(json.dumps({"role": "review", "model": name, "id": model["id"], "family": model.get("family"),
                       "cli": model["cli"], "effort": os.environ.get("FIXTURE_ROLE_EFFORT") or choice.get("effort", "medium"),
-                      "argv": {}, "note": choice.get("note"), "caution": caution, "skipped": skipped, "quotas": quotas}))
+                      "argv": {}, "note": choice.get("note"), "caution": caution, "skipped": skipped, "quotas": {}}))
     sys.exit(0)
-print(json.dumps({"role": "review", "error": "no choice qualifies", "skipped": skipped, "quotas": quotas}))
+print(json.dumps({"role": "review", "error": "no choice qualifies", "skipped": skipped, "quotas": {}}))
 sys.exit(1)
 '''
 
-# The review role as Mastack's models.toml has it (2026-11-16).
+# The two-family review role as Mastack's models.toml has it (fathers#272).
 MODELS_TABLE = textwrap.dedent("""\
     schema = 1
-    [models.opus]
-    id = "claude-opus-5-5"
+    active_families = ["anthropic", "google"]
+    [models.carbon]
+    id = "gemini-4-carbon"
+    family = "google"
+    cli = "antigravity"
+    [models.fable]
+    id = "claude-fable-5-2"
     family = "anthropic"
     cli = "claude"
-    [models.sol]
-    id = "gpt-6.1-sol"
-    family = "openai"
-    cli = "codex"
     [roles.review]
     choices = [
-      { model = "sol", effort = "medium", when = { not_family = true, limit = { codex_weekly = 15 } } },
-      { model = "opus", effort = "medium", when = { not_family = true } },
-      { model = "opus", effort = "medium", note = "same family as the implementer: fresh context only" },
+      { model = "carbon", effort = "medium", when = { not_family = true } },
+      { model = "fable", effort = "high", when = { not_family = true } },
+      { model = "fable", effort = "high", note = "same family as the implementer: fresh context only" },
     ]
     """)
 NO_FINDINGS = "No findings.\n\n```json\n{\"findings\": []}\n```\n"

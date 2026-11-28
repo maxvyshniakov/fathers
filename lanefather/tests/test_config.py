@@ -345,21 +345,21 @@ class SeamTests(ConfigCase):
             [models.opus]
             id = "claude-opus-9"
             cli = "claude"
-            [models.sol]
-            id = "gpt-9-sol"
-            cli = "codex"
+            [models.carbon]
+            id = "gemini-9-carbon"
+            cli = "antigravity"
             [roles.review]
             choices = [
-              { model = "sol", effort = "high", when = { not_family = true, limit = { codex_weekly = 30 } } },
+              { model = "carbon", effort = "high", when = { not_family = true } },
               { model = "opus", effort = "low", when = { not_family = true } },
               { model = "opus", effort = "medium" },
             ]
             """))
         os.environ["LANEFATHER_MODELS"] = str(models)
         runner = reviewer.Reviewer(cfg)
-        self.assertEqual([(m.alias, m.id, m.effort, m.min_left, m.not_family) for m in runner.choices],
-                         [("sol", "gpt-9-sol", "high", 30, True), ("opus", "claude-opus-9", "low", None, True),
-                          ("opus", "claude-opus-9", "medium", None, False)])
+        self.assertEqual([(m.alias, m.id, m.effort, m.not_family) for m in runner.choices],
+                         [("carbon", "gemini-9-carbon", "high", True), ("opus", "claude-opus-9", "low", True),
+                          ("opus", "claude-opus-9", "medium", False)])
         self.assertEqual((runner.effort, runner.models["opus"].effort), ("high", "low"))
         models.write_text("schema = 1\n")
         self.assertEqual(reviewer.Reviewer(cfg).choices, list(reviewer.DEFAULTS))

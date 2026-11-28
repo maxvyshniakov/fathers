@@ -89,6 +89,21 @@ class PricingTable:
                 return weights
         return self.default
 
+    def uses_default(self, model: str) -> bool:
+        """Whether `model` falls back to `self.default` instead of matching a configured model or pricing entry."""
+        if not model:
+            return True
+        if model in self.by_model:
+            return False
+        lower = model.lower()
+        if any(key.lower() == lower for key in self.by_model):
+            return False
+        return not any(
+            lower.startswith(key.lower())
+            for key in self.by_model
+            if key not in self.aliases
+        )
+
     def weighted_components(self, record: RequestRecord) -> dict[str, float]:
         weights = self.for_model(record.model)
         mult = weights.tier_multiplier
