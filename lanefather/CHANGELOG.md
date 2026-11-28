@@ -8,6 +8,26 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- Pre-land review closure, report-file recording, two-family reviewer defaults, 1-slot ceilings, and post-promote
+  auto-pruning (fathers#262):
+  - `SEVERITIES` and `[review] blocks` validation now support `P0` alongside `P1`, `P2`, and `P3` (`P0` always blocks);
+    `reviewer.parse_findings` preserves optional `id` and `falsifier` fields from fenced JSON findings trailers.
+  - `reviewer.DEFAULTS`, `REVIEWER_ALIASES`, and `--reviewer both` / `double`-class fallback panels now default to
+    `carbon` + `fable` (zero `codex` CLI probing or `codex app-server` polling on two-family `models.toml`).
+  - `lanefather review <id> --record` now requires a `<report-file>` containing a valid fenced JSON findings block on
+    `full` and `double` lanes (refusing bare `--verdict approve|changes_requested` unless `--force-reason` is passed
+    and logged).
+  - `pre_land_review_problem` (`lanefather land`) now refuses non-exempt, non-fix lanes whose review is `Absent`,
+    `Died`, `Failed`, or `PartialEvidence` (in addition to `Running`, `PartialPanel`, `Stale`, and unmarked findings
+    matching `[review].blocks`), while allowing `lanefather review <id>` and `lanefather review <id> --record <file>`
+    to replace `Died`, `Failed`, and `PartialEvidence` cleanly without `--force-reason`.
+  - `lanefather done` now accepts local promoted branch tips (`[promote] branches`, e.g. `dev`/`main`) as valid
+    commit-holding ancestors when a lane's ephemeral `integrate-*` worktree has been removed, and `lanefather promote`
+    adds an idempotent post-publish `prune_landed` step settling finished `landed`/`released` lanes in the promoted SHA
+    without failing promote on locked worktrees or unattended cleanup refusals.
+  - Lowered default opportunistic slot ceilings `CHECK_MAX_JOBS` (`host.py`) and `RERUN_MAX_JOBS` (`verify.py`) from
+    `2` to `1`, while continuing to honor higher `[checks.min_slots]` floors.
+
 - `lanefather review <id> --record --reviewer NAME --verdict approve|changes_requested [--ref URL] [--note TEXT]`
   records the verdict of a review delegated outside Lanefather (fathers#256) without a report file, bound to the lane's
   tip and tree like a review Lanefather ran, so `land`, `promote` and `done` take it without `--force-reason` and a

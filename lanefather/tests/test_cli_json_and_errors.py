@@ -74,7 +74,7 @@ class CLIVersionedJSONTests(LaneCase):
 
         # land --keep --json
         code, out, err = run_in_process_streams(
-            ["land", "a", "--keep", "--json"], self.integration, self.env,
+            ["land", "a", "--keep", "--force-reason", "test", "--json"], self.integration, self.env,
         )
         self.assertEqual(code, 0, out + err)
         landed = json.loads(out)

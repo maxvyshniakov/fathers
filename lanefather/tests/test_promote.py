@@ -33,9 +33,9 @@ class PromoteGateTests(LaneCase):
         worktree = self.created(lane_id, *changes)
         self.commit(worktree, changes)
         self.lane("check", lane_id)
-        self.lane("land", lane_id)
-        # promote waits for the lane review (#570); the stand-in reviewer finds nothing.
+        # pre-land review (#570, fathers#262); the stand-in reviewer finds nothing.
         self.lane("review", lane_id)
+        self.lane("land", lane_id)
         return self.tip()
 
     def leases(self):
@@ -313,8 +313,8 @@ class PerfSuiteTests(LaneCase):
         worktree = self.created(lane_id, *changes)
         self.commit(worktree, changes)
         self.lane("check", lane_id)
-        self.lane("land", lane_id)
         self.lane("review", lane_id)
+        self.lane("land", lane_id)
         return self.tip()
 
     def perf_runs(self):
@@ -417,9 +417,9 @@ class PromoteInstallDeployTests(LaneCase):
         worktree = self.created(lane_id, *changes)
         self.commit(worktree, changes)
         self.lane("check", lane_id)
-        self.lane("land", lane_id)
-        # promote waits for the lane review (#570); the stand-in reviewer finds nothing.
+        # pre-land review (#570, fathers#262); the stand-in reviewer finds nothing.
         self.lane("review", lane_id)
+        self.lane("land", lane_id)
         return self.tip()
 
     def test_each_step_runs_in_the_gate_worktree_after_the_promotion(self):
@@ -837,8 +837,8 @@ class SingleBranchNoRustProjectTests(LaneCase):
         self.lane("check", "plain-lane")
         receipt = json.loads((self.state / "plain-lane.receipt.json").read_text())
         self.assertIsNone(receipt["toolchain"])
-        self.lane("land", "plain-lane")
         self.lane("review", "plain-lane")
+        self.lane("land", "plain-lane")
         tip = self.tip()
         out = self.lane("promote", tip, "--wait", "0")
         self.assertIn(f"Promoted {tip[:10]}", out)

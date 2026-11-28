@@ -90,7 +90,7 @@ class WaitTests(LaneCase):
         worktree = self.record("a")["worktree"]
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--keep")
+        self.lane("land", "a", "--keep", "--force-reason", "test")
         merge = self.record("a")["landed"]["merge"]
         self.assertIn(f"Lane a is landed (merge {merge[:10]})", self.lane("wait", "a", "--for", "landed"))
         reply = json.loads(self.lane("wait", "a", "--for", "registered", "--json", process=True))

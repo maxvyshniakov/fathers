@@ -452,7 +452,7 @@ class CrashedRecheckAndCrossProjectTests(LaneCase):
         self.lane("check", lane_id)
         self.integration_moves()
         self.env["FIXTURE_STATUS"] = f"post-merge-{lane_id}:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", lane_id, ok=False))
+        self.assertIn("post-merge red", self.lane("land", lane_id, "--force-reason", "test", ok=False))
         del self.env["FIXTURE_STATUS"]
         self.assertEqual(self.record(lane_id)["post_merge"]["status"], "red")
         return wt
@@ -644,7 +644,7 @@ class SettleLaneRaceTests(LaneCase):
         wt = pathlib.Path(self.record(lane_id)["worktree"])
         self.commit(wt, {"lib/a.txt": f"{lane_id}\n"})
         self.lane("check", lane_id, cwd=wt)
-        self.lane("land", lane_id, "--keep")
+        self.lane("land", lane_id, "--keep", "--force-reason", "test")
         self.lane("keep", lane_id, "--off")
         state.write_json(self.state / f"{lane_id}.review.json", {"version": 1, "lane": lane_id, "status": "exempt"})
         return wt

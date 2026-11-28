@@ -35,7 +35,7 @@ class EventLogTests(LaneCase):
         worktree = self.created("e", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\ne\n"})
         self.lane("check", "e")
-        self.lane("land", "e")
+        self.lane("land", "e", "--force-reason", "test")
         if self.record("e")["status"] != "done":  # land finishes the lane itself unless something holds it
             self.lane("done", "e")
         self.assertEqual(self.record("e")["status"], "done")

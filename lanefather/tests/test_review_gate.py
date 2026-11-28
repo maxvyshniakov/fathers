@@ -98,7 +98,7 @@ class ReviewGateTableTests(LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/extra.txt": "a\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test gate table")
         self.lane("review", "a")
         self.sha = self.tip()
 
@@ -184,6 +184,7 @@ class ReviewGateTableTests(LaneCase):
         worktree_b = self.created("b", "calls/**")
         self.commit(worktree_b, {"calls/b.txt": "foo\n"})
         self.lane("check", "b")
+        self.lane("review", "b")
         land_b = self.lane("land", "b")
         self.assertIn("reported (P2, does not block): lane a (#404): finding #1 P2", land_b)
 
@@ -263,7 +264,7 @@ class PreLandReviewGateTests(LaneCase):
         tip1 = self.commit(wt1, {"lib/api.txt": "foo\ngen1\n"})
         rec1 = self.record("a")
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test gate table")
         self.lane("review", "a")
         self.assertEqual(self.record("a")["status"], "done")
         # Plant a gen-1 pre-land running review receipt on disk.
@@ -276,8 +277,8 @@ class PreLandReviewGateTests(LaneCase):
             })
         )
         # Generation 2: new lane with same id must ignore gen-1's receipt and land normally.
-        wt2 = self.created("a", "lib/**")
-        self.commit(wt2, {"lib/api.txt": "foo\ngen1\ngen2\n"})
+        wt2 = self.created("a", "docs/**")
+        self.commit(wt2, {"docs/gen2.md": "gen2\n"})
         self.lane("check", "a")
         land_out = self.lane("land", "a")
         self.assertIn("post-merge green", land_out)

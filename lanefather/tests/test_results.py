@@ -314,7 +314,7 @@ class TreeReuseTests(LaneCase):
         self.lane("results", "record", merge_tree, "--checks", "structure-check=passed,lib-check=passed",
                   "--source", "repo-kit", "--receipt", "https://ci.example/run/1")
         runs = len(self.verify_runs())
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.git(self.integration, "rev-parse", "HEAD^{tree}"), merge_tree)
         self.assertEqual(len(self.verify_runs()), runs)
         self.assertIn("post-merge green (skipped: structure-check: passed on this merge tree before "
@@ -329,7 +329,7 @@ class TreeReuseTests(LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/extra.txt": "a\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         tip = self.tip()
         self.lane("promote", tip, "--no-push", "--wait", "0")
@@ -350,7 +350,7 @@ class TreeReuseTests(LaneCase):
         merge_tree = self.git(self.repo, "merge-tree", "--write-tree", "integrate/q", "lane/a")
         self.lane("results", "record", merge_tree, "--checks", "structure-check=passed", "--source", "repo-kit")
         runs = len(self.verify_runs())
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(len(self.verify_runs()), runs)
         self.assertIn("post-merge green (skipped: structure-check: passed on this merge tree before (external:repo-kit)"
                       "; the lane's green receipt stands for 1)", output)

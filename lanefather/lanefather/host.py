@@ -35,9 +35,9 @@ SMOKE_MAX_JOBS = 3
 FALLBACK_JOBS = 2
 GATE_MIN_JOBS = 2
 GATE_MAX_JOBS = 2
-# A lane check's most jobs (#642 review): a second slot lets the slot-sized checks run side by side; advice gives
-# it only on a quiet machine.
-CHECK_MAX_JOBS = 2
+# A lane check's default ceiling (fathers#262): 1 slot unless a selected step declares a higher [checks.min_slots]
+# floor (fathers#173).
+CHECK_MAX_JOBS = 1
 DEFAULT_LOAD_WAIT = 3600.0
 DEFAULT_LOAD_POLL = 30.0
 

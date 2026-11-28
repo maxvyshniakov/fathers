@@ -22,10 +22,13 @@ from typing import Any, TypeGuard, cast
 
 from . import (
     config,
+    done,
     events,
     gate,
     journal,
+    lifecycle,
     plan,
+    postmerge,
     review,
     review_gate,
     review_record,
@@ -644,6 +647,49 @@ def step_publish_refs(run: PromoteRun) -> int:
     return 0
 
 
+def step_prune_landed(run: PromoteRun) -> None:
+    """After publish_refs: settle finished landed/released lanes whose merge is in `run.sha` (fathers#262).
+
+    Never fails a completed promote push if a lane worktree is locked (`RELEASE`) or refuses unattended cleanup.
+    """
+    if not run.store.project.done_auto:
+        return
+    pruned = 0
+    released = 0
+    refused_count = 0
+    for record in state.of_project(run.store.lanes(), run.common):
+        if not lifecycle.awaiting_done(record) or done.kept(record):
+            continue
+        raw_landed: Any = record.get("landed")
+        landed_info = cast(dict[str, Any], raw_landed) if isinstance(raw_landed, dict) else {}
+        merge = landed_info.get("merge")
+        if not isinstance(merge, str) or not merge:
+            continue
+        if not git_ok(run.cwd, "merge-base", "--is-ancestor", merge, run.sha):
+            continue
+        lane_id = str(record["id"])
+        try:
+            decision = done.settle_lane(
+                run.store, lane_id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW,
+            )
+            if decision.action is postmerge.CompletionAction.CLEANUP:
+                latest = state.read_json(run.store.record_path(lane_id)) or {}
+                if lifecycle.finished(latest):
+                    pruned += 1
+                else:
+                    refused_count += 1
+            elif decision.action is postmerge.CompletionAction.RELEASE:
+                released += 1
+        except Exception as error:  # post-publish pruning never fails promote
+            refused_count += 1
+            done.refused(lane_id, error, run.store)
+            print(f"lane: warning: post-promote prune of {lane_id} refused: {error}", file=sys.stderr)
+    if pruned or released or refused_count:
+        run.step_evidence["prune_landed"] = {
+            "message": f"pruned={pruned} released={released} refused={refused_count}",
+        }
+
+
 def step_after_promote(run: PromoteRun) -> None:
     after_promote(run.cwd, run.sha, run.store.project)
     for message in review.start_audit_reviews(run.store, run.cwd, run.exempt_lanes):
@@ -687,6 +733,7 @@ def promote_steps(run: PromoteRun) -> list[tuple[str, PromoteStep]]:
         ("review_refusals", step_review_refusals),
         ("perf_suite", step_perf_suite),
         ("publish_refs", step_publish_refs),
+        ("prune_landed", step_prune_landed),
         ("after_promote", step_after_promote),
         ("release_comments", step_release_comments),
         ("overall_review", step_overall_review),

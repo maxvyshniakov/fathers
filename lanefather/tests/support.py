@@ -1026,9 +1026,12 @@ class LaneCase(unittest.TestCase):
 
     def background_land(self, lane_id: str, hold: pathlib.Path, **env: str) -> subprocess.Popen[str]:
         """lanefather land in the background; its post-merge smoke holds until `hold` exists."""
-        process = subprocess.Popen([sys.executable, "-m", "lanefather", "land", lane_id], cwd=self.integration,
-                                   env={**self.env, "FIXTURE_HOLD": f"post-merge-{lane_id}:{hold}", **env},
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        process = subprocess.Popen(
+            [sys.executable, "-m", "lanefather", "land", lane_id, "--force-reason", "test background land"],
+            cwd=self.integration,
+            env={**self.env, "FIXTURE_HOLD": f"post-merge-{lane_id}:{hold}", **env},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
 
         self.addCleanup(close_process, process)
         self.addCleanup(hold.touch)

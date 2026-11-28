@@ -29,7 +29,7 @@ class HistoryTests(LaneCase):
         # The lease's meta names the run and the tree, so a slotfather entry finds its receipt.
         meta = json.loads(pathlib.Path(str(self.verify_log) + ".requests").read_text().splitlines()[-1])["meta"]
         self.assertEqual((meta["run"], meta["tree"]), (run, receipt["tree"]))
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         self.lane("done", "a", ok=None)
         checks = [line for line in self.lines("check") if line["lane"] == "a" and line["phase"] == "check"]
@@ -65,7 +65,7 @@ class HistoryTests(LaneCase):
         # The receipt names the rerun's run too, so its slot lease finds the receipt.
         self.assertEqual([lease.get("rerun") for lease in self.receipt("a")["leases"]], [None, "alone"])
         # The smoke passes lib-check on the same tree again: still one flake (review of fathers#92).
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(len(self.lines("flake")), 1)
 
     def test_a_later_pass_after_a_red_check_on_the_same_tree_is_a_flake(self):

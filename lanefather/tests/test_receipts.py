@@ -597,7 +597,7 @@ class ReceiptReadersTableTests(LaneCase):
         wt = pathlib.Path(self.created("rv", "lib/**"))
         self.commit(wt, {"lib/api.txt": "foo\nrv\n"})
         self.lane("check", "rv")
-        self.lane("land", "rv", "--keep")
+        self.lane("land", "rv", "--keep", "--force-reason", "test")
         sha = self.tip()
 
         review_file = self.state / "rv.review.json"

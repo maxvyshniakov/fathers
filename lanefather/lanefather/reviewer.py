@@ -43,7 +43,7 @@ OPUS_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
 MAX_INLINE_DIFF = 400_000
 DIFF_PATH_BATCH = 500
 MAX_FINDINGS = 8
-SEVERITIES = ("P1", "P2", "P3")
+SEVERITIES = ("P0", "P1", "P2", "P3")
 # package-misuse: a use of a dependency package against its documented API; the friction journal counts these.
 # design: a change bolted on beside the structure it lands in, or a copy of behaviour the repository already has.
 CATEGORIES = ("bug", "standards", "docs", "package-misuse", "design")
@@ -127,25 +127,25 @@ class Model:
         return {self.option_name: self.effort}
 
 
-DEFAULTS = (Model("sol", "gpt-6.1-sol", "codex", "medium", DEFAULT_MIN_LEFT, "openai",
-                  option="model_reasoning_effort"),
-            Model("opus", "claude-opus-5-5", "claude", "medium", None, "anthropic",
-                  option="effort"))
+DEFAULTS = (
+    Model("carbon", "gemini-4-carbon", "antigravity", "medium", None, "google", option="thought_level"),
+    Model("fable", "claude-fable-5-2", "claude", "high", None, "anthropic", option="effort"),
+)
 KNOWN_MODELS: tuple[Model, ...] = (
     *DEFAULTS,
-    Model("fable", "claude-fable-5-1", "claude", "medium", None, "anthropic", option="effort"),
+    Model("opus", "claude-opus-5-5", "claude", "medium", None, "anthropic", option="effort"),
     Model("sonnet", "claude-sonnet-5-5", "claude", "medium", None, "anthropic", option="effort"),
     Model("neon", "gemini-4-neon", "antigravity", "medium", None, "google", option="thought_level"),
     Model("argon", "gemini-4-argon", "antigravity", "medium", None, "google", option="thought_level"),
-    Model("carbon", "gemini-4-carbon", "antigravity", "medium", None, "google", option="thought_level"),
     Model("flash", "gemini-3.8-flash", "antigravity", "medium", None, "google", option="thought_level"),
+    Model("sol", "gpt-6.1-sol", "codex", "medium", DEFAULT_MIN_LEFT, "openai", option="model_reasoning_effort"),
 )
 REVIEWER_ALIASES: dict[str, str] = {
-    "antigravity": "neon",
-    "google": "neon",
-    "agy": "neon",
-    "claude": "opus",
-    "anthropic": "opus",
+    "antigravity": "carbon",
+    "google": "carbon",
+    "agy": "carbon",
+    "claude": "fable",
+    "anthropic": "fable",
     "codex": "sol",
     "openai": "sol",
 }
@@ -168,14 +168,21 @@ def _resolve_reviewer(spec: str, models: dict[str, Model], choices: list[Model])
     if lower in models:
         return models[lower]
 
-    # For provider/CLI shorthand (`antigravity`, `google`, `agy`), prefer the first matching review choice in the
-    # loaded table, else the first matching model in the table, else the built-in default (neon).
+    # For provider/CLI shorthand (`antigravity`, `google`, `agy`, `claude`, `anthropic`), prefer the first matching
+    # review choice in the loaded table, else the first matching model in the table, else the built-in default.
     if lower in ("antigravity", "google", "agy"):
         for choice in choices:
             if choice.cli == "antigravity" or choice.family == "google":
                 return choice
         for candidate in models.values():
             if candidate.cli == "antigravity" or candidate.family == "google":
+                return candidate
+    if lower in ("claude", "anthropic"):
+        for choice in choices:
+            if choice.cli == "claude" or choice.family == "anthropic":
+                return choice
+        for candidate in models.values():
+            if candidate.cli == "claude" or candidate.family == "anthropic":
                 return candidate
     mapped = REVIEWER_ALIASES.get(lower)
     if mapped and mapped in models:
@@ -239,12 +246,23 @@ class Conditions:
     then (unless forced) role's skip reason, `not_family` against a known implementer family and the weekly Codex
     limit, read at most once (role's read when it made one)."""
 
-    def __init__(self, project: Config, family: str | None, role: Role | None):
+    def __init__(self, project: Config, family: str | None, role: Role | None, *, need_codex: bool = True):
         self.project, self.family, self.role = project, family, role
-        self.codex = _codex_cli(project)
+        self._codex_checked = False
+        self._codex: str | None = None
+        if need_codex:
+            self._codex = _codex_cli(project)
+            self._codex_checked = True
         self.claude = _claude_cli(project)
         self.antigravity = _antigravity_cli(project)
         self.quota: dict[str, Any] | None = role.quota if role else None
+
+    @property
+    def codex(self) -> str | None:
+        if not self._codex_checked:
+            self._codex = _codex_cli(self.project)
+            self._codex_checked = True
+        return self._codex
 
     def limit(self) -> dict[str, Any]:
         if self.quota is None:
@@ -331,12 +349,22 @@ class Reviewer:
             evidence["forced"] = {"by": "flag", "reviewers": list(request.reviewers)}
         try:
             forced = bool(request.reviewers)
-            role = None if forced else _role(self.project, _codex_cli(self.project), request.family, evidence)
-            conditions = Conditions(self.project, request.family, role)
+            uses_codex = any(c.cli == "codex" for c in self.choices) or any(
+                (
+                    self.models.get(alias)
+                    or _resolve_reviewer(alias, self.models, self.choices)
+                    or Model("", "", "", "")
+                ).cli
+                == "codex"
+                for alias in panel
+            )
+            codex_bin = _codex_cli(self.project) if uses_codex else None
+            role = None if forced else _role(self.project, codex_bin, request.family, evidence)
+            conditions = Conditions(self.project, request.family, role, need_codex=uses_codex)
             models = dict(self.models)
             if role is not None:
                 models[role.chosen.alias] = role.chosen
-            evidence["codex"] = conditions.codex
+            evidence["codex"] = conditions.codex if uses_codex else None
             # A forced panel takes no stand-in, so it needs no choice evaluated (and no limit read).
             ordered, skipped = ([], []) if forced else _candidates(self.choices, conditions, role, bool(panel))
             slots = (self._panel(panel, models, ordered, conditions, forced) if panel
@@ -833,11 +861,10 @@ def _cli_review_template(data: dict[str, Any], cli: str) -> tuple[str, ...]:
 
 def _models(project: Config) -> tuple[dict[str, Model], list[Model]]:
     """The models file: every model by alias (with the effort and limit of its first review choice), and the review
-    role's choices in their order, a priority list (fathers#155); the defaults, Sol then Opus (with Known models
-    registered for explicit `--reviewer`), when no file is found or it has no readable review role."""
-    sol, opus = DEFAULTS
+    role's choices in their order, a priority list (fathers#155); the two-family defaults, Carbon then Fable (with
+    Known models registered for explicit `--reviewer`), when no file is found or it has no readable review role."""
     default_models: dict[str, Model] = {m.alias: m for m in KNOWN_MODELS}
-    default_choices: list[Model] = [sol, opus]
+    default_choices: list[Model] = list(DEFAULTS)
     path = _models_path(project)
     if path is None:
         return default_models, default_choices
@@ -1160,7 +1187,8 @@ def _review_prompt(cfg: Config, request: Request, diff: str | None) -> str:
         "",
         "## Answer",
         "",
-        f"List at most {MAX_FINDINGS} findings, most severe first: P1 a bug, P2 a risk, P3 minor. For each give",
+        f"List at most {MAX_FINDINGS} findings, most severe first: P0 critical/blocking, P1 a bug, P2 a risk, "
+        "P3 minor. For each give",
         "file:line, the concrete failure scenario and the fix, and a category: bug (wrong behavior), standards (a",
         "break of the coding standards), docs (a stale or wrong doc or changelog), design (an answer to one of",
         "the design questions: name the structure or the existing code) or package-misuse (a use of a",
@@ -1246,9 +1274,11 @@ def _parse_findings(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
             line = entry.get("line")
             raw_title = entry.get("title")
             raw_detail = entry.get("detail")
-            found.append({
+            raw_id = entry.get("id")
+            raw_falsifier = entry.get("falsifier")
+            finding: dict[str, Any] = {
                 "n": len(found) + 1,
-                "severity": severity if severity in ("P0", *SEVERITIES) else "P2",
+                "severity": severity if severity in SEVERITIES else "P2",
                 "category": category if category in CATEGORIES else None,
                 # An npm name is at most 214 characters.
                 "package": (package.strip()[:214] if isinstance(package, str) and package.strip() else None),
@@ -1257,7 +1287,12 @@ def _parse_findings(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
                 "title": raw_title.strip()[:300] if isinstance(raw_title, str) else "",
                 "detail": raw_detail.strip()[:4000] if isinstance(raw_detail, str) else "",
                 "mark": None,
-            })
+            }
+            if isinstance(raw_id, str) and raw_id.strip():
+                finding["id"] = raw_id.strip()[:120]
+            if isinstance(raw_falsifier, str) and raw_falsifier.strip():
+                finding["falsifier"] = raw_falsifier.strip()[:1000]
+            found.append(finding)
         return found
     if not strict and re.search(r"\bno findings\b", text, re.I) and len(text) < 400:
         return []

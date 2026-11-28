@@ -287,7 +287,7 @@ class LifecycleRaceTests(LaneCase):
     def test_concurrent_settle_lane_with_locked_worktree_ends_done(self) -> None:
         from lanefather import done, postmerge, state
         self._prepare_active_lane("r")
-        self.lane("land", "r", "--keep")
+        self.lane("land", "r", "--keep", "--force-reason", "test")
         # Mark review exempt/finished and unkeep so settle_lane will run done.
         self.lane("keep", "r", "--off")
         state.write_json(self.state / "r.review.json", {"version": 1, "lane": "r", "status": "exempt",
@@ -359,7 +359,7 @@ class LifecycleRaceTests(LaneCase):
             return real_landing(*a, **kw)
 
         args = argparse.Namespace(
-            id="c", into=None, message=None, keep=True, slots=None, force_reason=None, wait=False,
+            id="c", into=None, message=None, keep=True, slots=None, force_reason="test", wait=False,
         )
 
         def run_land() -> None:

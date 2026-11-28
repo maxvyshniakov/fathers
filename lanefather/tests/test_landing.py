@@ -38,7 +38,7 @@ class LandingLockTests(LaneCase):
         before = self.git(self.dev, "rev-parse", "HEAD")
         # #570: promote holds only lanes not yet in dev, so a lane lands on dev only after its review.
         output = self.lane("land", "into-dev", "--wait", "0", ok=False)
-        self.assertIn("is on dev", output)
+        self.assertIn("no pre-land review", output)
         self.assertIn("lanefather review into-dev", output)
         self.assertEqual(before, self.git(self.dev, "rev-parse", "HEAD"))
         self.lane("review", "into-dev")
@@ -47,9 +47,9 @@ class LandingLockTests(LaneCase):
         self.assertEqual(before, self.git(self.dev, "rev-parse", "HEAD^1"))
         self.assertFalse(self.landing.exists(), "land leaves the landing lock behind")
         self.assertEqual(self.review("into-dev"), reviewed, "land keeps the review it was given")
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), 1)
+        self.assertEqual(len(self.antigravity_calls()), 1)
         ledger = (self.state / "ledger.log").read_text()
-        self.assertIn("land into-dev onto dev: reviewed by sol", ledger)
+        self.assertIn("land into-dev onto dev: reviewed by carbon", ledger)
         self.assertIn("review into-dev kept at land: finished", ledger)
 
     def test_an_unreviewed_land_onto_dev_needs_a_logged_override(self):

@@ -91,7 +91,7 @@ class DropTests(LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertIn("is landed: lanefather done a", self.lane("drop", "a", ok=False))
 
     def test_drop_reaps_unrecorded_canonical_scratch_with_stale_base_checkout(self):
@@ -153,7 +153,7 @@ class ClearedPostMergeTests(LaneCase):
         # The integration moves on with a change every check reads, so the whole smoke runs.
         self.integration_moves()
         self.env["FIXTURE_STATUS"] = f"post-merge-{lane_id}:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", lane_id, ok=False))
+        self.assertIn("post-merge red", self.lane("land", lane_id, "--force-reason", "test", ok=False))
         del self.env["FIXTURE_STATUS"]
         self.assertEqual(self.record(lane_id)["post_merge"]["status"], "red")
         return worktree
@@ -164,7 +164,7 @@ class ClearedPostMergeTests(LaneCase):
         self.commit(worktree, {path: f"{lane_id}\n"})
         self.lane("check", lane_id)
         self.commit(self.integration, {f"tooling/moved-{lane_id}.txt": "moved on\n"}, "the integration moves on")
-        self.assertIn("post-merge green", self.lane("land", lane_id))
+        self.assertIn("post-merge green", self.lane("land", lane_id, "--force-reason", "test"))
         return self.record(lane_id)["landed"]["merge"]
 
     def test_done_refuses_a_red_lane_without_later_evidence(self):
@@ -185,7 +185,7 @@ class ClearedPostMergeTests(LaneCase):
         self.assertEqual((cleared["kind"], cleared["receipt"], cleared["sha"]), ("post-merge", receipt, merge))
         ledger = (self.state / "ledger.log").read_text()
         self.assertIn(f"post-merge red cleared by the post-merge smoke of b {merge[:10]} ({receipt})", ledger)
-        self.assertNotIn("override", ledger)
+        self.assertNotIn("override done", ledger)
 
     def test_a_green_smoke_that_finished_in_the_red_smokes_second_clears_it(self):
         # CI run 43896662055 (Linux): the stamps have one-second resolution, and on a fast runner the later lane's
@@ -206,7 +206,7 @@ class ClearedPostMergeTests(LaneCase):
         self.commit(worktree, {"calls/c.txt": "foo\n"})
         self.lane("check", "c")
         self.env["FIXTURE_SMOKE"] = "structure-check"
-        self.assertIn("post-merge green", self.lane("land", "c"))
+        self.assertIn("post-merge green", self.lane("land", "c", "--force-reason", "test"))
         self.assertNotIn("lib-check", json.loads((self.state / "c.post-merge.json").read_text())["check_results"])
         self.assertIn("post-merge check is red", self.lane("done", "a", ok=False))
 

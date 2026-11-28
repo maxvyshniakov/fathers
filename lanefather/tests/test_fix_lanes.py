@@ -23,7 +23,7 @@ class FixLaneTests(LaneCase):
         self.lane("check", "a")
         self.assertEqual(sorted(self.receipt("a")["check_results"]),
                          ["lib-check", "native-check", "structure-check"])
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         self.lane("review", "a", "--fix-lane")
         self.git(worktree, "checkout", "-q", "-B", "lane/a-review-fixes", "integrate/q")
@@ -97,7 +97,7 @@ class FixLaneTests(LaneCase):
         worktree = self.fix_lane()
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\nqux\n"}, "fix(review): keep baz")
         self.lane("check", "a-review-fixes", cwd=worktree)
-        self.lane("land", "a-review-fixes")
+        self.lane("land", "a-review-fixes", "--force-reason", "test")
         self.lane("review", "a", "--mark", "1", "fixed:a-review-fixes", "--mark", "2", "rejected:out of scope")
         self.git(self.repo, "branch", "dev", "main")
         self.lane("promote", self.tip(), "--no-push", "--wait", "0")
@@ -113,7 +113,7 @@ class FixLaneCapTests(LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         for index, claim in enumerate(("b/**", "c/**", "d/**")):
             self.start(f"l{index}", claim)
@@ -188,7 +188,7 @@ class FixLaneKindAndAtomicHandOverTests(LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         return worktree
 

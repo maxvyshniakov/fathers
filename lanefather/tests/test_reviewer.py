@@ -130,7 +130,7 @@ class ReviewerProjectTests(LaneCase):
                                 self.tmp / "answer.md", self.tmp / "reviewer.log")
         self.assertIsNone(answer.error)
         self.assertEqual(answer.evidence["findings"], [])
-        prompt = (self.tmp / "codex.log.prompt").read_text()
+        prompt = (self.tmp / "antigravity.log.prompt").read_text()
         for expected in ("Selected project", "SELECTED.md", "selected standards", "selected ticket"):
             self.assertIn(expected, prompt)
         self.assertNotIn("Other project", prompt)
@@ -146,7 +146,7 @@ class AntigravityReviewerTests(LaneCase):
         worktree = self.created(lane_id, path)
         self.commit(worktree, {path: text})
         self.lane("check", lane_id, *(("--agent", agent) if agent else ()))
-        self.lane("land", lane_id)
+        self.lane("land", lane_id, "--force-reason", "test post-land review")
         return worktree
 
     def table(self, text: str = THREE_FAMILY_TABLE) -> None:

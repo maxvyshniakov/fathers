@@ -49,7 +49,7 @@ class LandPhasesTests(LaneCase):
 
         with (mock.patch.object(lifecycle, "transition", side_effect=kill_on_land_save),
               self.assertRaises(_KilledAfterMerge)):
-            land.merge(store, "a", None, None, True, None, 0)
+            land.merge(store, "a", None, None, True, "test", 0)
 
         merge_after_kill = self.git(integration, "rev-parse", "HEAD")
         self.assertNotEqual(merge_after_kill, head_before)
@@ -60,7 +60,7 @@ class LandPhasesTests(LaneCase):
         self.assertEqual(rec_after_kill["landing"]["previous"], head_before)
 
         # Re-land finishes the lane from the landing intent without making a second merge.
-        output = self.lane("land", "a", "--keep")
+        output = self.lane("land", "a", "--keep", "--force-reason", "test")
         self.assertIn("post-merge green", output)
         self.assertEqual(self.git(integration, "rev-parse", "HEAD"), merge_after_kill)
 
@@ -84,7 +84,7 @@ class LandPhasesTests(LaneCase):
         self.assertIn("--repair", refused)
         self.assertEqual(self.record("a")["status"], "active")
 
-        output = self.lane("land", "a", "--repair", "--keep")
+        output = self.lane("land", "a", "--repair", "--keep", "--force-reason", "test")
         self.assertIn("post-merge green", output)
         self.assertEqual(self.git(integration, "rev-parse", "HEAD"), merge_sha)
         rec = self.record("a")
@@ -101,7 +101,7 @@ class LandPhasesTests(LaneCase):
         self.lane("adopt", "d", str(worktree), "lane/d")
         self.commit(worktree, {"lib/api.txt": "foo\nd\n"})
         self.lane("check", "d")
-        self.lane("land", "d", "--keep")
+        self.lane("land", "d", "--keep", "--force-reason", "test")
         store = self._in_process_store()
         lock_path = (store.directory / ".state.lock").resolve()
 
@@ -181,7 +181,7 @@ class LandPhasesTests(LaneCase):
         worktree = self.created("d", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\ncrash\n"})
         self.lane("check", "d")
-        self.lane("land", "d", "--keep")
+        self.lane("land", "d", "--keep", "--force-reason", "test")
         store = self._in_process_store()
 
         real_reap = lifetimes.Spawnfather.reap

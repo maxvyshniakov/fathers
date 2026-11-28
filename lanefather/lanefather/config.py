@@ -326,11 +326,12 @@ def _min_slots(checks: dict[str, Any]) -> tuple[tuple[str, int], ...]:
 
 
 def _severities(table: dict[str, Any]) -> tuple[str, ...]:
-    """`[review] blocks`: the unmarked finding severities that block (fathers#109), P1 and P2 by default."""
+    """`[review] blocks`: the unmarked finding severities that block (fathers#109), P1 and P2 by default (P0 always
+    blocks)."""
     found = _strings(table, "blocks", Config().review_blocks)
-    unknown = [s for s in found if s not in ("P1", "P2", "P3")]
+    unknown = [s for s in found if s not in ("P0", "P1", "P2", "P3")]
     if unknown:
-        raise LaneError(f"{CONFIG_NAME}: [review] blocks takes P1, P2 and P3, not {', '.join(unknown)}")
+        raise LaneError(f"{CONFIG_NAME}: [review] blocks takes P0, P1, P2 and P3, not {', '.join(unknown)}")
     return found
 
 

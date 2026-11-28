@@ -42,7 +42,7 @@ class CheckAndLandTests(LaneCase):
         self.assertEqual(receipt["tree"], self.git(worktree, "rev-parse", "HEAD^{tree}"))
         self.assertEqual({r["suite"]: bool(r.get("reused_from")) for r in receipt["results"]},
                          {"structure": False, "lib": True})
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.git(self.integration, "rev-parse", "HEAD^2"), newer)
 
     def test_a_rerun_reuses_each_check_no_change_since_selects_within_a_suite(self):
@@ -105,7 +105,7 @@ class CheckAndLandTests(LaneCase):
         self.assertEqual(why["native-check"], ["unowned/thing.bin"])
         self.integration_moves()
         self.assertIn("post-merge green (smoke: structure-check, lib-check; whole, since what the integration "
-                      "brought in selects the full gate)", self.lane("land", "odd"))
+                      "brought in selects the full gate)", self.lane("land", "odd", "--force-reason", "test"))
         post = json.loads((self.state / "odd.post-merge.json").read_text())
         self.assertEqual((post["kind"], post["selection"]),
                          ("smoke", [{"id": "structure-check", "suite": "structure", "paths": ["unowned/thing.bin"]},
@@ -118,7 +118,7 @@ class CheckAndLandTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a", "--slots", "2")
         self.integration_moves()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         leases = pathlib.Path(str(self.verify_log) + ".leases").read_text().splitlines()
         # The post-merge smoke runs three jobs on an idle machine (#446).
         self.assertEqual(["lane-a --jobs 2", "post-merge-a --jobs 3"], leases)
@@ -130,13 +130,13 @@ class CheckAndLandTests(LaneCase):
             self.assertFalse({"class", "priority", "ticket"} & set(entry["meta"]))
 
     def test_a_lane_check_sizes_its_lease_from_slotfather_advise(self):
-        """#642 review: a lane check asks slotfather advise --max 2, as the gate does, and records the decision; an
-        explicit --slots stands. Advice takes out the load no lease explains, the held slots and short memory."""
+        """OC-4 (fathers#262): a lane check asks slotfather advise --max 1 by default and records the decision; an
+        explicit --slots stands."""
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         receipt = json.loads((self.state / "a.receipt.json").read_text())
-        self.assertEqual((2, 2, 2), (receipt["jobs"], receipt["jobs_decision"]["jobs"],
+        self.assertEqual((1, 1, 1), (receipt["jobs"], receipt["jobs_decision"]["jobs"],
                                      receipt["jobs_decision"]["maximum"]))
         self.env.update(FAKE_SLOTFATHER_HELD="3")
         self.lane("check", "a", "--rerun")
@@ -145,10 +145,10 @@ class CheckAndLandTests(LaneCase):
         receipt = json.loads((self.state / "a.receipt.json").read_text())
         self.assertEqual((3, {"jobs": 3, "override": "--slots"}), (receipt["jobs"], receipt["jobs_decision"]))
         leases = pathlib.Path(str(self.verify_log) + ".leases").read_text().splitlines()
-        self.assertEqual(["lane-a --jobs 2", "lane-a --jobs 1", "lane-a --jobs 3"], leases)
+        self.assertEqual(["lane-a --jobs 1", "lane-a --jobs 1", "lane-a --jobs 3"], leases)
         advice = [json.loads(line)["args"] for line in (self.tmp / "slotfather.log").read_text().splitlines()
                   if json.loads(line)["command"] == "advise"]
-        self.assertEqual(advice, [["--max", "2"], ["--max", "2"]])
+        self.assertEqual(advice, [["--max", "1"], ["--max", "1"]])
 
     def test_the_smoke_takes_only_the_free_slots(self):
         """#599: slotfather advise --max 3 gives no more jobs than slots are free, since the queue is FIFO and a
@@ -158,15 +158,15 @@ class CheckAndLandTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.integration_moves()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test smoke slots")
         leases = pathlib.Path(str(self.verify_log) + ".leases").read_text().splitlines()
         self.assertEqual(leases[-1], "post-merge-a --jobs 2")
         decision = json.loads((self.state / "a.post-merge.json").read_text())["jobs_decision"]
         self.assertEqual((decision["held"], decision["free"], decision["jobs"]), (2, 2, 2))
         advice = [json.loads(line)["args"] for line in (self.tmp / "slotfather.log").read_text().splitlines()
                   if json.loads(line)["command"] == "advise"]
-        # The lane check asked first, at most two (#642 review).
-        self.assertEqual(advice, [["--max", "2"], ["--max", "3"]])
+        # The lane check asked first, at most one (fathers#262).
+        self.assertEqual(advice, [["--max", "1"], ["--max", "3"]])
 
     def test_check_refuses_uncommitted_work(self):
         worktree = self.created("a", "lib/**")
@@ -199,7 +199,7 @@ class CheckAndLandTests(LaneCase):
         self.assertEqual([r["checks"] for r in receipt["results"]],
                          [["structure-check"], ["lib-check"], ["host-journeys-check"]])
         self.integration_moves()
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         # After the merge the smoke runs, not the lane's plan again (#446): host-journeys waits for the batch gate.
         self.assertEqual(self.verify_runs()[-1], "checks structure-check,lib-check")
         self.assertIn("post-merge green (smoke: structure-check, lib-check; whole, since", output)
@@ -217,7 +217,7 @@ class CheckAndLandTests(LaneCase):
         self.commit(worktree, {"checks/frozen-corpus.txt": "v1\n\n"})
         self.lane("check", "docs")
         self.integration_moves()
-        self.assertIn("post-merge green (structure-check; whole, since", self.lane("land", "docs"))
+        self.assertIn("post-merge green (structure-check; whole, since", self.lane("land", "docs", "--force-reason", "test"))
         self.assertEqual(self.verify_runs()[-1], "checks structure-check")
         self.assertEqual(json.loads((self.state / "docs.post-merge.json").read_text())["kind"], "plan")
 
@@ -238,9 +238,9 @@ class CheckAndLandTests(LaneCase):
         self.commit(caller, {"calls/new.txt": "foo\n"})
         self.lane("check", "rename")
         self.lane("check", "caller")
-        self.assertIn("post-merge green", self.lane("land", "rename"))
+        self.assertIn("post-merge green", self.lane("land", "rename", "--force-reason", "test"))
         before = self.tip()
-        output = self.lane("land", "caller", ok=False)
+        output = self.lane("land", "caller", "--force-reason", "test", ok=False)
         self.assertIn("post-merge red", output)
         self.assertIn("lib", output)
         self.assertIn("lib-check", output)
@@ -264,7 +264,7 @@ class CheckAndLandTests(LaneCase):
         self.env["FIXTURE_SUITE_PLAN"] = "1"
         self.lane("check", "rename")
         self.assertNotIn("checks", self.receipt_of("rename")["results"][0])
-        self.assertIn("post-merge green", self.lane("land", "rename"))
+        self.assertIn("post-merge green", self.lane("land", "rename", "--force-reason", "test"))
         # Its smoke ran per check; a post-merge receipt from before per-check results named whole suites.
         post = self.state / "rename.post-merge.json"
         old = json.loads(post.read_text())
@@ -272,7 +272,7 @@ class CheckAndLandTests(LaneCase):
         post.write_text(json.dumps(old))
         del self.env["FIXTURE_SUITE_PLAN"]
         self.lane("check", "caller")
-        output = self.lane("land", "caller", ok=False)
+        output = self.lane("land", "caller", "--force-reason", "test", ok=False)
         self.assertIn("post-merge red", output)
         self.assertRegex(output.split("ran the failed checks:")[-1], r"\n  lib-check: caller \(#404\), rename \(#404\)")
 
@@ -306,8 +306,8 @@ class CheckAndLandTests(LaneCase):
             worktree = self.created(lane_id, f"src/{lane_id}/**")
             self.commit(worktree, {f"src/{lane_id}/x.txt": "x\n", notes: f"# 1.0\n\n- {lane_id} entry\n"})
             self.lane("check", lane_id)
-        self.lane("land", "r1")
-        self.lane("land", "r2")
+        self.lane("land", "r1", "--force-reason", "test")
+        self.lane("land", "r2", "--force-reason", "test")
         text = (self.integration / notes).read_text()
         self.assertIn("r1 entry", text)
         self.assertIn("r2 entry", text)
@@ -316,7 +316,7 @@ class CheckAndLandTests(LaneCase):
         worktree = self.created("docs", "docs/**")
         self.git(worktree, "commit", "-q", "--allow-empty", "-m", "nothing to check")
         self.lane("check", "docs")
-        self.assertIn("post-merge green", self.lane("land", "docs"))
+        self.assertIn("post-merge green", self.lane("land", "docs", "--force-reason", "test"))
 
     def stamps(self):
         ledger = self.repo / ".git" / "verified-trees"
@@ -336,7 +336,7 @@ class CheckAndLandTests(LaneCase):
         # ships.
         self.assertEqual((self.verify_runs()[-1], self.stamps()),
                          ("checks structure-check,lib-check,schema-check,native-check,host-journeys-check", []))
-        output = self.lane("land", "tool")
+        output = self.lane("land", "tool", "--force-reason", "test")
         self.assertEqual(len(self.verify_runs()), 1)
         self.assertEqual(self.stamps(), [])
         self.assertNotIn("stamped", output)
@@ -348,7 +348,7 @@ class CheckAndLandTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.integration_moves()
-        self.assertNotIn("stamped", self.lane("land", "a"))
+        self.assertNotIn("stamped", self.lane("land", "a", "--force-reason", "test"))
         self.assertEqual(self.verify_runs()[-1], "checks structure-check,lib-check")
         self.assertEqual(self.stamps(), [])
 
@@ -426,7 +426,7 @@ class OverlappingLandTests(LaneCase):
         self.wait_started(hold, land_a)
         merge_a = self.record("a")["landed"]["merge"]
         # The second land does not wait for the first one's smoke.
-        self.assertIn("post-merge green", self.lane("land", "b", timeout=60))
+        self.assertIn("post-merge green", self.lane("land", "b", "--force-reason", "test", timeout=60))
         merge_b = self.record("b")["landed"]["merge"]
         self.assertEqual(self.tip(), merge_b)
         hold.touch()
@@ -465,7 +465,7 @@ class SmokeNarrowingTests(LaneCase):
         self.lane("check", "a")
         receipt = self.receipt("a")
         calls = self.slotfather_calls()
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         merge_tree = self.git(self.integration, "rev-parse", "HEAD^{tree}")
         self.assertEqual(merge_tree, receipt["tree"])
         self.assertIn(f"post-merge green (skipped: the lane's green receipt verified the merge tree {merge_tree[:10]})",
@@ -491,7 +491,7 @@ class SmokeNarrowingTests(LaneCase):
         self.lane("check", "a")
         # After the check the integration takes a journey document: it selects the structure check, not lib-check.
         self.commit(self.integration, {"docs/install.md": "journey\n"}, "another lane landed")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "checks structure-check")
         self.assertIn("post-merge green (narrowed smoke: structure-check; the lane's receipt stands for 1 more)", output)
         post = self.post("a")
@@ -511,7 +511,7 @@ class SmokeNarrowingTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.commit(self.integration, {"calls/planted.txt": "missing\n"}, "planted fault")
-        output = self.lane("land", "a", ok=False)
+        output = self.lane("land", "a", "--force-reason", "test", ok=False)
         self.assertIn("post-merge red", output)
         self.assertIn("lib: failed checks lib-check", output)
         self.assertIn("calls missing, which lib/api.txt does not define", pathlib.Path(
@@ -532,7 +532,7 @@ class SmokeNarrowingTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.assertEqual(self.receipt("a")["check_results"]["lib-check"]["status"], "failed")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "checks lib-check")
         self.assertIn("narrowed smoke: lib-check; the lane's receipt stands for 1 more", output)
         post = self.post("a")
@@ -549,7 +549,7 @@ class SmokeNarrowingTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.assertNotIn("native-check", self.receipt("a")["check_results"])
-        output = self.lane("land", "a", ok=False)
+        output = self.lane("land", "a", "--force-reason", "test", ok=False)
         self.assertEqual(self.verify_runs()[-1], "checks native-check")
         self.assertIn("post-merge red (narrowed smoke: native-check; the lane's receipt stands for 2 more)", output)
         post = self.post("a")
@@ -569,7 +569,7 @@ class SmokeNarrowingTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.commit(self.integration, {"docs/install.md": "journey\n"}, "another lane landed")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.post("a")["kind"], "skip")
         self.assertNotIn("verified the merge tree", output)
         self.assertIn("post-merge green (skipped: what the integration brought in (docs/install.md) selects no smoke "
@@ -583,7 +583,7 @@ class SmokeNarrowingTests(LaneCase):
         self.commit(worktree, {"native/straylight-core/notes.txt": "lane\n"})
         self.lane("check", "a")
         self.commit(self.integration, {"runner/verify.txt": "v2\n"}, "the runner changed")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "checks structure-check,lib-check")
         post = self.post("a")
         self.assertEqual((post["kind"], post["narrowing"]["narrowed"], post["narrowing"]["dropped"]),
@@ -607,7 +607,7 @@ class SmokeNarrowingTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.integration_moves()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "checks structure-check,lib-check")
         narrowing = self.post("a")["narrowing"]
         self.assertEqual((narrowing["narrowed"], narrowing["integration_paths"]), (False, ["tooling/moved.txt"]))
@@ -644,7 +644,7 @@ class SmokeNarrowingTests(LaneCase):
         self.lane("check", "a")
         # check called --plan once in the lane worktree.
         self.assertEqual(len(bootstrap_log.read_text().splitlines()), 1)
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         # Exact merge tree: land skips plan_for completely, so no second bootstrap occurs.
         self.assertEqual(len(bootstrap_log.read_text().splitlines()), 1)
         self.assertIn("no plan bootstrap needed", output)
@@ -657,7 +657,7 @@ class SmokeNarrowingTests(LaneCase):
         self.lane("check", "b")
         before_land = len(bootstrap_log.read_text().splitlines())
         self.integration_moves()
-        output_b = self.lane("land", "b")
+        output_b = self.lane("land", "b", "--force-reason", "test")
         self.assertGreater(len(bootstrap_log.read_text().splitlines()), before_land)
         self.assertIn("preparing post-merge plan for b", output_b)
         self.assertIn("queue: slotfather status", output_b)
@@ -687,7 +687,7 @@ class SmokeNarrowingTests(LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.smoke_bootstraps(log), 0)
         self.assertIn("no plan bootstrap needed", output)
         self.assertNotIn("preparing post-merge plan", output)
@@ -788,7 +788,7 @@ class SmokeNarrowingTests(LaneCase):
         # Simulate a merge already committed in integration before the toolchain changed.
         self.git(self.integration, "merge", "--no-ff", "-m", "Merge lane/a", "lane/a")
         self.env["FIXTURE_RUST"] = "1.99.0"
-        output = self.lane("land", "a", "--repair", "--keep")
+        output = self.lane("land", "a", "--repair", "--keep", "--force-reason", "test")
         self.assertIn("post-merge green", output)
         self.assertEqual(self.record("a")["status"], "landed")
 
@@ -869,7 +869,7 @@ class SmokeNarrowingTests(LaneCase):
         store = state.Store(cfg, directory=self.state)
         with unittest.mock.patch.dict(os.environ, self.env, clear=False), unittest.mock.patch.object(
                 land, "run_smoke", return_value=({"jobs": 1}, blocked_results, {}, None, {"stamped": False}, "red")):
-            args = unittest.mock.MagicMock(id="a", into=None, force_reason=None, wait=0, message=None,
+            args = unittest.mock.MagicMock(id="a", into=None, force_reason="test", wait=0, message=None,
                                            keep=False, slots=None)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -922,7 +922,7 @@ class PostMergePlanReuseTests(LaneCase):
         self.assertIsNone(receipt["selection"])
         self.assertIsNone(receipt["checks"])
 
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         merge_tree = self.git(self.integration, "rev-parse", "HEAD^{tree}")
         self.assertEqual(merge_tree, receipt["tree"])
         # Neither plan bootstrap nor verifier ran during post-merge.
@@ -952,7 +952,7 @@ class PostMergePlanReuseTests(LaneCase):
         # Integration moves on a disjoint path (`docs/install.md`) which selects `structure` and `host-journeys`,
         # NOT `lib`. `merged_plan` selects `structure,lib`; `lib` is untouched by the delta and reused from `a`.
         self.commit(self.integration, {"docs/install.md": "journey\n"}, "disjoint docs change")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "structure")
         self.assertIn("narrowed plan: structure; the lane's receipt stands for 1 more", output)
 
@@ -970,7 +970,7 @@ class PostMergePlanReuseTests(LaneCase):
         self.lane("check", "a")
         # `tooling/moved.txt` selects the full gate in `delta` -> fail closed, re-run all planned suites.
         self.integration_moves()
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "structure,lib")
         self.assertIn("whole, since what the integration brought in selects the full gate", output)
         post = self._post("a")
@@ -1136,7 +1136,7 @@ class PostMergePlanReuseTests(LaneCase):
         worktree_empty = self.created("empty", "docs/**")
         self.git(worktree_empty, "commit", "-q", "--allow-empty", "-m", "empty commit")
         self.lane("check", "empty")
-        output = self.lane("land", "empty")
+        output = self.lane("land", "empty", "--force-reason", "test")
         self.assertIn("0 suites", output)
         self.assertNotIn("0 checks", output)
         post_empty = self._post("empty")

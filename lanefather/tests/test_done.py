@@ -20,7 +20,7 @@ class DoneTests(LaneCase):
         self.lane("adopt", "d", str(worktree), "lane/d")
         self.commit(worktree, {"lib/api.txt": "foo\nd\n"})
         self.lane("check", "d")
-        self.assertIn("kept (--keep)", self.lane("land", "d", "--keep"))
+        self.assertIn("kept (--keep)", self.lane("land", "d", "--keep", "--force-reason", "test"))
         self.write(worktree, "desktop/node_modules/pkg/index.js", "x")
         self.write(worktree, "native/core/target/debug/libcore.a", "x")
         self.write(worktree, ".build/verification-runs/x/report.json", "{}")
@@ -244,7 +244,7 @@ class AutoDoneTests(LaneCase):
 
     def test_land_keeps_the_lane_for_its_review_and_a_clean_review_runs_done(self):
         worktree = self.agent_lane("a", "lib/a.txt")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertIn("post-merge green", output)
         # #570: the fix round of a review runs in the lane's worktree, so land keeps it until the review is marked.
         self.assertIn("kept for its review", output)
@@ -259,7 +259,7 @@ class AutoDoneTests(LaneCase):
     def test_a_worktree_an_agent_still_locks_is_kept_and_the_lane_released(self):
         worktree = self.agent_lane("a", "lib/a.txt")
         self.git(self.repo, "worktree", "lock", "--reason", "claude agent agent-a (pid 1 start now)", str(worktree))
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         output = self.lane("review", "a")
         self.assertIn("released", output)
         self.assertIn("lanefather done a", output)
@@ -281,7 +281,7 @@ class AutoDoneTests(LaneCase):
     def test_a_refused_done_leaves_the_lane_landed_outside_the_lane_cap(self):
         worktree = self.agent_lane("a", "lib/a.txt")
         self.comments.write_text(json.dumps([]))
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         output = self.lane("review", "a")
         self.assertIn("gh issue comment 404", output)
         self.assertTrue(worktree.exists())
@@ -296,8 +296,8 @@ class AutoDoneTests(LaneCase):
         self.commit(caller, {"calls/new.txt": "foo\n"})
         self.lane("check", "rename")
         self.lane("check", "caller")
-        self.lane("land", "rename")
-        self.lane("land", "caller", ok=False)
+        self.lane("land", "rename", "--force-reason", "test")
+        self.lane("land", "caller", "--force-reason", "test", ok=False)
         self.assertTrue(pathlib.Path(caller).exists())
         self.assertEqual(self.record("caller")["status"], "landed")
 
@@ -310,7 +310,7 @@ class DoneReadinessUnifiedTests(LaneCase):
         wt = pathlib.Path(self.created(lane_id, path))
         self.commit(wt, {path: f"{lane_id}\n"})
         self.lane("check", lane_id)
-        self.lane("land", lane_id, *(("--keep",) if keep else ()))
+        self.lane("land", lane_id, *(("--keep",) if keep else ()), "--force-reason", "test")
         return wt
 
     def test_absent_review_and_unrun_smoke_across_readiness_callers(self) -> None:
@@ -379,7 +379,7 @@ class DoneReadinessUnifiedTests(LaneCase):
         self.lane("check", "a")
         self.integration_moves()
         self.env["FIXTURE_STATUS"] = "post-merge-a:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", "a", ok=False))
+        self.assertIn("post-merge red", self.lane("land", "a", "--force-reason", "test", ok=False))
         del self.env["FIXTURE_STATUS"]
         self.assertEqual(self.record("a")["post_merge"]["status"], "red")
 
@@ -486,7 +486,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         wt = self._checked("a", "lib/a.txt")
         self.integration_moves()
         self.env["FIXTURE_STATUS"] = "post-merge-a:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", "a", ok=False))
+        self.assertIn("post-merge red", self.lane("land", "a", "--force-reason", "test", ok=False))
         del self.env["FIXTURE_STATUS"]
 
         # Refusal message names the real paths: smoke --rerun, smoke --accept REASON, or a follow-up lane.
@@ -520,7 +520,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         wt = self._checked("r", "lib/r.txt")
         self.integration_moves()
         self.env["FIXTURE_STATUS"] = "post-merge-r:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", "r", ok=False))
+        self.assertIn("post-merge red", self.lane("land", "r", "--force-reason", "test", ok=False))
         del self.env["FIXTURE_STATUS"]
         self.assertEqual(self.record("r")["post_merge"]["status"], "red")
 
@@ -533,7 +533,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
 
     def test_skipped_smoke_passes_done_and_missing_post_merge_refuses_done(self) -> None:
         wt_skip = self._checked("s", "lib/s.txt")
-        self.lane("land", "s", "--keep")
+        self.lane("land", "s", "--keep", "--force-reason", "test")
         # Explicit `status: "skipped"` in post_merge counts as green and lets `done` pass.
         rec_path = self.state / "s.json"
         rec_data = json.loads(rec_path.read_text())
@@ -545,7 +545,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
 
         # Legacy record missing `post_merge` -> `done` refuses without `--force-reason`.
         wt_miss = self._checked("m", "lib/m.txt")
-        self.lane("land", "m", "--keep")
+        self.lane("land", "m", "--keep", "--force-reason", "test")
         miss_path = self.state / "m.json"
         miss_data = json.loads(miss_path.read_text())
         miss_data.pop("post_merge", None)
@@ -562,7 +562,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         wt_a = self._checked("a", "lib/a.txt")
         self.integration_moves()
         self.env["FIXTURE_STATUS"] = "post-merge-a:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", "a", ok=False))
+        self.assertIn("post-merge red", self.lane("land", "a", "--force-reason", "test", ok=False))
         del self.env["FIXTURE_STATUS"]
 
         # Start recheck held on a flag, then kill its holder mid-run.
@@ -597,7 +597,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         self.assertIn("post-merge red", self.lane("list"))
         wt_b = self._checked("b", "tooling/b.txt")
         self.commit(self.integration, {"tooling/moved-b.txt": "moved\n"}, "integration moves")
-        self.assertIn("post-merge green", self.lane("land", "b"))
+        self.assertIn("post-merge green", self.lane("land", "b", "--force-reason", "test"))
         self.assertTrue(wt_b.exists())
         done_out = self.lane("done", "a")
         self.assertIn("Lane a done", done_out)
@@ -616,7 +616,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         with mock.patch.dict(os.environ, self.env, clear=False):
             cfg = config.load(self.integration / ".lanefather.toml")
             store = state.Store(cfg, directory=self.state)
-            landed_obj = land.merge(store, "e1", None, None, True, None, 0)
+            landed_obj = land.merge(store, "e1", None, None, True, "test", 0)
             with (mock.patch.object(land, "run_smoke", side_effect=RuntimeError("boom")),
                   self.assertRaises(RuntimeError)):
                 land.post_merge(store, landed_obj, None)
@@ -627,7 +627,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         self._checked("e2", "lib/e2.txt")
         self.commit(self.integration, {"tooling/moved-e2.txt": "moved again\n"}, "integration moves again")
         self.env["FIXTURE_STATUS"] = "post-merge-e2:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", "e2", ok=False))
+        self.assertIn("post-merge red", self.lane("land", "e2", "--force-reason", "test", ok=False))
         del self.env["FIXTURE_STATUS"]
         with mock.patch.dict(os.environ, self.env, clear=False):
             cfg = config.load(self.integration / ".lanefather.toml")

@@ -41,7 +41,7 @@ class OverallReviewPathsAndAreasTests(LaneCase):
             "docs/*.md",
         )
         self.assertIn("Paths: lib/**, docs/*.md", output)
-        prompt = (self.tmp / "codex.log.prompt").read_text()
+        prompt = (self.tmp / "antigravity.log.prompt").read_text()
         self.assertIn("alpha_changed", prompt)
         self.assertIn("helper_changed", prompt)
         self.assertIn("docs_changed", prompt)
@@ -115,8 +115,7 @@ class OverallReviewPathsAndAreasTests(LaneCase):
         self.assertIn("Area empty_area: no matching changes", output)
 
         # Exactly two reviewer executions: backend and native (empty_area skipped).
-        exec_calls = [c for c in self.codex_calls() if c[2] == "exec"]
-        self.assertEqual(len(exec_calls), 2)
+        self.assertEqual(len(self.antigravity_calls()), 2)
 
         backend_label = review.area_review_label(self.tip_sha, "backend")
         native_label = review.area_review_label(self.tip_sha, "native")
@@ -149,7 +148,7 @@ class OverallReviewPathsAndAreasTests(LaneCase):
         # Rerunning `--areas` does not run the reviewer again (even without `--since`, reusing saved base).
         rerun = self.lane("review", "--overall", self.tip_sha, "--areas", str(areas_file))
         self.assertIn("Area: backend", rerun)
-        self.assertEqual(len([c for c in self.codex_calls() if c[2] == "exec"]), 2)
+        self.assertEqual(len(self.antigravity_calls()), 2)
 
         # Marking an area review finding via `--area NAME --mark ...` works cleanly.
         marked = self.lane(
@@ -193,7 +192,7 @@ class OverallReviewPathsAndAreasTests(LaneCase):
         areas_json.write_text(json.dumps({"native-only": ["native/**"]}), encoding="utf-8")
         self.review_text.write_text(NO_FINDINGS)
         self.lane("review", "--overall", self.tip_sha, "--since", self.base, "--areas", str(areas_json))
-        prompt = (self.tmp / "codex.log.prompt").read_text()
+        prompt = (self.tmp / "antigravity.log.prompt").read_text()
         self.assertIn("native_changed", prompt)
         self.assertNotIn("alpha_changed", prompt)
         self.assertNotIn("docs_changed", prompt)
@@ -204,7 +203,7 @@ class OverallReviewPathsAndAreasTests(LaneCase):
         areas_toml = self.tmp / "top.toml"
         areas_toml.write_text('docs_only = ["docs/*.md"]\n', encoding="utf-8")
         self.lane("review", "--overall", self.tip_sha, "--since", self.base, "--areas", str(areas_toml))
-        prompt2 = (self.tmp / "codex.log.prompt").read_text()
+        prompt2 = (self.tmp / "antigravity.log.prompt").read_text()
         self.assertIn("docs_changed", prompt2)
         self.assertNotIn("native_changed", prompt2)
         self.assertEqual(self.review(review.area_review_label(self.tip_sha, "docs_only"))["area"], "docs_only")
@@ -280,11 +279,11 @@ class OverallReviewPathsAndAreasTests(LaneCase):
             "--reviewer",
             "both",
         )
-        self.assertIn("panel sol:", out_both)
-        self.assertIn("panel opus:", out_both)
+        self.assertIn("panel carbon:", out_both)
+        self.assertIn("panel fable:", out_both)
         receipt = self.review(review.area_review_label(self.tip_sha, "native"))
         self.assertEqual(receipt["area"], "native")
-        self.assertEqual({e["reviewer"] for e in receipt["panel"]}, {"sol", "opus"})
+        self.assertEqual({e["reviewer"] for e in receipt["panel"]}, {"carbon", "fable"})
 
     def test_cross_area_move_shows_in_both_source_and_destination_areas(self) -> None:
         base = self.tip_sha
@@ -334,7 +333,7 @@ class OverallReviewPathsAndAreasTests(LaneCase):
         del self.env["FAKE_GH_FAIL_CREATE"]
         retried_out = self.lane("review", "--overall", self.tip_sha, "--area", "backend")
         self.assertIn("Ticket: https://github.com/fixture/", retried_out)
-        self.assertEqual(len([c for c in self.codex_calls() if c[2] == "exec"]), 1)
+        self.assertEqual(len(self.antigravity_calls()), 1)
 
     def test_invalid_flag_combinations_and_malformed_areas_files_refuse_cleanly(self) -> None:
         valid_areas = self.tmp / "valid.toml"

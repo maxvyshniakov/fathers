@@ -104,7 +104,7 @@ class TicketCase(LaneCase):
 class LandTests(TicketCase):
     def test_land_labels_the_issue_and_comments_the_merge_its_checks_and_the_preview(self):
         self.checked()
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         merge = self.record("a")["landed"]["merge"]
         self.assertIn("#404 labelled integrated and commented in fixture/straylight", output)
         labels = json.loads(self.gh_state.read_text())["labels"]
@@ -128,13 +128,13 @@ class LandTests(TicketCase):
 
     def test_the_landing_merge_says_fixes_the_ticket(self):
         self.checked()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         message = self.git(self.integration, "log", "-1", "--format=%B")
         self.assertEqual(message.splitlines(), ["Merge lane/a (#404)", "", "Fixes #404"])
 
     def test_a_given_message_keeps_its_own_fixes_line(self):
         self.checked()
-        self.lane("land", "a", "-m", "Merge the lib change\n\nFixes #404\n")
+        self.lane("land", "a", "-m", "Merge the lib change\n\nFixes #404\n", "--force-reason", "test")
         self.assertEqual(self.git(self.integration, "log", "-1", "--format=%B").count("Fixes #404"), 1)
 
     def test_a_merge_origin_has_is_linked_and_its_branch_named_pushed(self):
@@ -158,7 +158,7 @@ class LandTests(TicketCase):
     def test_a_gh_failure_warns_in_the_ledger_and_never_fails_the_land(self):
         self.checked()
         self.env["FAKE_TICKETS_FAIL"] = "issue"
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         merge = self.record("a")["landed"]["merge"]
         self.assertEqual(self.tip(), merge)
         self.assertIn("lane: warning: land a #404: label integrated: gh issue edit exited 1: HTTP 502", output)
@@ -171,14 +171,14 @@ class LandTests(TicketCase):
         # The integration calls what no lib defines after the lane checked; the merge's smoke goes red.
         self.commit(self.integration, {"calls/extra.txt": "qux\n", "tooling/moved.txt": "x\n"},
                     "the integration calls qux")
-        output = self.lane("land", "a", ok=False)
+        output = self.lane("land", "a", "--force-reason", "test", ok=False)
         self.assertIn("#404 is not marked integrated: the post-merge smoke is red", output)
         self.assertEqual(self.gh_calls(), [])
 
     def test_done_still_wants_the_implementers_evidence_besides_the_land_comment(self):
         self.gh_state.write_text(json.dumps({"labels": {}, "issues": {}}))
         self.checked()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(len(self.land_comments()), 1)
         # The clean review finishes the lane as done does; done counts only the implementer's comments.
         output = self.lane("review", "a")
@@ -213,20 +213,20 @@ class ScopeClosureTests(TicketCase):
 
     def test_the_merge_says_fixes_for_each_completed_ticket_and_refs_for_the_partial_one(self):
         self.scoped_lane()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.git(self.integration, "log", "-1", "--format=%B").splitlines(),
                          ["Merge lane/a (#404, #405, #406)", "", "Fixes #404", "Fixes #405", "Refs #406"])
 
     def test_a_given_message_keeps_its_own_lines_and_gains_only_the_missing_ones(self):
         self.scoped_lane()
-        self.lane("land", "a", "-m", "Merge the lib change\n\nFixes #405\nRefs #406\n")
+        self.lane("land", "a", "-m", "Merge the lib change\n\nFixes #405\nRefs #406\n", "--force-reason", "test")
         message = self.git(self.integration, "log", "-1", "--format=%B")
         self.assertEqual(message.splitlines(),
                          ["Merge the lib change", "", "Fixes #405", "Refs #406", "", "Fixes #404"])
 
     def test_land_labels_the_completed_tickets_and_comments_on_every_one(self):
         self.scoped_lane()
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.issue("404")["labels"], ["integrated"])
         self.assertEqual(self.issue("405")["labels"], ["integrated"])
         self.assertEqual(self.issue("406")["labels"], [], "a partial ticket stays unlabelled")
@@ -252,7 +252,7 @@ class ScopeClosureTests(TicketCase):
         self.scoped_lane()
         self.commit(self.integration, {"calls/extra.txt": "qux\n", "tooling/moved.txt": "x\n"},
                     "the integration calls qux")
-        output = self.lane("land", "a", ok=False)
+        output = self.lane("land", "a", "--force-reason", "test", ok=False)
         self.assertIn("#404, #405, #406 are not marked integrated: the post-merge smoke is red", output)
         self.assertEqual([event["details"]["issue"] for event in self.events_of("ticket.skipped")],
                          ["404", "405", "406"])
@@ -261,7 +261,7 @@ class ScopeClosureTests(TicketCase):
     def test_a_lane_commit_that_says_fixes_for_a_partial_ticket_warns_and_lands(self):
         self.scoped_lane(message="lane change\n\nFixes #406")
         lane_commit = self.git(pathlib.Path(self.record("a")["worktree"]), "rev-parse", "HEAD")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         warning = (f"lane commit {lane_commit[:10]} says Fixes #406, which is partial: GitHub closes #406 when it "
                    "reaches the default branch")
         self.assertIn(f"lane: warning: {warning}", output)
@@ -273,13 +273,13 @@ class ScopeClosureTests(TicketCase):
         worktree = self.checked()
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\nqux\n"}, "more\n\nFixes #404")
         self.lane("check", "a")
-        self.assertNotIn("which is partial", self.lane("land", "a"))
+        self.assertNotIn("which is partial", self.lane("land", "a", "--force-reason", "test"))
         self.assertEqual(self.events_of("ticket.trailer_conflict"), [])
 
     def test_shipped_comments_and_unlabels_the_completed_tickets_only(self):
         base = self.tip()
         self.scoped_lane()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         output = self.lane("shipped", "v1.4.0", "--since", base)
         self.assertIn("release v1.4.0: commented on 2 of 2 issues it fixes (#404, #405)", output)
         self.assertEqual((self.issue("404")["labels"], self.issue("405")["labels"]), ([], []))
@@ -300,7 +300,7 @@ class ScopeClosureTests(TicketCase):
         self.commit(self.integration, {".lanefather.toml": FIXTURE_CONFIG + ALL_ON + 'repo = "fixture/straylight"\n'},
                     "name the repository")
         self.scoped_lane()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         tip = self.tip()
         output = self.lane("promote", tip, "--ship", "--wait", "0")
@@ -313,7 +313,7 @@ class ScopeClosureTests(TicketCase):
     def test_the_fix_lane_inherits_the_scope_as_partial_and_its_merge_only_refers(self):
         self.review_text.write_text(TWO_FINDINGS)
         worktree = self.scoped_lane()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         self.assertIn("scope refused: lane a is landed", self.lane("scope", "a", "--add-partial", "9", ok=False))
         self.lane("review", "a", "--fix-lane")
@@ -324,7 +324,7 @@ class ScopeClosureTests(TicketCase):
         self.git(worktree, "checkout", "-q", "-B", "lane/a-review-fixes", "integrate/q")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\nqux\n"}, "fix(review): keep baz")
         self.lane("check", "a-review-fixes", cwd=worktree)
-        self.lane("land", "a-review-fixes")
+        self.lane("land", "a-review-fixes", "--force-reason", "test")
         message = self.git(self.integration, "log", "-1", "--format=%B")
         self.assertEqual(message.splitlines()[-3:], ["Refs #404", "Refs #405", "Refs #406"])
         self.assertNotIn("Fixes", message)
@@ -335,7 +335,7 @@ class ReleaseTests(TicketCase):
     def test_shipped_comments_the_version_on_each_issue_a_fixes_line_names(self):
         base = self.tip()
         self.checked()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.commit(self.integration, {"docs/notes.md": "x\n"}, "Fix the guide\n\nfixes #77")
         self.commit(self.integration, {"docs/notes.md": "y\n"}, "Fix the guide again\n\nFixes #77\nRefs #12")
         head = self.tip()
@@ -364,7 +364,7 @@ class ReleaseTests(TicketCase):
         self.commit(self.integration, {".lanefather.toml": FIXTURE_CONFIG + ALL_ON + 'repo = "fixture/straylight"\n'},
                     "name the repository")
         self.checked()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         tip = self.tip()
         output = self.lane("promote", tip, "--ship", "--wait", "0")
@@ -377,7 +377,7 @@ class ReleaseTests(TicketCase):
     def test_a_failed_label_removal_warns_in_the_ledger_and_keeps_the_comment(self):
         base = self.tip()
         self.checked()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.env["FAKE_TICKETS_FAIL"] = "--remove-label"
         output = self.lane("shipped", "v1.4.0", "--since", base)
         self.assertIn("lane: warning: release v1.4.0: #404: remove label integrated: gh issue edit exited 1: HTTP 502",
@@ -403,7 +403,7 @@ class ConfigOffTests(TicketCase):
         output = self.lane("start", "b", "--ticket", "none", "--base", "integrate/q", "--claims", "calls/**")
         self.assertNotIn("warning", output)
         self.checked()
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.git(self.integration, "log", "-1", "--format=%B"), "Merge lane/a (#404)")
         self.assertNotIn("integrated", output)
         self.assertEqual(self.gh_calls(), [])
@@ -526,7 +526,7 @@ class ForeignTicketLandTests(TicketCase):
 
     def test_a_completed_foreign_ticket_lands_as_fixes_and_is_marked_in_its_repository(self):
         self.foreign_lane("--ticket", f"{SID_KIT}#97")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         merge = self.git(self.integration, "rev-parse", "HEAD")
         self.assertEqual(self.git(self.integration, "log", "-1", "--format=%B").splitlines(),
                          [f"Merge lane/a ({SID_KIT}#97)", "", f"Fixes {SID_KIT}#97"])
@@ -547,7 +547,7 @@ class ForeignTicketLandTests(TicketCase):
 
     def test_a_partial_foreign_ticket_refers_and_gets_only_the_comment(self):
         self.foreign_lane("--ticket", "404", "--partial", f"https://github.com/{SID_KIT}/issues/97")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.git(self.integration, "log", "-1", "--format=%B").splitlines(),
                          [f"Merge lane/a (#404, {SID_KIT}#97)", "", "Fixes #404", f"Refs {SID_KIT}#97"])
         self.assertEqual(self.calls_on(SID_KIT, "edit"), [], "a partial ticket is not labelled")
@@ -564,14 +564,14 @@ class ForeignTicketLandTests(TicketCase):
         worktree = pathlib.Path(self.record("a")["worktree"])
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"}, f"lane change\n\nFixes {SID_KIT}#97\nFixes #97")
         self.lane("check", "a")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertIn(f"says Fixes {SID_KIT}#97, which is partial", output)
         self.assertNotIn("says Fixes #97,", output, "#97 of this repository is not the partial ticket")
 
     def test_shipped_comments_and_unlabels_a_foreign_ticket_in_its_repository(self):
         base = self.tip()
         self.foreign_lane("--ticket", f"{SID_KIT}#97")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         output = self.lane("shipped", "v1.4.0", "--since", base)
         self.assertIn(f"release v1.4.0: commented on 1 of 1 issues it fixes ({SID_KIT}#97)", output)
         self.assertTrue(self.land_comments("97")[-1].startswith("Released in `v1.4.0`"))
@@ -588,7 +588,7 @@ class ForeignTicketLandTests(TicketCase):
         scoped = self.lane("scope", "a")
         self.assertIn(f"(primary ticket {SID_KIT}#97)", scoped)
         self.assertNotIn(f"#{SID_KIT}#97", scoped)
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         output = self.lane("review", "a")
         self.assertIn(f"{SID_KIT}#97 has no comment since the lane started; post the lane's RED->GREEN evidence with "
                       f"gh issue comment 97 -R {SID_KIT}", output)
@@ -629,7 +629,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         worktree = pathlib.Path(self.record("a")["worktree"])
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"}, "work toward umbrella\n\nRefs #404")
         self.lane("check", "a")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(
             self.git(self.integration, "log", "-1", "--format=%B").splitlines(),
             [f"Merge lane/a (#404, #405, {SID_KIT}#97)", "", "Refs #404", "Fixes #405", f"Refs {SID_KIT}#97"],
@@ -671,7 +671,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         worktree = pathlib.Path(self.created("a", "lib/**"))
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"}, "oops\n\nFixes #404")
         self.lane("check", "a")
-        land_out = self.lane("land", "a")
+        land_out = self.lane("land", "a", "--force-reason", "test")
         self.assertIn("says Fixes #404, which is an umbrella ticket", land_out)
         self.lane("review", "a")
         tip = self.tip()
@@ -684,7 +684,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         worktree = pathlib.Path(self.created("a", "lib/**"))
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"}, "part one\n\nRefs #404")
         self.lane("check", "a")
-        output = self.lane("land", "a", "--partial", "--remaining", "wire CLI flags and docs")
+        output = self.lane("land", "a", "--partial", "--remaining", "wire CLI flags and docs", "--force-reason", "test")
         self.assertNotIn("warning:", output)
         self.assertEqual(self.events_of("ticket.trailer_conflict"), [])
         self.assertEqual(
@@ -713,7 +713,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         worktree = pathlib.Path(self.record("a")["worktree"])
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"}, "unrelated change\n\nFixes #347")
         self.lane("check", "a")
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertIn("says Fixes #347, which is an umbrella ticket", output)
         self.assertEqual(
             self.git(self.integration, "log", "-1", "--format=%B").splitlines(),
@@ -728,7 +728,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         worktree = pathlib.Path(self.record("a")["worktree"])
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"}, "partial work\n\nFixes #200")
         self.lane("check", "a")
-        self.lane("land", "a", "--partial")
+        self.lane("land", "a", "--partial", "--force-reason", "test")
         # A separate commit outside the partial lane genuinely closes #200.
         self.commit(self.integration, {"docs/notes.md": "done\n"}, "finish #200\n\nFixes #200")
         shipped_out = self.lane("shipped", "v1.8.0", "--since", base)
@@ -740,7 +740,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"}, "part one")
         self.lane("check", "a")
         self.git(self.integration, "merge", "--no-ff", "-m", "Merge lane/a (#404)\n\nRefs #404", "lane/a")
-        self.lane("land", "a", "--repair", "--keep")
+        self.lane("land", "a", "--repair", "--keep", "--force-reason", "test")
         self.assertIs(self.record("a")["landed"].get("partial"), True)
         self.assertEqual(self.issue("404")["labels"], [])
 
@@ -748,7 +748,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         self.commit(worktree2, {"calls/main.txt": "foo\nbaz\n"}, "complete")
         self.lane("check", "b")
         self.git(self.integration, "merge", "--no-ff", "-m", "Merge lane/b (#404)\n\nFixes #404", "lane/b")
-        refused = self.lane("land", "b", "--repair", "--partial", ok=False)
+        refused = self.lane("land", "b", "--repair", "--partial", "--force-reason", "test", ok=False)
         self.assertIn("land --repair --partial refused", refused)
 
     def test_land_partial_without_remaining_and_validation_of_remaining_option(self):
@@ -760,7 +760,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         empty = self.lane("land", "a", "--partial", "--remaining", "   ", ok=False)
         self.assertIn("--remaining must be non-empty", empty)
         base = self.tip()
-        output = self.lane("land", "a", "--partial")
+        output = self.lane("land", "a", "--partial", "--force-reason", "test")
         self.assertIn("says Fixes #404, which is partial", output)
         self.assertEqual(self.issue("404")["labels"], [])
         [comment] = self.land_comments("404")
@@ -776,7 +776,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
     def test_fix_of_lane_inherits_partial_scope_from_partially_landed_parent(self):
         self.review_text.write_text(TWO_FINDINGS)
         self.checked()
-        self.lane("land", "a", "--partial", "--remaining", "follow-up cleanup")
+        self.lane("land", "a", "--partial", "--remaining", "follow-up cleanup", "--force-reason", "test")
         self.lane("review", "a")
         start_out = self.lane(
             "start", "fix-a", "--fix-of", "a", "--ticket", "404", "--base", "integrate/q",
@@ -788,7 +788,7 @@ class UmbrellaAndPartialLandTests(TicketCase):
         fix_wt = pathlib.Path(fix["worktree"])
         self.commit(fix_wt, {"lib/api.txt": "foo\nbaz\nqux\n"}, "fix(review): follow-up\n\nRefs #404")
         self.lane("check", "fix-a", cwd=fix_wt)
-        output = self.lane("land", "fix-a")
+        output = self.lane("land", "fix-a", "--force-reason", "test")
         self.assertNotIn("warning:", output)
         self.assertEqual(
             self.git(self.integration, "log", "-1", "--format=%B").splitlines(),

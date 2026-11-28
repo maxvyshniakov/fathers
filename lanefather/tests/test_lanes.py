@@ -118,8 +118,8 @@ class StartTests(LaneCase):
         self.assertIn("first", self.lane("land", "second", ok=False))
         self.commit(first, {"lib/extra.txt": "first\n"})
         self.lane("check", "first")
-        self.lane("land", "first")
-        self.lane("land", "second")
+        self.lane("land", "first", "--force-reason", "test")
+        self.lane("land", "second", "--force-reason", "test")
 
     def test_planned_lane_activates_with_start_create_after_dependency_lands(self):
         # fathers#241: a planned lane with --after stays planned after its dependency lands and can become active via
@@ -150,7 +150,7 @@ class StartTests(LaneCase):
         # Land `first`, then activate `second` without repeating --ticket or --claims.
         self.commit(first, {"lib/from-first.txt": "from first\n"})
         self.lane("check", "first")
-        self.lane("land", "first")
+        self.lane("land", "first", "--force-reason", "test")
         integration_tip = self.tip()
 
         output = self.lane("start", "second", "--create")
@@ -238,7 +238,7 @@ class StartTests(LaneCase):
         # Land sk113 only; sk115 must still wait for sk114.
         self.commit(wt_a, {"lib/from-113.txt": "113\n"})
         self.lane("check", "sk113")
-        self.lane("land", "sk113")
+        self.lane("land", "sk113", "--force-reason", "test")
         wait_b = self.lane("start", "sk115", "--create", ok=False)
         self.assertNotIn("sk113", wait_b)
         self.assertIn("sk114", wait_b)
@@ -247,7 +247,7 @@ class StartTests(LaneCase):
         # Land sk114; now sk115 activates with both landed changes in its worktree.
         self.commit(wt_b, {"calls/from-114.txt": "foo\n"})
         self.lane("check", "sk114")
-        self.lane("land", "sk114")
+        self.lane("land", "sk114", "--force-reason", "test")
         self.lane("start", "sk115", "--create")
         rec = self.record("sk115")
         self.assertEqual(rec["status"], "active")
@@ -549,7 +549,7 @@ class QueueTests(LaneCase):
         self.assertIn("No ready entry", output)
         self.commit(worktree, {"lib/extra.txt": "x\n"})
         self.lane("check", "500-first")
-        self.lane("land", "500-first")
+        self.lane("land", "500-first", "--force-reason", "test")
         self.assertIn("Lane 502-later", self.lane("next"))
 
     def test_next_skips_an_entry_on_a_claim_check_added_until_that_lane_lands(self):
@@ -568,7 +568,7 @@ class QueueTests(LaneCase):
         output = self.lane("next", ok=False)
         self.assertIn("506-calls (#506): claims overlap lane a: calls/** with calls/extra.txt", output)
         self.assertIn("No ready entry", output)
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertIn("Lane 506-calls", self.lane("next"))
 
     def test_a_file_claim_is_one_path_not_a_directory_globs_reach_into(self):
@@ -865,7 +865,7 @@ class ParkAndAbandonTests(LaneCase):
 
         # Re-check and land p -> dependant in queue becomes ready.
         self.lane("check", "p")
-        self.lane("land", "p")
+        self.lane("land", "p", "--force-reason", "test")
         self.assertTrue(lifecycle.landed(self.record("p")))
         ready_out = self.lane("next")
         self.assertIn("Lane dep: ticket #505", ready_out)
@@ -1031,7 +1031,7 @@ class ParkAndAbandonTests(LaneCase):
         self.commit(wt_a, {"lib/a.txt": "after dropped\n"})
         self.lane("check", "dep-on-drop")
         self.lane("drop", "d0")
-        self.lane("land", "dep-on-drop")
+        self.lane("land", "dep-on-drop", "--force-reason", "test")
         self.assertIn(self.record("dep-on-drop")["status"], ("landed", "done"))
 
         # 2. Abandoned dependency blocks land unless --force-reason overrides (audited).

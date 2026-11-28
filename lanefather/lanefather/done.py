@@ -14,6 +14,7 @@ given (`store.project`), never on a module-wide current project.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 import contextlib
 from dataclasses import dataclass
 import fcntl
@@ -573,7 +574,8 @@ def holders(record: Record, store: state.Store, spawnfather: lifetimes.Spawnfath
 
 
 def remove(record: Record, store: state.Store, spawnfather: lifetimes.Spawnfather, main: str, proof: lifetimes.Evidence,
-           *, verb: str, holding: str | None, keep_branches: tuple[str, ...] = ()) -> tuple[int, list[str]]:
+           *, verb: str, holding: str | Sequence[str] | None,
+           keep_branches: tuple[str, ...] = ()) -> tuple[int, list[str]]:
     """Have Spawnfather stop what the lane left behind and remove its worktree, build directories and scratch, then
     remove its branches and the shared cache partitions built from it: the bytes freed and what went. The agent's
     harness branch goes only when `holding` (the integration tip for done, the base for drop) holds it. A reap
@@ -606,11 +608,14 @@ def remove(record: Record, store: state.Store, spawnfather: lifetimes.Spawnfathe
         freed += sizes.get(path, 0)
         removed.append(path)
     git(main, "worktree", "prune")
+    holdings = (holding,) if isinstance(holding, str) else tuple(h for h in (holding or ()) if h)
     for branch in branches:
         if not git_ok(main, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch):
             removed.append(f"branch {branch}")  # Spawnfather took it with its worktree: merged
             continue
-        if branch == harness and (not holding or not git_ok(main, "merge-base", "--is-ancestor", branch, holding)):
+        if branch == harness and (
+            not holdings or not any(git_ok(main, "merge-base", "--is-ancestor", branch, h) for h in holdings)
+        ):
             continue
         git(main, "branch", "-D", branch)
         removed.append(f"branch {branch}")
@@ -633,6 +638,25 @@ def print_removed(removed: list[str]) -> None:
         print(f"  {item}" if item.startswith(("stopped ", "did not stop ")) else f"  removed {item}")
 
 
+def _commit_holding_bases(
+    main: str, integration: str | None, project: config.Config
+) -> list[tuple[str, str]]:
+    """Commit-holding refs for `done`: live integration worktree HEAD, then promoted local branch tips (fathers#262)."""
+    bases: list[tuple[str, str]] = []
+    seen_shas: set[str] = set()
+    if integration and os.path.isdir(integration):
+        int_head = git(integration, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+        if int_head:
+            bases.append((integration, int_head))
+            seen_shas.add(int_head)
+    for branch in project.promoted:
+        ref_sha = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", check=False)
+        if ref_sha and ref_sha not in seen_shas:
+            bases.append((branch, ref_sha))
+            seen_shas.add(ref_sha)
+    return bases
+
+
 @dataclass(frozen=True)
 class FinishPlan:
     """What `finish_refusals` gathers under the `state` lock for `cleanup` to act on outside it."""
@@ -645,6 +669,7 @@ class FinishPlan:
     integration: str | None
     cleared: dict[str, Any] | None
     refusals: list[str]
+    holding_shas: tuple[str, ...] = ()
 
 
 def finish_refusals(
@@ -685,14 +710,19 @@ def finish_refusals(
         if not readiness.ready and readiness.refusal is not None:
             refusals.append(readiness.refusal)
         cleared = readiness.cleared
-        if integration is None:
+        holding_bases = _commit_holding_bases(main, integration, project)
+        holding_shas = tuple(sha for _, sha in holding_bases)
+        targets = integration if integration else ", ".join(name for name, _ in holding_bases)
+        if not holding_bases:
             named = field(record, "landed").get("integration") or record.get("integration")
-            refusals.append(f"its integration worktree {named or '(none)'} is gone: nothing to check its "
-                            "commits against")
+            refusals.append(
+                f"its integration worktree {named or '(none)'} is gone and no promoted branch "
+                f"({', '.join(project.promoted)}) exists: nothing to check its commits against"
+            )
         tip = git(main, "rev-parse", "--verify", "--quiet", record["branch"], check=False)
-        if (integration and tip and lifecycle.awaiting_done(record)
-                and not git_ok(integration, "merge-base", "--is-ancestor", tip, "HEAD")):
-            refusals.append(f"{record['branch']} has commits that are not in {integration}")
+        if (holding_shas and tip and lifecycle.awaiting_done(record)
+                and not any(git_ok(main, "merge-base", "--is-ancestor", tip, sha) for sha in holding_shas)):
+            refusals.append(f"{record['branch']} has commits that are not in {targets}")
         spawnfather = lifetimes.client()
         if spawnfather is None:
             raise LaneRefused(f"done {lane_id} refused: {lifetimes.INSTALL_HINT}; nothing was removed")
@@ -700,10 +730,10 @@ def finish_refusals(
             if dirty(worktree):
                 refusals.append(f"{worktree} has uncommitted changes")
             head = git(worktree, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
-            if integration and head and not git_ok(integration, "merge-base", "--is-ancestor", head, "HEAD"):
-                refusals.append(f"{worktree} is at {head[:10]}, with commits that are not in {integration}")
-        holding = git(integration, "rev-parse", "HEAD", check=False) if integration else None
-        proof = evidence(store, [holding] if holding else [], force_reason)
+            if (holding_shas and head
+                    and not any(git_ok(main, "merge-base", "--is-ancestor", head, sha) for sha in holding_shas)):
+                refusals.append(f"{worktree} is at {head[:10]}, with commits that are not in {targets}")
+        proof = evidence(store, list(holding_shas), force_reason)
         held, hard_refusals, lock = holders(
             record, store, spawnfather, main, proof, clean_stale_base=not refusals or bool(force_reason)
         )
@@ -716,6 +746,7 @@ def finish_refusals(
         return FinishPlan(
             record=record, main=main, spawnfather=spawnfather, proof=proof,
             lock=lock, integration=integration, cleared=cleared, refusals=refusals,
+            holding_shas=holding_shas,
         )
 
 
@@ -733,7 +764,7 @@ def cleanup(plan: FinishPlan, force_reason: str | None, store: state.Store) -> t
     if refusals:
         journal.override("done", record, force_reason, refusals, audited=False, directory=store.directory,
                          project=store.project)
-    holding = git(plan.integration, "rev-parse", "HEAD") if plan.integration else None
+    holding = plan.holding_shas or ((git(plan.integration, "rev-parse", "HEAD"),) if plan.integration else ())
     return remove(record, store, plan.spawnfather, plan.main, plan.proof, verb="done", holding=holding)
 
 

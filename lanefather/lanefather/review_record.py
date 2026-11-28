@@ -26,7 +26,7 @@ from .gitops import git_ok, main_checkout
 from .state import Record
 
 Receipt = dict[str, Any]
-SEVERITIES: tuple[str, ...] = ("P1", "P2", "P3")
+SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
 
 
@@ -1011,7 +1011,7 @@ def mark_counts(findings: Sequence[dict[str, Any]]) -> dict[str, int]:
     ]
     return {
         "findings": len(findings),
-        **{s.lower(): sum(1 for f in findings if f.get("severity") == s) for s in ("P0", *SEVERITIES)},
+        **{s.lower(): sum(1 for f in findings if f.get("severity") == s) for s in SEVERITIES},
         "fixed": kinds.count("fixed"),
         "rejected": kinds.count("rejected"),
         "unmarked": kinds.count(None),
@@ -1490,7 +1490,15 @@ class ReviewRecord:
                 else None
             )
             phase = receipt_phase(existing)
-            if (force and event is ReviewEvent.START) or (
+            is_partial_evidence = (
+                phase is ReceiptPhase.FINISHED
+                and existing is not None
+                and isinstance(
+                    derive_verdict(existing, panel_required=store.project.review_panel_required, record=record),
+                    PartialEvidence,
+                )
+            )
+            if ((force or is_partial_evidence) and event is ReviewEvent.START) or (
                 phase is ReceiptPhase.RUNNING
                 and event is ReviewEvent.START
                 and owner_pid is not None
@@ -1498,7 +1506,7 @@ class ReviewRecord:
                 and matches_run_owner(existing, owner_pid, owner_start)
             ):
                 target = ReceiptPhase.RUNNING
-            elif (force and event is ReviewEvent.RECORD) or (
+            elif ((force or is_partial_evidence) and event is ReviewEvent.RECORD) or (
                 event is ReviewEvent.RECOVER
                 and phase is ReceiptPhase.FINISHED
                 and (
@@ -1551,6 +1559,7 @@ class ReviewRecord:
         pid_start: str | None = None,
         checkout: str | None = None,
         force: bool = False,
+        record: Record | None = None,
     ) -> ReviewRecord:
         started_at = started or journal.now()
         resolved_start = process_start(pid) if pid_start is None else pid_start
@@ -1585,6 +1594,7 @@ class ReviewRecord:
             owner_pid=pid,
             owner_start=resolved_start,
             lane_created=lane_created,
+            record=record,
         )
 
     @classmethod
@@ -1727,6 +1737,7 @@ class ReviewRecord:
         force: bool = False,
         merge_panel: bool = False,
         finished: str | None = None,
+        record: Record | None = None,
     ) -> ReviewRecord:
         """Record a finished review performed outside lanefather (`review --record`, fathers#252).
 
@@ -1837,6 +1848,7 @@ class ReviewRecord:
             _build,
             force=force or merge_panel,
             lane_created=lane_created,
+            record=record,
         )
 
     @classmethod

@@ -192,7 +192,7 @@ class VerifyCallSitePinTests(LaneCase):
         self.assertTrue(check_meta["tree"])
 
         self.integration_moves()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         smoke_call = self.captured()[-1]
         self.assertEqual(smoke_call["argv"][:3], ["verify.sh", "--checks", "structure-check,lib-check"])
         self.assertEqual(smoke_call["argv"][3:5], ["--keep-going", "--jobs"])

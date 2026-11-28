@@ -59,12 +59,12 @@ LaneFinding = tuple[Record, dict[str, Any]]
 
 def asked_reviewers(args: Any, project: config.Config = config.DEFAULT) -> tuple[str, ...]:
     """`--reviewer ALIAS|both` (fathers#155): the reviewers this one review runs whatever the Codex limit; `both`
-    is the configured panel, else Sol and Opus. () lets the panel or the models file choose."""
+    is the configured panel, else Carbon and Fable. () lets the panel or the models file choose."""
     asked: str | None = getattr(args, "reviewer", None)
     if not asked:
         return ()
     if asked == "both":
-        return project.review_panel or ("sol", "opus")
+        return project.review_panel or ("carbon", "fable")
     return (asked,)
 
 
@@ -218,8 +218,9 @@ def perform_review(
     force: bool = False,
     project_override: config.Config | None = None,
     paths: Sequence[str] = (),
+    record: Record | None = None,
 ) -> review_record.ReviewRecord:
-    """Review base...tip with Sol, or Opus when Sol may not or cannot run; write and return the ReviewRecord.
+    """Review base...tip with the configured reviewer; write and return the ReviewRecord.
     `finalize` completes a finished receipt before anyone can read it as finished."""
     runner = reviewer.Reviewer(project_override or store.project)
     pid = os.getpid()
@@ -233,6 +234,7 @@ def perform_review(
         log=store.project.env("REVIEW_LOG"),
         effort=runner.effort,
         force=force,
+        record=record,
     )
     reviews = store.reviews_dir
     reviews.mkdir(parents=True, exist_ok=True)
@@ -298,7 +300,6 @@ def perform_review(
         )
     raw = completed.raw or {}
     findings = completed.findings
-    all_sevs = ("P0", *SEVERITIES)
     counts = " ".join(f"{s.lower()}={sum(1 for f in findings if f['severity'] == s)}" for s in SEVERITIES)
     raw_panel: Any = raw.get("panel")
     panel_entries = (
@@ -325,7 +326,7 @@ def perform_review(
             "options": raw.get("options"),
             "seconds": raw["seconds"],
             "findings": len(findings),
-            "severities": {s.lower(): sum(1 for f in findings if f["severity"] == s) for s in all_sevs},
+            "severities": {s.lower(): sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES},
             "fallback": raw["fallback"],
             "error": raw.get("error"),
             **(
@@ -1001,8 +1002,13 @@ def start_lane_review(store: state.Store, record: Record, *, force_fresh: bool =
     return f"review started in the background (pid {started_raw.get('pid')}, log {started_raw.get('log')})"
 
 
-def _audit_review_override(store: state.Store, record: Record | None, force_reason: str | None) -> None:
-    journal.override("review", record, force_reason, ["reviewed again"], audited=False, store=store)
+def _audit_review_override(
+    store: state.Store,
+    record: Record | None,
+    force_reason: str | None,
+    reasons: list[str] | None = None,
+) -> None:
+    journal.override("review", record, force_reason, reasons or ["reviewed again"], audited=False, store=store)
 
 
 def _effective_lane_review_class(record: Record, store: state.Store | None = None) -> str | None:
@@ -1158,7 +1164,7 @@ def _read_external_report(
         raise LaneError(
             f"--record {report_path}: report tree {report_tree[:10]} does not match target tree {expected_tree[:10]}"
         )
-    blocking = [f for f in findings if f["severity"] in ("P0", *project.review_blocks)]
+    blocking = [f for f in findings if review_class.blocks_gate(f["severity"], project.review_blocks)]
     if given.verdict == "approve" and blocking:
         raise LaneError(f"--verdict approve: {report_path} has {len(blocking)} blocking finding(s) "
                         f"({', '.join('#' + str(f['n']) for f in blocking)}); record it without --verdict, or "
@@ -1193,6 +1199,7 @@ def _record_external_review(
     force: bool = False,
     merge_panel: bool = False,
     given: RecordedVerdict | None = None,
+    record: Record | None = None,
 ) -> review_record.ReviewRecord:
     given = given or RecordedVerdict()
     text, findings, meta = _read_external_report(
@@ -1220,10 +1227,9 @@ def _record_external_review(
         "finished": finished_at,
     }
     completed = review_record.ReviewRecord.record_external(
-        store, label, payload, force=force, merge_panel=merge_panel, finished=finished_at,
+        store, label, payload, force=force, merge_panel=merge_panel, finished=finished_at, record=record,
     )
     raw = completed.raw or {}
-    all_sevs = ("P0", *SEVERITIES)
     counts = " ".join(f"{s.lower()}={sum(1 for f in findings if f['severity'] == s)}" for s in SEVERITIES)
     journal.ledger(
         f"review {label} finished reviewer={raw.get('reviewer', '-')} "
@@ -1245,7 +1251,7 @@ def _record_external_review(
             "options": raw.get("options"),
             "seconds": 0.0,
             "findings": len(findings),
-            "severities": {s.lower(): sum(1 for f in findings if f["severity"] == s) for s in all_sevs},
+            "severities": {s.lower(): sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES},
             "fallback": None,
             "error": None,
         },
@@ -1420,6 +1426,7 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     alias = getattr(args, "reviewer", None)
     if not alias or not str(alias).strip():
         raise LaneError("--record requires --reviewer <alias>")
+    _external_meta(str(alias), store.project)
     given = recorded_verdict(args)
     record = store.load(args.id)
     if lifecycle.planned(record):
@@ -1433,6 +1440,18 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     already_finished = isinstance(verdict, (review_record.Unmarked, review_record.Complete))
     incomplete_panel = isinstance(verdict, review_record.PartialPanel)
     eff_cls = _effective_lane_review_class(record, store)
+    needs_report_file = eff_cls in ("full", "double") or (
+        eff_cls is None and review_exemption(record, store) is None
+    )
+    fileless_override = False
+    if args.record is True and needs_report_file:
+        if not args.force_reason:
+            cls_label = eff_cls or "full"
+            raise LaneError(
+                f"review refused: review class {cls_label!r} requires --record <report-file> with a fenced JSON "
+                f"findings block (pass --force-reason <why> to record a verdict without a report file)"
+            )
+        fileless_override = True
     resolved_model = reviewer.resolve_reviewer(str(alias).strip(), store.project)
     new_reviewer_name = resolved_model.alias if resolved_model is not None else str(alias).strip()
     existing_reviewers = review_class.distinct_finished_reviewers(existing.raw)
@@ -1442,12 +1461,12 @@ def record_lane_review(args: Any, store: state.Store) -> int:
         and not existing.is_recovered
         and len(existing_reviewers) < 2
         and new_reviewer_name not in existing_reviewers
-        and not args.force_reason
+        and (not args.force_reason or fileless_override)
     )
     has_existing = (
         already_finished
         or incomplete_panel
-        or isinstance(verdict, (review_record.Exempt, review_record.PartialEvidence))
+        or isinstance(verdict, review_record.Exempt)
         or elsewhere
     )
     if isinstance(verdict, review_record.Stale) and not args.force_reason:
@@ -1461,7 +1480,7 @@ def record_lane_review(args: Any, store: state.Store) -> int:
                 f"Lane {args.id} has recovered historical review evidence "
                 "(--force-reason replaces it with a recorded review, logged)"
             )
-            return 1 if isinstance(verdict, review_record.PartialEvidence) else 0
+            return 0
         if already_finished:
             print(f"Lane {args.id} is already reviewed: one review per lane (--force-reason reviews again, logged)")
         return 1 if incomplete_panel else 0
@@ -1472,9 +1491,16 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     if (
         already_finished
         or incomplete_panel
-        or isinstance(verdict, (review_record.PartialEvidence, review_record.Stale))
+        or isinstance(verdict, review_record.Stale)
     ) and not merge_panel:
         _audit_review_override(store, record, args.force_reason)
+    elif fileless_override:
+        _audit_review_override(
+            store,
+            record,
+            args.force_reason,
+            reasons=[f"fileless --record on {eff_cls or 'full'} lane"],
+        )
     tree = git(main, "rev-parse", tip + "^{tree}")
     fields = _lane_review_fields(record, **({"pre_land": True} if is_pre_land else {}))
     completed = _record_external_review(
@@ -1486,9 +1512,10 @@ def record_lane_review(args: Any, store: state.Store) -> int:
         tree=tree,
         report_path=args.record,
         alias=alias,
-        force=bool(args.force_reason),
+        force=bool(args.force_reason) and not merge_panel,
         merge_panel=merge_panel,
         given=given,
+        record=record,
     )
     if record.get("pre_land_fix"):
         record = store.update(args.id, lambda latest: latest.pop("pre_land_fix", None) is not None)
@@ -1547,17 +1574,15 @@ def review_lane(args: Any, store: state.Store) -> int:
     elsewhere = isinstance(verdict, review_record.Running) and verdict.pid != os.getpid()
     already_finished = isinstance(verdict, (review_record.Unmarked, review_record.Complete, review_record.Stale))
     incomplete_panel = isinstance(verdict, review_record.PartialPanel)
-    partial_evidence = isinstance(verdict, review_record.PartialEvidence)
     has_existing = (
         already_finished
         or incomplete_panel
-        or partial_evidence
         or isinstance(verdict, review_record.Exempt)
         or elsewhere
     )
     if has_existing and not args.force_reason:
         print("\n".join(review_lines(existing, record=record, prog=store.prog)))
-        if incomplete_panel or partial_evidence:
+        if incomplete_panel:
             print(f"Lane {args.id}: {existing.summary()[1]}")
             return 1
         if isinstance(verdict, review_record.Complete) and verdict.recovered:
@@ -1589,7 +1614,7 @@ def review_lane(args: Any, store: state.Store) -> int:
     if not chosen_reviewers and _effective_lane_review_class(record, store) == "double":
         project_override = dataclasses.replace(
             store.project,
-            review_panel=store.project.review_panel or ("sol", "opus"),
+            review_panel=store.project.review_panel or ("carbon", "fable"),
             review_panel_required=True,
         )
     # The accepted scope as the reviewer reads it, once for every panel member; the receipt keeps what was read.
@@ -1611,6 +1636,7 @@ def review_lane(args: Any, store: state.Store) -> int:
         reviewers=chosen_reviewers,
         force=bool(args.force_reason),
         project_override=project_override,
+        record=record,
     )
     if record.get("pre_land_fix"):
         record = store.update(args.id, lambda latest: latest.pop("pre_land_fix", None) is not None)
@@ -2566,13 +2592,68 @@ def pre_land_review_problem(
     integration: str,
     *,
     prog: str = "lanefather",
+    stats: review_class.DiffStats | None = None,
+    receipt: dict[str, Any] | None = None,
+    is_fix_lane: bool | None = None,
+    class_problems: Sequence[str] | None = None,
 ) -> str | None:
-    """Validate a lane's pre-land review before landing (fathers#242); None when no pre-land review blocks land."""
+    """Validate a lane's pre-land review before landing (fathers#242, fathers#262); None when nothing blocks land."""
     lane_id = str(record["id"])
     rev = review_record.ReviewRecord.load(store, lane_id, record=record)
     verdict = rev.verdict
-    if isinstance(verdict, (review_record.Absent, review_record.Exempt, review_record.Failed, review_record.Died)):
+    if isinstance(verdict, review_record.Exempt):
         return None
+    fix_lane = (
+        is_fix_lane
+        if is_fix_lane is not None
+        else (lifecycle.is_fix_lane(record) and bool(list(valid_fix_parents(record, store))))
+    )
+    if fix_lane:
+        exempt = True
+    else:
+        if stats is None:
+            int_head = git(integration, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+            diff_base = (
+                (git(main, "merge-base", int_head, tip, check=False) or int_head)
+                if int_head
+                else review_range(record)[1]
+            )
+            lane_stats = review_class.diff_stats(main, diff_base, tip)
+        else:
+            lane_stats = stats
+        cls_problems = (
+            list(class_problems)
+            if class_problems is not None
+            else review_class.land_problems(
+                record, lane_stats, store.project, root=main, is_fix_lane=False, receipt=receipt,
+            )
+        )
+        eff_cls, _ = review_class.effective_class(
+            record, lane_stats, store.project, root=main, is_fix_lane=False, receipt=receipt,
+        )
+        exempt = eff_cls in ("none", "evidence") and not cls_problems
+    if exempt and isinstance(verdict, (review_record.Absent, review_record.Failed, review_record.Died)):
+        return None
+    if isinstance(verdict, review_record.Absent):
+        return (
+            f"lane {lane_id} has no pre-land review: run {prog} review {lane_id} "
+            f"(or {prog} review {lane_id} --record <file> --reviewer <alias>)"
+        )
+    if isinstance(verdict, review_record.Died):
+        return (
+            f"lane {lane_id}'s pre-land review died ({rev.summary(prog=prog)[1]}): "
+            f"rerun {prog} review {lane_id} (or {prog} review {lane_id} --record <file> --reviewer <alias>)"
+        )
+    if isinstance(verdict, review_record.Failed):
+        return (
+            f"lane {lane_id}'s pre-land review failed ({rev.summary(prog=prog)[1]}): "
+            f"rerun {prog} review {lane_id} (or {prog} review {lane_id} --record <file> --reviewer <alias>)"
+        )
+    if isinstance(verdict, review_record.PartialEvidence):
+        return (
+            f"lane {lane_id}'s pre-land review evidence is incomplete ({rev.summary(prog=prog)[1]}): "
+            f"run {prog} review {lane_id} --recover --source <url> or {prog} review {lane_id}"
+        )
     if isinstance(verdict, review_record.Running):
         return f"lane {lane_id}'s pre-land review is still running ({rev.summary(prog=prog)[1]})"
     if isinstance(verdict, review_record.PartialPanel):

@@ -38,7 +38,7 @@ class DoneLockFreeGhTests(LaneCase):
         self.git(wt, "add", "a.txt")
         self.git(wt, "commit", "-m", "add a")
         self.lane("check", "a")
-        self.lane("land", "a", "--wait", "0", "--keep")
+        self.lane("land", "a", "--wait", "0", "--keep", "--force-reason", "test")
         self.lane("review", "a")
 
         started = self.tmp / "gh-started"

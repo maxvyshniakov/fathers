@@ -88,7 +88,7 @@ class ReviewRecoverTests(LaneCase):
         wt = Path(self.record(lane_id)["worktree"])
         self.commit(wt, {file_path: content})
         self.lane("check", lane_id)
-        self.lane("land", lane_id, "--wait", "0", "--keep")
+        self.lane("land", lane_id, "--wait", "0", "--keep", "--force-reason", "test historical recovery")
         rec = self.record(lane_id)
         merge_sha = rec["landed"]["merge"]
         return rec, merge_sha
@@ -317,7 +317,7 @@ class ReviewRecoverTests(LaneCase):
 
         # Land it, then test invalid --reviewed-range is refused upfront without writing a receipt.
         self.lane("check", "act")
-        self.lane("land", "act", "--wait", "0", "--keep")
+        self.lane("land", "act", "--wait", "0", "--keep", "--force-reason", "test historical recovery")
         refused_range = self.lane(
             "review", "act", "--recover", "--source", url, "--reviewed-range", "not-a-sha..HEAD", ok=False
         )
@@ -360,8 +360,12 @@ class ReviewRecoverTests(LaneCase):
         self.assertFalse(readiness.ready)
         self.assertIn("--recover", readiness.refusal or "")
 
-        check_out = self.lane("review", "part", ok=False)
-        self.assertIn("partial", check_out.lower())
+        # OC-4 (fathers#262): rerunning `review` over PartialEvidence succeeds cleanly without --force-reason.
+        rerun_out = self.lane("review", "part")
+        self.assertIn("Review of part", rerun_out)
+        self.assertFalse(
+            [e for e in self.events_of("override") if e.get("details", {}).get("command") == "review"]
+        )
 
     def test_unavailable_source_records_clearly_without_fabricating(self) -> None:
         rec, _merge_sha = self._land_lane("unavail", "44", "lib/d.txt", "v1\n")

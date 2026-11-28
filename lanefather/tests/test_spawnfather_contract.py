@@ -65,7 +65,7 @@ class SpawnfatherContractTests(LaneCase):
             self.lane("adopt", lane_id, str(worktree), f"lane/{lane_id}")
         self.commit(worktree, {f"lib/{lane_id}.txt": f"{lane_id}\n"})
         self.lane("check", lane_id)
-        self.lane("land", lane_id, "--keep")
+        self.lane("land", lane_id, "--keep", "--force-reason", "test")
         return worktree, self.record(lane_id)
 
     def daemon(self, cwd: pathlib.Path, name: str) -> int:
@@ -108,7 +108,7 @@ class SpawnfatherContractTests(LaneCase):
                          self.lane_entries("a"))
         self.commit(worktree, {"lib/a.txt": "a\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--keep")
+        self.lane("land", "a", "--keep", "--force-reason", "test")
         target = self.cache / "lane-a-target"  # a build made it after start: done registers it on demand
         self.write(target, "debug/libcore.a", "x")
         self.write(worktree, "desktop/node_modules/pkg/index.js", "x")  # disposable build output
@@ -189,7 +189,7 @@ class SpawnfatherContractTests(LaneCase):
         self.git(worktree, "checkout", "-q", "-B", f"lane/{fix}", "integrate/q")
         self.commit(worktree, {"lib/a.txt": "a\nfixed\n"}, "fix(review): the findings")
         self.lane("check", fix, cwd=worktree)
-        self.lane("land", fix, "--keep")
+        self.lane("land", fix, "--keep", "--force-reason", "test")
         self.lane("done", fix)
         self.assertFalse(worktree.exists())
 
@@ -219,7 +219,7 @@ class SpawnfatherContractTests(LaneCase):
         worktree = pathlib.Path(self.record("a")["worktree"])
         self.commit(worktree, {"lib/a.txt": "a\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--keep")
+        self.lane("land", "a", "--keep", "--force-reason", "test")
         self.lane("done", "a")
         self.assertFalse(worktree.exists())
         self.assertEqual({"reaped"}, {state for _, _, state in self.lane_entries("a")})

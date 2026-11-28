@@ -21,7 +21,7 @@ class SmokeSkipTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.integration_moves()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "checks structure-check,lib-check")
         return self.git(self.integration, "rev-parse", "HEAD^{tree}")
 
@@ -31,7 +31,7 @@ class SmokeSkipTests(LaneCase):
         self.commit(worktree, {"docs/install.md": "journey\n"})
         self.lane("check", "b")
         runs = len(self.verify_runs())
-        output = self.lane("land", "b")
+        output = self.lane("land", "b", "--force-reason", "test")
         # lib-check is in the smoke but not in b's plan; the merge changes nothing it reads, and it passed on the
         # previous tip's tree.
         self.assertEqual(len(self.verify_runs()), runs)
@@ -50,7 +50,7 @@ class SmokeSkipTests(LaneCase):
         self.commit(worktree, {"calls/main.txt": "foo\n\n"})
         self.lane("check", "b")
         self.commit(self.integration, {"tooling/moved.txt": "moved again\n"}, "the integration moves again")
-        self.lane("land", "b")
+        self.lane("land", "b", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "checks structure-check,lib-check")
 
     def test_tooling_self_tests_leave_the_smoke_for_the_batch_gate(self):
@@ -61,7 +61,7 @@ class SmokeSkipTests(LaneCase):
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         self.integration_moves()
-        output = self.lane("land", "a")
+        output = self.lane("land", "a", "--force-reason", "test")
         self.assertEqual(self.verify_runs()[-1], "checks structure-check")
         self.assertIn("lib-check: left to the batch gate ([checks] gate_only)", output)
         post = self.post("a")

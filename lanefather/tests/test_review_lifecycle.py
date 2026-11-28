@@ -65,10 +65,10 @@ class ScopeReviewTests(LaneCase):
         self.commit(self.record(lane_id)["worktree"], changes)
         self.lane("check", lane_id)
         if land:
-            self.lane("land", lane_id)
+            self.lane("land", lane_id, "--force-reason", "test post-land")
         return self.lane("review", lane_id)
 
-    def prompt(self, name: str = "codex") -> tuple[str, str]:
+    def prompt(self, name: str = "antigravity") -> tuple[str, str]:
         """The whole prompt and its scope section, `What the change is for`."""
         prompt = (self.tmp / f"{name}.log.prompt").read_text()
         return prompt, prompt.split("## What the change is for", 1)[1].split("## The change", 1)[0]
@@ -219,11 +219,11 @@ class ReusedLaneIdReviewTests(LaneCase):
         created1 = self.record("a")["created"]
         self.assertEqual(json.loads((self.state / "a.receipt.json").read_text())["lane_created"], created1)
         self.assertEqual(json.loads((self.state / "a.first.json").read_text())["lane_created"], created1)
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test post-land")
         self.assertEqual(json.loads((self.state / "a.post-merge.json").read_text())["lane_created"], created1)
         self.lane("review", "a")
         self.assertEqual(self.review("a")["lane_created"], created1)
-        calls_after_gen1 = len(self.codex_calls())
+        calls_after_gen1 = len(self.antigravity_calls())
         # Auto-done finishes the lane after a clean review and green smoke.
         self.assertEqual(self.record("a")["status"], "done")
 
@@ -254,7 +254,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         self.lane("check", "a")
         self.assertEqual(json.loads((self.state / "a.receipt.json").read_text())["lane_created"], created2)
         self.assertEqual(json.loads((self.state / "a.first.json").read_text())["lane_created"], created2)
-        land_out = self.lane("land", "a")
+        land_out = self.lane("land", "a", "--force-reason", "test post-land")
         self.assertNotIn("review kept", land_out)
         self.assertEqual(json.loads((self.state / "a.post-merge.json").read_text())["lane_created"], created2)
 
@@ -266,7 +266,7 @@ class ReusedLaneIdReviewTests(LaneCase):
 
         # Running review on gen 2 executes a new review and records gen 2's findings.
         rev_out = self.lane("review", "a")
-        self.assertGreater(len(self.codex_calls()), calls_after_gen1)
+        self.assertGreater(len(self.antigravity_calls()), calls_after_gen1)
         self.assertIn("2 findings", rev_out)
         rev2 = self.review("a")
         self.assertEqual(rev2["lane_created"], created2)
@@ -286,7 +286,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         wt2 = self.created("a", "lib/api.txt")
         self.commit(wt2, {"lib/api.txt": "foo\ncode change\n"})
         self.lane("check", "a")
-        out2 = self.lane("land", "a")
+        out2 = self.lane("land", "a", "--force-reason", "test post-land")
         self.assertNotIn("review kept", out2)
         self.assertNotIn("review exempt", out2)
         gate = json.loads(self.lane("findings", self.tip(), "--json", ok=None))
@@ -299,7 +299,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         wt1 = self.created("a", "lib/api.txt")
         self.commit(wt1, {"lib/api.txt": "foo\ngen1\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test post-land")
         self.lane("review", "a")
         gen1_review = self.review("a")
         self.lane("review", "a", "--mark", "1", "rejected:ok", "--mark", "2", "rejected:ok")
@@ -311,7 +311,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         wt2 = self.created("a", "lib/api.txt")
         self.commit(wt2, {"lib/api.txt": "foo\ngen2\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--keep")
+        self.lane("land", "a", "--keep", "--force-reason", "test post-land")
 
         # start --fix-of a and review a --fix-lane must refuse (ignore gen-1's unmarked findings).
         out_start = self.lane("start", "b", "--fix-of", "a", "--ticket", "404", "--claims", "lib/api.txt", ok=False)
@@ -329,7 +329,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         (self.state / "b.json").write_text(json.dumps(rec_b, indent=2) + "\n")
         out_land = self.lane("land", "b", "--into", str(self.repo), ok=False)
         self.assertIn("land refused", out_land)
-        self.assertIn("main", out_land)
+        self.assertIn("no pre-land review", out_land)
 
     def test_pre_land_review_fix_in_same_lane_and_land_once(self):
         # fathers#242 (a): active lane -> review -> findings -> fix commit in same lane -> --mark -> land.
@@ -358,7 +358,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         land_out = self.lane("land", "a")
         self.assertIn("review kept", land_out)
         self.assertNotIn("kept for its review", land_out)
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), 1, "no post-land review started")
+        self.assertEqual(len(self.antigravity_calls()), 1, "no post-land review started")
         self.assertEqual(self.record("a")["status"], "done")
 
     def test_pre_land_review_refuses_planned_dirty_or_empty_active_lane(self):
@@ -408,7 +408,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         land_out = self.lane("land", "a")
         self.assertIn("review kept", land_out)
         self.assertNotIn("kept for its review", land_out)
-        self.assertEqual(sum(1 for c in self.codex_calls() if c[2] == "exec"), 1, "no post-land review started")
+        self.assertEqual(len(self.antigravity_calls()), 1, "no post-land review started")
         self.assertEqual(self.record("a")["status"], "done")
 
     def test_list_status_and_show_display_reviewed_before_land_at_short_sha(self):
@@ -483,7 +483,7 @@ class ReusedLaneIdReviewTests(LaneCase):
         wt_a = self.created("a", "lib/**")
         self.commit(wt_a, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test post-land")
         self.lane("review", "a")
 
         wt_b = self.created("b", "docs/**")
@@ -594,7 +594,7 @@ class StaleReviewAndDeltaTests(LaneCase):
         wt = self.created("a", "lib/**")
         self.commit(wt, {"lib/api.txt": "foo\nrecycled\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--keep")
+        self.lane("land", "a", "--keep", "--force-reason", "test post-land")
         created = self.record("a")["created"]
 
         live_pid = os.getpid()
@@ -633,7 +633,7 @@ class StaleReviewAndDeltaTests(LaneCase):
         wt = self.created("a", "lib/**")
         self.commit(wt, {"lib/api.txt": "foo\nforced\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--keep")
+        self.lane("land", "a", "--keep", "--force-reason", "test post-land")
         rec = self.record("a")
         tip = rec["landed"]["tip"]
 
@@ -707,7 +707,7 @@ class StaleReviewAndDeltaTests(LaneCase):
         wt = self.created("a", "lib/**")
         self.commit(wt, {"lib/api.txt": "foo\ncheckouts\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--keep")
+        self.lane("land", "a", "--keep", "--force-reason", "test post-land")
         rec = self.record("a")
         tip = rec["landed"]["tip"]
 

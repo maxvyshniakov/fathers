@@ -25,7 +25,7 @@ class RecordVerdictTests(LaneCase):
         worktree = self.created(lane_id, "lib/**")
         self.commit(worktree, {"lib/api.txt": text})
         self.lane("check", lane_id)
-        self.lane("land", lane_id)
+        self.lane("land", lane_id, "--force-reason", "test post-land review")
         return worktree
 
     def show(self, lane_id: str) -> dict[str, Any]:
@@ -38,8 +38,15 @@ class RecordVerdictTests(LaneCase):
         self.assertIn("lane a", self.lane("promote", sha, "--no-push", "--wait", "0", ok=False))
         self.assertEqual(self.record("a")["status"], "landed")
 
+        # OC-4: on a full-class lane, fileless --record --verdict approve is refused without --force-reason.
+        refused = self.lane("review", "a", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve",
+                            "--ref", REF, "--note", "clean; checked the parser edge cases", ok=False)
+        self.assertIn("requires --record <report-file>", refused)
+        self.assertFalse((self.state / "a.review.json").exists())
+
         out = self.lane("review", "a", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve",
-                        "--ref", REF, "--note", "clean; checked the parser edge cases")
+                        "--ref", REF, "--note", "clean; checked the parser edge cases",
+                        "--force-reason", "delegated verdict")
         self.assertIn("by claude-fable-5-2", out)
         self.assertIn("0 findings", out)
         rev = self.review("a")
@@ -65,11 +72,12 @@ class RecordVerdictTests(LaneCase):
         self.assertEqual(shown["status"], "finished")
         self.assertEqual(shown["recorded"]["verdict"], "approve")
         self.assertEqual(shown["recorded"]["ref"], REF)
-        self.assertEqual(shown["recorded"]["reviewer"], "claude-fable-5-2")
-        self.assertIn(f"review recorded: approve by claude-fable-5-2 at {landed_tip[:10]} ({REF})",
+        self.assertEqual(shown["recorded"]["reviewer"], "fable")
+        self.assertIn(f"review recorded: approve by fable at {landed_tip[:10]} ({REF})",
                       self.lane("show", "a"))
         self.lane("promote", sha, "--no-push", "--wait", "0")
-        self.assertFalse([e for e in self.events_of("override") if e.get("lane") == "a"])
+        self.assertFalse([e for e in self.events_of("override")
+                          if e.get("details", {}).get("command") == "promote"])
 
     def test_changes_requested_holds_promote_until_the_finding_is_marked(self) -> None:
         self.landed("c", "foo\nchanges\n")
@@ -80,7 +88,8 @@ class RecordVerdictTests(LaneCase):
         self.assertFalse((self.state / "c.review.json").exists())
 
         self.lane("review", "c", "--record", "--reviewer", "t3-delegate", "--verdict", "changes_requested",
-                  "--note", "rename the flag\nthe old name collides with --jobs", "--ref", REF)
+                  "--note", "rename the flag\nthe old name collides with --jobs", "--ref", REF,
+                  "--force-reason", "delegated verdict")
         rev = self.review("c")
         # A name the models file does not know is kept as given, as an external reviewer.
         self.assertEqual((rev["reviewer"], rev["model"], rev["cli"]), ("t3-delegate", "t3-delegate", "external"))
@@ -99,7 +108,9 @@ class RecordVerdictTests(LaneCase):
         worktree = self.created("p", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\npre\n"})
         self.lane("check", "p")
-        self.lane("review", "p", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve")
+        report = self.tmp / "clean.md"
+        report.write_text('Clean.\n\n```json\n{"findings": []}\n```\n')
+        self.lane("review", "p", "--record", str(report), "--reviewer", "claude-fable-5-2", "--verdict", "approve")
         first = self.review("p")
         self.assertTrue(first["pre_land"])
         self.assertEqual(first["tip"], self.git(worktree, "rev-parse", "HEAD"))
@@ -111,11 +122,11 @@ class RecordVerdictTests(LaneCase):
         self.lane("check", "p")
         self.assertIn("unreviewed commits since pre-land review", self.lane("land", "p", ok=False))
         # Replacing the stale review is logged, as for a review lanefather ran; land then takes it.
-        refused = self.lane("review", "p", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve",
-                            ok=False)
+        refused = self.lane("review", "p", "--record", str(report), "--reviewer", "claude-fable-5-2",
+                            "--verdict", "approve", ok=False)
         self.assertIn("review stale", refused)
         self.assertIn("--force-reason", refused)
-        self.lane("review", "p", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve",
+        self.lane("review", "p", "--record", str(report), "--reviewer", "claude-fable-5-2", "--verdict", "approve",
                   "--force-reason", "the lane moved; the reviewer read the new tip")
         self.assertEqual(self.review("p")["tip"], self.git(worktree, "rev-parse", "HEAD"))
         self.assertEqual(self.show("p")["review"]["status"], "finished")
@@ -129,9 +140,11 @@ class RecordVerdictTests(LaneCase):
         """A recorded review names the tip it reviewed; after land that is the landed tip, so a second record of
         the same lane is refused as already reviewed rather than silently replacing it."""
         self.landed("s", "foo\nlanded\n")
-        self.lane("review", "s", "--record", "--reviewer", "opus", "--verdict", "approve", "--ref", REF)
+        report = self.tmp / "clean.md"
+        report.write_text('Clean.\n\n```json\n{"findings": []}\n```\n')
+        self.lane("review", "s", "--record", str(report), "--reviewer", "opus", "--verdict", "approve", "--ref", REF)
         self.assertEqual(self.review("s")["tip"], self.record("s")["landed"]["tip"])
-        again = self.lane("review", "s", "--record", "--reviewer", "neon", "--verdict", "approve")
+        again = self.lane("review", "s", "--record", str(report), "--reviewer", "neon", "--verdict", "approve")
         self.assertIn("already reviewed", again)
         self.assertEqual(self.review("s")["reviewer"], "opus")
 
@@ -177,9 +190,13 @@ class RecordVerdictTests(LaneCase):
         worktree = self.created("d", "lib/**", "--review", "double")
         self.commit(worktree, {"lib/api.txt": "foo\ndouble\n"})
         self.lane("check", "d")
-        self.lane("land", "d")
-        self.lane("review", "d", "--record", "--reviewer", "ext-a", "--verdict", "approve", "--ref", "https://x/1")
-        self.lane("review", "d", "--record", "--reviewer", "ext-b", "--verdict", "changes_requested",
+        self.lane("land", "d", "--force-reason", "test post-land double")
+        clean = self.tmp / "clean.md"
+        clean.write_text('Clean.\n\n```json\n{"findings": []}\n```\n')
+        p1 = self.tmp / "p1.md"
+        p1.write_text(ONE_P1_REPORT)
+        self.lane("review", "d", "--record", str(clean), "--reviewer", "ext-a", "--verdict", "approve", "--ref", "https://x/1")
+        self.lane("review", "d", "--record", str(p1), "--reviewer", "ext-b", "--verdict", "changes_requested",
                   "--note", "fix it", "--ref", "https://x/2")
         rev = self.review("d")
         self.assertEqual(rev["verdict"], "changes_requested")

@@ -8,19 +8,24 @@ import shutil
 from typing import Any
 import unittest
 
-from support import NO_FINDINGS, SPREAD_FINDINGS, TWO_FINDINGS, LaneCase
+from support import MODELS_TABLE, NO_FINDINGS, SPREAD_FINDINGS, TWO_FINDINGS, LaneCase
 
 
 class LaneReviewTests(LaneCase):
-    """#570: one independent review per lane, Sol 6.1 at medium effort unless Codex has under 15% of its weekly limit
-    left or cannot run the model, then Opus 5.5 at medium effort."""
+    """#570: one independent review per lane; tests legacy Sol/Opus models.toml table and fallback behavior."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.tmp / "table", "models.toml", MODELS_TABLE)
+        self.env["LANEFATHER_MODELS"] = str(self.tmp / "table" / "models.toml")
 
     def landed(self, lane_id: str, path: str = "lib/api.txt", text: str = "foo\nbaz\n",
                extra: tuple[str, ...] = ()) -> str:
         worktree = self.created(lane_id, path)
         self.commit(worktree, {path: text})
         self.lane("check", lane_id)
-        self.lane("land", lane_id, *extra)
+        force = () if "--force-reason" in extra or path.endswith(".md") else ("--force-reason", "test post-land review")
+        self.lane("land", lane_id, *extra, *force)
         return worktree
 
     def test_sol_reviews_the_lane_diff_against_its_base_in_a_detached_checkout(self):
@@ -59,7 +64,7 @@ class LaneReviewTests(LaneCase):
                          [(1, "P1", "lib/api.txt", 2, None), (2, "P2", "lib/api.txt", 1, None)])
         ledger = (self.state / "ledger.log").read_text()
         self.assertRegex(ledger, r"review a finished reviewer=sol model=gpt-6\.1-sol effort=medium left=73 "
-                                 r"seconds=\d+ findings=2 p1=1 p2=1 p3=0")
+                                 r"seconds=\d+ findings=2 p0=0 p1=1 p2=1 p3=0")
         # Exactly one review per lane: a second run shows the first.
         self.assertIn("already reviewed", self.lane("review", "a"))
         self.assertEqual(len(self.codex_calls()), 2)
@@ -204,12 +209,16 @@ class ReviewGateCase(LaneCase):
     def setUp(self):
         super().setUp()
         self.git(self.repo, "branch", "dev")
+        self.write(self.tmp / "table", "models.toml", MODELS_TABLE)
+        self.env["LANEFATHER_MODELS"] = str(self.tmp / "table" / "models.toml")
 
     def landed(self, lane_id: str, path: str, text: str) -> str:
         worktree = self.created(lane_id, path)
         self.commit(worktree, {path: text})
         self.lane("check", lane_id)
-        self.lane("land", lane_id)
+        is_plain_docs = path in ("docs/guide.md", "README.md", "lib/notes.md")
+        force = () if is_plain_docs else ("--force-reason", "test post-land review")
+        self.lane("land", lane_id, *force)
         return worktree
 
 
@@ -224,6 +233,8 @@ class ReviewGateTests(ReviewGateCase):
         worktree = self.created("b", "lib/b.txt")
         self.commit(worktree, {"lib/b.txt": "b\n"})
         self.lane("check", "b")
+        self.review_text.write_text(NO_FINDINGS)
+        self.lane("review", "b")
         previous = self.tip()
         blocked = self.lane("land", "b", ok=False)
         self.assertEqual(self.tip(), previous)
@@ -250,12 +261,14 @@ class ReviewGateTests(ReviewGateCase):
         worktree = self.created("c", "lib/c.txt")
         self.commit(worktree, {"lib/c.txt": "c\n"})
         self.lane("check", "c")
+        self.review_text.write_text(NO_FINDINGS)
+        self.lane("review", "c")
         self.assertIn("P3, does not block", self.lane("land", "c"))
         self.assertEqual(self.record("c")["overrides"], [])
 
         # Plural list summary and fix lane blocked by an unrelated open review.
         self.review_text.write_text(TWO_FINDINGS)
-        self.lane("review", "c")
+        self.lane("review", "c", "--force-reason", "re-review with findings")
         plural = self.lane("list")
         self.assertIn("2 finished reviews with unmarked findings:", plural.splitlines()[-1])
         self.lane("review", "a", "--mark", "1", "rejected:known")  # still has #3, #4 P3; reopen blocking via c
@@ -404,7 +417,7 @@ class ReviewGateTests(ReviewGateCase):
         (self.state / "old-fix.json").write_text(json.dumps(old))
         self.commit(worktree, {"calls/old-fix.txt": "foo\n"})
         self.lane("check", "old-fix")
-        self.assertIn("review not started", self.lane("land", "old-fix"))
+        self.assertIn("review not started", self.lane("land", "old-fix", "--force-reason", "test old-fix land"))
         self.assertFalse((self.state / "old-fix.review.json").exists())
 
     def test_fix_registration_requires_finished_reviews_with_unmarked_findings(self):
@@ -452,7 +465,7 @@ class ReviewGateTests(ReviewGateCase):
         worktree = self.record("a")["worktree"]
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--into", str(self.integration))
+        self.lane("land", "a", "--into", str(self.integration), "--force-reason", "test post-land review")
         self.lane("review", "a")
         output = self.lane("review", "a", "--fix-lane")
         self.assertIn("git checkout -B lane/a-review-fixes integrate/q", output)
@@ -474,7 +487,7 @@ class ReviewGateTests(ReviewGateCase):
         self.lane("start", "a", "--ticket", "404", "--base", self.tip(), "--claims", "lib/**", "--create")
         self.commit(self.record("a")["worktree"], {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--into", str(self.integration))
+        self.lane("land", "a", "--into", str(self.integration), "--force-reason", "test post-land review")
         self.lane("review", "a")
         self.git(self.integration, "checkout", "-q", "--detach", self.record("a")["landed"]["previous"])
         output = self.lane("review", "a", "--fix-lane", ok=False)
@@ -487,7 +500,7 @@ class ReviewGateTests(ReviewGateCase):
         self.lane("start", "a", "--ticket", "404", "--base", self.tip(), "--claims", "lib/**", "--create")
         self.commit(self.record("a")["worktree"], {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a", "--into", str(self.integration))
+        self.lane("land", "a", "--into", str(self.integration), "--force-reason", "test post-land review")
         self.lane("review", "a")
         record = self.record("a")
         gone = str(self.tmp / "gone-integration")
@@ -504,7 +517,7 @@ class ReviewGateTests(ReviewGateCase):
         worktree = self.created("a", "lib/api.txt")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n", "docs/guide.md": "foo\n"})
         self.assertIn("claims widened: docs/guide.md", self.lane("check", "a"))
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test post-land review")
         self.lane("review", "a")
         self.start("b", "docs/**")
         output = self.lane("review", "a", "--fix-lane")

@@ -265,7 +265,7 @@ full = ["lib/**"]
         wt = self.created("ext", "lib/**")
         self.commit(wt, {"lib/api.txt": "foo\next\n"})
         self.lane("check", "ext")
-        self.lane("land", "ext")
+        self.lane("land", "ext", "--force-reason", "test post-land record")
 
         report = self.tmp / "external-review.md"
         report.write_text(ONE_P1_REPORT)
@@ -300,12 +300,12 @@ full = ["lib/**"]
         wt_a = self.created("ba", "lib/**")
         self.commit(wt_a, {"lib/api.txt": "foo\nba\n"})
         self.lane("check", "ba")
-        self.lane("land", "ba")
+        self.lane("land", "ba", "--force-reason", "test batch review")
 
         wt_b = self.created("bb", "lib/extra.txt")
         self.commit(wt_b, {"lib/extra.txt": "bb\n"})
         self.lane("check", "bb")
-        self.lane("land", "bb")
+        self.lane("land", "bb", "--force-reason", "test batch review")
 
         sha = self.tip()
         # Neither lane has an individual review -> promote is refused.
@@ -382,7 +382,7 @@ full = ["docs/specs/**"]
         wt = self._create_with("specdoc", "docs/specs/**")
         self.commit(wt, {"docs/specs/arch.md": "# Spec\n"})
         self.lane("check", "specdoc")
-        out = self.lane("land", "specdoc")
+        out = self.lane("land", "specdoc", "--force-reason", "test post-land full")
         self.assertNotIn("review exempt", out)
         self.assertEqual(self.record("specdoc")["landed"]["review_class"], "full")
         self.assertFalse((self.state / "specdoc.review.json").exists())
@@ -391,7 +391,7 @@ full = ["docs/specs/**"]
         wt2 = self._create_with("forcedfull", "docs/notes/**", "--review", "full")
         self.commit(wt2, {"docs/notes/a.md": "hi\n"})
         self.lane("check", "forcedfull")
-        out2 = self.lane("land", "forcedfull")
+        out2 = self.lane("land", "forcedfull", "--force-reason", "test post-land full")
         self.assertNotIn("review exempt", out2)
         self.assertEqual(self.record("forcedfull")["landed"]["review_class"], "full")
 
@@ -405,7 +405,7 @@ full = ["lib/**"]
         wt = self._create_with("undec", "styles/**")
         self.commit(wt, {"styles/a.css": "body {}\n"})
         self.lane("check", "undec")
-        out = self.lane("land", "undec")
+        out = self.lane("land", "undec", "--force-reason", "test post-land undeclared")
         self.assertNotIn("review exempt", out)
         self.assertEqual(self.record("undec")["landed"]["review_class"], "full")
         self.assertFalse((self.state / "undec.review.json").exists())
@@ -480,13 +480,13 @@ double = ["lib/core/**"]
         wt_a = self.created("b1", "lib/a.txt")
         self.commit(wt_a, {"lib/a.txt": "a\n"})
         self.lane("check", "b1")
-        self.lane("land", "b1")
+        self.lane("land", "b1", "--force-reason", "test batch review")
         merge_b1 = self.record("b1")["landed"]["merge"]
 
         wt_b = self.created("b2", "lib/b.txt")
         self.commit(wt_b, {"lib/b.txt": "b\n"})
         self.lane("check", "b2")
-        self.lane("land", "b2")
+        self.lane("land", "b2", "--force-reason", "test batch review")
         sha = self.tip()
 
         clean = self.tmp / "clean.md"

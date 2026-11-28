@@ -41,12 +41,16 @@ REVERSED_TABLE = textwrap.dedent("""\
 
 
 class ReviewCase(LaneCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.table(MODELS_TABLE)
+
     def landed(self, lane_id: str = "a", path: str = "lib/api.txt", text: str = "foo\nbaz\n", *,
                agent: str | None = None) -> str:
         worktree = self.created(lane_id, path)
         self.commit(worktree, {path: text})
         self.lane("check", lane_id, *(("--agent", agent) if agent else ()))
-        self.lane("land", lane_id)
+        self.lane("land", lane_id, "--force-reason", "test post-land review")
         return worktree
 
     def configure(self, text: str) -> None:
@@ -334,7 +338,7 @@ class PanelTests(ReviewCase):
         self.scoped("a", "--ticket", "161", "--decision", decision)
         self.commit(self.record("a")["worktree"], {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test post-land panel")
         self.lane("review", "a")
         prompt = (self.tmp / "codex.log.prompt").read_text()
         self.assertEqual(prompt, (self.tmp / "claude.log.prompt").read_text(), "one identical prompt")
@@ -481,9 +485,9 @@ class ChosenReviewerTests(ReviewCase):
         self.landed()
         self.lane("review", "a", "--reviewer", "both")
         receipt = self.review("a")
-        self.assertEqual(receipt["forced"], {"by": "flag", "reviewers": ["sol", "opus"]})
+        self.assertEqual(receipt["forced"], {"by": "flag", "reviewers": ["carbon", "fable"]})
         self.assertEqual([(f["n"], f["reviewer"]) for f in receipt["findings"]],
-                         [(1, "sol"), (2, "sol"), (3, "opus"), (4, "opus")])
+                         [(1, "carbon"), (2, "carbon"), (3, "fable"), (4, "fable")])
         for number in ("1", "2", "3"):
             self.assertIn("unmarked", self.lane("review", "a", "--mark", number, "rejected:not here"))
         done = self.lane("review", "a", "--mark", "4", "rejected:not here")

@@ -46,7 +46,7 @@ UNRESOLVED: Any = object()
 
 DEFAULT_RERUNS = 5
 DEFAULT_RERUN_WAIT = float(settings.DEFAULT_RERUN_WAIT)
-RERUN_MAX_JOBS = 2
+RERUN_MAX_JOBS = 1
 
 
 class CheckClass(StrEnum):

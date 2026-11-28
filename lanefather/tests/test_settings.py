@@ -192,7 +192,7 @@ class SettingsTests(_SettingsHelpers, LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\na\n"})
         self.lane("check", "a")
-        self.assertIn("review not started (lanefather settings review.start=manual)", self.lane("land", "a"))
+        self.assertIn("review not started (lanefather settings review.start=manual)", self.lane("land", "a", "--force-reason", "test"))
 
     def test_the_saved_floor_sets_admission_capabilities_and_the_refusal_until_reset(self) -> None:
         self.env["LANEFATHER_DISK_FREE_GB"] = "100"

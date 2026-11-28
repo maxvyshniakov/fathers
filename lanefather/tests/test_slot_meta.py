@@ -41,7 +41,7 @@ class SlotMetaTests(LaneCase):
         self.assertEqual((check["phase"], check["plan"], check["checks"]),
                          ("check", plan_key(["structure-check", "lib-check"]), "2"))
         self.integration_moves()
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         smoke = self.requests()[-1]
         self.assertEqual(smoke["phase"], "post-merge")
         self.assertEqual(smoke["plan"], plan_key(["structure-check", "lib-check"]))
@@ -62,7 +62,7 @@ class SlotMetaTests(LaneCase):
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/extra.txt": "a\n"})
         self.lane("check", "a")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         self.lane("promote", self.tip(), "--no-push", "--wait", "0")
         gate = self.requests()[-1]

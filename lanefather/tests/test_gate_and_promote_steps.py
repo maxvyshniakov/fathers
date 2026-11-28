@@ -35,6 +35,7 @@ class PromoteStepsTests(unittest.TestCase):
                 "review_refusals",
                 "perf_suite",
                 "publish_refs",
+                "prune_landed",
                 "after_promote",
                 "release_comments",
                 "overall_review",

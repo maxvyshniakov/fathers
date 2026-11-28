@@ -404,9 +404,6 @@ def merge(
         )
         if problem:
             problems.append(problem)
-        pre_land_problem = review.pre_land_review_problem(store, record, main, tip, tree, integration, prog=prog)
-        if pre_land_problem:
-            problems.append(pre_land_problem)
         if already_merged_repair:
             repaired_merge = _find_merge_commit(integration, tip)
             if repaired_merge:
@@ -421,6 +418,12 @@ def merge(
         class_problems = review_class.land_problems(
             record, lane_stats, store.project, root=main, is_fix_lane=is_fix_lane, receipt=receipt,
         )
+        pre_land_problem = review.pre_land_review_problem(
+            store, record, main, tip, tree, integration, prog=prog,
+            stats=lane_stats, receipt=receipt, is_fix_lane=is_fix_lane, class_problems=class_problems,
+        )
+        if pre_land_problem:
+            problems.append(pre_land_problem)
         problems.extend(class_problems)
         if problems and not force_reason:
             raise LaneError("land refused: " + "; ".join(problems))

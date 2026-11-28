@@ -425,7 +425,7 @@ class UnblockedAfterRerunTests(LaneCase):
         self.assertIn("raw verification RED; every red check is flaky-under-load or pre-existing: "
                       "the classified receipt is green", output)
         self.env.pop("UNBLOCK_FAIL_FIRST", None)
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test unblock land")
 
     def test_children_stay_unresolved_when_prerequisite_fails_rerun_too(self):
         runs_log = self.install_unblock_verify(
@@ -606,7 +606,7 @@ class UnblockedAfterRerunTests(LaneCase):
         self.assertEqual([e["check"] for e in receipt["classification"]["checks"]], ["verify:unit"])
         self.assertEqual(receipt["check_results"]["browser:story"]["status"], "passed")
         self.env.pop("PROD_FAIL_FIRST", None)
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test producer unblock land")
 
     def test_whole_suite_plan_unblocks_without_narrowing_suite_to_single_check(self):
         runs_log = self.tmp / "whole-suite-runs.log"

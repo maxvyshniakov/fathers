@@ -62,7 +62,7 @@ class FinishedLaneTests(LaneCase):
         worktree = self.agent_lane(lane_id, claim)
         saved = self.comments.read_text()
         self.comments.write_text(json.dumps([]))
-        self.lane("land", lane_id)
+        self.lane("land", lane_id, "--force-reason", "test")
         self.assertIn("gh issue comment 404", self.lane("review", lane_id))
         self.comments.write_text(saved)
         self.assertEqual(self.record(lane_id)["status"], "landed")
@@ -71,7 +71,7 @@ class FinishedLaneTests(LaneCase):
     def test_marking_the_last_finding_removes_worktree_branches_and_scratch(self):
         self.review_text.write_text(TWO_FINDINGS)
         worktree = self.agent_lane("a", "lib/a.txt")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.lane("review", "a")
         self.lane("review", "a", "--mark", "1", "rejected:not a bug")
         self.assertTrue(worktree.exists())
@@ -83,7 +83,7 @@ class FinishedLaneTests(LaneCase):
     def test_a_kept_lane_survives_auto_done_and_done_finished_until_keep_off(self):
         worktree = self.agent_lane("a", "lib/a.txt")
         self.assertIn("Lane a kept", self.lane("keep", "a"))
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertIn("Lane a kept (lanefather keep)", self.lane("review", "a"))
         self.assertTrue(worktree.exists())
         self.assertTrue(self.record("a")["landed"]["keep"], "the flag older installs read")
@@ -109,7 +109,7 @@ class FinishedLaneTests(LaneCase):
         configured.write_text((self.integration / ".lanefather.toml").read_text() + "\n[done]\nauto = false\n")
         self.env["LANEFATHER_CONFIG"] = str(configured)
         worktree = self.agent_lane("a", "lib/a.txt")
-        self.lane("land", "a")
+        self.lane("land", "a", "--force-reason", "test")
         self.assertIn("auto-done is off ([done] auto = false)", self.lane("review", "a"))
         self.assertTrue(worktree.exists())
         self.lane("done", "--finished")
@@ -219,7 +219,7 @@ class FinishedLaneTests(LaneCase):
         )
         try:
             worktree = self.agent_lane("a", "lib/a.txt")
-            self.lane("land", "a")
+            self.lane("land", "a", "--force-reason", "test")
             self.assertIn("python3 install.py spawnfather", self.lane("review", "a"))
             self.assertTrue(worktree.exists())
             self.assertIn("1 refused", self.lane("done", "--finished"))
@@ -257,13 +257,15 @@ class FinishedLaneTests(LaneCase):
         other, state = self.add_project("other", [{"id": "b-norepo", "common_dir": None},
                                                   {"id": "c-moved", "landed": {"integration": "/nowhere/moved"}},
                                                   {"id": "o"}])
+        # Give c-moved an unmerged commit so neither integration (gone) nor main holds it.
+        self.commit(other / ".claude" / "worktrees" / "lane-c-moved", {"unmerged.txt": "keep\n"}, "unmerged")
         worktree = self.landed_unfinished("a", "lib/a.txt")
         with self.below_floor(until="a"):
             output = self.start_n()
         self.assertIn("skipped gone: config not found", output)
         self.assertIn("refused: lane b-norepo names no repository that exists", output)
         self.assertIn("2 refused", output)
-        self.assertIn("integration worktree /nowhere/moved is gone", output)
+        self.assertIn("has commits that are not in", output)
         self.assertEqual(self.other_status(state, "o"), "done")
         self.assertEqual(self.other_status(state, "c-moved"), "landed")
         self.assertTrue((other / ".claude" / "worktrees" / "lane-c-moved").exists())
