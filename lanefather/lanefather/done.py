@@ -712,7 +712,7 @@ def finish_refusals(
         cleared = readiness.cleared
         holding_bases = _commit_holding_bases(main, integration, project)
         holding_shas = tuple(sha for _, sha in holding_bases)
-        targets = integration if integration else ", ".join(name for name, _ in holding_bases)
+        targets = ", ".join(name for name, _ in holding_bases) if holding_bases else (integration or "")
         if not holding_bases:
             named = field(record, "landed").get("integration") or record.get("integration")
             refusals.append(

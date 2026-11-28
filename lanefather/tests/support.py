@@ -1024,10 +1024,19 @@ class LaneCase(unittest.TestCase):
                     break
                 time.sleep(0.05)
 
+    def record_clean_review(self, lane_id: str, reviewer: str = "carbon") -> pathlib.Path:
+        """Record a clean fenced-JSON review report for `lane_id` via `review --record <file>`."""
+        report = self.tmp / f"clean-review-{lane_id}.md"
+        report.write_text(NO_FINDINGS)
+        self.lane("review", lane_id, "--record", str(report), "--reviewer", reviewer)
+        return report
+
     def background_land(self, lane_id: str, hold: pathlib.Path, **env: str) -> subprocess.Popen[str]:
         """lanefather land in the background; its post-merge smoke holds until `hold` exists."""
+        if not (self.state / f"{lane_id}.review.json").exists():
+            self.record_clean_review(lane_id)
         process = subprocess.Popen(
-            [sys.executable, "-m", "lanefather", "land", lane_id, "--force-reason", "test background land"],
+            [sys.executable, "-m", "lanefather", "land", lane_id],
             cwd=self.integration,
             env={**self.env, "FIXTURE_HOLD": f"post-merge-{lane_id}:{hold}", **env},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,

@@ -150,10 +150,11 @@ class ClearedPostMergeTests(LaneCase):
         worktree = pathlib.Path(self.created(lane_id, "lib/**"))
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", lane_id)
+        self.record_clean_review(lane_id)
         # The integration moves on with a change every check reads, so the whole smoke runs.
         self.integration_moves()
         self.env["FIXTURE_STATUS"] = f"post-merge-{lane_id}:lib-check=failed"
-        self.assertIn("post-merge red", self.lane("land", lane_id, "--force-reason", "test", ok=False))
+        self.assertIn("post-merge red", self.lane("land", lane_id, "--keep", ok=False))
         del self.env["FIXTURE_STATUS"]
         self.assertEqual(self.record(lane_id)["post_merge"]["status"], "red")
         return worktree
@@ -163,8 +164,9 @@ class ClearedPostMergeTests(LaneCase):
         worktree = self.created(lane_id, path.split("/")[0] + "/**")
         self.commit(worktree, {path: f"{lane_id}\n"})
         self.lane("check", lane_id)
+        self.record_clean_review(lane_id)
         self.commit(self.integration, {f"tooling/moved-{lane_id}.txt": "moved on\n"}, "the integration moves on")
-        self.assertIn("post-merge green", self.lane("land", lane_id, "--force-reason", "test"))
+        self.assertIn("post-merge green", self.lane("land", lane_id, "--keep"))
         return self.record(lane_id)["landed"]["merge"]
 
     def test_done_refuses_a_red_lane_without_later_evidence(self):
@@ -185,7 +187,7 @@ class ClearedPostMergeTests(LaneCase):
         self.assertEqual((cleared["kind"], cleared["receipt"], cleared["sha"]), ("post-merge", receipt, merge))
         ledger = (self.state / "ledger.log").read_text()
         self.assertIn(f"post-merge red cleared by the post-merge smoke of b {merge[:10]} ({receipt})", ledger)
-        self.assertNotIn("override done", ledger)
+        self.assertNotIn("override", ledger)
 
     def test_a_green_smoke_that_finished_in_the_red_smokes_second_clears_it(self):
         # CI run 43896662055 (Linux): the stamps have one-second resolution, and on a fast runner the later lane's

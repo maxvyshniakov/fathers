@@ -80,7 +80,7 @@ ledger.log.
 "rejected", "unmarked"}]}` from the run history (`<state>/history/`, lanefather.history), heaviest first. `--days 0`
 reads everything kept (twelve months). `reviewers` (fathers#151) counts the finished review receipts of the window
 (and lane) per reviewer alias: its reviews, its failed panel runs, its findings by severity and their marks now, so
-Sol and Opus compare as reviewers.
+Carbon and Fable compare as reviewers.
 
 ## Action command `--json` replies (`start`, `check`, `land`, `promote`, `done`, `smoke`)
 

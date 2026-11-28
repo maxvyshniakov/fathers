@@ -224,6 +224,162 @@ class OC4PreLandReviewAndPromotePruneTests(LaneCase):
         self.assertTrue(pathlib.Path(wt2).exists())
         self.git(self.repo, "worktree", "unlock", wt2)
 
+    def test_promote_prune_respects_done_auto_false(self) -> None:
+        self.git(self.repo, "branch", "dev")
+        # Disable [done] auto in repo config so step_prune_landed is a no-op.
+        cfg_path = self.integration / ".lanefather.toml"
+        cfg_path.write_text(cfg_path.read_text() + "\n[done]\nauto = false\n")
+        self.git(self.integration, "add", ".lanefather.toml")
+        self.git(self.integration, "commit", "-qm", "disable done.auto")
+
+        wt = self.created("na", "lib/na.txt")
+        self.commit(wt, {"lib/na.txt": "no auto\n"})
+        self.lane("check", "na")
+        self.lane("review", "na", "--record", str(self._clean_report("na.md")), "--reviewer", "carbon")
+        self.lane("land", "na")
+        self.assertEqual(self.record("na")["status"], "landed")
+
+        sha = self.tip()
+        out = self.lane("promote", sha, "--no-push", "--wait", "0")
+        self.assertIn(f"Promoted {sha[:10]}", out)
+        # Because [done] auto = false, na stays landed and its worktree remains intact.
+        self.assertEqual(self.record("na")["status"], "landed")
+        self.assertTrue(pathlib.Path(wt).exists())
+
+    def test_promote_prune_leaves_unreviewed_or_unmarked_lane_landed(self) -> None:
+        self.git(self.repo, "branch", "dev")
+        wt = self.created("unrev", "lib/unrev.txt")
+        self.commit(wt, {"lib/unrev.txt": "unreviewed\n"})
+        self.lane("check", "unrev")
+        self.lane("land", "unrev", "--force-reason", "test unreviewed promote")
+        self.assertEqual(self.record("unrev")["status"], "landed")
+
+        sha = self.tip()
+        out = self.lane("promote", sha, "--no-push", "--wait", "0", "--force-reason", "emergency promote")
+        self.assertIn(f"Promoted {sha[:10]}", out)
+        # Unreviewed lane is not settled by step_prune_landed.
+        self.assertEqual(self.record("unrev")["status"], "landed")
+        self.assertTrue(pathlib.Path(wt).exists())
+
+    def test_promote_prune_emits_done_refused_and_exits_zero_on_cleanup_refusal(self) -> None:
+        self.git(self.repo, "branch", "dev")
+        wt = self.created("dirty", "lib/dirty.txt")
+        self.commit(wt, {"lib/dirty.txt": "clean commit\n"})
+        self.lane("check", "dirty")
+        self.lane("review", "dirty", "--record", str(self._clean_report("dirty.md")), "--reviewer", "carbon")
+        self.lane("land", "dirty", "--keep")
+        self.lane("keep", "dirty", "--off")
+        # Dirty the worktree so unattended done refuses cleanup.
+        (pathlib.Path(wt) / "uncommitted.txt").write_text("wip\n")
+
+        sha = self.tip()
+        out = self.lane("promote", sha, "--no-push", "--wait", "0")
+        self.assertIn(f"Promoted {sha[:10]}", out)
+        self.assertEqual(self.record("dirty")["status"], "landed")
+        refused_events = [
+            e for e in self.events_of("lane.done_refused")
+            if e.get("subject", {}).get("id") == "dirty"
+        ]
+        self.assertTrue(refused_events, "expected lane.done_refused event when unattended prune refuses")
+
+    def test_fileless_force_reason_on_double_lane_and_combined_override_reasons(self) -> None:
+        wt = self.created("dbl", "lib/dbl.txt", "--review", "double")
+        self.commit(wt, {"lib/dbl.txt": "double lane\n"})
+        self.lane("check", "dbl")
+
+        # Fileless --record --verdict approve on double lane is refused without --force-reason.
+        refused = self.lane(
+            "review", "dbl", "--record", "--reviewer", "carbon", "--verdict", "approve", ok=False,
+        )
+        self.assertIn("requires --record <report-file>", refused)
+
+        # With --force-reason, fileless recording succeeds and logs the fileless reason.
+        self.lane(
+            "review", "dbl", "--record", "--reviewer", "carbon", "--verdict", "approve",
+            "--force-reason", "delegated carbon verdict",
+        )
+        self.lane(
+            "review", "dbl", "--record", "--reviewer", "fable", "--verdict", "approve",
+            "--force-reason", "delegated fable verdict",
+        )
+        rev = self.review("dbl")
+        self.assertEqual(len(rev["panel"]), 2)
+
+        # Replacing the already-finished double review with another fileless --force-reason logs BOTH reasons.
+        self.lane(
+            "review", "dbl", "--record", "--reviewer", "carbon", "--verdict", "approve",
+            "--force-reason", "re-record fileless",
+        )
+        review_overrides = [
+            e for e in self.events_of("override")
+            if e.get("subject", {}).get("id") == "dbl" and e.get("details", {}).get("command") == "review"
+        ]
+        self.assertIn("reviewed again", review_overrides[-1]["details"]["refusals"])
+        self.assertIn("fileless --record on double lane", review_overrides[-1]["details"]["refusals"])
+
+    def test_pre_land_review_problem_direct_without_stats_p0_message_and_exempt_partial_evidence(self) -> None:
+        from lanefather import state as lf_state
+        from lanefather.errors import LaneError
+
+        wt = self.created("dir", "lib/dir.txt")
+        tip = self.commit(wt, {"lib/dir.txt": "direct\n"})
+        tree = self.git(wt, "rev-parse", "HEAD^{tree}")
+        self.lane("check", "dir")
+
+        cfg = config.load(self.integration / ".lanefather.toml")
+        store = lf_state.Store(cfg, directory=self.state)
+        rec = store.load("dir")
+
+        # Direct call without stats= computes diff_stats from integration and reports Absent.
+        problem = review.pre_land_review_problem(
+            store, rec, str(self.repo), tip, tree, str(self.integration),
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("has no pre-land review", problem)
+
+        # Missing integration directory raises LaneError instead of FileNotFoundError.
+        with self.assertRaises(LaneError):
+            review.pre_land_review_problem(
+                store, rec, str(self.repo), tip, tree, str(self.tmp / "missing-integration"),
+            )
+
+        # P0 finding appears in the refusal message even when default [review].blocks is ("P1", "P2").
+        p0_report = self.tmp / "p0.md"
+        p0_report.write_text(textwrap.dedent("""\
+            Critical.
+
+            ```json
+            {"findings": [{"severity": "P0", "category": "bug", "file": "lib/dir.txt", "line": 1,
+                           "title": "critical crash", "detail": "always crashes"}]}
+            ```
+        """))
+        self.lane("review", "dir", "--record", str(p0_report), "--reviewer", "carbon")
+        p0_problem = review.pre_land_review_problem(
+            store, rec, str(self.repo), tip, tree, str(self.integration),
+        )
+        self.assertIsNotNone(p0_problem)
+        assert p0_problem is not None
+        self.assertIn("P0", p0_problem)
+
+        # PartialEvidence is waived for an exempt (`--review none`) lane.
+        wt_ex = self.created("ex", "docs/ex.md", "--review", "none", "--review-reason", "docs only")
+        ex_tip = self.commit(wt_ex, {"docs/ex.md": "hello\n"})
+        ex_tree = self.git(wt_ex, "rev-parse", "HEAD^{tree}")
+        ex_rec = store.load("ex")
+        (self.state / "ex.review.json").write_text(json.dumps({
+            "version": 1, "label": "ex", "kind": "lane", "lane": "ex", "ticket": "404",
+            "lane_created": ex_rec["created"], "pre_land": True, "tip": ex_tip, "tree": ex_tree,
+            "status": "finished", "recovered": True, "evidence_source": "historical",
+            "complete": False, "incomplete_reasons": ["missing disposition"],
+            "findings": [], "finished": "2026-11-28T00:02:00Z",
+        }))
+        self.assertIsNone(
+            review.pre_land_review_problem(
+                store, ex_rec, str(self.repo), ex_tip, ex_tree, str(self.integration),
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,11 +32,10 @@ class RecordVerdictTests(LaneCase):
         return json.loads(self.lane("show", lane_id, "--json"))
 
     def test_an_approve_verdict_finishes_the_lane_without_force_reason(self) -> None:
-        self.landed("a", "foo\napproved\n")
-        # LANEFATHER_REVIEW_START=manual: no review, so promote refuses and the lane stays landed.
-        sha = self.tip()
-        self.assertIn("lane a", self.lane("promote", sha, "--no-push", "--wait", "0", ok=False))
-        self.assertEqual(self.record("a")["status"], "landed")
+        self.git(self.repo, "branch", "dev")
+        worktree = self.created("a", "lib/**")
+        tip = self.commit(worktree, {"lib/api.txt": "foo\napproved\n"})
+        self.lane("check", "a")
 
         # OC-4: on a full-class lane, fileless --record --verdict approve is refused without --force-reason.
         refused = self.lane("review", "a", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve",
@@ -44,40 +43,59 @@ class RecordVerdictTests(LaneCase):
         self.assertIn("requires --record <report-file>", refused)
         self.assertFalse((self.state / "a.review.json").exists())
 
-        out = self.lane("review", "a", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve",
-                        "--ref", REF, "--note", "clean; checked the parser edge cases",
-                        "--force-reason", "delegated verdict")
+        clean = self.tmp / "clean-a.md"
+        clean.write_text('Clean.\n\n```json\n{"findings": []}\n```\n')
+        out = self.lane("review", "a", "--record", str(clean), "--reviewer", "claude-fable-5-2", "--verdict", "approve",
+                        "--ref", REF, "--note", "clean; checked the parser edge cases")
         self.assertIn("by claude-fable-5-2", out)
         self.assertIn("0 findings", out)
         rev = self.review("a")
-        record = self.record("a")
         self.assertEqual((rev["status"], rev["recorded"], rev["verdict"], rev["ref"], rev["findings"]),
                          ("finished", True, "approve", REF, []))
         self.assertEqual(rev["note"], "clean; checked the parser edge cases")
-        self.assertIsNone(rev["source_file"])
-        # Bound to the landed tip and its tree, as a review lanefather runs is.
-        landed_tip = record["landed"]["tip"]
-        self.assertEqual(rev["tip"], landed_tip)
-        self.assertEqual(rev["tree"], self.git(self.repo, "rev-parse", landed_tip + "^{tree}"))
-        report = (self.state / "reviews" / "a.md").read_text()
-        self.assertIn(REF, report)
-        self.assertIn('"verdict": "approve"', report)
+        self.assertEqual(rev["source_file"], str(clean.resolve()))
+        # Bound to the reviewed tip and its tree, as a review lanefather runs is.
+        self.assertEqual(rev["tip"], tip)
+        self.assertEqual(rev["tree"], self.git(self.repo, "rev-parse", tip + "^{tree}"))
         ledger = [e for e in self.events_of("review.finished") if e.get("details", {}).get("recorded")]
         self.assertEqual(ledger[-1]["details"]["verdict"], "approve")
         self.assertEqual(ledger[-1]["details"]["ref"], REF)
 
-        # The recorded review settles the lane on its own, and promote takes it without an override.
+        # Landing with the recorded pre-land review settles the lane directly, and promote needs zero overrides.
+        self.lane("land", "a")
+        sha = self.tip()
+        record = self.record("a")
         self.assertEqual(record["status"], "done")
         shown = self.show("a")["review"]
         self.assertEqual(shown["status"], "finished")
         self.assertEqual(shown["recorded"]["verdict"], "approve")
         self.assertEqual(shown["recorded"]["ref"], REF)
         self.assertEqual(shown["recorded"]["reviewer"], "fable")
-        self.assertIn(f"review recorded: approve by fable at {landed_tip[:10]} ({REF})",
+        self.assertIn(f"review recorded: approve by fable at {tip[:10]} ({REF})",
                       self.lane("show", "a"))
         self.lane("promote", sha, "--no-push", "--wait", "0")
-        self.assertFalse([e for e in self.events_of("override")
-                          if e.get("details", {}).get("command") == "promote"])
+        self.assertEqual(self.events_of("override"), [])
+
+    def test_fileless_approve_verdict_on_landed_full_lane_requires_force_reason(self) -> None:
+        self.landed("b", "foo\nfileless\n")
+        sha = self.tip()
+        self.assertIn("lane b", self.lane("promote", sha, "--no-push", "--wait", "0", ok=False))
+        self.assertEqual(self.record("b")["status"], "landed")
+
+        out = self.lane("review", "b", "--record", "--reviewer", "claude-fable-5-2", "--verdict", "approve",
+                        "--ref", REF, "--note", "delegated verdict", "--force-reason", "delegated verdict")
+        self.assertIn("by claude-fable-5-2", out)
+        rev = self.review("b")
+        record = self.record("b")
+        self.assertEqual((rev["status"], rev["recorded"], rev["verdict"], rev["ref"], rev["findings"]),
+                         ("finished", True, "approve", REF, []))
+        self.assertIsNone(rev["source_file"])
+        self.assertEqual(rev["tip"], record["landed"]["tip"])
+        report = (self.state / "reviews" / "b.md").read_text()
+        self.assertIn(REF, report)
+        self.assertIn('"verdict": "approve"', report)
+        self.assertEqual(record["status"], "done")
+        self.lane("promote", sha, "--no-push", "--wait", "0")
 
     def test_changes_requested_holds_promote_until_the_finding_is_marked(self) -> None:
         self.landed("c", "foo\nchanges\n")

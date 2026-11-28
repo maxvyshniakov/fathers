@@ -8,33 +8,24 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
-- Pre-land review closure, report-file recording, two-family reviewer defaults, 1-slot ceilings, and post-promote
+- `P0` review severity, finding `id`/`falsifier` fields, `done` promoted-branch ancestry fallback, and post-promote
   auto-pruning (fathers#262):
   - `SEVERITIES` and `[review] blocks` validation now support `P0` alongside `P1`, `P2`, and `P3` (`P0` always blocks);
     `reviewer.parse_findings` preserves optional `id` and `falsifier` fields from fenced JSON findings trailers.
-  - `reviewer.DEFAULTS`, `REVIEWER_ALIASES`, and `--reviewer both` / `double`-class fallback panels now default to
-    `carbon` + `fable` (zero `codex` CLI probing or `codex app-server` polling on two-family `models.toml`).
-  - `lanefather review <id> --record` now requires a `<report-file>` containing a valid fenced JSON findings block on
-    `full` and `double` lanes (refusing bare `--verdict approve|changes_requested` unless `--force-reason` is passed
-    and logged).
-  - `pre_land_review_problem` (`lanefather land`) now refuses non-exempt, non-fix lanes whose review is `Absent`,
-    `Died`, `Failed`, or `PartialEvidence` (in addition to `Running`, `PartialPanel`, `Stale`, and unmarked findings
-    matching `[review].blocks`), while allowing `lanefather review <id>` and `lanefather review <id> --record <file>`
-    to replace `Died`, `Failed`, and `PartialEvidence` cleanly without `--force-reason`.
   - `lanefather done` now accepts local promoted branch tips (`[promote] branches`, e.g. `dev`/`main`) as valid
     commit-holding ancestors when a lane's ephemeral `integrate-*` worktree has been removed, and `lanefather promote`
     adds an idempotent post-publish `prune_landed` step settling finished `landed`/`released` lanes in the promoted SHA
     without failing promote on locked worktrees or unattended cleanup refusals.
-  - Lowered default opportunistic slot ceilings `CHECK_MAX_JOBS` (`host.py`) and `RERUN_MAX_JOBS` (`verify.py`) from
-    `2` to `1`, while continuing to honor higher `[checks.min_slots]` floors.
 
 - `lanefather review <id> --record --reviewer NAME --verdict approve|changes_requested [--ref URL] [--note TEXT]`
-  records the verdict of a review delegated outside Lanefather (fathers#256) without a report file, bound to the lane's
-  tip and tree like a review Lanefather ran, so `land`, `promote` and `done` take it without `--force-reason` and a
-  later commit makes it stale. `changes_requested` becomes one P1 finding to mark; `--verdict` with a report file is
-  checked against its findings. `show` and `status` name a recorded review's verdict, reviewer and ref
-  (`review.recorded` in JSON). External `--reviewer` names outside the models file are restricted to letters, digits
-  and `. _ + -` (at most 64 characters) for filename safety.
+  records the verdict of a review delegated outside Lanefather (fathers#256) bound to the lane's tip and tree like a
+  review Lanefather ran, so `land`, `promote` and `done` take it without `--force-reason` and a later commit makes it
+  stale (as of fathers#262, `full` and `double` lanes require a report file unless `--force-reason` is passed; fileless
+  verdicts without `--force-reason` remain available on `none`/`evidence` lanes and overall reviews).
+  `changes_requested` becomes one P1 finding to mark; `--verdict` with a report file is checked against its findings.
+  `show` and `status` name a recorded review's verdict, reviewer and ref (`review.recorded` in JSON). External
+  `--reviewer` names outside the models file are restricted to letters, digits and `. _ + -` (at most 64 characters) for
+  filename safety.
 - Historical review evidence recovery without rerunning completed reviews (fathers#179):
   - `lanefather review <id> --recover [--source URL...] [--target REF] [--reviewed-range BASE..TIP]` fetches historical
     review dispositions from explicit GitHub issue/PR comment URLs (or auto-discovers them from linked tickets), verifies
@@ -387,6 +378,18 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- Pre-land review closure, report-file recording, two-family reviewer defaults, and 1-slot ceilings (fathers#262):
+  - `pre_land_review_problem` (`lanefather land`) now refuses non-exempt, non-fix lanes whose review is `Absent`,
+    `Died`, `Failed`, or `PartialEvidence` (in addition to `Running`, `PartialPanel`, `Stale`, and unmarked findings
+    matching `[review].blocks`), while allowing `lanefather review <id>` and `lanefather review <id> --record <file>`
+    to replace `Died`, `Failed`, and `PartialEvidence` cleanly without `--force-reason`.
+  - `lanefather review <id> --record` now requires a `<report-file>` containing a valid fenced JSON findings block on
+    `full` and `double` lanes (refusing bare `--verdict approve|changes_requested` unless `--force-reason` is passed
+    and logged).
+  - `reviewer.DEFAULTS`, `REVIEWER_ALIASES`, and `--reviewer both` / `double`-class fallback panels now default to
+    `carbon` + `fable` (zero `codex` CLI probing or `codex app-server` polling on two-family `models.toml`).
+  - Lowered default opportunistic slot ceilings `CHECK_MAX_JOBS` (`host.py`) and `RERUN_MAX_JOBS` (`verify.py`) from
+    `2` to `1`, while continuing to honor higher `[checks.min_slots]` floors.
 - `lanefather --help` now uses the shared compact, grouped layout (`workflow`, `manage`, `release & system`, ≤ 80
   columns, ≤ 48 lines across Python 3.11–3.15) with no wrapped command names.
 - Exit codes conform to `docs/cli.md` (fathers#130): `settings` read-only refusals moved from exit 4 to exit 5, and

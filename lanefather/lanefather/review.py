@@ -1488,19 +1488,17 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     tip, base = review_range(record)
     if is_pre_land and tip == base:
         raise LaneError(f"review refused: lane {args.id} has no commits beyond {record['base']}")
+    override_reasons: list[str] = []
     if (
         already_finished
         or incomplete_panel
         or isinstance(verdict, review_record.Stale)
     ) and not merge_panel:
-        _audit_review_override(store, record, args.force_reason)
-    elif fileless_override:
-        _audit_review_override(
-            store,
-            record,
-            args.force_reason,
-            reasons=[f"fileless --record on {eff_cls or 'full'} lane"],
-        )
+        override_reasons.append("reviewed again")
+    if fileless_override:
+        override_reasons.append(f"fileless --record on {eff_cls or 'full'} lane")
+    if override_reasons:
+        _audit_review_override(store, record, args.force_reason, reasons=override_reasons)
     tree = git(main, "rev-parse", tip + "^{tree}")
     fields = _lane_review_fields(record, **({"pre_land": True} if is_pre_land else {}))
     completed = _record_external_review(
@@ -2612,6 +2610,10 @@ def pre_land_review_problem(
         exempt = True
     else:
         if stats is None:
+            if not integration or not os.path.isdir(integration):
+                raise LaneError(
+                    f"lane {lane_id}'s integration worktree {integration or '(none)'} does not exist"
+                )
             int_head = git(integration, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
             diff_base = (
                 (git(main, "merge-base", int_head, tip, check=False) or int_head)
@@ -2632,7 +2634,9 @@ def pre_land_review_problem(
             record, lane_stats, store.project, root=main, is_fix_lane=False, receipt=receipt,
         )
         exempt = eff_cls in ("none", "evidence") and not cls_problems
-    if exempt and isinstance(verdict, (review_record.Absent, review_record.Failed, review_record.Died)):
+    if exempt and isinstance(
+        verdict, (review_record.Absent, review_record.Failed, review_record.Died, review_record.PartialEvidence)
+    ):
         return None
     if isinstance(verdict, review_record.Absent):
         return (
@@ -2663,8 +2667,13 @@ def pre_land_review_problem(
         blocking = [f for f in verdict.unmarked if review_class.blocks_gate(f.get("severity", "P2"), blocks)]
         if blocking:
             nums = ", ".join(f"#{f['n']}" for f in blocking)
+            shown_blocks = (
+                tuple(dict.fromkeys(("P0", *blocks)))
+                if any(f.get("severity") == "P0" for f in blocking)
+                else blocks
+            )
             return (
-                f"lane {lane_id}'s pre-land review has unmarked {'/'.join(blocks)} findings ({nums}): "
+                f"lane {lane_id}'s pre-land review has unmarked {'/'.join(shown_blocks)} findings ({nums}): "
                 f"mark each first ({review_record.mark_help(lane_id, prog=prog)})"
             )
     if _effective_lane_review_class(record, store) == "double":

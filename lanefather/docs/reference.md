@@ -211,17 +211,18 @@ review verdict is `Stale(reviewed_tip, landed_tip)`:
 ### Recording a review done elsewhere
 
 `lanefather review <id> --record [FILE] --reviewer NAME` records a finished review that ran outside Lanefather — for
-example one an orchestrator delegated with `LANEFATHER_REVIEW_START=manual` (fathers#252, fathers#256). The receipt is
-bound to the lane's current tip and tree like a review Lanefather ran (pre-land on an active lane, the landed tip on a
-landed one), so `land`, `promote`, `done`, `findings`, `show`, `status` and `list` read it the same way and need no
-`--force-reason`; a later commit makes it stale under the same rules (above), and replacing a stale one takes
-`--force-reason`, logged.
+example one an orchestrator delegated with `LANEFATHER_REVIEW_START=manual` (fathers#252, fathers#256, fathers#262).
+The receipt is bound to the lane's current tip and tree like a review Lanefather ran (pre-land on an active lane, the
+landed tip on a landed one), so `land`, `promote`, `done`, `findings`, `show`, `status` and `list` read it the same way
+and need no `--force-reason`; a later commit makes it stale under the same rules (above), and replacing a stale one
+takes `--force-reason`, logged.
 
-- With `FILE`, the report's JSON `findings` block is parsed strictly, and its optional `tip`/`tree` must match.
-- Without `FILE`, `--verdict` is the review: `approve` records no findings; `changes_requested` records one P1 finding
-  whose title is the first line of `--note` (required) and whose detail is the note and `--ref`. It holds the gate
-  until it is marked fixed or rejected, like any finding. Lanefather writes the report it records to
-  `reviews/<id>.md`.
+- With `FILE`, the report's JSON `findings` block is parsed strictly, and its optional `tip`/`tree` must match. On
+  `full` and `double` lanes, `FILE` is required unless `--force-reason` is passed (logged).
+- Without `FILE` (on `none`/`evidence` lanes, overall reviews, or with `--force-reason` on `full`/`double` lanes),
+  `--verdict` is the review: `approve` records no findings; `changes_requested` records one P1 finding whose title is
+  the first line of `--note` (required) and whose detail is the note and `--ref`. It holds the gate until it is marked
+  fixed or rejected, like any finding. Lanefather writes the report it records to `reviews/<id>.md`.
 - `--verdict` with `FILE` is checked against it: `approve` refuses a report with blocking findings
   (`[review] blocks`, and P0), `changes_requested` one with no findings.
 - `--ref URL` (one line, at most 500 characters) names where the review lives — a PR or issue comment, or a thread
@@ -776,11 +777,10 @@ a member the rules skipped is not missing. The receipt's `panel` lists each memb
 findings with their marks, and `stats --json` gives per-reviewer totals.
 
 `lanefather review ID --reviewer ALIAS|both` (also with `--overall`) chooses the reviewer of that one review:
-an alias of the models file (`sol`, `opus`, `neon`, `argon`, `carbon`, `flash`), a provider or CLI name (`antigravity`,
-`google`, `agy`, `claude`, `codex`) or a model spec (`gemini-4-neon`, `gemini-4-argon:high`) runs whatever the Codex
-limit says and with no stand-in (a missing CLI fails it), and `both` runs the configured panel (Sol and Opus without
-one) the same way. Only then does the receipt carry `forced` (`{"by": "flag", "reviewers": [...]}`), which `review`
-shows. The receipt records the reviewer's actual `provider`, `cli`, `model`, `effort` and `options` (`effort`,
+an alias of the models file (`carbon`, `fable`, `opus`, `neon`, `argon`, `flash`), a provider or CLI name (`antigravity`,
+`google`, `agy`, `claude`, `codex`) or a model spec (`gemini-4-carbon`, `gemini-4-argon:high`) runs with no stand-in (a
+missing CLI fails it), and `both` runs the configured panel (Carbon and Fable without one) the same way. Only then does
+the receipt carry `forced` (`{"by": "flag", "reviewers": [...]}`), which `review` shows. The receipt records the reviewer's actual `provider`, `cli`, `model`, `effort` and `options` (`effort`,
 `model_reasoning_effort` or `thought_level`). `--reviewer` does not combine with `--mark`, `--compare` or `--fix-lane`.
 
 For a large overall review (fathers#155), `lanefather review --overall <sha> --since <base>` accepts `--paths GLOB...`

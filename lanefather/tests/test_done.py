@@ -474,7 +474,8 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         self.assertIn("lanefather smoke a --accept REASON", done_killed)
         self.assertTrue(wt.exists())
 
-        # `smoke <id> --rerun` runs to green, after which `done` passes.
+        # `smoke <id> --rerun` runs to green, after which `done` passes (keep holds auto-done so `done` is tested).
+        self.lane("keep", "a")
         rerun_out = self.lane("smoke", "a", "--rerun")
         self.assertIn("post-merge green", rerun_out)
         self.assertEqual(self.record("a")["post_merge"]["status"], "green")

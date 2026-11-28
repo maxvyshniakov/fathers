@@ -385,9 +385,8 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.add_argument("--wait", type=float, default=120, metavar="SECONDS", help="wait this long for the landing lock")
     p.add_argument("--json", action="store_true", help="the version-1 land result as JSON")
     p.set_defaults(run=land.land)
-    p = add(root, commands, "review", "The lane's one independent review (Sol, Opus, or Neon when another family "
-            "or quota calls for it; or the [review] panel), its marks and its fix lane; --overall for promote "
-            "--ship (lanefather.review).", prog=prog)
+    p = add(root, commands, "review", "The lane's one independent review (Carbon or Fable, or the [review] panel), "
+            "its marks and its fix lane; --overall for promote --ship (lanefather.review).", prog=prog)
     p.add_argument("id", nargs="?")
     p.add_argument("--mark", nargs=2, action="append", metavar=("N", "fixed:COMMIT|rejected:REASON"),
                    help="mark finding N fixed by a commit/merge (or lane id) or rejected with a reason")
@@ -395,13 +394,13 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
                    help="register <id>-review-fixes on a landed lane's worktree (or open a pre-land fix round)")
     p.add_argument("--reviewer", metavar="ALIAS|both",
                    help="run this reviewer (a model alias, provider/CLI name or model id of the models file, such as "
-                        "sol, opus, neon, antigravity, google, agy or gemini-4-neon) whatever the Codex limit, or "
-                        "both: the configured panel, else sol and opus")
+                        "carbon, fable, opus, neon, antigravity, google, agy or gemini-4-carbon), or "
+                        "both: the configured panel, else carbon and fable")
     p.add_argument("--compare", action="store_true",
                    help="each reviewer's findings side by side with their marks (fixed or rejected)")
     p.add_argument("--record", metavar="FILE", nargs="?", const=True,
-                   help="record a review performed outside lanefather (requires --reviewer): its report FILE, or "
-                        "with --verdict alone, the verdict of a delegated review (fathers#256)")
+                   help="record a review performed outside lanefather (requires --reviewer): its report FILE "
+                        "(required on full/double lanes unless --force-reason is passed), or with --verdict alone")
     p.add_argument("--verdict", choices=review.RECORD_VERDICTS,
                    help="with --record: approve (no findings) or changes_requested (one blocking finding, --note); "
                         "with a FILE, checked against its findings")
