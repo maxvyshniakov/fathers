@@ -57,7 +57,7 @@ class LaneReviewTests(LaneCase):
         self.assertEqual([(f["n"], f["severity"], f["file"], f["line"], f["mark"]) for f in receipt["findings"]],
                          [(1, "P1", "lib/api.txt", 2, None), (2, "P2", "lib/api.txt", 1, None)])
         ledger = (self.state / "ledger.log").read_text()
-        self.assertRegex(ledger, r"review a finished reviewer=carbon model=gemini-4-carbon effort=medium left=- "
+        self.assertRegex(ledger, r"review a finished reviewer=carbon model=gemini-4-carbon effort=medium "
                                  r"seconds=\d+ findings=2 p0=0 p1=1 p2=1 p3=0")
         # Exactly one review per lane: a second run shows the first.
         self.assertIn("already reviewed", self.lane("review", "a"))

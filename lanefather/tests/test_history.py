@@ -403,6 +403,21 @@ class StatsMetricsTests(ScratchCase):
             self.assertIn("warning: 1/2 promoted lane(s) (50%) bypassed finished review", out)
             self.assertIn("warning: 1 review answer(s) had no readable JSON findings block", out)
 
+            # A finished overall batch review with `covers: ["beta"]` satisfies beta without a per-lane receipt.
+            (state_dir / "batch-beta.review.json").write_text(json.dumps({
+                "kind": "overall",
+                "status": "finished",
+                "finished": self._iso(base, 920),
+                "base": "00000000",
+                "tip": "bbbb2222",
+                "covers": ["beta"],
+                "findings": [],
+            }))
+            covered_report = history.stats(store, days=7)
+            self.assertEqual(covered_report["health"]["promoted_lanes"], 2)
+            self.assertEqual(covered_report["health"]["promoted_without_finished_review"], 0)
+            self.assertEqual(covered_report["health"]["promoted_without_finished_review_share"], 0.0)
+
     def test_stats_joins_slotfather_lease_wait_by_lease_id(self) -> None:
         import os
         from unittest import mock

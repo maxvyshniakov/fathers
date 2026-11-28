@@ -69,40 +69,33 @@ class PricingTable:
     source: str
     aliases: set[str] = field(default_factory=_empty_str_set)
 
-    def for_model(self, model: str) -> PriceWeights:
+    def _resolve_key(self, model: str) -> str | None:
         if not model:
-            return self.default
+            return None
         if model in self.by_model:
-            return self.by_model[model]
+            return model
         lower = model.lower()
-        for key, weights in self.by_model.items():
+        for key in self.by_model:
             if key.lower() == lower:
-                return weights
+                return key
         # Prefix-match longest non-alias keys first so short aliases never shadow specific model IDs.
         candidates = sorted(
-            ((k, w) for k, w in self.by_model.items() if k not in self.aliases),
-            key=lambda item: len(item[0]),
+            (k for k in self.by_model if k not in self.aliases),
+            key=len,
             reverse=True,
         )
-        for key, weights in candidates:
+        for key in candidates:
             if lower.startswith(key.lower()):
-                return weights
-        return self.default
+                return key
+        return None
+
+    def for_model(self, model: str) -> PriceWeights:
+        key = self._resolve_key(model)
+        return self.by_model[key] if key is not None else self.default
 
     def uses_default(self, model: str) -> bool:
         """Whether `model` falls back to `self.default` instead of matching a configured model or pricing entry."""
-        if not model:
-            return True
-        if model in self.by_model:
-            return False
-        lower = model.lower()
-        if any(key.lower() == lower for key in self.by_model):
-            return False
-        return not any(
-            lower.startswith(key.lower())
-            for key in self.by_model
-            if key not in self.aliases
-        )
+        return self._resolve_key(model) is None
 
     def weighted_components(self, record: RequestRecord) -> dict[str, float]:
         weights = self.for_model(record.model)

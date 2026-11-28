@@ -58,8 +58,8 @@ LaneFinding = tuple[Record, dict[str, Any]]
 
 
 def asked_reviewers(args: Any, project: config.Config = config.DEFAULT) -> tuple[str, ...]:
-    """`--reviewer ALIAS|both` (fathers#155): the reviewers this one review runs whatever the Codex limit; `both`
-    is the configured panel, else Carbon and Fable. () lets the panel or the models file choose."""
+    """`--reviewer ALIAS|both` (fathers#155): the reviewers this one review runs; `both` is the configured panel, else
+    Carbon and Fable. () lets the panel or the models file choose."""
     asked: str | None = getattr(args, "reviewer", None)
     if not asked:
         return ()
@@ -310,7 +310,6 @@ def perform_review(
     journal.ledger(
         f"review {label} {outcome_status} reviewer={raw.get('reviewer', '-')} "
         f"model={raw.get('model', '-')} effort={raw['effort']} "
-        f"left={'-' if raw.get('codex_left') is None else raw['codex_left']} "
         f"seconds={raw['seconds']:.0f} findings={len(findings)} {counts}"
         + (f" fallback: {raw['fallback']}" if raw["fallback"] else ""),
         kind="review.finished",
@@ -869,7 +868,6 @@ def perform_delta_review(
     journal.ledger(
         f"review {lane_id} delta {outcome_status} reviewer={delta_raw.get('reviewer', '-')} "
         f"model={delta_raw.get('model', '-')} effort={delta_raw.get('effort', '-')} "
-        f"left={'-' if delta_raw.get('codex_left') is None else delta_raw['codex_left']} "
         f"seconds={delta_seconds:.0f} findings={len(delta_findings)} {counts}"
         + (f" fallback: {delta_raw['fallback']}" if delta_raw.get("fallback") else ""),
         kind="review.finished",

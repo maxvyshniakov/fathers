@@ -756,7 +756,7 @@ panel_required = false    # true: a member that should have answered and did not
 Every member gets the same prompt, with the diff inline, on the same frozen checkout, each in its own process; the
 receipt keeps the prompt's `prompt_sha256`. Answers are written to a private temporary directory and move beside
 the receipt (`reviews/<label>.<reviewer>.md`) only once every member finished, so no member can read another's. A
-member whose conditions fail (the Codex limit, judged on role's read when role made one, or its CLI) is replaced by
+member whose conditions fail (its CLI or active family) is replaced by
 the first choice that holds (role's choice when present), or skipped when that one is already on the panel; the
 reason is in its entry, and role's model id and effort are used for the model role chose. `not_family` never takes a
 member off the panel (owner decision 2026-11-16): the panel exists to compare reviewers on the same diff, and a
@@ -776,10 +776,9 @@ findings with their marks, and `stats --json` gives per-reviewer totals.
 
 `lanefather review ID --reviewer ALIAS|both` (also with `--overall`) chooses the reviewer of that one review:
 an alias of the models file (`carbon`, `fable`, `opus`, `neon`, `argon`, `flash`), a provider or CLI name (`antigravity`,
-`google`, `agy`, `claude`, `codex`) or a model spec (`gemini-4-carbon`, `gemini-4-argon:high`) runs with no stand-in (a
+`google`, `agy`, `claude`) or a model spec (`gemini-4-carbon`, `gemini-4-argon:high`) runs with no stand-in (a
 missing CLI fails it), and `both` runs the configured panel (Carbon and Fable without one) the same way. Only then does
-the receipt carry `forced` (`{"by": "flag", "reviewers": [...]}`), which `review` shows. The receipt records the reviewer's actual `provider`, `cli`, `model`, `effort` and `options` (`effort`,
-`model_reasoning_effort` or `thought_level`). `--reviewer` does not combine with `--mark`, `--compare` or `--fix-lane`.
+the receipt carry `forced` (`{"by": "flag", "reviewers": [...]}`), which `review` shows. The receipt records the reviewer's actual `provider`, `cli`, `model`, `effort` and `options` (`effort` or `thought_level`). `--reviewer` does not combine with `--mark`, `--compare` or `--fix-lane`.
 
 For a large overall review (fathers#155), `lanefather review --overall <sha> --since <base>` accepts `--paths GLOB...`
 (repeatable) to restrict the reviewed diff and file list to paths matching those globs (using the same glob syntax as
@@ -999,7 +998,7 @@ fathers#151). It reads lane records, check and review receipts, `<state>/history
 Slotfather is available. Currently `active` and `planned` lanes are included in the window alongside lanes with
 activity in the last `N` days.
 
-Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tables alongside four structured blocks:
+Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tables alongside five structured blocks:
 
 - `lane_flow`: `lanes` count, `to_first_green`, `to_land`, and `to_promote` (`{"count", "p50", "p90"}` in seconds from
   lane `created` to its earliest green `lane.checked` event in `events.jsonl` — falling back to a green check receipt
@@ -1014,8 +1013,12 @@ Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tab
   `promote_reasons`, per-batch `batches` (grouped by promote SHA or `"unpromoted"`, with override counts, reasons, and
   fix lanes), and `fix_lanes` (`total`, `single`, `batch`, `lanes` with `id`, `fix_of`, `batch`).
 - `review`: `reviewed_lanes`, `findings` (plus `p1`, `p2`, `p3`, `fixed`, `rejected`, `unmarked`), `findings_per_lane`,
-  `fixed_share`, `rejected_share`, `unmarked_share`, and `gate` (`held`, `overridden`) counting held items and override
-  events recorded in review-gate `override` events.
+  `fixed_share`, `rejected_share`, `unmarked_share`, `promoted_lanes`, `promoted_without_finished_review`,
+  `promoted_without_finished_review_share`, `unreadable_answers`, and `gate` (`held`, `overridden`) counting held items
+  and override events recorded in review-gate `override` events.
+- `health`: `ok`, `warnings`, `promoted_lanes` (excluding exempt `docs_only`, fix, `none`, and `evidence` lanes),
+  `promoted_without_finished_review`, `promoted_without_finished_review_share` (counting batch-covered promoted lanes as
+  reviewed), and `unreadable_review_answers` (fathers#272).
 
 ## Machine settings
 

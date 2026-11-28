@@ -10,7 +10,8 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 - `lanefather stats` includes a `health` diagnostics block (JSON and text, plus corresponding fields under `review`)
   reporting promoted lanes that bypassed finished review via `--override` (excluding exempt `docs_only`, fix, `none`,
-  `evidence`, and batch-covered lanes) and the count of unreadable JSON review answers (`fathers#272`).
+  and `evidence` lanes from `promoted_lanes`, and counting batch-covered promoted lanes as reviewed) and the count of
+  unreadable JSON review answers (`fathers#272`).
 - `P0` review severity, finding `id`/`falsifier` fields, `done` promoted-branch ancestry fallback, and post-promote
   auto-pruning (fathers#262):
   - `SEVERITIES` and `[review] blocks` validation now support `P0` alongside `P1`, `P2`, and `P3` (`P0` always blocks);

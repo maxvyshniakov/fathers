@@ -23,7 +23,7 @@ import statistics
 from typing import Any, TypeGuard, cast
 from xml.etree import ElementTree
 
-from . import events, gitops, lifecycle, receipts, review_record, slots, state
+from . import events, gitops, lifecycle, receipts, review_gate, review_record, slots, state
 from .errors import LaneError
 from .journal import now, parse_time
 
@@ -924,6 +924,26 @@ def _count_unreadable_findings(findings: list[dict[str, Any]] | tuple[dict[str, 
     return sum(1 for item in findings if item.get("title") == review_record.UNREADABLE_FINDING_TITLE)
 
 
+def _has_batch_coverage(store: state.Store, record: state.Record, lane_id: str, unanchored: set[str]) -> bool:
+    raw_landed = _as_dict(record.get("landed"))
+    common = _as_str(record.get("common_dir"))
+    if (
+        raw_landed is not None
+        and _as_str(raw_landed.get("merge"))
+        and _as_str(raw_landed.get("previous"))
+        and common is not None
+        and os.path.isdir(common)
+    ):
+        batch_rev = review_gate.covering_batch_review(store, record)
+        return (
+            batch_rev is not None
+            and batch_rev.has_finished_receipt
+            and not batch_rev.is_recovered
+            and not isinstance(batch_rev.verdict, review_record.PartialEvidence)
+        )
+    return lane_id in unanchored
+
+
 def _review_stats(
     store: state.Store,
     cutoff: datetime.datetime | None,
@@ -934,18 +954,18 @@ def _review_stats(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     reviewed_lanes = 0
     unreadable_answers = 0
-    batch_covered_lanes: set[str] = set()
+    unanchored_batch_covered: set[str] = set()
     totals: dict[str, int] = dict.fromkeys(review_record.mark_counts(()), 0)
     for rev in review_record.ReviewRecord.all(store):
         raw = _as_dict(rev.raw)
         if raw is None or not rev.has_finished_receipt:
             continue
         is_overall = raw.get("overall") is True or raw.get("kind") == "overall" or rev.label.startswith("overall-")
-        if is_overall and not rev.is_recovered:
-            raw_covered = _as_list(raw.get("lanes")) or []
+        if is_overall and not rev.is_recovered and not isinstance(rev.verdict, review_record.PartialEvidence):
+            raw_covered = _as_list(raw.get("covers")) or []
             for item in raw_covered:
                 if isinstance(item, str) and item:
-                    batch_covered_lanes.add(item)
+                    unanchored_batch_covered.add(item)
         if rev.is_recovered:
             continue
         rev_lane = _as_str(raw.get("lane")) or rev.label
@@ -977,7 +997,7 @@ def _review_stats(
         eligible_promoted += 1
         has_valid_review = (
             (rev.has_finished_receipt and not isinstance(rev.verdict, review_record.PartialEvidence))
-            or lane_id in batch_covered_lanes
+            or _has_batch_coverage(store, record, lane_id, unanchored_batch_covered)
         )
         if not has_valid_review:
             bypassed_promoted += 1

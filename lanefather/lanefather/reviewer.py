@@ -70,7 +70,7 @@ class Request:
     tip: str
     # The implementer's model family (anthropic, openai, google) for `not_family`; None when not known.
     family: str | None = None
-    # `review --reviewer` (fathers#155): the reviewers this review must run, whatever the Codex limit; () chooses.
+    # `review --reviewer` (fathers#155): the reviewers this review must run; () chooses.
     reviewers: tuple[str, ...] = ()
     # `review --overall --paths/--areas` (fathers#155): restrict the diff to matched repo-relative file paths.
     paths: tuple[str, ...] = ()
@@ -331,9 +331,9 @@ class Reviewer:
                conditions: Conditions, forced: bool) -> list[Slot]:
         """Each member, or what reviews in its place. A configured member reviews on its first choice whose
         conditions hold under the panel's family policy (_pick: a member of the implementer's family stays, on the
-        table's choice for that case); one with none (a used-up Codex week, no CLI) is replaced by the first
+        table's choice for that case); one with none (no CLI or inactive family) is replaced by the first
         candidate (role's choice when role answered), or skipped when that is on the panel already (fathers#151). A
-        forced member (`--reviewer`) runs whatever the limit, or fails. Each entry's note is its actual reviewer's.
+        forced member (`--reviewer`) runs directly, or fails. Each entry's note is its actual reviewer's.
         Unless forced, the members that run share one pool of stand-ins, the candidates not on the panel, in order: a
         member whose run fails takes the next one nobody else reviews with (fathers#201)."""
         slots: list[Slot] = []
@@ -1131,8 +1131,10 @@ def resolve_reviewer(spec: str, project: Config) -> Model | None:
 
 
 def _unreadable_answer(text: str) -> list[dict[str, Any]]:
+    from .review_record import UNREADABLE_FINDING_TITLE
+
     return [{"n": 1, "severity": "P2", "category": None, "package": None, "file": None, "line": None, "mark": None,
-             "title": "the review answer has no readable findings block: read it and mark it",
+             "title": UNREADABLE_FINDING_TITLE,
              "detail": text.strip()[:4000]}]
 
 

@@ -98,9 +98,15 @@ class ReferenceHookTests(unittest.TestCase):
                     self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), self.before)
                 finally:
                     self.env = saved
-        # Set-but-empty agent variables do not trigger false refusals in plain shells.
+        # Set-but-empty agent variables and static config/service variables pass in plain human shells.
         self.env['ANTIGRAVITY_AGENT'] = ''
         self.env['T3CODE_THREAD_ID'] = ''
+        self.env['ANTIGRAVITY_CLI_PATH'] = '/usr/local/bin/agy'
+        self.env['T3CODE_HOME'] = '/tmp/t3'
+        self.env['CODEX_HOME'] = '/tmp/codex'
+        self.env['T3CODE_LAN'] = '1'
+        self.env['T3_BOOT_SERVICE_UNIT'] = 't3.service'
+        self.env['T3_SERVICE_LAUNCHER_CONTEXT'] = 'systemd'
         self.assertEqual(self.git('update-ref', 'refs/heads/main', self.tip).returncode, 0)
 
     def test_pack_refs_succeeds_silently_in_agent_sessions(self) -> None:

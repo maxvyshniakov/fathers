@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # One writer for main and dev (audit 2026-10-21, barrier B2). In an agent session
-# (CLAUDECODE=1, or any non-empty CODEX_*, ANTIGRAVITY_*, T3CODE_* or T3_* variable),
+# (CLAUDECODE=1, or any non-empty CODEX_*, ANTIGRAVITY_*, T3CODE_* or T3_* session
+# variable, ignoring *_CLI_PATH, *_HOME, T3CODE_LAN, T3_BOOT_* and T3_SERVICE_*
+# config/service settings),
 # refuses a ref transaction that moves refs/heads/main or refs/heads/dev unless
 # LANDING_TOKEN matches the token of the landing lock, $(git rev-parse
 # --git-common-dir)/landing.lock, taken less than 2 h ago. lanefather land, promote and
@@ -21,6 +23,9 @@ if [[ "${CLAUDECODE:-}" == 1 ]]; then
   agent="CLAUDECODE=1"
 else
   for _var in ${!CODEX_@} ${!ANTIGRAVITY_@} ${!T3CODE_@} ${!T3_@}; do
+    case "$_var" in
+      *_CLI_PATH | *_HOME | T3CODE_LAN | T3_BOOT_* | T3_SERVICE_*) continue ;;
+    esac
     if [[ -n "${!_var}" ]]; then
       agent="$_var set"
       break

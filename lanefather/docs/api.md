@@ -77,7 +77,8 @@ ledger.log.
 
 `{"v": 1, "days", "lane", "lines", "checks": [{"check", "runs", "failed", "flakes", "p50", "p90",
 "total_seconds"}], "reviewers": [{"reviewer", "models", "reviews", "failed", "findings", "p1", "p2", "p3", "fixed",
-"rejected", "unmarked"}]}` from the run history (`<state>/history/`, lanefather.history), heaviest first. `--days 0`
+"rejected", "unmarked"}], "lane_flow", "outcomes", "overrides", "review", "health"}` from the run history
+(`<state>/history/`, lanefather.history; see [reference](reference.md#metrics-and-history)), heaviest first. `--days 0`
 reads everything kept (twelve months). `reviewers` (fathers#151) counts the finished review receipts of the window
 (and lane) per reviewer alias: its reviews, its failed panel runs, its findings by severity and their marks now, so
 Carbon and Fable compare as reviewers.
