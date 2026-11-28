@@ -1,7 +1,6 @@
 """Incremental daily rollup store under ~/.local/state/tokenfather/."""
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 import fcntl
 import json
@@ -142,32 +141,60 @@ class RollupStore:
         return updated_days
 
     def _rewrite_daily(self, records: list[RequestRecord]) -> list[str]:
-        """Atomically rewrite all daily/*.jsonl files from scratch (for collect --rebuild)."""
+        """Atomically rewrite daily/*.jsonl for rebuilt days while preserving deleted-transcript history."""
         self.daily_dir.mkdir(parents=True, exist_ok=True)
-        by_day: dict[str, dict[tuple[str, str], RequestRecord]] = {}
+        by_day: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
         for rec in records:
             day_map = by_day.setdefault(rec.day, {})
             key = (rec.provider, rec.request_id)
             prev = day_map.get(key)
-            if prev is None or rec.output_tokens > prev.output_tokens or len(rec.tools) > len(prev.tools):
-                day_map[key] = rec
+            if prev is None:
+                day_map[key] = rec.to_dict()
+            else:
+                raw_out = prev.get("output_tokens")
+                prev_out = raw_out if isinstance(raw_out, int) and not isinstance(raw_out, bool) else 0
+                prev_tools = as_list(prev.get("tools")) or []
+                if rec.output_tokens > prev_out or len(rec.tools) > len(prev_tools):
+                    day_map[key] = rec.to_dict()
 
         updated_days: list[str] = []
         for day, day_map in sorted(by_day.items()):
             day_path = self.daily_dir / f"{day}.jsonl"
-            ordered = sorted(day_map.values(), key=lambda r: (r.time, r.provider, r.request_id))
+            # Preserve rows on this day whose source transcripts no longer exist on disk.
+            if day_path.is_file():
+                with open(day_path, encoding="utf-8", errors="replace") as handle:
+                    for raw_line in handle:
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            obj = as_dict(json.loads(stripped))
+                        except ValueError:
+                            continue
+                        if obj is None:
+                            continue
+                        key = (str(obj.get("provider", "")), str(obj.get("request_id", "")))
+                        if key in day_map:
+                            continue
+                        tp = obj.get("transcript_path")
+                        if not isinstance(tp, str) or not tp or not Path(tp).exists():
+                            day_map[key] = obj
+
+            ordered = sorted(
+                day_map.values(),
+                key=lambda row: (
+                    str(row.get("time", "")),
+                    str(row.get("provider", "")),
+                    str(row.get("request_id", "")),
+                ),
+            )
             payload = "".join(
-                json.dumps(rec.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
-                for rec in ordered
+                json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+                for row in ordered
             )
             atomic_write(day_path, payload, mode=0o600)
             updated_days.append(day)
 
-        # Remove stale daily files for days no longer present after rebuild.
-        for existing in sorted(self.daily_dir.glob("*.jsonl")):
-            if existing.stem not in by_day:
-                with contextlib.suppress(OSError):
-                    existing.unlink()
         return updated_days
 
     def collect(
@@ -230,7 +257,8 @@ class RollupStore:
                     days_updated=days_updated,
                     by_provider=by_provider,
                 )
-                self._emit_event(summary, all_new)
+                if not rebuild:
+                    self._emit_event(summary, all_new)
                 return summary
             finally:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)

@@ -44,13 +44,10 @@ PATH_ARG_KEYS = (
     "TargetFile",
     "AbsolutePath",
 )
-IGNORED_PATH_MARKERS = (
-    "/.t3/",
-    "/.gemini/",
-    "/.claude/skills",
-    "/.agents/",
-    "/.config/",
+HOME_IGNORED_RE = re.compile(
+    r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$))"
 )
+HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config")
 
 
 @dataclass(frozen=True)
@@ -195,16 +192,20 @@ def _read_sibling_metadata(path: Path) -> dict[str, Any]:
 
 
 def _is_ignored_path(path_str: str) -> bool:
+    """Return True if path_str is under a $HOME-level tool/config/scratch directory (not an in-repo dotdir)."""
     if not path_str or not path_str.startswith("/"):
         return True
     normalized = path_str.rstrip("/")
-    if normalized.endswith("/.t3/scratch"):
+    if "/.t3/userdata/antigravity-tmp/" in path_str:
+        return False
+    if HOME_IGNORED_RE.match(normalized):
         return True
-    for marker in IGNORED_PATH_MARKERS:
-        if marker in path_str:
-            if marker == "/.t3/" and "/.t3/userdata/antigravity-tmp/" in path_str:
-                continue
-            return True
+    home_str = str(Path.home()).rstrip("/")
+    if home_str and normalized.startswith(home_str + "/"):
+        rel = normalized[len(home_str) + 1 :]
+        for prefix in HOME_IGNORED_REL_PREFIXES:
+            if rel == prefix or rel.startswith(prefix + "/"):
+                return True
     return False
 
 
@@ -256,11 +257,8 @@ def _infer_repo_root(raw_path: str, cache: dict[str, str]) -> str:
         cache[cleaned] = result
         return result
 
-    result = str(start)
-    if _is_ignored_path(result):
-        result = ""
-    cache[cleaned] = result
-    return result
+    cache[cleaned] = ""
+    return ""
 
 
 def _extract_command_path(cmd: str) -> str:
@@ -365,8 +363,8 @@ class AntigravityAdapter:
         t3_info = self._get_t3_index(path).lookup(conv_id)
         meta = _read_sibling_metadata(path)
         session_id = str(
-            cursor.get("session_id")
-            or (t3_info.thread_id if t3_info is not None and t3_info.thread_id else "")
+            (t3_info.thread_id if t3_info is not None and t3_info.thread_id else "")
+            or cursor.get("session_id")
             or conv_id
         )
 
@@ -383,7 +381,8 @@ class AntigravityAdapter:
         meta_cwd = str(meta.get("cwd") or meta.get("workspace") or "")
         if _is_ignored_path(meta_cwd):
             meta_cwd = ""
-        cwd = str(cursor.get("cwd") or t3_workspace or meta_cwd or "")
+        explicit_cwd = str(cursor.get("explicit_cwd") or "")
+        cwd = str(explicit_cwd or t3_workspace or cursor.get("cwd") or meta_cwd or "")
 
         agent_role = str(cursor.get("agent_role") or meta.get("agent_role") or "main")
         if t3_info is not None and t3_info.is_subagent:
@@ -432,6 +431,7 @@ class AntigravityAdapter:
                 if isinstance(content, str):
                     extracted_ws = _extract_text_workspace(content)
                     if extracted_ws:
+                        explicit_cwd = extracted_ws
                         cwd = extracted_ws
                     lower_content = content.lower()
                     if "sub-agent" in lower_content or "subagent" in lower_content:
@@ -518,8 +518,7 @@ class AntigravityAdapter:
                                     inferred_cwd = candidate
                                     break
 
-            if inferred_cwd:
-                cwd = inferred_cwd
+            turn_cwd = inferred_cwd or cwd
 
             buckets = {"default": cache_write} if cache_write > 0 else {}
             gap_seconds: float | None = None
@@ -554,7 +553,7 @@ class AntigravityAdapter:
                 time=ts_str,
                 day=day,
                 host=host,
-                project=cwd,
+                project=turn_cwd,
                 session_id=session_id,
                 agent_id=conv_id,
                 agent_role=agent_role,
@@ -590,6 +589,7 @@ class AntigravityAdapter:
         cursor["compacted"] = compacted
         cursor["prefix_mutated"] = prefix_mutated
         cursor["cwd"] = cwd
+        cursor["explicit_cwd"] = explicit_cwd
         cursor["conv_id"] = conv_id
         cursor["session_id"] = session_id
         cursor["agent_role"] = agent_role

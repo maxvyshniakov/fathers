@@ -34,7 +34,7 @@ def _project_from_common_dir(common_dir: str) -> str:
 def _normalize_review_label(label: str) -> list[str]:
     """Return candidate lane IDs from a review checkout or review.json label.
 
-    Strips `-delta` suffixes and `audit-` / `_audit.` affixes while preserving the raw label first.
+    Strips `-delta` suffixes and leading `_audit.` prefixes while preserving the raw label first.
     """
     candidates: list[str] = []
 
@@ -48,18 +48,8 @@ def _normalize_review_label(label: str) -> list[str]:
     if cur.endswith("-delta"):
         cur = cur[: -len("-delta")]
         _add(cur)
-    if cur.startswith("audit-"):
-        _add(cur[len("audit-") :])
     if cur.startswith("_audit."):
         _add(cur[len("_audit.") :])
-    if "_audit." in cur:
-        _add(cur.split("_audit.", 1)[0])
-        _add(cur.split("_audit.", 1)[1])
-    if label.startswith("audit-"):
-        stripped = label[len("audit-") :]
-        _add(stripped)
-        if stripped.endswith("-delta"):
-            _add(stripped[: -len("-delta")])
     if label.startswith("_audit."):
         stripped = label[len("_audit.") :]
         _add(stripped)
@@ -87,7 +77,10 @@ def _collect_review_entries(data: dict[str, Any], sessions: list[str], checkouts
         _collect_review_entries(delta, sessions, checkouts)
 
 
-def _load_review_sidecars(directory: Path) -> dict[str, tuple[list[str], list[str]]]:
+def _load_review_sidecars(
+    directory: Path,
+    known_lane_ids: set[str],
+) -> dict[str, tuple[list[str], list[str]]]:
     """Read `<label>.review.json` files in a lane directory, returning lane_id -> (sessions, checkouts)."""
     by_lane: dict[str, tuple[list[str], list[str]]] = {}
     for path in sorted(directory.glob("*.review.json")):
@@ -104,12 +97,13 @@ def _load_review_sidecars(directory: Path) -> dict[str, tuple[list[str], list[st
             continue
         lane_ref = data.get("lane")
         if isinstance(lane_ref, str) and lane_ref.strip():
-            keys = [lane_ref.strip()]
+            target_key = lane_ref.strip()
         else:
             stem = path.name[: -len(".review.json")]
-            keys = _normalize_review_label(stem)
-        for key in keys:
-            bucket = by_lane.setdefault(key, ([], []))
+            candidates = _normalize_review_label(stem)
+            target_key = next((c for c in candidates if c in known_lane_ids), candidates[0] if candidates else "")
+        if target_key:
+            bucket = by_lane.setdefault(target_key, ([], []))
             bucket[0].extend(sessions)
             bucket[1].extend(checkouts)
     return by_lane
@@ -161,7 +155,8 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
     """Read lane JSON records and sibling `<label>.review.json` receipts from Lanefather state directories."""
     found: list[LaneMeta] = []
     for directory in lane_dirs:
-        reviews = _load_review_sidecars(directory)
+        raw_lanes: list[dict[str, Any]] = []
+        known_ids: set[str] = set()
         for path in sorted(directory.glob("*.json")):
             if path.name.count(".") != 1 or path.name in {"projects.json", "settings.json"}:
                 continue
@@ -171,6 +166,10 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
                 continue
             if data is None or not isinstance(data.get("id"), str):
                 continue
+            raw_lanes.append(data)
+            known_ids.add(data["id"])
+        reviews = _load_review_sidecars(directory, known_ids)
+        for data in raw_lanes:
             lane_id = data["id"]
             worktree = str(data.get("worktree") or "")
             if worktree:

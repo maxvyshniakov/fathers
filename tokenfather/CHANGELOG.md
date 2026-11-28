@@ -7,12 +7,14 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Added
 
-- `tokenfather collect --rebuild` resets cursors and atomically rewrites `daily/*.jsonl` under `collect.lock`
-  idempotently (`fathers#261`).
+- `tokenfather collect --rebuild` resets cursors and atomically rewrites `daily/*.jsonl` for rebuilt days under
+  `collect.lock` idempotently while preserving historical days/records whose source transcripts were deleted
+  (`fathers#261`).
 
 ### Changed
 
-- `AntigravityAdapter` resolves `project`, `session_id` (`thread_id`), and `subagent` role from read-only T3
+- `AntigravityAdapter` resolves `project`, `session_id` (using T3 `thread_id` when available from `statev2.sqlite`,
+  while `agent_id` and `request_id` continue using the native conversation ID), and `subagent` role from read-only T3
   `statev2.sqlite`, unwrapped compact `tool_calls[].args` (restoring `shell_cmds` wait/small-read classification and
   per-turn worktree/repo root inference), `Worktree:` / `SYSTEM_MESSAGE` / `USER_INPUT` workspace headers, and
   `step_index`-joined `transcript_full.jsonl` when `truncated_fields` truncates `content` or `tool_calls`
@@ -22,8 +24,8 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
   maps detached `<label>-checkout-<pid>` paths back to their owning lane (`fathers#261`).
 - `detect_cache_miss` across all three provider adapters (`antigravity`, `claude-code`, `codex`) loads real provider
   TTLs from `models.toml` `[providers.<family>]`, excludes warm-prefix hits (`cache_read_tokens >= 80%` of
-  `prev_context_tokens`), detects implicit context compactions (`< 75%` of `prev_context_tokens`) and
-  `USER_SETTINGS_CHANGE` prefix mutations, and reports unexplained cold hits honestly as `unknown` (`fathers#261`).
+  `prev_context_tokens`), detects `USER_SETTINGS_CHANGE` prefix mutations, and reports unexplained cold hits honestly
+  as `unknown` (`fathers#261`).
 - `tokenfather --help` now uses the shared compact layout (≤ 80 columns, no wrapped command names).
 - Tokenfather runs on the shared `fathers_common` modules (`fathers#208`, `fathers#117`): `tokenfather changelog
   --json` now answers Godfather's changelog contract (`{"v": 1, "tool": "tokenfather", "version", "source",

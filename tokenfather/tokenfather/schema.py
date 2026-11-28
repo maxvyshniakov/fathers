@@ -10,7 +10,6 @@ from typing import Any, cast
 CACHE_MISS_MIN_CONTEXT = 30_000
 CACHE_MISS_WRITE_RATIO = 0.5
 CACHE_MISS_WARM_READ_RATIO = 0.8
-CACHE_MISS_COMPACTION_RATIO = 0.75
 SHORT_TTL_SECONDS = 300.0
 LONG_TTL_SECONDS = 3600.0
 
@@ -140,7 +139,7 @@ def detect_cache_miss(
         return False, ""
     if prev_model and model and prev_model != model:
         return True, "model_switch"
-    if compacted or (prev_context_tokens > 0 and context_tokens < prev_context_tokens * CACHE_MISS_COMPACTION_RATIO):
+    if compacted:
         return True, "compaction"
     if prefix_mutated:
         return True, "prefix_mutated"

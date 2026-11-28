@@ -214,9 +214,90 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         self.assertEqual(str(wt_b), recs[2].project)
         self.assertTrue(recs[2].is_small_read_turn)
 
-        # Turn 4: USER_SETTINGS_CHANGE -> prefix_mutated.
+        # Turn 4: USER_SETTINGS_CHANGE -> prefix_mutated; path-less turn reverts to session cwd (no sticking on wt_b).
         self.assertTrue(recs[3].cache_miss)
         self.assertEqual("prefix_mutated", recs[3].cache_miss_reason)
+        self.assertEqual("/Users/test/data-grid", recs[3].project)
+
+    def test_antigravity_in_repo_agents_dir_not_ignored_non_git_returns_empty_and_t3_beats_stale_cursor(self) -> None:
+        db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+
+        # In-repo .agents/skills file must resolve to its repo root, NOT be dropped by $HOME-anchored ignore.
+        repo = self.tmp / "repos" / "fathers"
+        skill_file = repo / ".agents" / "skills" / "x.md"
+        skill_file.parent.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        skill_file.write_text("# skill\n", encoding="utf-8")
+
+        logs_dir = (
+            self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+            / "brain" / "conv-main-1" / ".system_generated" / "logs"
+        )
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:00:00Z",
+                "model": "gemini-4-neon", "input_tokens": 10_000, "cache_read_tokens": 0, "output_tokens": 100,
+                "tool_calls": [{"name": "read_file", "args": {"Path": str(skill_file)}}],
+            }),
+            # Non-git path must NOT invent /tmp as project; falls back to live T3 workspace.
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:01:00Z",
+                "model": "gemini-4-neon", "input_tokens": 2_000, "cache_read_tokens": 10_000, "output_tokens": 100,
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/non-repo-scratch.txt"}}],
+            }),
+        ]
+        transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Stale pre-T3 cursor with conv_id as session_id and stale cwd must NOT defeat live T3 SQLite info.
+        stale_cursor: dict[str, object] = {"session_id": "conv-main-1", "cwd": "/stale/old-cwd"}
+        recs = AntigravityAdapter().parse_lines(transcript, lines, stale_cursor, "testhost")
+        self.assertEqual(2, len(recs))
+        self.assertEqual("thread-main-1", recs[0].session_id)
+        self.assertEqual(str(repo), recs[0].project)
+        self.assertEqual("/Users/test/data-grid", recs[1].project)
+        # Cursor cwd retains session workspace, never the transient per-turn repo peek.
+        self.assertEqual("/Users/test/data-grid", stale_cursor["cwd"])
+
+    def test_two_native_conversations_sharing_one_t3_thread_keep_distinct_request_ids(self) -> None:
+        home = self.tmp / "home-shared-thread"
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-shared-2",
+                    "thread-main-1",
+                    "antigravity",
+                    json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": "conv-main-2"}}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        for conv in ("conv-main-1", "conv-main-2"):
+            logs_dir = (
+                home / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+                / "brain" / conv / ".system_generated" / "logs"
+            )
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "transcript.jsonl").write_text(json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T11:00:00Z",
+                "model": "gemini-4-neon", "input_tokens": 5_000, "cache_read_tokens": 0, "output_tokens": 100,
+            }) + "\n", encoding="utf-8")
+
+        store = RollupStore(self.tmp / "state-shared-thread", events_log=self.tmp / "ev-shared.jsonl")
+        summary = store.collect(home=home, lane_dirs=[])
+        self.assertEqual(2, summary.new_requests)
+        recs = store.read_records()
+        self.assertEqual(2, len(recs))
+        self.assertEqual({"thread-main-1"}, {r.session_id for r in recs})
+        self.assertEqual({"conv-main-1:step:1", "conv-main-2:step:1"}, {r.request_id for r in recs})
 
     def test_antigravity_system_message_worktree_header_and_truncated_content(self) -> None:
         logs_dir = (
@@ -341,11 +422,10 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         assert m_rev is not None
         self.assertEqual("alpha", m_rev.lane_id)
 
-        # Detached review checkout paths (with -delta, audit-, _audit. affixes) map back to owning lane.
+        # Detached review checkout paths (with -delta and leading _audit.) map back to owning lane.
         for co_path in (
             "/var/reviews/zeta-checkout-99999/src/file.ts",
             "/var/reviews/zeta-delta-checkout-12345",
-            "/var/reviews/audit-zeta-checkout-45678",
             "/var/reviews/_audit.zeta-checkout-78901",
         ):
             m_co = idx.match(_rec(project=co_path, session_id="other", agent_id="other", tp=""))
@@ -379,9 +459,18 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
                 prev_model="m", model="m", compacted=False, policy=goog,
             ),
         )
-        # Implicit compaction (context < 75% of prev_context_tokens) -> compaction.
+        # Explicit compaction marker -> compaction; unmarked context drop -> honest "unknown".
         self.assertEqual(
             (True, "compaction"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=100_000,
+                input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=10.0,
+                prev_model="m", model="m", compacted=True, policy=goog,
+            ),
+        )
+        self.assertEqual(
+            (True, "unknown"),
             detect_cache_miss(
                 is_first=False, context_tokens=60_000, prev_context_tokens=100_000,
                 input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
@@ -510,9 +599,15 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         first = store.collect(home=home, lane_dirs=[lanes_dir])
         self.assertEqual(1, first.new_requests)
 
-        # Plant a stale daily file and add a lane record after initial collection.
-        stale_day = state / "daily" / "2020-01-01.jsonl"
-        stale_day.write_text('{"provider":"codex","request_id":"stale"}\n', encoding="utf-8")
+        # Plant a historical day whose source transcripts no longer exist, plus add a lane record after initial collect.
+        historical_day = state / "daily" / "2020-01-01.jsonl"
+        historical_row = (
+            '{"v":1,"provider":"codex","request_id":"hist-1","time":"2020-01-01T00:00:00.000Z","day":"2020-01-01",'
+            '"transcript_path":"/nonexistent/deleted.jsonl"}\n'
+        )
+        historical_day.write_text(historical_row, encoding="utf-8")
+        events_before = events_log.read_text(encoding="utf-8") if events_log.is_file() else ""
+
         (lanes_dir / "rb-lane.json").write_text(json.dumps({
             "id": "rb-lane", "status": "active", "common_dir": "/Users/test/fathers/.git",
             "agents": [{"kind": "antigravity", "session_id": "conv-rb"}],
@@ -520,7 +615,12 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
 
         rb1 = store.collect(home=home, lane_dirs=[lanes_dir], rebuild=True)
         self.assertEqual(1, rb1.new_requests)
-        self.assertFalse(stale_day.exists())
+        # Historical days without surviving source transcripts MUST be preserved, and rebuild must not double-count.
+        self.assertTrue(historical_day.is_file())
+        self.assertEqual(historical_row, historical_day.read_text(encoding="utf-8"))
+        events_after = events_log.read_text(encoding="utf-8") if events_log.is_file() else ""
+        self.assertEqual(events_before, events_after)
+
         day_file = state / "daily" / "2026-11-28.jsonl"
         snap1 = day_file.read_text(encoding="utf-8")
         self.assertIn('"lane_id":"rb-lane"', snap1)
