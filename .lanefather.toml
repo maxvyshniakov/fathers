@@ -25,3 +25,7 @@ fixes_trailer = true
 [review]
 # Carbon and Fable review every lane at once with one prompt, across the two active model families (fathers#272).
 panel = ["carbon", "fable"]
+
+[lane]
+# Every non-fix lane declares its pre-lane Specifier note or explicit waiver at start.
+specifier = "required"
