@@ -40,6 +40,7 @@ from . import (
     postmerge,
     receipts,
     review_class,
+    review_gate,
     review_record,
     review_recover,
     reviewer,
@@ -49,7 +50,7 @@ from . import (
     worktrees,
 )
 from .errors import LaneError
-from .gitops import common_dir, current_branch, dirty, git, git_ok, main_checkout
+from .gitops import common_dir, current_branch, dirty, git, git_ok, main_checkout, normalize_tmpdir
 from .state import Record
 from .verify import terminable
 
@@ -660,7 +661,9 @@ def self_argv(project: config.Config = config.DEFAULT) -> list[str]:
 def self_env(**extra: str) -> dict[str, str]:
     package_parent = str(Path(__file__).resolve().parent.parent)
     python_path = os.environ.get("PYTHONPATH")
-    return dict(os.environ, PYTHONPATH=package_parent + (os.pathsep + python_path if python_path else ""), **extra)
+    return normalize_tmpdir(
+        dict(os.environ, PYTHONPATH=package_parent + (os.pathsep + python_path if python_path else ""), **extra)
+    )
 
 
 def spawn_review(
@@ -2789,10 +2792,19 @@ def pre_land_review_problem(
 
 
 def landing_findings(record: Record, store: state.Store) -> tuple[list[LaneFinding], list[LaneFinding]]:
-    """The open findings of other lanes here. A valid parent cannot hold the fix that will resolve its findings."""
+    """The open findings of other unshipped lanes here. A valid parent cannot hold the fix that will resolve its
+    findings, and lanes already shipped to `origin/main` are excluded."""
     parents = set(valid_fix_parents(record, store))
     blocks = store.project.review_blocks
-    other = (r for r in store.lanes() if r.get("common_dir") == record["common_dir"] and r["id"] != record["id"])
+    common = record["common_dir"]
+    cwd = main_checkout(common) if isinstance(common, str) and os.path.isdir(common) else None
+    shipped = review_gate.shipped_ref(cwd, store.project) if cwd else None
+    other = (
+        r for r in store.lanes()
+        if r.get("common_dir") == common
+        and r["id"] != record["id"]
+        and not (cwd and shipped and review_gate.is_shipped(cwd, r, shipped))
+    )
     held: list[LaneFinding] = []
     reported: list[LaneFinding] = []
     for lane, findings in review_record.ReviewRecord.unmarked(store, other):

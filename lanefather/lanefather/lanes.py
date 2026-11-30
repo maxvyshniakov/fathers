@@ -80,6 +80,39 @@ def next_lines(store: state.Store, record: Record) -> list[str]:
     ]
 
 
+def _active_integrate_branches(cwd: Any) -> list[str]:
+    """Active `integrate/*` branches: checked-out worktrees first, else local `refs/heads/integrate/*` branches."""
+    wt_branches = sorted({
+        w["branch"]
+        for w in worktree_list(cwd)
+        if w.get("branch", "").startswith("integrate/")
+    })
+    if wt_branches:
+        return wt_branches
+    raw = git(cwd, "for-each-ref", "--format=%(refname:short)", "refs/heads/integrate/", check=False)
+    return sorted(line.strip() for line in raw.splitlines() if line.strip())
+
+
+def _resolve_default_base(cwd: Any, base: str | None) -> str:
+    """Resolve `base` for `start`: explicit `--base` wins; otherwise when `cwd` is not on an `integrate/*` branch
+    and active `integrate/*` branches exist, default to the sole one or fail fast when multiple exist."""
+    if base:
+        return base
+    current = current_branch(cwd)
+    if current and current.startswith("integrate/"):
+        return current
+    active = _active_integrate_branches(cwd)
+    if len(active) == 1:
+        return active[0]
+    if len(active) > 1:
+        listed = ", ".join(active)
+        raise LaneError(
+            f"start refused: multiple active integrate/* branches exist ({listed}); "
+            f"pass --base <branch> explicitly (e.g. --base {active[0]})"
+        )
+    return current or git(cwd, "rev-parse", "HEAD")
+
+
 def prepare(store: state.Store, cwd: Any, lane_id: str, ticket: str, lane_claims: list[str], base: str | None,
             after: list[str], branch: str | None = None, scratch: Iterable[str] = (), *,
             parents: list[str] | None = None, batch_fix: bool = False,
@@ -96,7 +129,7 @@ def prepare(store: state.Store, cwd: Any, lane_id: str, ticket: str, lane_claims
         if claim.startswith("/") or ".." in claim.split("/"):
             raise LaneError(f"claim {claim}: give a glob relative to the repository")
     common = common_dir(cwd)
-    base = base or current_branch(cwd) or git(cwd, "rev-parse", "HEAD")
+    base = _resolve_default_base(cwd, base)
     base_sha = git(cwd, "rev-parse", "--verify", base + "^{commit}")
     integration = next((w["path"] for w in worktree_list(cwd) if w.get("branch") == base), None)
     rules = claims.rules_for(lane_claims, git(cwd, "rev-parse", "--show-toplevel"), store.project)
@@ -308,6 +341,7 @@ def register_admitted(store: state.Store, record: Record, decision: admission.De
     if create:
         created_main = main_checkout(record["common_dir"])
         created_path = worktrees.worktrees_root(record["common_dir"], store.project) / f"lane-{lane_id}"
+        worktrees.ensure_claude_excluded(record["common_dir"], created_path)
         git(created_main, "worktree", "add", "-q", "-b", record["branch"], str(created_path),
             start_point or record["base_sha"])
         worktree = os.path.realpath(str(created_path))
@@ -534,6 +568,7 @@ def activate_planned(store: state.Store, lane_id: str, *, base: str | None = Non
                 if isinstance(raw_scratch, list) and raw_scratch and isinstance(raw_scratch[0], str) and raw_scratch[0]:
                     Path(raw_scratch[0]).mkdir(parents=True, exist_ok=True)
                 path = str(worktrees.worktrees_root(common, store.project) / f"lane-{lane_id}")
+                worktrees.ensure_claude_excluded(common, path)
                 git(main, "worktree", "add", "-q", "-b", chosen_branch, path, base_sha)
                 worktree = os.path.realpath(path)
                 new_overrides: list[dict[str, Any]] = []

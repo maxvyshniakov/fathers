@@ -740,11 +740,11 @@ class SyncTests(LaneCase):
         self.owner(self.repo, "update-ref", "refs/heads/dev", published)
         tip = self.commit(self.integration, {"lib/extra.txt": "batch\n"}, "the batch")
         output = self.lane("promote", tip, "--wait", "0", ok=False)
-        refusal = output.split("local dev has commits that are not in")[1]
-        self.assertIn("published dev-change", refusal)
+        self.assertIn("not a fast-forward of origin/dev", output)
+        self.assertIn("published dev-change", output)
         self.assertIn("They are on origin/dev: merge origin/dev into the lane or integration branch and promote "
-                      "the new tip", refusal)
-        self.assertNotIn("--drop-local", refusal)
+                      "the new tip", output)
+        self.assertNotIn("--drop-local", output)
         self.assertEqual(self.rev("dev"), published)
 
     def test_sync_needs_the_remote(self):

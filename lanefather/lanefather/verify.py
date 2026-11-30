@@ -26,7 +26,7 @@ import uuid
 from . import config, history, host, journal, plan, settings, slots, state, worktrees
 from . import results as result_store
 from .errors import LaneError
-from .gitops import git
+from .gitops import git, normalize_tmpdir
 from .state import Record
 
 Rows = list[dict[str, Any]]
@@ -340,8 +340,8 @@ def verify_env(label: str, phase: str, *, project: config.Config = config.DEFAUL
     metadata naming the phase, the priority's source and what the caller adds (lane, check, sha)."""
     priority, source = slots.phase_priority(phase, project=project)
     tags: dict[str, Any] = {"phase": phase, **slots.priority_meta(priority, source), **meta}
-    return dict(os.environ, **slots.queue_environment(label, priority, project=project,
-                                                      ticket=ticket, min_jobs=min_jobs, **tags))
+    return normalize_tmpdir(dict(os.environ, **slots.queue_environment(label, priority, project=project,
+                                                                       ticket=ticket, min_jobs=min_jobs, **tags)))
 
 
 def report_jobs(report: dict[str, Any] | None) -> int | None:

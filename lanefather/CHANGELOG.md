@@ -511,6 +511,19 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather promote` now fetches `<remote>` and checks fast-forward ancestry against `<remote>/dev` (and
+  `<remote>/main` with `--ship`) before running the batch gate, failing fast instead of rejecting only at `git push`.
+- `lanefather land` and `lanefather promote` (and warm `smoke-*` / `batch-gate` worktree checkouts) now run
+  `bun install --frozen-lockfile` (or warn when `bun` is unavailable or fails) whenever `bun.lock` changed in the
+  updated worktree and `node_modules/` exists there.
+- `lanefather start` without `--base` now defaults to the sole active `integrate/*` branch/worktree (or fails fast
+  asking for `--base <branch>` when multiple `integrate/*` branches exist) instead of silently basing on `dev`.
+- Subprocess environments now normalize `TMPDIR` to `/tmp` when `TMPDIR` exceeds 60 bytes (avoiding Unix domain socket
+  path-length failures), and creating worktrees under `.claude/worktrees/` ensures `.claude/` is listed in
+  `.git/info/exclude`.
+- `lanefather land` (`review.landing_findings`) and `lanefather promote` (`review_gate.gate_report` and audit alerts)
+  now skip lanes whose landed merge commit is already an ancestor of `origin/main`, suppressing historical findings
+  from already-shipped waves.
 - Red-check classification (`alone` and `base` reruns) no longer treats cached `reused: true` check rows as real
   passes (avoiding false `regression` or `flaky-under-load` verdicts): Lanefather now passes `--no-reuse` when the
   verifier advertises the `no-reuse` capability (including on `lanefather check --rerun`), retries reused rows once

@@ -5,7 +5,7 @@ import json
 import os
 from typing import Any, cast
 
-from . import journal, review_class, review_record, scope, state
+from . import config, journal, review_class, review_record, scope, state
 from .errors import LaneError
 from .gitops import common_dir, git, git_ok, main_checkout
 from .state import Record
@@ -168,12 +168,44 @@ def _exempt_class_info(record: Record) -> tuple[str, str] | None:
     return cls, reason
 
 
-def _collect_audit_alerts(store: state.Store, common: str) -> list[dict[str, Any]]:
-    """Collect unmarked P0/P1 audit findings across all landed lanes of `common` (fathers#252)."""
+def shipped_ref(cwd: str, project: config.Config = config.DEFAULT, remote: str = "origin") -> str | None:
+    """The remote tip of the final promoted branch (e.g. `origin/main`), or None when absent."""
+    if not project.promoted:
+        return None
+    branch = project.promoted[-1]
+    return (
+        git(cwd, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}^{{commit}}", check=False)
+        or None
+    )
+
+
+def is_shipped(cwd: str, record: Record, shipped: str | None) -> bool:
+    """True when `record` has a landed merge commit that is already an ancestor of `shipped` (`origin/main`)."""
+    if not shipped:
+        return False
+    raw_landed: Any = record.get("landed")
+    if not isinstance(raw_landed, dict):
+        return False
+    merge = cast(dict[str, Any], raw_landed).get("merge")
+    if not isinstance(merge, str) or not merge:
+        return False
+    return git_ok(cwd, "merge-base", "--is-ancestor", merge, shipped)
+
+
+def _collect_audit_alerts(
+    store: state.Store,
+    common: str,
+    *,
+    cwd: str | None = None,
+    shipped: str | None = None,
+) -> list[dict[str, Any]]:
+    """Collect unmarked P0/P1 audit findings across unshipped landed lanes of `common` (fathers#252)."""
     alerts: list[dict[str, Any]] = []
     seen: set[tuple[str, Any]] = set()
     for record in store.lanes():
         if record.get("common_dir") != common:
+            continue
+        if cwd and shipped and is_shipped(cwd, record, shipped):
             continue
         lane_id = str(record["id"])
         audit_rev = review_record.ReviewRecord.load(
@@ -224,10 +256,13 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
     promoted = store.project.promoted
     base = (since or git(cwd, "rev-parse", "--verify", "--quiet", f"refs/heads/{promoted[0]}^{{commit}}", check=False)
             or None)
+    shipped = None if since is not None else shipped_ref(cwd, store.project)
     blocks = store.project.review_blocks
-    report: dict[str, Any] = {"v": 1, "sha": sha, "since": base, "blocks": list(blocks), "unfinished": [],
-                              "blocking": [], "reported": [], "unknown": [],
-                              "exempt_lanes": [], "audit_alerts": _collect_audit_alerts(store, common)}
+    report: dict[str, Any] = {
+        "v": 1, "sha": sha, "since": base, "blocks": list(blocks), "unfinished": [],
+        "blocking": [], "reported": [], "unknown": [],
+        "exempt_lanes": [], "audit_alerts": _collect_audit_alerts(store, common, cwd=cwd, shipped=shipped),
+    }
     batches = _batch_coverages(store, cwd, sha)
     reported_batches: set[str] = set()
     known = 0
@@ -241,6 +276,8 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
         if not git_ok(cwd, "merge-base", "--is-ancestor", merge, sha):
             continue
         if base and git_ok(cwd, "merge-base", "--is-ancestor", merge, base):
+            continue
+        if shipped and git_ok(cwd, "merge-base", "--is-ancestor", merge, shipped):
             continue
         known += 1
         lane_id = str(record["id"])

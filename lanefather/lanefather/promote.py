@@ -52,7 +52,17 @@ from .gate import (
     verified,
     verified_why,
 )
-from .gitops import ahead_lines, commits, common_dir, git, git_ok, move_branch, tracking, worktree_list
+from .gitops import (
+    ahead_lines,
+    commits,
+    common_dir,
+    git,
+    git_ok,
+    move_branch,
+    normalize_tmpdir,
+    tracking,
+    worktree_list,
+)
 from .landing import landing
 
 __all__ = [
@@ -283,7 +293,7 @@ def _run_config_step(store: state.Store, common: str, sha: str, step: config.Ste
                      deploy: str | None, *, evidence: dict[str, Any] | None = None) -> None:
     cfg = store.project
     values = {"sha": sha, "short": sha[:10], "host": deploy or "", "package": str(store.directory / "link-package")}
-    environment = {k: v for k, v in os.environ.items() if k not in cfg.install_env_drop}
+    environment = normalize_tmpdir({k: v for k, v in os.environ.items() if k not in cfg.install_env_drop})
     with store.locked("promote", promote_lock_message(store)):
         path = worktrees.gate_worktree(common, sha, cfg)
         argv = [substitute(part, values) for part in step.argv]
@@ -474,7 +484,7 @@ def after_promote(cwd: str, sha: str, project: config.Config = config.DEFAULT) -
         return
     sys.stdout.flush()
     try:
-        status = subprocess.run(argv, cwd=cwd).returncode
+        status = subprocess.run(argv, cwd=cwd, env=normalize_tmpdir()).returncode
     except OSError as error:
         status, argv = 1, [*argv, f"({error})"]
     if status:
@@ -484,6 +494,33 @@ def after_promote(cwd: str, sha: str, project: config.Config = config.DEFAULT) -
 def step_no_push_refusal(run: PromoteRun) -> None:
     if run.no_push:
         no_push_refusal(run.cwd, run.sha, run.branches, run.remote, ship=run.ship, project=run.store.project)
+
+
+def step_fast_forward_refusal(run: PromoteRun) -> None:
+    """Before running the batch gate, fetch `<remote>` and check every target remote branch is an ancestor of
+    `run.sha` so a non-fast-forward push fails immediately instead of after a full verify run."""
+    if run.no_push or not has_remote(run.cwd, run.remote):
+        return
+    fetch(run.cwd, run.remote, "promote")
+    behind: list[str] = []
+    details: list[str] = []
+    for branch in run.branches:
+        _, upstream = tracking(run.cwd, run.remote, branch)
+        if upstream and not git_ok(run.cwd, "merge-base", "--is-ancestor", upstream, run.sha):
+            ref = f"{run.remote}/{branch}"
+            behind.append(f"{ref} ({upstream[:10]})")
+            foreign = git(run.cwd, "log", "--oneline", "--no-decorate", "-10", f"{run.sha}..{upstream}", check=False)
+            if foreign:
+                details.append(f"{ref} commits missing from {run.sha[:10]}:\n{foreign}")
+    if behind:
+        listed = ", ".join(behind)
+        missing_block = ("\n" + "\n".join(details)) if details else ""
+        first_ref = f"{run.remote}/{run.branches[0]}"
+        raise LaneError(
+            f"promote refused: {run.sha[:10]} is not a fast-forward of {listed}{missing_block}\n"
+            f"They are on {first_ref}: merge {first_ref} into the lane or integration branch and promote "
+            "the new tip. Nothing was pushed"
+        )
 
 
 def step_ahead_warnings(run: PromoteRun) -> None:
@@ -617,6 +654,7 @@ def step_publish_refs(run: PromoteRun) -> int:
             run.pushed = True
             _record_publish_progress(run)
         checked_out = {w["branch"]: w["path"] for w in worktree_list(run.cwd) if w.get("branch")}
+        synced_worktrees: list[tuple[str, str]] = []
         for branch, old in moves:
             if old == run.sha:
                 continue
@@ -624,6 +662,10 @@ def step_publish_refs(run: PromoteRun) -> int:
                                 checked_out=checked_out)
             if error:
                 run.failed_moves.append(error)
+            elif branch in checked_out:
+                synced_worktrees.append((checked_out[branch], old))
+    for wt_path, old_sha in synced_worktrees:
+        worktrees.sync_bun_lock(wt_path, old_sha, run.sha)
     run.step_evidence["publish_refs"] = {
         "branches": list(run.branches),
         "pushed": run.pushed,
@@ -726,6 +768,7 @@ PromoteStep = Callable[[PromoteRun], int | None]
 def promote_steps(run: PromoteRun) -> list[tuple[str, PromoteStep]]:
     steps: list[tuple[str, PromoteStep]] = [
         ("no_push_refusal", step_no_push_refusal),
+        ("fast_forward_refusal", step_fast_forward_refusal),
         ("ahead_warnings", step_ahead_warnings),
         ("ship_refusal", step_ship_refusal),
         ("review_gate", step_review_gate),

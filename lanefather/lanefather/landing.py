@@ -23,6 +23,7 @@ from fathers_common.atomic import atomic_write
 
 from . import config, journal, state
 from .errors import LaneError
+from .gitops import normalize_tmpdir
 
 LANDING_TTL = 2 * 3600
 
@@ -88,7 +89,7 @@ def landing(common: str, holder: str, wait: float, *, store: state.Store | None 
                             f"{LANDING_TTL // 3600} h after it was taken. Wait for that landing to finish")
         time.sleep(0.5)
     try:
-        yield dict(os.environ, LANDING_TOKEN=token)
+        yield normalize_tmpdir(dict(os.environ, LANDING_TOKEN=token))
     finally:
         with open(path.with_name("landing.lock.guard"), "a") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX)

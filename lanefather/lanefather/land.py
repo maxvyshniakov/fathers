@@ -510,6 +510,7 @@ def merge(
             raise LaneError(f"merge conflict, integration left at {previous[:10]}; send it back to the lane:\n"
                             f"{conflicts or merged.stdout + merged.stderr}")
         merge_sha = git(integration, "rev-parse", "HEAD")
+        worktrees.sync_bun_lock(integration, previous, merge_sha)
         keep_flag = bool(keep or record.get("keep"))
         return _finish_land_transition(
             store, lane_id, merge_sha=merge_sha, previous=previous, tip=tip, tree=tree,

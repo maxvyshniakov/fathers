@@ -28,6 +28,7 @@ class PromoteStepsTests(unittest.TestCase):
             names,
             [
                 "no_push_refusal",
+                "fast_forward_refusal",
                 "ahead_warnings",
                 "ship_refusal",
                 "review_gate",
