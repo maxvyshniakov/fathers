@@ -16,14 +16,21 @@ def normalize_tmpdir(env: dict[str, str] | None = None) -> dict[str, str]:
     preventing Unix domain socket path-length failures in subprocesses."""
     result = dict(os.environ if env is None else env)
     tmpdir = result.get("TMPDIR", "")
-    if len(tmpdir.encode("utf-8")) > MAX_TMPDIR_BYTES:
+    if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES:
         result["TMPDIR"] = "/tmp"
     return result
 
 
+def normalize_process_tmpdir() -> None:
+    """Normalize `os.environ["TMPDIR"]` in-place when it exceeds 60 bytes so every child subprocess inherits it."""
+    tmpdir = os.environ.get("TMPDIR", "")
+    if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES:
+        os.environ["TMPDIR"] = "/tmp"
+
+
 def _git_env() -> dict[str, str] | None:
     tmpdir = os.environ.get("TMPDIR", "")
-    return normalize_tmpdir() if len(tmpdir.encode("utf-8")) > MAX_TMPDIR_BYTES else None
+    return normalize_tmpdir() if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES else None
 
 
 def git(cwd: Any, *args: str, check: bool = True) -> str:

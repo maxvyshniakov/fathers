@@ -80,20 +80,85 @@ def next_lines(store: state.Store, record: Record) -> list[str]:
     ]
 
 
-def _active_integrate_branches(cwd: Any) -> list[str]:
-    """Active `integrate/*` branches: checked-out worktrees first, else local `refs/heads/integrate/*` branches."""
-    wt_branches = sorted({
-        w["branch"]
-        for w in worktree_list(cwd)
-        if w.get("branch", "").startswith("integrate/")
-    })
-    if wt_branches:
-        return wt_branches
+def _promoted_base_refs(cwd: Any, promoted: Sequence[str]) -> list[str]:
+    """Commit SHAs of the first promoted branch (local and `origin`) that exist, falling back to later promoted
+    branches or HEAD when none exist."""
+    for branch in promoted:
+        refs = [
+            sha
+            for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+            if (sha := git(cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False))
+        ]
+        if refs:
+            return refs
+    head = git(cwd, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False)
+    return [head] if head else []
+
+
+def _active_integrate_branches(
+    store: state.Store,
+    cwd: Any,
+    *,
+    common: str | None = None,
+) -> list[str]:
+    """Active `integrate/*` branches: local `integrate/*` branches that either have commits not yet in
+    `<promoted[0]>` (local or `origin/<promoted[0]>`) or are the recorded integration branch of an open
+    (active/planned) lane in this repository."""
+    wt_by_path: dict[str, str] = {}
+    candidates: set[str] = set()
+    for w in worktree_list(cwd):
+        branch = w.get("branch", "")
+        if branch.startswith("integrate/"):
+            candidates.add(branch)
+            path = w.get("path")
+            if path:
+                wt_by_path[os.path.realpath(path)] = branch
     raw = git(cwd, "for-each-ref", "--format=%(refname:short)", "refs/heads/integrate/", check=False)
-    return sorted(line.strip() for line in raw.splitlines() if line.strip())
+    for line in raw.splitlines():
+        name = line.strip()
+        if name:
+            candidates.add(name)
+    if not candidates:
+        return []
+
+    repo_common = os.path.realpath(common or common_dir(cwd))
+    lane_branches: set[str] = set()
+    for rec in store.lanes():
+        if not lifecycle.occupying(rec):
+            continue
+        rec_common = rec.get("common_dir")
+        if not isinstance(rec_common, str) or not rec_common or os.path.realpath(rec_common) != repo_common:
+            continue
+        rec_base = rec.get("base")
+        if isinstance(rec_base, str) and rec_base.startswith("integrate/"):
+            lane_branches.add(rec_base)
+        rec_int = rec.get("integration")
+        if isinstance(rec_int, str) and rec_int:
+            mapped = wt_by_path.get(os.path.realpath(rec_int))
+            if mapped:
+                lane_branches.add(mapped)
+
+    base_refs = _promoted_base_refs(cwd, store.project.promoted)
+    active: list[str] = []
+    for branch in sorted(candidates):
+        if branch in lane_branches:
+            active.append(branch)
+            continue
+        sha = git(cwd, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", check=False)
+        if not sha:
+            continue
+        if not base_refs or not any(git_ok(cwd, "merge-base", "--is-ancestor", sha, ref) for ref in base_refs):
+            active.append(branch)
+    return active
 
 
-def _resolve_default_base(cwd: Any, base: str | None) -> str:
+def _resolve_default_base(
+    store: state.Store,
+    cwd: Any,
+    base: str | None,
+    *,
+    common: str | None = None,
+) -> str:
     """Resolve `base` for `start`: explicit `--base` wins; otherwise when `cwd` is not on an `integrate/*` branch
     and active `integrate/*` branches exist, default to the sole one or fail fast when multiple exist."""
     if base:
@@ -101,7 +166,7 @@ def _resolve_default_base(cwd: Any, base: str | None) -> str:
     current = current_branch(cwd)
     if current and current.startswith("integrate/"):
         return current
-    active = _active_integrate_branches(cwd)
+    active = _active_integrate_branches(store, cwd, common=common)
     if len(active) == 1:
         return active[0]
     if len(active) > 1:
@@ -129,7 +194,7 @@ def prepare(store: state.Store, cwd: Any, lane_id: str, ticket: str, lane_claims
         if claim.startswith("/") or ".." in claim.split("/"):
             raise LaneError(f"claim {claim}: give a glob relative to the repository")
     common = common_dir(cwd)
-    base = _resolve_default_base(cwd, base)
+    base = _resolve_default_base(store, cwd, base, common=common)
     base_sha = git(cwd, "rev-parse", "--verify", base + "^{commit}")
     integration = next((w["path"] for w in worktree_list(cwd) if w.get("branch") == base), None)
     rules = claims.rules_for(lane_claims, git(cwd, "rev-parse", "--show-toplevel"), store.project)
@@ -557,7 +622,7 @@ def activate_planned(store: state.Store, lane_id: str, *, base: str | None = Non
                 raw_base = record.get("base")
                 chosen_base = base or (raw_base if isinstance(raw_base, str) and raw_base else None)
                 if not chosen_base:
-                    chosen_base = current_branch(main) or git(main, "rev-parse", "HEAD")
+                    chosen_base = _resolve_default_base(store, main, None, common=common)
                 base_sha = git(main, "rev-parse", "--verify", chosen_base + "^{commit}")
                 integration = next((w["path"] for w in worktree_list(main) if w.get("branch") == chosen_base),
                                    record.get("integration"))

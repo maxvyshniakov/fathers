@@ -192,20 +192,12 @@ def is_shipped(cwd: str, record: Record, shipped: str | None) -> bool:
     return git_ok(cwd, "merge-base", "--is-ancestor", merge, shipped)
 
 
-def _collect_audit_alerts(
-    store: state.Store,
-    common: str,
-    *,
-    cwd: str | None = None,
-    shipped: str | None = None,
-) -> list[dict[str, Any]]:
-    """Collect unmarked P0/P1 audit findings across unshipped landed lanes of `common` (fathers#252)."""
+def _collect_audit_alerts(store: state.Store, common: str) -> list[dict[str, Any]]:
+    """Collect unmarked P0/P1 audit findings across landed lanes of `common` (fathers#252)."""
     alerts: list[dict[str, Any]] = []
     seen: set[tuple[str, Any]] = set()
     for record in store.lanes():
         if record.get("common_dir") != common:
-            continue
-        if cwd and shipped and is_shipped(cwd, record, shipped):
             continue
         lane_id = str(record["id"])
         audit_rev = review_record.ReviewRecord.load(
@@ -261,7 +253,7 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
     report: dict[str, Any] = {
         "v": 1, "sha": sha, "since": base, "blocks": list(blocks), "unfinished": [],
         "blocking": [], "reported": [], "unknown": [],
-        "exempt_lanes": [], "audit_alerts": _collect_audit_alerts(store, common, cwd=cwd, shipped=shipped),
+        "exempt_lanes": [], "audit_alerts": _collect_audit_alerts(store, common),
     }
     batches = _batch_coverages(store, cwd, sha)
     reported_batches: set[str] = set()
@@ -277,9 +269,9 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
             continue
         if base and git_ok(cwd, "merge-base", "--is-ancestor", merge, base):
             continue
+        known += 1
         if shipped and git_ok(cwd, "merge-base", "--is-ancestor", merge, shipped):
             continue
-        known += 1
         lane_id = str(record["id"])
         ticket_ref = scope.display_ticket(record["ticket"])
         raw_prev = landed_info.get("previous")

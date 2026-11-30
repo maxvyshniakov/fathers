@@ -54,7 +54,7 @@ from . import (
     wait,
 )
 from .errors import LaneError, LaneUsageError
-from .gitops import current_branch, git
+from .gitops import current_branch, git, normalize_process_tmpdir
 from .host import CHECK_MAX_JOBS
 
 
@@ -798,6 +798,7 @@ def refuse_foreign(store: state.Store, command: str, lane_id: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    normalize_process_tmpdir()
     argv = list(sys.argv[1:] if argv is None else argv)
     loaded_cfg: config.Config | None = None
     chosen_command: str | None = None

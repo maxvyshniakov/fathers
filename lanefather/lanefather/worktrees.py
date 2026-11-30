@@ -20,10 +20,11 @@ from typing import Any
 
 from . import config, review_record, state
 from .errors import LaneError
-from .gitops import git, main_checkout, normalize_tmpdir, worktree_list
+from .gitops import git, git_ok, main_checkout, normalize_tmpdir, worktree_list
 
 GATE_WORKTREE = "batch-gate"
 SMOKE_WORKTREE = "smoke"
+BUN_INSTALL_TIMEOUT = 120
 
 
 def worktrees_root_from_main(main: str, project: config.Config | None = None) -> Path:
@@ -36,30 +37,41 @@ def worktrees_root(common: str, project: config.Config | None = None) -> Path:
 
 
 def ensure_claude_excluded(common: str, worktree_path: str | Path) -> bool:
-    """When `worktree_path` lives under `<main>/.claude/worktrees/`, ensure `.claude/` is listed in
-    `<common>/info/exclude` so `git status` and publish checks do not report `?? .claude/` as untracked."""
+    """When `worktree_path` lives under `<main>/.claude/worktrees/`, ensure `.claude/worktrees/` is listed in
+    `<common>/info/exclude` (unless already ignored by Git) so `git status` and publish checks do not report
+    managed worktrees as untracked without hiding `.claude/` files outside `worktrees/`."""
     main = Path(os.path.realpath(main_checkout(common)))
     claude_worktrees = main / ".claude" / "worktrees"
     try:
         Path(os.path.realpath(worktree_path)).relative_to(claude_worktrees)
     except ValueError:
         return False
+    if git_ok(str(main), "check-ignore", "-q", ".claude/worktrees/"):
+        return False
     exclude = Path(common) / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
     entries = {line.strip() for line in existing.splitlines() if line.strip() and not line.lstrip().startswith("#")}
-    if entries & {".claude/", ".claude", "/.claude/", "/.claude"}:
+    if entries & {".claude/worktrees/", ".claude/worktrees", "/.claude/worktrees/", "/.claude/worktrees"}:
         return False
     prefix = "" if (not existing or existing.endswith("\n")) else "\n"
     with open(exclude, "a", encoding="utf-8") as handle:
-        handle.write(f"{prefix}.claude/\n")
+        handle.write(f"{prefix}.claude/worktrees/\n")
     return True
 
 
-def sync_bun_lock(worktree: str, old_rev: str | None, new_rev: str, *, bun_cmd: str | None = None) -> str:
+def sync_bun_lock(
+    worktree: str,
+    old_rev: str | None,
+    new_rev: str,
+    *,
+    bun_cmd: str | None = None,
+    timeout: float = BUN_INSTALL_TIMEOUT,
+) -> str:
     """When `bun.lock` changed between `old_rev` and `new_rev` in `worktree` and `node_modules/` exists there,
-    run `bun install --frozen-lockfile` (or warn if `bun` is absent or fails) so subsequent builds do not fail on
-    stale `node_modules`. Returns `"skipped"`, `"installed"`, or `"warned"`."""
+    run `bun install --frozen-lockfile` (or warn if `bun` is absent, fails, or times out) so subsequent builds do not
+    fail on stale `node_modules`. All messages go to stderr so `--json` stdout stays clean. Returns `"skipped"`,
+    `"installed"`, or `"warned"`."""
     if not old_rev or old_rev == new_rev:
         return "skipped"
     wt = Path(worktree)
@@ -80,13 +92,22 @@ def sync_bun_lock(worktree: str, old_rev: str | None, new_rev: str, *, bun_cmd: 
             flush=True,
         )
         return "warned"
-    result = subprocess.run(
-        [bun, "install", "--frozen-lockfile"],
-        cwd=worktree,
-        capture_output=True,
-        text=True,
-        env=normalize_tmpdir(),
-    )
+    try:
+        result = subprocess.run(
+            [bun, "install", "--frozen-lockfile"],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            env=normalize_tmpdir(),
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(
+            f"lane: warning: bun.lock changed in {worktree}, but 'bun install --frozen-lockfile' failed: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return "warned"
     if result.returncode:
         detail = (result.stderr or result.stdout).strip().splitlines()[:3]
         summary = " | ".join(detail) if detail else f"exit {result.returncode}"
@@ -97,7 +118,7 @@ def sync_bun_lock(worktree: str, old_rev: str | None, new_rev: str, *, bun_cmd: 
             flush=True,
         )
         return "warned"
-    print(f"lane: bun.lock changed in {worktree}; ran bun install --frozen-lockfile", flush=True)
+    print(f"lane: bun.lock changed in {worktree}; ran bun install --frozen-lockfile", file=sys.stderr, flush=True)
     return "installed"
 
 

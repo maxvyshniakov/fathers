@@ -503,22 +503,24 @@ def step_fast_forward_refusal(run: PromoteRun) -> None:
         return
     fetch(run.cwd, run.remote, "promote")
     behind: list[str] = []
+    behind_refs: list[str] = []
     details: list[str] = []
     for branch in run.branches:
         _, upstream = tracking(run.cwd, run.remote, branch)
         if upstream and not git_ok(run.cwd, "merge-base", "--is-ancestor", upstream, run.sha):
             ref = f"{run.remote}/{branch}"
             behind.append(f"{ref} ({upstream[:10]})")
+            behind_refs.append(ref)
             foreign = git(run.cwd, "log", "--oneline", "--no-decorate", "-10", f"{run.sha}..{upstream}", check=False)
             if foreign:
                 details.append(f"{ref} commits missing from {run.sha[:10]}:\n{foreign}")
     if behind:
         listed = ", ".join(behind)
         missing_block = ("\n" + "\n".join(details)) if details else ""
-        first_ref = f"{run.remote}/{run.branches[0]}"
+        refs_text = " and ".join(behind_refs)
         raise LaneError(
             f"promote refused: {run.sha[:10]} is not a fast-forward of {listed}{missing_block}\n"
-            f"They are on {first_ref}: merge {first_ref} into the lane or integration branch and promote "
+            f"They are on {refs_text}: merge {refs_text} into the lane or integration branch and promote "
             "the new tip. Nothing was pushed"
         )
 
