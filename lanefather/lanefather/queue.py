@@ -71,6 +71,12 @@ def parse_queue(text: str, path: Path) -> tuple[dict[str, Any], list[dict[str, A
             problem = "after: a list of lane ids"
         elif not isinstance(item.get("blocked", ""), (str, bool)):
             problem = "blocked: why it waits (an owner question, hardware), or false"
+        elif "specifier" in item and not isinstance(item.get("specifier"), str):
+            problem = "specifier: path to a specifier note file"
+        elif "no_specifier" in item and not isinstance(item.get("no_specifier"), str):
+            problem = "no_specifier: reason for waiving the specifier note"
+        elif "specifier" in item and "no_specifier" in item:
+            problem = "specifier and no_specifier are mutually exclusive"
         if problem:
             raise LaneError(f"{path} entry {index} ({item.get('id', '?')}): {problem}")
         checked.append(item)

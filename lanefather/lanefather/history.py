@@ -23,7 +23,7 @@ import statistics
 from typing import Any, TypeGuard, cast
 from xml.etree import ElementTree
 
-from . import events, gitops, lifecycle, receipts, review_gate, review_record, slots, state
+from . import events, gitops, lifecycle, receipts, review_gate, review_record, slots, specifier, state
 from .errors import LaneError
 from .journal import now, parse_time
 
@@ -1057,6 +1057,76 @@ def _review_stats(
     return review_block, health_block
 
 
+def _specifier_stats(
+    store: state.Store,
+    window_records: list[state.Record],
+    all_store_records: list[state.Record],
+) -> dict[str, Any]:
+    counts: dict[str, int] = dict.fromkeys(specifier.VIEWS, 0)
+    groups: dict[str, dict[str, Any]] = {
+        view_name: {
+            "reviewed": 0,
+            "p1": 0,
+            "p2": 0,
+            "blocking_per_reviewed_lane": None,
+            "landed": 0,
+            "fix_rounds": 0,
+        }
+        for view_name in specifier.VIEWS
+    }
+    blocking_totals: dict[str, int] = dict.fromkeys(specifier.VIEWS, 0)
+    waive_items: list[dict[str, Any]] = []
+
+    fix_children_by_parent: dict[str, int] = {}
+    for rec in all_store_records:
+        for parent_id in _fix_parents_strict(rec):
+            fix_children_by_parent[parent_id] = fix_children_by_parent.get(parent_id, 0) + 1
+
+    for record in window_records:
+        view_name = specifier.view(record)
+        counts[view_name] += 1
+        group = groups[view_name]
+        if lifecycle.landed(record):
+            group["landed"] += 1
+        spec_obj = specifier.of(record)
+        if spec_obj is not None and spec_obj["status"] == "waived":
+            reason = _as_str(spec_obj.get("reason"))
+            if reason is not None:
+                waive_items.append({"reason": reason})
+        lane_id = _as_str(record.get("id"))
+        if lane_id is None:
+            continue
+        group["fix_rounds"] += fix_children_by_parent.get(lane_id, 0)
+        rev = review_record.ReviewRecord.load(store, lane_id, record=record)
+        raw_rev = _as_dict(rev.raw)
+        if raw_rev is not None and isinstance(raw_rev.get("pre_land_fix"), dict):
+            group["fix_rounds"] += 1
+        if rev.has_finished_receipt and not rev.is_recovered:
+            group["reviewed"] += 1
+            mc = review_record.mark_counts(rev.findings)
+            group["p1"] += mc["p1"]
+            group["p2"] += mc["p2"]
+            blocking_totals[view_name] += mc.get("p0", 0) + mc["p1"] + mc["p2"]
+
+    for view_name, group in groups.items():
+        reviewed = group["reviewed"]
+        group["blocking_per_reviewed_lane"] = (
+            round(blocking_totals[view_name] / reviewed, 3) if reviewed else None
+        )
+
+    eligible = counts["note"] + counts["waived"] + counts["undeclared"]
+    return {
+        "lanes": len(window_records),
+        "note": counts["note"],
+        "waived": counts["waived"],
+        "undeclared": counts["undeclared"],
+        "exempt_fix": counts["exempt"],
+        "specified_share": round(counts["note"] / eligible, 3) if eligible else None,
+        "groups": groups,
+        "waive_reasons": _rank_reasons(waive_items)[:5],
+    }
+
+
 def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -> dict[str, Any]:
     """Check health, lane flow, outcomes, overrides and review metrics over the window."""
     cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days else None
@@ -1123,6 +1193,8 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
     override_entries = _collect_overrides(window_records, window_events, cutoff, lane)
     overrides = _override_stats(window_records, override_entries, lane_batches)
     review, health = _review_stats(store, cutoff, lane, override_entries, window_records, promoted_lanes)
+    all_store_records = _load_records(store, None) if lane is not None else all_records
+    spec_stats = _specifier_stats(store, window_records, all_store_records)
 
     return {
         "v": VERSION,
@@ -1135,6 +1207,7 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
         "outcomes": outcomes,
         "overrides": overrides,
         "review": review,
+        "specifier": spec_stats,
         "health": health,
     }
 
@@ -1252,6 +1325,13 @@ def command(args: Any, store: state.Store) -> int:
         print(f"  {row['reviewer']} ({', '.join(row['models'])}): {row['reviews']} reviews, {row['findings']} findings "
               f"(p1 {row['p1']}, p2 {row['p2']}, p3 {row['p3']}), {row['fixed']} fixed, {row['rejected']} rejected, "
               f"{row['unmarked']} unmarked" + (f", {row['failed']} failed" if row["failed"] else ""))
+
+    spec = report["specifier"]
+    print(
+        f"Specifier: {spec['lanes']} lanes ({spec['note']} note, {spec['waived']} waived, "
+        f"{spec['undeclared']} undeclared, {spec['exempt_fix']} exempt fix; "
+        f"specified {_fmt_share(spec['specified_share'])})"
+    )
 
     health = report["health"]
     print(

@@ -82,7 +82,9 @@ def show(
         print(json.dumps(result))
     else:
         print(f"Lane {result['id']} · {result['status']}")
-        for key in ('project', 'ticket', 'branch', 'base', 'checks', 'review', 'claims', 'after', 'worktree'):
+        for key in (
+            'project', 'ticket', 'branch', 'base', 'checks', 'review', 'specifier', 'claims', 'after', 'worktree',
+        ):
             print(f'{key}: {result[key]}')
         review_block: Any = result.get('review')
         if isinstance(review_block, dict):

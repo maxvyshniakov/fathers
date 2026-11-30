@@ -18,7 +18,7 @@ import re
 import subprocess
 from typing import Any, Literal, cast
 
-from . import config, lifecycle, review_record, scope, state
+from . import config, lifecycle, review_record, scope, specifier, state
 from . import results as result_store
 from .gitops import main_checkout
 from .state import Record
@@ -614,6 +614,8 @@ class LaneView:
     review_missing_facts: tuple[str, ...] = ()
     review_recovery_hint: str | None = None
     review_recorded: dict[str, Any] | None = None
+    specifier: dict[str, Any] | None = None
+    specifier_view: str = "undeclared"
 
     def _check_status_word(self, *, default: str) -> str:
         if isinstance(self.check, NoReceipt):
@@ -739,6 +741,7 @@ class LaneView:
             "checks": checks,
             "agents": self.agents,
             "review": review_block,
+            "specifier": self.specifier,
         }
 
     def for_status(self) -> dict[str, Any]:
@@ -788,6 +791,7 @@ class LaneView:
             },
             "post_merge": self.post_merge_status if self.post_merge_present else None,
             "review": review_block,
+            "specifier": self.specifier_view,
             "logs": self.logs,
             "outcome": self.outcome,
         }
@@ -939,4 +943,6 @@ def lane_view(
         review_missing_facts=rev_missing_facts,
         review_recovery_hint=rev_recovery_hint,
         review_recorded=rev_recorded,
+        specifier=specifier.of(record),
+        specifier_view=specifier.view(record),
     )

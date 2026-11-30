@@ -142,6 +142,7 @@ class Config:
     target_label: str = "Cargo target"
     cache_partitions: str = ""
     cache_depfiles: tuple[str, ...] = ("debug/*.d", "release/*.d")
+    specifier: str = "optional"
     stamp_tool: str = ""
     stamp_file: str = "verified-trees"
     pre_push_hook: str = ".githooks/pre-push"
@@ -299,7 +300,8 @@ TABLE_KEYS = {
     "admission": ("provider", "cap"),
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
                "slot_env", "gate_only", "min_slots"),
-    "lane": ("cache_name", "worktrees_root", "targets", "target_label", "cache_partitions", "cache_depfiles"),
+    "lane": ("cache_name", "worktrees_root", "targets", "target_label", "cache_partitions", "cache_depfiles",
+             "specifier"),
     "gate": ("stamp_tool", "stamp_file", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "hooks": ("process_scan", "project"),
@@ -539,6 +541,9 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     lane_cap = admission.get("cap")
     if lane_cap is not None and (type(lane_cap) is not int or lane_cap < 1):
         raise LaneError(f"{CONFIG_NAME}: [admission] cap must be a positive whole number")
+    lane_specifier = _string(lane, "specifier", default.specifier)
+    if lane_specifier not in ("optional", "required"):
+        raise LaneError(f"{CONFIG_NAME}: [lane] specifier must be 'optional' or 'required'")
     return Config(
         path=path,
         project=_string(data, "project", default.project),
@@ -576,6 +581,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         target_label=_string(lane, "target_label", default.target_label),
         cache_partitions=_string(lane, "cache_partitions", default.cache_partitions),
         cache_depfiles=_patterns(lane, "cache_depfiles", default.cache_depfiles, "lane"),
+        specifier=lane_specifier,
         stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
         stamp_file=_stamp_file(gate, default.stamp_file),
         pre_push_hook=_string(gate, "pre_push_hook", default.pre_push_hook),

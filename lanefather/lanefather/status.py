@@ -165,8 +165,9 @@ def status(args: Any) -> int:
             )
             if isinstance(review_info.get("recovery_hint"), str) and review_info["recovery_hint"]:
                 review_text += f" ({review_info['recovery_hint']})"
+            spec_suffix = "  specifier undeclared" if lane.get("specifier") == "undeclared" else ""
             print(f"    {lane['id']}  {lane['status']}  receipt {lane['receipt']['status']}"
-                  f"{post}  {review_text}" + (f"  gone: {admission.GONE}" if lane.get("gone") else ""))
+                  f"{post}  {review_text}{spec_suffix}" + (f"  gone: {admission.GONE}" if lane.get("gone") else ""))
         for row in project.get("damaged", []):
             print(f"    damaged {row['path']}: restore the record or remove the file; start, land, promote and gc "
                   "refuse until then")

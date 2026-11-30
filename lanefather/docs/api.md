@@ -77,7 +77,7 @@ ledger.log.
 
 `{"v": 1, "days", "lane", "lines", "checks": [{"check", "runs", "failed", "flakes", "p50", "p90",
 "total_seconds"}], "reviewers": [{"reviewer", "models", "reviews", "failed", "findings", "p1", "p2", "p3", "fixed",
-"rejected", "unmarked"}], "lane_flow", "outcomes", "overrides", "review", "health"}` from the run history
+"rejected", "unmarked"}], "lane_flow", "outcomes", "overrides", "review", "specifier", "health"}` from the run history
 (`<state>/history/`, lanefather.history; see [reference](reference.md#metrics-and-history)), heaviest first. `--days 0`
 reads everything kept (twelve months). `reviewers` (fathers#151) counts the finished review receipts of the window
 (and lane) per reviewer alias: its reviews, its failed panel runs, its findings by severity and their marks now, so
@@ -89,7 +89,8 @@ Every action command with `--json` prints one JSON object on stdout with top-lev
 stdout (progress and diagnostics go to stderr; fathers#130):
 
 - `lanefather start <id> ... --json`: `{"v": 1, "lane", "status", "ticket", "branch", "base", "base_sha", "worktree",
-  "claims", "after", "activated", "brief"}` (`brief` carries the lane header and claim rule snippets).
+  "claims", "after", "activated", "specifier", "brief"}` (`specifier` is the recorded note/waiver object or `null`;
+  `brief` carries the lane header and claim rule snippets).
 - `lanefather check <id> [--rerun] [--slots N] --json`: `{"v": 1, "lane", "status", "raw_status", "tree", "head",
   "reused", "suites", "receipt", "exit_code"}`. Exits 0 when green, 1 when red.
 - `lanefather land <id> [...] --json`: `{"v": 1, "lane", "status", "branch", "onto", "merge", "integration",

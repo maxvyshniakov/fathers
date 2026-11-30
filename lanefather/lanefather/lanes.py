@@ -32,6 +32,7 @@ from . import (
     review_record,
     scope,
     slots,
+    specifier,
     state,
     tickets,
     worktrees,
@@ -49,10 +50,12 @@ def header(store: state.Store, record: Record, rules: list[dict[str, Any]] | tup
     target_label = store.project.target_label or "Build target"
     items = scope.of(record)
     declared_review = review_class.declared_class(record)
+    spec_line = specifier.header_line(record)
     return "\n".join([
         f"Lane {record['id']}: ticket {ticket}",
         *([f"Scope: {scope.describe(items)}"] if scope.explicit(items) else []),
         *([f"Review: {declared_review}"] if declared_review else []),
+        *([spec_line] if spec_line else []),
         f"Branch: {record['branch']} from {record['base']} ({record['base_sha'][:10]})",
         f"Claims: {' '.join(record['claims']) or f'none yet; {prog} check adds the paths the lane changes'}"
         + (f" (lands after {', '.join(record['after'])})" if record["after"] else ""),
@@ -87,7 +90,9 @@ def prepare(store: state.Store, cwd: Any, lane_id: str, ticket: str, lane_claims
             declared_review: str | None = None,
             review_decision: str | None = None,
             review_gate: str | None = None,
-            review_reason: str | None = None) -> tuple[Record, list[dict[str, Any]]]:
+            review_reason: str | None = None,
+            spec: specifier.SpecInput | None = None,
+            spec_record: dict[str, Any] | None = None) -> tuple[Record, list[dict[str, Any]]]:
     """The record start registers, and the rules its claims touch; nothing is written. `items` is the lane's
     accepted scope (lanefather.scope); without it the scope is `ticket` alone."""
     chosen = tuple(items) if items is not None else scope.from_ticket(str(ticket))
@@ -121,6 +126,10 @@ def prepare(store: state.Store, cwd: Any, lane_id: str, ticket: str, lane_claims
         record["review_evidence"] = evidence
     if isinstance(review_reason, str) and review_reason.strip():
         record["review_reason"] = review_reason.strip()
+    if spec is not None:
+        record["specifier"] = spec.record_for(record["scratch"][0])
+    elif spec_record is not None:
+        record["specifier"] = dict(spec_record)
     scope.write(record, chosen)
     state.set_fix_parents(record, parents or [], batch=batch_fix)
     return record, rules
@@ -208,7 +217,8 @@ def admit(store: state.Store, record: Record, force_reason: str | None,
 
 def register(store: state.Store, record: Record, rules: list[dict[str, Any]], force_reason: str | None,
              create: bool, *, agent: str | None = None, start_point: str | None = None,
-             extra_ledger_details: dict[str, Any] | None = None, allow_parked: bool = False) -> None:
+             extra_ledger_details: dict[str, Any] | None = None, allow_parked: bool = False,
+             spec: specifier.SpecInput | None = None) -> None:
     """Enforce the cap, disk and claims, save the record and print its brief header."""
     repaired: str | None = None
     while True:
@@ -219,7 +229,7 @@ def register(store: state.Store, record: Record, rules: list[dict[str, Any]], fo
                     raise LaneError("refused:\n- " + "\n- ".join(refusals))
                 register_admitted(
                     store, record, decision, refusals, force_reason, create, agent=agent,
-                    start_point=start_point, extra_ledger_details=extra_ledger_details,
+                    start_point=start_point, extra_ledger_details=extra_ledger_details, spec=spec,
                 )
                 break
         repaired = done.repair_disk(decision.machine["disk_free_gb"], decision.floor)
@@ -239,6 +249,8 @@ def _prepare_admitted_record(
     decision: admission.Decision,
     refusals: list[str],
     force_reason: str | None,
+    *,
+    spec: specifier.SpecInput | None = None,
 ) -> tuple[int, str, dict[str, Any], str | None]:
     """Under the state lock, once admitted: bump `created` if reused, prepare scratch, audit overrides."""
     lane_id = record["id"]
@@ -256,6 +268,8 @@ def _prepare_admitted_record(
         source = record["cap_source"] = f"fix-lane of {parent}"
     store.directory.mkdir(parents=True, exist_ok=True)
     Path(record["scratch"][0]).mkdir(parents=True, exist_ok=True)
+    if spec is not None:
+        record["specifier"] = specifier.materialize(spec, record["scratch"][0])
     if refusals:
         journal.override("start", record, force_reason, refusals, described=f"refusals: {'; '.join(refusals)}",
                          store=store)
@@ -297,10 +311,11 @@ def _start_ledger_args(
 def register_admitted(store: state.Store, record: Record, decision: admission.Decision, refusals: list[str],
                       force_reason: str | None, create: bool, *, agent: str | None = None,
                       start_point: str | None = None,
-                      extra_ledger_details: dict[str, Any] | None = None) -> None:
+                      extra_ledger_details: dict[str, Any] | None = None,
+                      spec: specifier.SpecInput | None = None) -> None:
     """Under the state lock, once admitted: save the record and log the start."""
     lane_id = record["id"]
-    cap, source, info, parent = _prepare_admitted_record(store, record, decision, refusals, force_reason)
+    cap, source, info, parent = _prepare_admitted_record(store, record, decision, refusals, force_reason, spec=spec)
     worktree: str | None = record.get("worktree")
     status = "planned"
     created_main: str | None = None
@@ -430,6 +445,11 @@ def check_activation_options(prog: str, lane_id: str, record: Record, args: Any)
             f"start {lane_id} --create: --gate ({given_gate.strip()}) differs from planned lane's gate "
             f"({stored_gate}); update it with {prog} scope {lane_id}"
         )
+    given_spec = specifier.parse_optional(
+        getattr(args, "specifier", None),
+        getattr(args, "no_specifier", None),
+    )
+    specifier.check_activation(lane_id, record, given_spec)
 
 
 def _apply_activation_review_opts(
@@ -572,13 +592,37 @@ def activate_planned(store: state.Store, lane_id: str, *, base: str | None = Non
                     new_dec = getattr(args, "review_decision", None)
                     new_gate = getattr(args, "gate", None)
                     new_reason = getattr(args, "review_reason", None)
-                    if any(v is not None for v in (new_review, new_dec, new_gate, new_reason)):
-                        updated = store.update(
-                            lane_id,
-                            lambda rec, r=new_review, d=new_dec, g=new_gate, w=new_reason: (
-                                _apply_activation_review_opts(rec, r, d, g, w)
-                            ),
+                    given_spec = specifier.parse_optional(
+                        getattr(args, "specifier", None),
+                        getattr(args, "no_specifier", None),
+                    )
+                    new_spec_record = (
+                        specifier.materialize(
+                            given_spec,
+                            raw_scratch[0]
+                            if isinstance(raw_scratch, list) and raw_scratch and isinstance(raw_scratch[0], str)
+                            and raw_scratch[0]
+                            else str(store.directory / f"{lane_id}.scratch"),
                         )
+                        if given_spec is not None and specifier.of(record) is None
+                        else None
+                    )
+                    if any(v is not None for v in (new_review, new_dec, new_gate, new_reason, new_spec_record)):
+                        def _apply_activation_extras(
+                            rec: Record,
+                            r: Any = new_review,
+                            d: Any = new_dec,
+                            g: Any = new_gate,
+                            w: Any = new_reason,
+                            s: dict[str, Any] | None = new_spec_record,
+                        ) -> bool:
+                            changed = _apply_activation_review_opts(rec, r, d, g, w)
+                            if s is not None and "specifier" not in rec:
+                                rec["specifier"] = s
+                                changed = True
+                            return changed
+
+                        updated = store.update(lane_id, _apply_activation_extras)
                 break
         repaired = done.repair_disk(decision.machine["disk_free_gb"], decision.floor)
     assert updated is not None
@@ -642,6 +686,7 @@ def _start_reply(store: state.Store, record: Record, rules: list[dict[str, Any]]
         "claims": list(record["claims"]),
         "after": list(record["after"]),
         "activated": activated,
+        "specifier": specifier.of(record),
         "brief": header(store, record, rules),
     }
 
@@ -677,6 +722,13 @@ def start(args: Any, store: state.Store) -> int:
     after = list(dict.fromkeys(option_list(getattr(args, "after", None))))
     given = getattr(args, "fix_of", None) or ()
     parents = list(dict.fromkeys(name for value in given for name in value.replace(",", " ").split()))
+    spec_input = specifier.resolve(
+        getattr(args, "specifier", None),
+        getattr(args, "no_specifier", None),
+        lane_id=args.id,
+        required=store.project.specifier == "required",
+        exempt=bool(parents),
+    )
     items, inherited_partial = _inherit_partial_scope(
         store, parents,
         scope.from_options(raw_issues, option_list(getattr(args, "decision", None)),
@@ -689,9 +741,11 @@ def start(args: Any, store: state.Store) -> int:
         review_decision=getattr(args, "review_decision", None),
         review_gate=getattr(args, "gate", None),
         review_reason=getattr(args, "review_reason", None),
+        spec=spec_input,
     )
     with state.quiet_stdout() if as_json else contextlib.nullcontext():
-        register(store, record, rules, args.force_reason, args.create, agent=getattr(args, "agent", None))
+        register(store, record, rules, args.force_reason, args.create, agent=getattr(args, "agent", None),
+                 spec=spec_input)
     if inherited_partial:
         refs = ", ".join(issue.ref for issue in inherited_partial)
         print(f"{store.prog}: inherited partial scope from {', '.join(parents)} for {refs} (merge will say Refs)",
@@ -775,6 +829,7 @@ def unpark_lane(store: state.Store, lane_id: str, *, base: str | None = None,
         store, main, lane_id, scope.primary(items), lane_claims, chosen_base, remaining_after,
         branch=chosen_branch, scratch=extra_scratch,
         parents=state.fix_parents(old), batch_fix=state.batch_fix(old), items=items,
+        spec_record=specifier.of(old),
     )
     mb = git(main, "merge-base", park_tip, record["base_sha"], check=False)
     if mb:
@@ -806,10 +861,25 @@ def next_lane(args: Any, store: state.Store) -> int:
     if ready is None:
         print(f"No ready entry in {queue.queue_path(store)}", file=sys.stderr)
         return 3
-    record, rules = prepare(store, os.getcwd(), ready["id"], ready["ticket"], list(ready["claims"]),
-                            args.base or data.get("base"), [])
+    q_spec = ready.get("specifier")
+    q_no_spec = ready.get("no_specifier")
     if args.start:
-        register(store, record, rules, args.force_reason, args.create)
+        spec_input = specifier.resolve(
+            q_spec if isinstance(q_spec, str) else None,
+            q_no_spec if isinstance(q_no_spec, str) else None,
+            lane_id=ready["id"],
+            required=store.project.specifier == "required",
+            exempt=False,
+        )
+    else:
+        spec_input = specifier.parse_optional(
+            q_spec if isinstance(q_spec, str) else None,
+            q_no_spec if isinstance(q_no_spec, str) else None,
+        )
+    record, rules = prepare(store, os.getcwd(), ready["id"], ready["ticket"], list(ready["claims"]),
+                            args.base or data.get("base"), [], spec=spec_input)
+    if args.start:
+        register(store, record, rules, args.force_reason, args.create, spec=spec_input)
     else:
         print(header(store, record, rules))
     if isinstance(ready.get("brief"), str) and ready["brief"].strip():

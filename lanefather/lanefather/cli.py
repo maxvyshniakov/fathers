@@ -78,7 +78,8 @@ class Command:
 COMMANDS: dict[str, Command] = {
     "start": Command("register a lane, or activate a planned lane with --create",
                      "<id> --ticket N --claims GLOB... [--ticket N|--partial N...] [--decision URL...] "
-                     "[--spec PATH...] [--review none|evidence|full|double] [--gate NAME] "
+                     "[--spec PATH...] [--specifier PATH|--no-specifier REASON] "
+                     "[--review none|evidence|full|double] [--gate NAME] "
                      "[--base REF] [--after ID...] [--fix-of ID,ID] [--create] [--json] | <id> --create [--json]",
                      "fix-login --ticket 12 --claims 'app/**' --create"),
     "next": Command("the first ready queue entry; --start registers it", "[--start] [--base REF] [--create]",
@@ -278,6 +279,10 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
                         "(repeatable)")
     p.add_argument("--spec", action="append", metavar="PATH",
                    help="a spec file the lane answers to, relative to the repository (repeatable)")
+    p.add_argument("--specifier", metavar="PATH",
+                   help="pre-lane specifier note copied to <scratch>/specifier.md (UTF-8, <= 32 KiB)")
+    p.add_argument("--no-specifier", metavar="REASON",
+                   help="waive the pre-lane specifier note with a reason (at least 10 characters)")
     claims_arg = p.add_argument("--claims", nargs="+", action="extend", required=True, metavar="GLOB")
     p.required_unless.append((claims_arg, ("--create",)))
     p.add_argument("--base", help="integration branch or commit (default: this worktree's branch)")

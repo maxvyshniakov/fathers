@@ -6,6 +6,7 @@
 
 ```
 lanefather start <id> --ticket N --claims GLOB... [--ticket N|--partial N...] [--decision URL...] [--spec PATH...]
+                 [--specifier PATH|--no-specifier REASON]
                  [--review none|evidence|full|double] [--review-decision TEXT] [--gate NAME] [--review-reason TEXT]
                  [--base REF] [--after ID...] [--fix-of ID,ID] [--create] [--json]
 lanefather start <id> --create [--json]   activate a planned lane whose --after lanes have landed
@@ -424,7 +425,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[review.classes]` `none`, `evidence`, `full`, `double`, `max_lines`, `max_files`, `audit_every` | risk-based review classes decided at `start --review` (stored as `review_class` on the lane record) and checked at `land` (fathers#252): path globs per class (`double` and `steering` checked first, then `evidence`/`none`, then `full`), diff size bounds (`max_lines`, `max_files`; binary files escalate `none`/`evidence` when `max_lines` is set), and 1-in-N (`audit_every`, default `5`, `0` disables) non-blocking post-hoc audit sampling of `none`/`evidence` lanes at `promote` (emitting `review.audit_alert` on P0/P1 findings) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks and red-check reruns (fathers#173, fathers#247); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
-| `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, and shared cache partition depfile globs (default `debug/*.d`, `release/*.d`) |
+| `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"optional"` by default, or `"required"`, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
 | `[gate]` `stamp_tool`, `stamp_file`, `pre_push_hook` | the verified-tree stamp of the full gate (`stamp_tool = "builtin"` uses Lanefather's built-in `lanefather stamp`, fathers#48; a script path keeps custom adapter compatibility) |
 | `[promote]` `branches`, `install`, `deploy`, `after`, `ship_refuses` | promoted branches (default `["dev", "main"]`; fathers#131) and what promote runs after moving them |
 | `[gc]` `dirs`, `branches`, `collect_uncommitted_sessions`, `disposable` | what `gc` collects (fnmatch patterns, fathers#44). A worktree under the main checkout's `.claude/worktrees` is a candidate when a `dirs` pattern matches its name (a pattern without `/`) or its path from the main checkout (`.claude/worktrees/*`), or a `branches` pattern matches its branch. Every candidate must be clean, idle for 2 h, unused by any process, owned by no open lane, unlocked (a `claude agent` lock counts only while its pid is dead), and hold no other worktree or Git repository anywhere below it. An agent or lane worktree (`agent-*`, `lane-*`, `worktree-agent-*`, `lane/*`) must be merged into origin/dev, origin/main or a local `integrate/*`. Any other candidate is a session worktree: its HEAD must be in origin/dev or origin/main, it must have a commit of its own in its HEAD reflog unless `collect_uncommitted_sessions = true`, and every ignored path in it must have a component that `disposable` names (default `node_modules`, `__pycache__`, `target`, `.build`, `dist`, `build`, `.venv`, `.turbo`, `.next`, `storybook-static`, `coverage`, `.pytest_cache`, `.ruff_cache`, `.DS_Store`, `artifacts`). A merged branch is deleted only when `branches` names it, no worktree or lane uses it and it is merged as its family requires; any other branch outlives its worktree. Defaults: `dirs = ["agent-*", "lane-*", ".claude/worktrees/*"]` (Codex's `codex-*` worktrees are under `.claude/worktrees`), `branches = ["worktree-agent-*", "lane/*", "claude/*", "codex/*"]`; `dev`, `main` and `integrate/*` are never collected. |
@@ -971,6 +972,7 @@ unless `LANEFATHER_REGISTRY` is set.
                "claims": ["desktop/src/**"], "after": [], "created": "2026-11-12T03:10:00Z",
                "receipt": {"status": "green", "tree_match": true, "path": "/.../710-speech-paste-phase.receipt.json"},
                "post_merge": null, "review": {"status": "running", "open": 2, "findings": 3},
+               "specifier": "note",
                "logs": {"check": "/.../logs/lane-710-speech-paste-phase-20261112T040619.log"},
                "outcome": null}]},
    {"project": "data-grid", "state_dir": "/...", "error": "config not found at /.../.lanefather.toml"}]}
@@ -998,7 +1000,7 @@ fathers#151). It reads lane records, check and review receipts, `<state>/history
 Slotfather is available. Currently `active` and `planned` lanes are included in the window alongside lanes with
 activity in the last `N` days.
 
-Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tables alongside five structured blocks:
+Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tables alongside six structured blocks:
 
 - `lane_flow`: `lanes` count, `to_first_green`, `to_land`, and `to_promote` (`{"count", "p50", "p90"}` in seconds from
   lane `created` to its earliest green `lane.checked` event in `events.jsonl` — falling back to a green check receipt
@@ -1016,6 +1018,9 @@ Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tab
   `fixed_share`, `rejected_share`, `unmarked_share`, `promoted_lanes`, `promoted_without_finished_review`,
   `promoted_without_finished_review_share`, `unreadable_answers`, and `gate` (`held`, `overridden`) counting held items
   and override events recorded in review-gate `override` events.
+- `specifier`: pre-lane specifier adoption and review outcomes across the window: `lanes`, `note`, `waived`,
+  `undeclared`, `exempt_fix`, `specified_share`, `groups.<view>` (`note`, `waived`, `exempt`, `undeclared`, each with
+  `reviewed`, `p1`, `p2`, `blocking_per_reviewed_lane`, `landed`, `fix_rounds`), and top-5 `waive_reasons`.
 - `health`: `ok`, `warnings`, `promoted_lanes` (excluding exempt `docs_only`, fix, `none`, and `evidence` lanes),
   `promoted_without_finished_review`, `promoted_without_finished_review_share` (counting batch-covered promoted lanes as
   reviewed), and `unreadable_review_answers` (fathers#272).

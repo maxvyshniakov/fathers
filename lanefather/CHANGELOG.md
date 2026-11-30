@@ -8,6 +8,17 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- Pre-lane Specifier gate (`lanefather.specifier`):
+  - `[lane] specifier = "optional" | "required"` (default `"optional"`), plus `--specifier PATH` (UTF-8 regular file,
+    non-empty, at most 32 KiB, atomically copied to `<scratch[0]>/specifier.md` under the state lock with SHA-256 and
+    byte count) and `--no-specifier REASON` (at least 10 characters after trimming) on `lanefather start` (and
+    `specifier` / `no_specifier` keys on `queue.toml` entries for `next --start`). Violations exit 2 without writing
+    state; `--fix-of` and `review --fix-lane` are exempt; `start <id> --create` keeps the planned lane's specifier,
+    refuses a differing flag, or adds one when absent; `unpark` preserves the field unchanged; `--force-reason` does
+    not lift the gate; and the specifier note is never added to scope or the review prompt.
+  - Surfaced `Specifier:` in the brief header, `specifier` in `start --json`, `show` / `show --json`, `list --json`,
+    derived view (`note | waived | exempt | undeclared`) in `status --json` (and `specifier undeclared` in `status`
+    text), and a `specifier` block plus `Specifier:` summary line in `stats`.
 - `lanefather stats` includes a `health` diagnostics block (JSON and text, plus corresponding fields under `review`)
   reporting promoted lanes that bypassed finished review via `--override` (excluding exempt `docs_only`, fix, `none`,
   and `evidence` lanes from `promoted_lanes`, and counting batch-covered promoted lanes as reviewed) and the count of
