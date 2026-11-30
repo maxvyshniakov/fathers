@@ -15,6 +15,7 @@ of starting it. Mastack's `role` command, beside the models file, chooses the re
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -49,7 +50,7 @@ from . import (
     state,
     worktrees,
 )
-from .errors import LaneError
+from .errors import LaneError, LaneUsageError
 from .gitops import common_dir, current_branch, dirty, git, git_ok, main_checkout, normalize_tmpdir
 from .state import Record
 from .verify import terminable
@@ -1528,7 +1529,71 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     return 0
 
 
+def _review_json_payload(
+    lane_id: str,
+    rev: review_record.ReviewRecord,
+    *,
+    prog: str = "lanefather",
+) -> dict[str, Any]:
+    """Version-1 JSON summary for `lanefather review <id> [--show] --json`."""
+    raw = rev.raw or {}
+    verdict = rev.verdict
+    _status_word, summary_text = rev.summary(prog=prog)
+    if isinstance(verdict, review_record.Absent):
+        status = "none"
+    elif isinstance(verdict, review_record.Exempt):
+        status = "exempt"
+    elif isinstance(verdict, review_record.Running):
+        status = "running"
+    elif isinstance(verdict, review_record.Died):
+        status = "died"
+    elif isinstance(verdict, review_record.Failed):
+        status = "failed"
+    elif isinstance(verdict, review_record.PartialEvidence):
+        status = "partial_evidence"
+    elif isinstance(verdict, review_record.PartialPanel):
+        status = "partial_panel"
+    elif isinstance(verdict, review_record.Stale):
+        status = "stale"
+    else:
+        status = "finished"
+    payload: dict[str, Any] = {
+        "v": 1,
+        "lane": lane_id,
+        "status": status,
+        "verdict": type(verdict).__name__.lower(),
+        "summary": summary_text,
+        "allows_promote": rev.allows_promote,
+        "findings": list(rev.findings),
+    }
+    for key in ("model", "reviewer", "output"):
+        value = raw.get(key)
+        if isinstance(value, str) and value:
+            payload[key] = value
+    return payload
+
+
+def show_review(args: Any, store: state.Store) -> int:
+    """`lanefather review <id> --show [--json]`: read-only display of existing review; never launches a run."""
+    as_json = getattr(args, "json", False) is True
+    record = store.load(args.id)
+    existing = review_record.ReviewRecord.load(store, args.id, record=record)
+    if as_json:
+        print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+        return 0
+    if isinstance(existing.verdict, review_record.Absent):
+        exempt = review_exemption(record, store)
+        if exempt:
+            print(f"Review of {args.id}: exempt ({exempt})")
+        else:
+            print(f"Review of {args.id}: none (run {store.prog} review {args.id} to start one)")
+        return 0
+    print("\n".join(review_lines(existing, record=record, prog=store.prog)))
+    return 0
+
+
 def review_lane(args: Any, store: state.Store) -> int:
+    as_json = getattr(args, "json", False) is True
     record = store.load(args.id)
     existing = review_record.ReviewRecord.load(store, args.id, record=record)
     verdict = existing.verdict
@@ -1538,7 +1603,10 @@ def review_lane(args: Any, store: state.Store) -> int:
                 isinstance(verdict.delta, review_record.Running) and verdict.delta.pid != os.getpid()
             )
             if delta_elsewhere and not args.force_reason:
-                print("\n".join(review_lines(existing, record=record, prog=store.prog)))
+                if as_json:
+                    print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+                else:
+                    print("\n".join(review_lines(existing, record=record, prog=store.prog)))
                 return 0
             if not args.force_reason:
                 if not _can_delta_review(record, verdict.reviewed_tip, verdict.landed_tip):
@@ -1547,16 +1615,21 @@ def review_lane(args: Any, store: state.Store) -> int:
                         f"ancestor of landed tip {verdict.landed_tip[:10]}; run {store.prog} review {args.id} "
                         "--force-reason <why> to review the whole lane again"
                     )
-                completed = perform_delta_review(
-                    store,
-                    record,
-                    verdict.reviewed_tip,
-                    verdict.landed_tip,
-                    reviewers=asked_reviewers(args, store.project),
-                )
-                print("\n".join(review_lines(completed, record=record, prog=store.prog)))
+                with state.quiet_stdout() if as_json else contextlib.nullcontext():
+                    completed = perform_delta_review(
+                        store,
+                        record,
+                        verdict.reviewed_tip,
+                        verdict.landed_tip,
+                        reviewers=asked_reviewers(args, store.project),
+                    )
+                if as_json:
+                    print(json.dumps(_review_json_payload(args.id, completed, prog=store.prog)))
+                else:
+                    print("\n".join(review_lines(completed, record=record, prog=store.prog)))
                 if isinstance(completed.verdict, review_record.PartialPanel):
-                    print(f"Lane {args.id}: {completed.summary()[1]}")
+                    if not as_json:
+                        print(f"Lane {args.id}: {completed.summary()[1]}")
                     return 1
                 if not isinstance(completed.verdict, (review_record.Unmarked, review_record.Complete)):
                     return 1
@@ -1564,10 +1637,13 @@ def review_lane(args: Any, store: state.Store) -> int:
                     done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
                 return 0
         elif not args.force_reason:
-            print("\n".join(review_lines(existing, record=record, prog=store.prog)))
-            print(
-                f"Lane {args.id}'s pre-land review is stale (--force-reason reviews again, logged)"
-            )
+            if as_json:
+                print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+            else:
+                print("\n".join(review_lines(existing, record=record, prog=store.prog)))
+                print(
+                    f"Lane {args.id}'s pre-land review is stale (--force-reason reviews again, logged)"
+                )
             return 0
     # The background run land started finds its own pid in the receipt.
     elsewhere = isinstance(verdict, review_record.Running) and verdict.pid != os.getpid()
@@ -1580,6 +1656,9 @@ def review_lane(args: Any, store: state.Store) -> int:
         or elsewhere
     )
     if has_existing and not args.force_reason:
+        if as_json:
+            print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+            return 1 if incomplete_panel else 0
         print("\n".join(review_lines(existing, record=record, prog=store.prog)))
         if incomplete_panel:
             print(f"Lane {args.id}: {existing.summary()[1]}")
@@ -1601,7 +1680,11 @@ def review_lane(args: Any, store: state.Store) -> int:
     exempt = review_exemption(record, store)
     if exempt and not args.force_reason:
         start_lane_review(store, record)
-        print(f"Review of {args.id}: exempt ({exempt})")
+        if as_json:
+            reloaded = review_record.ReviewRecord.load(store, args.id, record=record)
+            print(json.dumps(_review_json_payload(args.id, reloaded, prog=store.prog)))
+        else:
+            print(f"Review of {args.id}: exempt ({exempt})")
         return 0
     tip, base = review_range(record)
     if is_pre_land and tip == base:
@@ -1618,30 +1701,35 @@ def review_lane(args: Any, store: state.Store) -> int:
         )
     # The accepted scope as the reviewer reads it, once for every panel member; the receipt keeps what was read.
     resolved = scope.resolve(record, base, store.project)
-    completed = perform_review(
-        store,
-        args.id,
-        _lane_review_fields(
-            record,
-            scope=[scope.receipt_entry(entry) for entry in resolved],
-            scope_complete=scope.complete(resolved),
-            **({"pre_land": True} if is_pre_land else {}),
-        ),
-        main_checkout(record["common_dir"]),
-        base,
-        tip,
-        scope.prompt_text(resolved),
-        family=implementer_family(store, args.id),
-        reviewers=chosen_reviewers,
-        force=bool(args.force_reason),
-        project_override=project_override,
-        record=record,
-    )
+    with state.quiet_stdout() if as_json else contextlib.nullcontext():
+        completed = perform_review(
+            store,
+            args.id,
+            _lane_review_fields(
+                record,
+                scope=[scope.receipt_entry(entry) for entry in resolved],
+                scope_complete=scope.complete(resolved),
+                **({"pre_land": True} if is_pre_land else {}),
+            ),
+            main_checkout(record["common_dir"]),
+            base,
+            tip,
+            scope.prompt_text(resolved),
+            family=implementer_family(store, args.id),
+            reviewers=chosen_reviewers,
+            force=bool(args.force_reason),
+            project_override=project_override,
+            record=record,
+        )
     if record.get("pre_land_fix"):
         record = store.update(args.id, lambda latest: latest.pop("pre_land_fix", None) is not None)
-    print("\n".join(review_lines(completed, record=record, prog=store.prog)))
+    if as_json:
+        print(json.dumps(_review_json_payload(args.id, completed, prog=store.prog)))
+    else:
+        print("\n".join(review_lines(completed, record=record, prog=store.prog)))
     if isinstance(completed.verdict, review_record.PartialPanel):
-        print(f"Lane {args.id}: {completed.summary()[1]}")
+        if not as_json:
+            print(f"Lane {args.id}: {completed.summary()[1]}")
         return 1
     if not isinstance(completed.verdict, (review_record.Unmarked, review_record.Complete)):
         return 1
@@ -2503,6 +2591,7 @@ def recover_lane_review(args: Any, store: state.Store) -> int:
 
 
 def review(args: Any, store: state.Store) -> int:
+    is_show = bool(getattr(args, "show", False))
     record_file = getattr(args, "record", None)
     is_audit = bool(getattr(args, "audit", False))
     is_recover = bool(getattr(args, "recover", False))
@@ -2515,51 +2604,61 @@ def review(args: Any, store: state.Store) -> int:
     areas_file = getattr(args, "areas", None)
     area_flag = getattr(args, "area", None)
     if not record_file and any(getattr(args, flag, None) is not None for flag in ("verdict", "ref", "note")):
-        raise LaneError("--verdict, --ref and --note go with --record")
+        raise LaneUsageError("--verdict, --ref and --note go with --record")
     if (recover_sources or recover_target or recover_range) and not is_recover:
-        raise LaneError("--source, --target and --reviewed-range go with --recover")
+        raise LaneUsageError("--source, --target and --reviewed-range go with --recover")
     if has_lanes and not args.overall:
-        raise LaneError("--lanes goes with --overall <sha>")
+        raise LaneUsageError("--lanes goes with --overall <sha>")
     if has_paths and not args.overall:
-        raise LaneError("--paths goes with --overall <sha>")
+        raise LaneUsageError("--paths goes with --overall <sha>")
     if areas_file and not args.overall:
-        raise LaneError("--areas goes with --overall <sha>")
+        raise LaneUsageError("--areas goes with --overall <sha>")
     if area_flag and not args.overall:
-        raise LaneError("--area goes with --overall <sha>")
+        raise LaneUsageError("--area goes with --overall <sha>")
     if has_paths and areas_file:
-        raise LaneError("--paths and --areas do not combine")
+        raise LaneUsageError("--paths and --areas do not combine")
     if area_flag and (has_paths or areas_file or has_lanes):
-        raise LaneError("--area does not combine with --paths, --areas or --lanes")
+        raise LaneUsageError("--area does not combine with --paths, --areas or --lanes")
     if (has_paths or areas_file) and has_lanes:
-        raise LaneError("--lanes does not combine with --paths or --areas")
+        raise LaneUsageError("--lanes does not combine with --paths or --areas")
     if args.overall:
         if args.id:
-            raise LaneError("--overall does not take a lane id")
-        if getattr(args, "compare", False) or args.fix_lane or is_audit or is_recover:
-            raise LaneError("--overall does not combine with --compare, --fix-lane, --audit or --recover")
+            raise LaneUsageError("--overall does not take a lane id")
+        if is_show or getattr(args, "compare", False) or args.fix_lane or is_audit or is_recover:
+            raise LaneUsageError("--overall does not combine with --show, --compare, --fix-lane, --audit or --recover")
         if areas_file and record_file:
-            raise LaneError("--areas does not combine with --record")
+            raise LaneUsageError("--areas does not combine with --record")
         if areas_file and args.mark:
-            raise LaneError("--areas does not combine with --mark")
+            raise LaneUsageError("--areas does not combine with --mark")
         if area_flag and record_file:
-            raise LaneError("--area does not combine with --record")
+            raise LaneUsageError("--area does not combine with --record")
         if record_file and args.mark:
-            raise LaneError("--record does not combine with --mark")
+            raise LaneUsageError("--record does not combine with --mark")
         return overall_review(args, store)
     if not args.id:
-        raise LaneError("give a lane id, or --overall <sha> --since <base>")
+        raise LaneUsageError("give a lane id, or --overall <sha> --since <base>")
+    if is_show:
+        if (
+            args.mark or getattr(args, "compare", False) or args.fix_lane or record_file
+            or is_audit or is_recover or reviewer_flag or getattr(args, "force_reason", None)
+        ):
+            raise LaneUsageError(
+                "--show is read-only and does not combine with --mark, --compare, --fix-lane, "
+                "--record, --recover, --audit, --reviewer or --force-reason"
+            )
+        return show_review(args, store)
     if is_recover and (
         args.mark or getattr(args, "compare", False) or args.fix_lane or record_file or is_audit or reviewer_flag
     ):
-        raise LaneError(
+        raise LaneUsageError(
             "--recover does not combine with --mark, --compare, --fix-lane, --record, --audit or --reviewer"
         )
     if is_audit and (args.mark or getattr(args, "compare", False) or args.fix_lane):
-        raise LaneError("--audit does not combine with --mark, --compare or --fix-lane")
+        raise LaneUsageError("--audit does not combine with --mark, --compare or --fix-lane")
     if record_file and (args.mark or getattr(args, "compare", False) or args.fix_lane):
-        raise LaneError("--record does not combine with --mark, --compare or --fix-lane")
+        raise LaneUsageError("--record does not combine with --mark, --compare or --fix-lane")
     if reviewer_flag and not record_file and (args.mark or getattr(args, "compare", False) or args.fix_lane):
-        raise LaneError("--reviewer chooses who reviews; it does not combine with --mark, --compare or --fix-lane")
+        raise LaneUsageError("--reviewer chooses who reviews; it does not combine with --mark, --compare or --fix-lane")
     if is_recover:
         return recover_lane_review(args, store)
     if is_audit:

@@ -746,7 +746,33 @@ def _start_reply(store: state.Store, record: Record, rules: list[dict[str, Any]]
     }
 
 
+def _split_csv_globs(values: Sequence[str]) -> list[str]:
+    """Split glob list values on whitespace and commas outside `{...}` brace groups."""
+    out: list[str] = []
+    for raw in values:
+        buf: list[str] = []
+        depth = 0
+        for ch in raw:
+            if ch == "{":
+                depth += 1
+                buf.append(ch)
+            elif ch == "}":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif (ch == "," or ch.isspace()) and depth == 0:
+                if buf:
+                    out.append("".join(buf))
+                    buf.clear()
+            else:
+                buf.append(ch)
+        if buf:
+            out.append("".join(buf))
+    return out
+
+
 def start(args: Any, store: state.Store) -> int:
+    if getattr(args, "create", False) and getattr(args, "no_worktree", False):
+        raise LaneUsageError("pass either --create or --no-worktree, not both")
     as_json = getattr(args, "json", False) is True
     existing = state.read_json(store.record_path(args.id))
     if existing and (not lifecycle.finished(existing) or lifecycle.parked(existing)):
@@ -773,8 +799,13 @@ def start(args: Any, store: state.Store) -> int:
     missing = [opt for opt, val in (("--ticket", raw_issues), ("--claims", raw_claims)) if not val]
     if missing:
         raise LaneUsageError(f"the following arguments are required: {', '.join(missing)}")
-    lane_claims = [c for claim in raw_claims for c in claim.split()]
-    after = list(dict.fromkeys(option_list(getattr(args, "after", None))))
+    lane_claims = _split_csv_globs(raw_claims)
+    after = list(dict.fromkeys(
+        name for raw in option_list(getattr(args, "after", None)) for name in raw.replace(",", " ").split()
+    ))
+    scratch = [
+        item.strip() for raw in option_list(getattr(args, "scratch", None)) for item in raw.split(",") if item.strip()
+    ]
     given = getattr(args, "fix_of", None) or ()
     parents = list(dict.fromkeys(name for value in given for name in value.replace(",", " ").split()))
     items, inherited_partial = _inherit_partial_scope(
@@ -784,7 +815,7 @@ def start(args: Any, store: state.Store) -> int:
     )
     record, rules = prepare(
         store, os.getcwd(), args.id, scope.primary(items), lane_claims, args.base, after,
-        args.branch, args.scratch, parents=parents, batch_fix=True, items=items,
+        args.branch, scratch, parents=parents, batch_fix=True, items=items,
         declared_review=getattr(args, "review", None),
         review_decision=getattr(args, "review_decision", None),
         review_gate=getattr(args, "gate", None),
@@ -999,12 +1030,16 @@ def hand_over_fix_lane(
 
 
 def adopt(args: Any, store: state.Store) -> int:
+    worktree = getattr(args, "worktree", None) or os.getcwd()
+    branch = getattr(args, "branch", None) or current_branch(worktree)
+    if not branch or branch == "HEAD":
+        raise LaneError(f"adopt refused: worktree {worktree} is on detached HEAD; pass <branch> explicitly")
     with store.locked("state"):
         record = store.load(args.id)
         if not lifecycle.occupying(record):
             raise LaneError(f"adopt refused: lane {args.id} is {record['status']}")
-        adopt_worktree(store, record, args.worktree, args.branch, agent=getattr(args, "agent", None))
-    print(f"Lane {args.id} adopted {record['worktree']} on {args.branch}")
+        adopt_worktree(store, record, worktree, branch, agent=getattr(args, "agent", None))
+    print(f"Lane {args.id} adopted {record['worktree']} on {branch}")
     print("\n".join(next_lines(store, record)))
     return 0
 

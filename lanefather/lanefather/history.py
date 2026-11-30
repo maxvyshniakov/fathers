@@ -19,12 +19,13 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 from typing import Any, TypeGuard, cast
 from xml.etree import ElementTree
 
 from . import events, gitops, lifecycle, receipts, review_gate, review_record, slots, state
-from .errors import LaneError
+from .errors import LaneError, LaneUsageError
 from .journal import now, parse_time
 
 VERSION = 1
@@ -1179,8 +1180,41 @@ def _fmt_share(value: float | None) -> str:
     return "-" if value is None else f"{value * 100:.0f}%"
 
 
+_SINCE_AGE_RE = re.compile(r"^(\d+(?:\.\d+)?)([smhdw])$")
+_SINCE_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 7 * 86400.0}
+
+
+def parse_since_days(text: str, now_dt: datetime.datetime | None = None) -> float:
+    """Convert `--since WHEN` (age like 90m, 36h, 7d or ISO date/time) into a window length in days."""
+    current = now_dt or datetime.datetime.now(datetime.UTC)
+    cleaned = text.strip()
+    match = _SINCE_AGE_RE.fullmatch(cleaned.lower())
+    if match:
+        amount = float(match.group(1))
+        unit = _SINCE_UNITS[match.group(2)]
+        return (amount * unit) / 86400.0
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+        parsed = datetime.datetime.fromisoformat(iso)
+    except ValueError:
+        raise LaneUsageError(
+            f"--since takes an age like 36h or 7d or a date like 2026-11-02, not {text!r}"
+        ) from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.UTC)
+    return max(0.0, (current - parsed).total_seconds() / 86400.0)
+
+
 def command(args: Any, store: state.Store) -> int:
-    report = stats(store, None if args.days == 0 else args.days, args.lane)
+    since_arg = getattr(args, "since", None)
+    if args.days is not None and since_arg is not None:
+        raise LaneUsageError("pass either --days or --since, not both")
+    if since_arg is not None:
+        days_window: float | None = parse_since_days(str(since_arg))
+    else:
+        raw_days = 7.0 if args.days is None else float(args.days)
+        days_window = None if raw_days == 0 else raw_days
+    report = stats(store, days_window, args.lane)
     if args.json:
         print(json.dumps(report))
         return 0

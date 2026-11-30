@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import contextlib
-import difflib
 import json
 import os
 from pathlib import Path
@@ -21,7 +20,7 @@ import textwrap
 import traceback
 from typing import Any, NoReturn
 
-from fathers_common.cli import UsageParser, format_top_help
+from fathers_common.cli import UsageParser, format_did_you_mean, format_top_help, suggest_word
 
 from . import (
     __version__,
@@ -59,12 +58,17 @@ from .gitops import current_branch, git, normalize_process_tmpdir
 from .host import CHECK_MAX_JOBS
 
 
+def _built_commit() -> str | None:
+    try:
+        text = (Path(__file__).with_name("COMMIT")).read_text().strip()
+        return text or None
+    except OSError:
+        return None
+
+
 def version() -> str:
     """The version, and the commit install.py recorded beside the package (none in a checkout)."""
-    try:
-        built = (Path(__file__).with_name("COMMIT")).read_text().strip()
-    except OSError:
-        built = "from a checkout"
+    built = _built_commit() or "from a checkout"
     return f"lanefather {__version__} ({built})"
 
 
@@ -80,38 +84,41 @@ COMMANDS: dict[str, Command] = {
     "start": Command("register a lane, or activate a planned lane with --create",
                      "<id> --ticket N --claims GLOB... [--ticket N|--partial N...] [--decision URL...] "
                      "[--spec PATH...] [--review none|evidence|full|double] [--gate NAME] "
-                     "[--base REF] [--after ID...] [--fix-of ID,ID] [--create] [--json] | <id> --create [--json]",
+                     "[--review-decision TEXT] [--review-reason TEXT] [--base REF] [--branch NAME] "
+                     "[--after ID...] [--scratch DIR...] [--fix-of ID,ID] [--agent KIND] "
+                     "[--force-reason REASON] [--create | --no-worktree] [--json] | <id> --create [--json]",
                      "fix-login --ticket 12 --claims 'app/**' --create"),
-    "next": Command("the first ready queue entry; --start registers it", "[--start] [--base REF] [--create]",
+    "next": Command("the first ready queue entry; --start registers it",
+                    "[--start] [--base REF] [--create] [--force-reason REASON]",
                     "--start --create"),
-    "adopt": Command("register the worktree an agent created", "<id> <worktree> <branch>",
+    "adopt": Command("register the worktree an agent created", "<id> [<worktree>] [<branch>] [--agent KIND]",
                      'fix-login "$PWD" lane/fix-login'),
     "scope": Command("a lane's accepted scope: tickets, decisions, specs",
                      "<id> [--add-ticket N] [--add-partial N] [--add-decision URL] [--add-spec PATH] "
-                     "[--mark-partial N] [--mark-complete N] [--json]",
+                     "[--mark-partial N] [--mark-complete N] [--add-gate NAME] [--add-review-decision TEXT] [--json]",
                      "fix-login --add-partial 64"),
-    "check": Command("run the lane's checks; the receipt is the evidence", "<id> [--rerun] [--slots N] [--json]",
+    "check": Command("run the lane's checks; the receipt is the evidence",
+                     "<id> [--rerun] [--agent KIND] [--slots N] [--json]",
                      "fix-login"),
     "wait": Command("block until a lane is registered, landed or done",
                     "<id> --for registered|landed|done [--timeout S] [--json]",
                     "fix-login --for landed --timeout 3600"),
     "land": Command("merge a green lane, smoke it, start its review",
-                    "<id> [--into WORKTREE] [--keep] [--partial [--remaining TEXT]] [--slots N] [-m MESSAGE] [--json]",
+                    "<id> [--into WORKTREE] [--keep] [--partial [--remaining TEXT]] [--repair] "
+                    "[--slots N] [-m|--message TEXT] [--wait SECONDS] [--force-reason REASON] [--json]",
                     "fix-login --into .claude/worktrees/integrate"),
     "review": Command("a lane's review, its marks and its fix lane",
-                      "<id> [--mark N fixed:<merge>|rejected:<reason>] [--fix-lane] [--compare] "
+                      "<id> [--show] [--json] [--mark N fixed:<merge>|rejected:<reason>] [--fix-lane] [--compare] "
                       "[--record [FILE] --reviewer ALIAS [--verdict approve|changes_requested] [--ref URL] "
                       "[--note TEXT]] "
                       "[--recover [--source URL...] [--target REF] "
-                      "[--reviewed-range BASE..TIP]] [--reviewer ALIAS|both] [--audit] | "
+                      "[--reviewed-range BASE..TIP]] [--reviewer ALIAS|both] [--audit] [--force-reason REASON] | "
                       "--overall <sha> [--since <base>] [--lanes ID,ID] [--paths GLOB... | --areas FILE | --area NAME] "
                       "[--record [FILE] --reviewer ALIAS [--verdict approve|changes_requested] "
-                      "[--ref URL] [--note TEXT]]",
+                      "[--ref URL] [--note TEXT]] [--force-reason REASON]",
                       "fix-login --mark 1 fixed:fix-login-review-fixes"),
-    "findings": Command("whether a review holds a SHA, for a publish", "<sha> [--since REF] [--json]",
-                        "HEAD --json"),
     "done": Command("clean up a landed lane: worktree, branches, scratch",
-                    "<id> [--json] | --finished [--dry-run] [--json]",
+                    "<id> [--force-reason REASON] [--json] | --finished [--dry-run] [--json]",
                     "fix-login"),
     "drop": Command("remove a lane that adds nothing to its base", "<id> [<id> ...]", "fix-login"),
     "park": Command("park a lane on park/<id>; frees cap, claims, worktree",
@@ -121,7 +128,8 @@ COMMANDS: dict[str, Command] = {
     "abandon": Command("abandon an unlanded lane; remove worktree and claims",
                        "<id> --reason REASON [--keep-branch REF] [--force-reason REASON]",
                        "fix-login --reason 'superseded'"),
-    "recheck": Command("rerun a landed lane's red post-merge smoke", "<id> [--slots N]", "fix-login"),
+    "recheck": Command("deprecated: use 'smoke --rerun' (rerun red post-merge smoke)",
+                       "<id> [--slots N]", "fix-login"),
     "smoke": Command("post-merge smoke status, rerun or accept",
                      "<id> [--rerun [--slots N] | --accept REASON] [--json]", "fix-login --rerun"),
     "keep": Command("keep a lane from auto-done; --off releases it", "<id> [--off]", "fix-login"),
@@ -129,24 +137,31 @@ COMMANDS: dict[str, Command] = {
                     "[--all] [--all-projects] [--json]", "--json"),
     "show": Command("one lane's details, read-only",
                     "<id> [--json] [--state-dir DIR] [--project-dir DIR]", "fix-login --json"),
-    "status": Command("every registered project's lanes, read-only", "[--json]", "--json"),
+    "status": Command("all registered projects' lanes (machine-wide; use 'list' here)", "[--json]", "--json"),
     "gc": Command("remove merged worktrees, branches, orphan scratch and old logs",
                   "[--dry-run] [--json]", "--dry-run"),
+    "findings": Command("whether a review holds a SHA, for a publish",
+                        "<sha> [--since REF] [--force-reason REASON] [--json]",
+                        "HEAD --json"),
     "promote": Command("the batch gate on a SHA, then move dev (and main)",
-                       "<sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--json]",
+                       "<sha> [--ship] [--no-push] [--slots N] [--remote NAME] [--wait SECONDS] "
+                       "[--install [--deploy HOST]] [--force-reason REASON] [--json]",
                        "1a2b3c4 --no-push"),
-    "sync": Command("fast-forward local dev and main to the remote", "[--drop-local] [--remote NAME]", ""),
+    "sync": Command("fast-forward local dev and main to the remote",
+                    "[--drop-local] [--remote NAME] [--wait SECONDS]", ""),
     "perf": Command("the perf suite on a SHA, alone on the machine", "<sha> [--remote NAME]", "1a2b3c4"),
     "shipped": Command("comment a published version on the issues it fixes",
                        "<version> --since REF [--head REF]", "v1.4.0 --since v1.3.0"),
     "results": Command("check results by tree and plan",
-                       "key|lookup|record <rev> (--full | --checks A,B) [--status S] [--json]",
+                       "key|lookup|record <rev> (--full | --checks A,B) [--status S] "
+                       "[--source NAME] [--receipt PATH] [--platform OS-ARCH] [--json]",
                        "lookup HEAD --full"),
     "stamp": Command("verified-tree stamp ledger: record, check, list, lifecycle",
                      "record|check [REV] [--token HEX32] [--file NAME] [--json] | list [--file NAME] [--json] | "
                      "start | finish STATE [--token HEX32] | abort|complete TOKEN",
                      "check HEAD --json"),
-    "stats": Command("lane flow, outcomes, overrides, review and check health", "[--days N] [--lane ID] [--json]",
+    "stats": Command("lane flow, outcomes, overrides, review and check health",
+                     "[--days N | --since WHEN] [--lane ID] [--json]",
                      "--days 3 --json"),
     "settings": Command("this machine's settings: show, check, set, reset",
                         "[check|set|reset KEY [VALUE]] [--all] [--revision R] [--json]",
@@ -155,13 +170,15 @@ COMMANDS: dict[str, Command] = {
                          "--since 0.1.0"),
     "capabilities": Command("versioned capabilities and installed identity", "[--json]", "--json"),
     "project-hook": Command("run one configured project policy", "<name> [-- ARGS...]", "readiness -- --json"),
+    "help": Command("show top-level or command help", "[<command>]", "start"),
+    "version": Command("show version and installed commit", "[--json]", "--json"),
 }
 
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("workflow", ("start", "next", "adopt", "scope", "check", "wait", "land", "review", "findings", "done")),
+    ("workflow", ("start", "next", "adopt", "scope", "check", "wait", "land", "review", "done")),
     ("manage", ("drop", "park", "unpark", "abandon", "recheck", "smoke", "keep", "list", "show", "status", "gc")),
-    ("release & system", ("promote", "sync", "perf", "shipped", "results", "stamp", "stats", "settings",
-                          "changelog", "capabilities", "project-hook")),
+    ("release & system", ("findings", "promote", "sync", "perf", "shipped", "results", "stamp", "stats", "settings",
+                          "changelog", "capabilities", "project-hook", "help", "version")),
 )
 
 WIDTH = 78
@@ -188,20 +205,33 @@ _COMMAND_HINTS: dict[str, str] = {
     "new": "start",
     "create": "start",
     "add": "start",
-    "rm": "done",
-    "remove": "done",
-    "delete": "done",
+    "finish": "done",
+    "close": "done",
+    "cleanup": "done",
+    "cancel": "abandon",
+    "discard": "abandon",
+    "resume": "unpark",
+    "pause": "park",
+    "verify": "check",
+    "test": "check",
+    "info": "show",
     "merge": "land",
     "ls": "list",
     "ship": "promote",
 }
+
+_COMMAND_GUIDANCE: dict[str, str] = dict.fromkeys(
+    ("rm", "remove", "delete"),
+    "use 'done' (landed), 'drop' (empty), or 'abandon' (unlanded)",
+)
 
 _OPTION_HINTS: dict[str, str] = {
     "--issue": "--ticket",
     "--issues": "--ticket",
     "--branch": "--base",
     "--from": "--base",
-    "--dry-run": "--no-push",
+    "--force": "--force-reason",
+    "--keep": "--keep-branch",
 }
 
 
@@ -217,27 +247,19 @@ class Parser(UsageParser):
         # An option that is required unless one of these options is given (start's --ticket, or --partial).
         self.required_unless: list[tuple[argparse.Action, tuple[str, ...]]] = []
 
-    def _suggest_command(self, word: str) -> str | None:
-        hint = _COMMAND_HINTS.get(word)
-        if hint and hint in self.children:
-            return hint
-        matches = difflib.get_close_matches(word, self.children.keys(), n=1, cutoff=0.6)
-        return matches[0] if matches else None
+    def suggest_command(self, word: str) -> str | None:
+        return suggest_word(word, self.children.keys(), hints=_COMMAND_HINTS)
 
     def _suggest_option(self, flag: str) -> str | None:
         options = [opt for action in self._actions for opt in action.option_strings]
-        hint = _OPTION_HINTS.get(flag)
-        if hint and hint in options:
-            return hint
-        matches = difflib.get_close_matches(flag, options, n=1, cutoff=0.6)
-        return matches[0] if matches else None
+        return suggest_word(flag, options, hints=_OPTION_HINTS)
 
     def unknown_option(self, word: str) -> NoReturn:
         flag = word.partition("=")[0]
         hint = self._suggest_option(flag)
         if hint:
             self.usage_error(
-                f"unknown option {self.option_name(flag)} (did you mean {self.option_name(hint)}?)"
+                f"unknown option {self.option_name(flag)}{format_did_you_mean(hint, quote=self.option_name)}"
             )
         super().unknown_option(word)
 
@@ -245,9 +267,12 @@ class Parser(UsageParser):
         unknown = re.match(r"argument <command>: invalid choice: '?([^' ]+)'?", message)
         if unknown:
             word = unknown.group(1)
-            hint = self._suggest_command(word)
-            suffix = f" (did you mean '{hint}'?)" if hint else ""
-            message = f"unknown command '{word}'{suffix}"
+            guidance = _COMMAND_GUIDANCE.get(word)
+            if guidance:
+                message = f"unknown command '{word}' ({guidance})"
+            else:
+                hint = self.suggest_command(word)
+                message = f"unknown command '{word}'{format_did_you_mean(hint)}"
         if self.row is None:
             pointer = f"Try '{self.tool} --help'."
         else:
@@ -327,23 +352,30 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
                         "(repeatable)")
     p.add_argument("--spec", action="append", metavar="PATH",
                    help="a spec file the lane answers to, relative to the repository (repeatable)")
-    claims_arg = p.add_argument("--claims", nargs="+", action="extend", required=True, metavar="GLOB")
+    claims_arg = p.add_argument(
+        "--claims", "--claim", dest="claims", nargs="+", action="extend", required=True, metavar="GLOB",
+        help="glob patterns of paths this lane owns (repeatable or comma-separated; alias: --claim)",
+    )
     p.required_unless.append((claims_arg, ("--create",)))
     p.add_argument("--base", help="integration branch or commit (default: this worktree's branch)")
     p.add_argument("--branch", help="lane branch (default: lane/<id>)")
     p.add_argument("--after", nargs="+", action="extend", default=[], metavar="ID",
-                   help="land after these lanes; their claims may overlap (repeatable)")
-    p.add_argument("--scratch", nargs="+", default=[], metavar="DIR", help="extra scratch dirs done removes")
+                   help="land after these lanes; their claims may overlap (repeatable or comma-separated)")
+    p.add_argument("--scratch", nargs="+", action="extend", default=[], metavar="DIR",
+                   help="extra scratch dirs done removes (repeatable or comma-separated)")
     p.add_argument("--create", action="store_true",
                    help="create the worktree now instead of adopting one (or activate an existing planned lane)")
+    p.add_argument("--no-worktree", action="store_true",
+                   help="register a planned lane without creating a worktree "
+                        "(current default when --create is omitted)")
     p.add_argument("--fix-of", action="append", metavar="ID,ID",
                    help="a fix lane for the review findings of these landed lanes: its land is exempt from review")
     p.add_argument("--review", choices=("none", "evidence", "full", "double"),
                    help="review risk class checked at land (none, evidence, full, double)")
     p.add_argument("--review-decision", metavar="TEXT",
                    help="with --review evidence: owner decision quote and date (or use --decision URL)")
-    p.add_argument("--gate", metavar="NAME",
-                   help="with --review evidence: check or test name that guards the change")
+    p.add_argument("--gate", "--evidence-check", dest="gate", metavar="NAME",
+                   help="with --review evidence: check or test name that guards the change (alias: --evidence-check)")
     p.add_argument("--review-reason", metavar="TEXT",
                    help="optional reason for review class none or evidence, listed at promote")
     p.add_argument("--agent", type=agent_kind,
@@ -359,8 +391,8 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.set_defaults(run=lanes.next_lane)
     p = add(root, commands, "adopt", "Prints the lane's next commands.", prog=prog)
     p.add_argument("id")
-    p.add_argument("worktree")
-    p.add_argument("branch")
+    p.add_argument("worktree", nargs="?", help="worktree path (default: current working directory)")
+    p.add_argument("branch", nargs="?", help="branch name (default: current git branch of worktree)")
     p.add_argument("--agent", type=agent_kind,
                    help="the agent adopting the worktree (e.g. claude-code, codex, antigravity, t3-code)")
     p.set_defaults(run=lanes.adopt)
@@ -378,10 +410,11 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
                    help="add a spec file, relative to the repository (repeatable)")
     p.add_argument("--mark-partial", action="append", metavar="N", help="mark one of its tickets partial")
     p.add_argument("--mark-complete", action="append", metavar="N", help="mark one of its tickets complete")
-    p.add_argument("--add-gate", metavar="NAME",
-                   help="set or update the guarding check/test name for --review evidence")
-    p.add_argument("--add-review-decision", metavar="TEXT",
-                   help="set or update the inline owner decision quote+date for --review evidence")
+    p.add_argument("--add-gate", "--set-gate", dest="add_gate", metavar="NAME",
+                   help="set or update the guarding check/test name for --review evidence (alias: --set-gate)")
+    p.add_argument("--add-review-decision", "--set-review-decision", dest="add_review_decision", metavar="TEXT",
+                   help="set or update the inline owner decision quote+date for --review evidence "
+                        "(alias: --set-review-decision)")
     p.add_argument("--json", action="store_true", help="the version-1 scope: lane, ticket and scope")
     p.set_defaults(run=lanes.scope_command)
     p = add(root, commands, "check", "In the lane's worktree, on a clean committed tree: the checks the tree's plan "
@@ -403,8 +436,8 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
             "never lands). A lane done before the wait began is not taken for a new registration.", prog=prog)
     p.add_argument("id")
     p.add_argument("--for", dest="target", required=True, choices=wait.TARGETS)
-    p.add_argument("--timeout", type=seconds, default=wait.DEFAULT_TIMEOUT, metavar="S",
-                   help=f"give up after S seconds (default {wait.DEFAULT_TIMEOUT:g})")
+    p.add_argument("--timeout", "--wait", dest="timeout", type=seconds, default=wait.DEFAULT_TIMEOUT, metavar="S",
+                   help=f"give up after S seconds (default {wait.DEFAULT_TIMEOUT:g}; alias: --wait)")
     p.add_argument("--json", action="store_true", help="the version-1 reply: lane, for, status, reached, waited")
     p.set_defaults(run=wait.command)
     land_review = (
@@ -437,6 +470,10 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p = add(root, commands, "review", "The lane's one independent review (Carbon or Fable, or the [review] panel), "
             "its marks and its fix lane; --overall for promote --ship (lanefather.review).", prog=prog)
     p.add_argument("id", nargs="?")
+    p.add_argument("--show", action="store_true",
+                   help="display existing review without running a new review")
+    p.add_argument("--json", action="store_true",
+                   help="emit review status, verdict and findings as version-1 JSON")
     p.add_argument("--mark", nargs=2, action="append", metavar=("N", "fixed:COMMIT|rejected:REASON"),
                    help="mark finding N fixed by a commit/merge (or lane id) or rejected with a reason")
     p.add_argument("--fix-lane", action="store_true",
@@ -552,7 +589,7 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.add_argument("--off", action="store_true", help="release the lane to auto-done again")
     p.set_defaults(run=done.keep)
     p = add(root, commands, "list", prog=prog)
-    p.add_argument("--all", action="store_true", help="include done lanes")
+    p.add_argument("--all", "--done", dest="all", action="store_true", help="include done lanes (alias: --done)")
     p.add_argument("--all-projects", action="store_true",
                    help="every repository's lanes in the Store, each naming its project (default: this repository's)")
     p.add_argument("--json", action="store_true", help="the lane records with their worktree and receipt state, the "
@@ -636,7 +673,8 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.set_defaults(run=stamp.command)
     p = add(root, commands, "stats", "Lane flow, outcomes, overrides, review and per-check p50/p90 from lane records, "
             "receipts, events and run history (lanefather.history).", prog=prog)
-    p.add_argument("--days", type=float, default=7, help="the window in days (default 7; 0: everything kept)")
+    p.add_argument("--days", type=float, default=None, help="the window in days (default 7; 0: everything kept)")
+    p.add_argument("--since", metavar="WHEN", help="window start age (e.g. 90m, 36h, 7d) or ISO date/time")
     p.add_argument("--lane", help="scope all stats blocks to this lane")
     p.add_argument("--json", action="store_true", help="the version-1 report")
     p.set_defaults(run=history.command)
@@ -661,6 +699,12 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.add_argument("name")
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     p.set_defaults(run=runtime.project_hook)
+    p = add(root, commands, "help", prog=prog)
+    p.add_argument("topic", nargs="?", metavar="COMMAND", help="command to show help for")
+    p.set_defaults(run=_run_help)
+    p = add(root, commands, "version", prog=prog)
+    p.add_argument("--json", action="store_true", help="version and installed commit as version-1 JSON")
+    p.set_defaults(run=_run_version)
     return root
 
 
@@ -711,6 +755,12 @@ def parse(argv: list[str], project: config.Config = config.DEFAULT) -> argparse.
         chosen = command_parser(root, args.command)
         if chosen.rejects_option(extra[0]):
             chosen.unknown_option(extra[0])
+        if args.command == "land" and getattr(args, "partial", False) and not extra[0].startswith("-"):
+            chosen.usage_error(
+                f"land --partial is a flag (takes no value, got {extra[0]!r}); "
+                f"use --remaining TEXT to note open work, or `scope <id> --mark-partial {extra[0]}` "
+                "to mark a ticket partial"
+            )
         chosen.usage_error(f"unrecognized arguments: {' '.join(extra)}")
     return args
 
@@ -747,6 +797,40 @@ def _rerun_unrecorded_smoke(store: state.Store, record: state.Record, slots: int
     )
     smoke_result = land.post_merge(store, landed_obj, slots)
     return land.after_land(store, landed_obj, smoke_result)
+
+
+def _run_help(args: Any, loaded_cfg: config.Config | None = None) -> int:
+    """`lanefather help [command]`."""
+    root = parser(loaded_cfg or config.DEFAULT)
+    topic = getattr(args, "topic", None)
+    if not topic:
+        print(root.format_help(), end="")
+        return 0
+    child = root.children.get(topic)
+    if child is None:
+        guidance = _COMMAND_GUIDANCE.get(topic)
+        if guidance:
+            root.usage_error(f"unknown command '{topic}' ({guidance})")
+        hint = root.suggest_command(topic)
+        root.usage_error(f"unknown command '{topic}'{format_did_you_mean(hint)}")
+    print(child.format_help(), end="")
+    return 0
+
+
+def _run_version(args: Any) -> int:
+    """`lanefather version [--json]`."""
+    built = _built_commit()
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "v": 1,
+            "tool": "lanefather",
+            "version": __version__,
+            "commit": built,
+            "checkout": built is None,
+        }))
+        return 0
+    print(version())
+    return 0
 
 
 def _run_park(args: Any, store: state.Store) -> int:
@@ -856,8 +940,10 @@ def main(argv: list[str] | None = None) -> int:
         loaded_cfg, cfg_err = resolve_cli_config(argv, os.getcwd())
         args = parse(argv, loaded_cfg or config.DEFAULT)
         chosen_command = args.command
-        if args.command in ("changelog", "status"):
+        if args.command in ("changelog", "status", "version"):
             return args.run(args)
+        if args.command == "help":
+            return _run_help(args, loaded_cfg)
         if args.command in ("capabilities", "settings"):
             return args.run(args, loaded_cfg)
         if args.command == "show":

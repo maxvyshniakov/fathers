@@ -421,6 +421,11 @@ def findings(args: Any, store: state.Store) -> int:
     cwd = os.getcwd()
     sha = git(cwd, "rev-parse", "--verify", "--quiet", args.sha + "^{commit}", check=False)
     if not sha:
+        if state.ID.match(args.sha) and state.read_json(store.record_path(args.sha)) is not None:
+            raise LaneError(
+                f"findings: {args.sha} is a lane id, not a commit; "
+                f"run `{store.prog} review {args.sha} --show` to inspect a lane's review"
+            )
         raise LaneError(f"findings: {args.sha} is not a commit here")
     since = None
     if args.since:

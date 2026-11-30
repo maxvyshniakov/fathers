@@ -8,6 +8,25 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- CLI UX and coherence improvements:
+  - Disabled silent option prefix abbreviation (`allow_abbrev=False` in `fathers_common.cli.UsageParser`), added
+    `--claim` as an explicit alias for `--claims`, and added `--force` -> `--force-reason` and `--keep` -> `--keep-branch`
+    option hints (with shared `suggest_word`/`format_did_you_mean` helpers in `fathers_common.cli` at `0.8` cutoff,
+    curated command hints, multi-choice guidance for `rm`/`remove`/`delete`, and removal of the unsafe
+    `--dry-run` -> `--no-push` hint).
+  - Added read-only `lanefather review <id> --show` (never launches a reviewer) and `lanefather review <id> --json`
+    (version-1 JSON with `status`, `verdict`, and `findings`), and converted `review` CLI usage errors to exit 2 with
+    help pointers.
+  - Added compatible aliases `--evidence-check` (for `start --gate`), `--set-gate` / `--set-review-decision` (for
+    `scope --add-gate` / `--add-review-decision`), `--wait` (for `wait --timeout`), `--done` (for `list --all`), and
+    `--no-worktree` on `start` (explicit registration-only mode ahead of a planned future breaking release where `start`
+    will create a worktree by default).
+  - Made `<worktree>` and `<branch>` optional on `adopt <id> [<worktree>] [<branch>]` (defaulting to `cwd` and its
+    current git branch), fixed repeated `--scratch` to extend instead of overwrite, supported comma-separated values on
+    `--claims`/`--after`/`--scratch`, added targeted usage error for `land --partial <N>`, marked `recheck` deprecated
+    in favor of `smoke --rerun`, synced all public long options into `COMMANDS` usage strings, added `help [command]`
+    and `version [--json]`, moved `findings` into `release & system` with a `review <id> --show` hint when passed a lane
+    id, clarified `status` as machine-wide, and added `--since` alongside `--days` on `stats`.
 - `lanefather stats` includes a `health` diagnostics block (JSON and text, plus corresponding fields under `review`)
   reporting promoted lanes that bypassed finished review via `--override` (excluding exempt `docs_only`, fix, `none`,
   and `evidence` lanes from `promoted_lanes`, and counting batch-covered promoted lanes as reviewed) and the count of
