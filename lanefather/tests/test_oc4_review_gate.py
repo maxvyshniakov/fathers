@@ -3,7 +3,7 @@
 - --record <file> enforcement on full/double lanes
 - Extended pre_land_review_problem (Absent/Died/Failed/PartialEvidence/Stale/Unmarked) + override-free retries
 - Direct settlement on Complete/Exempt pre-land review without duplicate post-land review
-- 1-slot CHECK_MAX_JOBS / RERUN_MAX_JOBS ceilings honoring [checks.min_slots]
+- Opportunistic slot-range CHECK_MAX_JOBS / GATE_MAX_JOBS / RERUN_MAX_JOBS ceilings honoring [checks.min_slots]
 - done promoted-branch ancestry fallback and promote step_prune_landed auto-pruning.
 """
 from __future__ import annotations
@@ -62,24 +62,50 @@ class OC4ConfigReviewerAndSlotsTests(unittest.TestCase):
         self.assertEqual(review_record.SEVERITIES, ("P0", "P1", "P2", "P3"))
         self.assertEqual(review.asked_reviewers(mock.Mock(reviewer="both")), ("carbon", "fable"))
 
-    def test_slot_ceilings_are_one_and_honor_min_slots_floors(self) -> None:
-        self.assertEqual(host.CHECK_MAX_JOBS, 1)
-        self.assertEqual(verify.RERUN_MAX_JOBS, 1)
-        with (
-            mock.patch.object(host.slots, "advise", return_value={"jobs": 1, "slots": 6}),
-            mock.patch.object(host.slots, "supports_range", return_value=True),
-        ):
-            default_dec = host.check_jobs({"cores": 6})
-            self.assertEqual((default_dec["min_jobs"], default_dec["jobs"]), (1, 1))
+    def test_slot_ceilings_scale_on_idle_clamp_on_small_and_honor_min_slots_floors(self) -> None:
+        self.assertEqual(host.CHECK_MAX_JOBS, 4)
+        self.assertEqual(host.GATE_MAX_JOBS, 4)
+        self.assertEqual(host.GATE_MIN_JOBS, 2)
+        self.assertEqual(verify.RERUN_MAX_JOBS, 4)
+        # Idle 6-slot machine: opportunistic ceilings scale up to 4 while keeping min_jobs=1 (check) / 2 (gate).
         with (
             mock.patch.object(host.slots, "advise", return_value={"jobs": 4, "slots": 6}),
             mock.patch.object(host.slots, "supports_range", return_value=True),
         ):
-            floor_dec = host.check_jobs({"cores": 6}, minimum=4, min_for=["unit"])
-            self.assertEqual((floor_dec["min_jobs"], floor_dec["jobs"], floor_dec["min_slots"]), (4, 4, 4))
-        self.assertEqual(verify.rerun_jobs(4, minimum=1), 1)
-        self.assertEqual(verify.rerun_jobs(4, minimum=2), 2)
-        self.assertEqual(verify.rerun_jobs(4, minimum=4), 4)
+            idle_check = host.check_jobs({"cores": 12})
+            self.assertEqual((idle_check["min_jobs"], idle_check["jobs"], idle_check["slot_range"]), (1, 4, True))
+            idle_gate = host.gate_jobs({"cores": 12})
+            self.assertEqual(
+                (idle_gate["min_jobs"], idle_gate["jobs"], idle_gate["min_slots"], idle_gate["slot_range"]),
+                (2, 4, 2, True),
+            )
+        # Busy 6-slot machine: advise=1 still requests 1-4 via slot-range so it never blocks above minimum=1.
+        with (
+            mock.patch.object(host.slots, "advise", return_value={"jobs": 1, "slots": 6}),
+            mock.patch.object(host.slots, "supports_range", return_value=True),
+        ):
+            busy_check = host.check_jobs({"cores": 12})
+            self.assertEqual((busy_check["advised_jobs"], busy_check["min_jobs"], busy_check["jobs"]), (1, 1, 4))
+        # Small 2-slot machine: effective_max clamps to 2 for both check (1-2) and gate (2-2).
+        with (
+            mock.patch.object(host.slots, "advise", return_value={"jobs": 2, "slots": 2}),
+            mock.patch.object(host.slots, "supports_range", return_value=True),
+        ):
+            small_check = host.check_jobs({"cores": 4})
+            self.assertEqual((small_check["min_jobs"], small_check["jobs"]), (1, 2))
+            small_gate = host.gate_jobs({"cores": 4})
+            self.assertEqual((small_gate["min_jobs"], small_gate["jobs"], small_gate["min_slots"]), (2, 2, 2))
+        # [checks.min_slots] floor > 4 is still honored on a machine with enough slots.
+        with (
+            mock.patch.object(host.slots, "advise", return_value={"jobs": 5, "slots": 6}),
+            mock.patch.object(host.slots, "supports_range", return_value=True),
+        ):
+            floor_dec = host.check_jobs({"cores": 12}, minimum=5, min_for=["unit"])
+            self.assertEqual((floor_dec["min_jobs"], floor_dec["jobs"], floor_dec["min_slots"]), (5, 5, 5))
+        self.assertEqual(verify.rerun_jobs(1, minimum=1), 1)
+        self.assertEqual(verify.rerun_jobs(4, minimum=1), 4)
+        self.assertEqual(verify.rerun_jobs(6, minimum=1), 4)
+        self.assertEqual(verify.rerun_jobs(6, minimum=5), 5)
 
 
 class OC4PreLandReviewAndPromotePruneTests(LaneCase):

@@ -382,6 +382,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- Raised Lanefather's opportunistic `slot-range` ceilings (`CHECK_MAX_JOBS`, `GATE_MAX_JOBS` in `host.py` and
+  `RERUN_MAX_JOBS` in `verify.py`) to `4` so idle multi-slot machines utilize available slots instead of crawling on
+  1–2 slots when verifiers enforce `SLOTFATHER_LEASE_CORES`, while keeping `minimum=1` for checks, `GATE_MIN_JOBS=2`
+  for batch gates, automatic clamping on smaller machines, and higher `[checks.min_slots]` floors.
 - Retired the Codex reviewer CLI driver (`codex exec`) and `codex app-server` JSON-RPC weekly-quota polling in
   `lanefather.reviewer`, and updated `fathers/.lanefather.toml`'s review panel from `["sol", "opus"]` to
   `["carbon", "fable"]`; legacy `cli = "codex"` entries in `models.toml` are skipped offline with zero `codex`

@@ -229,7 +229,7 @@ class LoadThrottleTests(LaneCase):
                 contextlib.redirect_stdout(io.StringIO()):
             lane.promote.run_batch_gate(lane.store, str(self.repo), common, tip, None)
         decision = self.receipt(f"promote-{tip[:10]}.gate")["jobs_decision"]
-        self.assertEqual((decision["load"], decision["jobs"]), (0.1, 2))
+        self.assertEqual((decision["load"], decision["jobs"]), (0.1, 4))
 
     def test_the_batch_gate_waits_for_load_too(self):
         self.git(self.repo, "branch", "dev")
@@ -484,13 +484,13 @@ class SlotRangeWorkerTests(LaneCase):
         self.assertEqual(receipt["jobs"], 1)
         self.assertTrue(receipt["jobs_decision"]["slot_range"])
         self.assertEqual(receipt["jobs_decision"]["min_jobs"], 1)
-        self.assertEqual(receipt["jobs_decision"]["max_jobs"], 1)
+        self.assertEqual(receipt["jobs_decision"]["max_jobs"], 4)
         self.assertEqual(receipt["jobs_decision"]["granted"], 1)
-        self.assertEqual(self.leases(), ["lane-a --jobs 1 held 1"])
+        self.assertEqual(self.leases(), ["lane-a --jobs 4 held 1"])
 
         sf_log: list[dict[str, Any]] = [json.loads(line) for line in sf_log_path.read_text().splitlines() if line]
         runs = [entry for entry in sf_log if entry["command"] == "run"]
-        self.assertTrue(any("-n" in entry["args"] and "1-1" in entry["args"] for entry in runs))
+        self.assertTrue(any("-n" in entry["args"] and "1-4" in entry["args"] for entry in runs))
 
         entries = [row for row in self.history_entries() if row["kind"] == "check" and row.get("lane") == "a"]
         self.assertTrue(entries)
@@ -604,9 +604,9 @@ class SlotRangeWorkerTests(LaneCase):
         self.assertEqual(receipt["jobs_decision"]["granted"], 2)
         sf_log: list[dict[str, Any]] = [json.loads(line) for line in sf_log_path.read_text().splitlines() if line]
         runs = [entry for entry in sf_log if entry["command"] == "run"]
-        self.assertTrue(any("-n" in entry["args"] and "2-2" in entry["args"] for entry in runs))
+        self.assertTrue(any("-n" in entry["args"] and "2-4" in entry["args"] for entry in runs))
 
-        # Structure-only run (lib-check reused) does not match lib = 2 -> falls back to 1-1 and 1 granted slot.
+        # Structure-only run (lib-check reused) does not match lib = 2 -> falls back to 1-4 and 1 granted slot.
         sf_log_path.write_text("")
         self.commit(worktree, {"README.md": "docs only\n"})
         self.lane("check", "a")
@@ -617,7 +617,7 @@ class SlotRangeWorkerTests(LaneCase):
         self.assertEqual(receipt2["jobs_decision"]["granted"], 1)
         sf_log2: list[dict[str, Any]] = [json.loads(line) for line in sf_log_path.read_text().splitlines() if line]
         runs2 = [entry for entry in sf_log2 if entry["command"] == "run"]
-        self.assertTrue(any("-n" in entry["args"] and "1-1" in entry["args"] for entry in runs2))
+        self.assertTrue(any("-n" in entry["args"] and "1-4" in entry["args"] for entry in runs2))
 
 
 class MissingVerifierTests(LaneCase):

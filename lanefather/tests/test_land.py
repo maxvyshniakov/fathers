@@ -130,13 +130,13 @@ class CheckAndLandTests(LaneCase):
             self.assertFalse({"class", "priority", "ticket"} & set(entry["meta"]))
 
     def test_a_lane_check_sizes_its_lease_from_slotfather_advise(self):
-        """OC-4 (fathers#262): a lane check asks slotfather advise --max 1 by default and records the decision; an
-        explicit --slots stands."""
+        """A lane check asks slotfather advise --max 4 by default and records the decision; an explicit --slots
+        stands."""
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\nbaz\n"})
         self.lane("check", "a")
         receipt = json.loads((self.state / "a.receipt.json").read_text())
-        self.assertEqual((1, 1, 1), (receipt["jobs"], receipt["jobs_decision"]["jobs"],
+        self.assertEqual((4, 4, 4), (receipt["jobs"], receipt["jobs_decision"]["jobs"],
                                      receipt["jobs_decision"]["maximum"]))
         self.env.update(FAKE_SLOTFATHER_HELD="3")
         self.lane("check", "a", "--rerun")
@@ -145,10 +145,10 @@ class CheckAndLandTests(LaneCase):
         receipt = json.loads((self.state / "a.receipt.json").read_text())
         self.assertEqual((3, {"jobs": 3, "override": "--slots"}), (receipt["jobs"], receipt["jobs_decision"]))
         leases = pathlib.Path(str(self.verify_log) + ".leases").read_text().splitlines()
-        self.assertEqual(["lane-a --jobs 1", "lane-a --jobs 1", "lane-a --jobs 3"], leases)
+        self.assertEqual(["lane-a --jobs 4", "lane-a --jobs 1", "lane-a --jobs 3"], leases)
         advice = [json.loads(line)["args"] for line in (self.tmp / "slotfather.log").read_text().splitlines()
                   if json.loads(line)["command"] == "advise"]
-        self.assertEqual(advice, [["--max", "1"], ["--max", "1"]])
+        self.assertEqual(advice, [["--max", "4"], ["--max", "4"]])
 
     def test_the_smoke_takes_only_the_free_slots(self):
         """#599: slotfather advise --max 3 gives no more jobs than slots are free, since the queue is FIFO and a
@@ -165,8 +165,8 @@ class CheckAndLandTests(LaneCase):
         self.assertEqual((decision["held"], decision["free"], decision["jobs"]), (2, 2, 2))
         advice = [json.loads(line)["args"] for line in (self.tmp / "slotfather.log").read_text().splitlines()
                   if json.loads(line)["command"] == "advise"]
-        # The lane check asked first, at most one (fathers#262).
-        self.assertEqual(advice, [["--max", "1"], ["--max", "3"]])
+        # The lane check asked first, at most four.
+        self.assertEqual(advice, [["--max", "4"], ["--max", "3"]])
 
     def test_check_refuses_uncommitted_work(self):
         worktree = self.created("a", "lib/**")

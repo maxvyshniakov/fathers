@@ -50,9 +50,9 @@ class RedCheckClassificationTests(LaneCase):
         self.assertEqual(runs[1:], [("lane-core-alone", head, "branch", "checks native-check"),
                                     ("lane-core-base", base, "detached", "checks native-check")])
         leases = pathlib.Path(str(self.verify_log) + ".leases").read_text().splitlines()
-        # Each rerun holds the check's own lease size (the lane check's 1 job here), never the whole machine.
-        self.assertEqual(leases[0], "lane-core --jobs 1")
-        self.assertEqual(leases[1:], ["lane-core-alone --jobs 1 held 1", "lane-core-base --jobs 1 held 1"])
+        # Each rerun holds the check's own lease size (up to RERUN_MAX_JOBS=4 here), never the whole machine.
+        self.assertEqual(leases[0], "lane-core --jobs 4")
+        self.assertEqual(leases[1:], ["lane-core-alone --jobs 4 held 4", "lane-core-base --jobs 4 held 4"])
         requests = [json.loads(line) for line in pathlib.Path(str(self.verify_log) + ".requests").read_text().splitlines()]
         self.assertEqual([("normal", "404"), ("interactive", "404"), ("interactive", "404")],
                          [(entry["priority"], entry["ticket"]) for entry in requests])
@@ -356,13 +356,13 @@ class RedCheckClassificationTests(LaneCase):
         output = self.red_core(LANEFATHER_RERUN_WAIT="1")
         entry = self.entries("core")["native-check"]
         self.assertEqual(entry["class"], "unclassified")
-        self.assertIn("no lease of 1 slot(s) within 1 s", entry["reason"])
+        self.assertIn("no lease of 4 slot(s) within 1 s", entry["reason"])
         self.assertEqual(self.receipt("core")["status"], "red")
         self.assertEqual([run[0] for run in self.runs()], ["lane-core"])
         runs = [json.loads(line)["args"] for line in (self.tmp / "slotfather.log").read_text().splitlines()
                 if json.loads(line)["command"] == "run"]
         # The lane's rerun timed out: nothing to compare, so the base never asked.
-        self.assertEqual([argv[:4] for argv in runs], [["-n", "1", "--label", "lane-core-alone"]])
+        self.assertEqual([argv[:4] for argv in runs], [["-n", "4", "--label", "lane-core-alone"]])
         for argv in runs:
             lease = argv[:argv.index("--")]
             self.assertEqual(("1", "interactive"),
@@ -382,14 +382,14 @@ class RedCheckClassificationTests(LaneCase):
                   if json.loads(line)["command"] == "run"]
         self.assertEqual([argv[argv.index("--priority") + 1] for argv in queued], ["normal", "normal"])
 
-    def test_a_rerun_is_one_slot_when_the_lane_check_had_one_and_never_more_than_two(self):
+    def test_a_rerun_is_one_slot_when_the_lane_check_had_one_and_caps_at_rerun_max(self):
         self.red_core(FAKE_SLOTFATHER_HELD="3")
         leases = pathlib.Path(str(self.verify_log) + ".leases").read_text().splitlines()
         self.assertEqual(leases[0], "lane-core --jobs 1")
         self.assertEqual(leases[1:], ["lane-core-alone --jobs 1 held 1", "lane-core-base --jobs 1 held 1"])
         self.lane("check", "core", "--rerun", "--slots", "4", ok=False)
         leases = pathlib.Path(str(self.verify_log) + ".leases").read_text().splitlines()
-        self.assertEqual(leases[4:], ["lane-core-alone --jobs 1 held 1", "lane-core-base --jobs 1 held 1"])
+        self.assertEqual(leases[4:], ["lane-core-alone --jobs 4 held 4", "lane-core-base --jobs 4 held 4"])
 
     def test_a_regression_in_a_check_two_copies_cannot_share_stays_a_regression(self):
         # Review of lanefather#4: a check with a fixed port, /tmp path or launchd label fails when two copies run at

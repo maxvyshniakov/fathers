@@ -45,13 +45,13 @@ class PromoteGateTests(LaneCase):
         tip = self.landed("a", {"lib/extra.txt": "a\n"})
         output = self.lane("promote", tip[:12], "--no-push", "--wait", "0")
         self.assertEqual(self.verify_runs()[-1], "FULL structure,lib,native,host-journeys")
-        self.assertEqual(self.leases()[-1], f"promote-{tip[:10]} --jobs 2")
+        self.assertEqual(self.leases()[-1], f"promote-{tip[:10]} --jobs 4")
         self.assertIn(self.git(self.repo, "rev-parse", tip + "^{tree}"), self.stamps())
         self.assertEqual(self.git(self.repo, "rev-parse", "dev"), tip)
         self.assertIn("batch gate green", output)
         gate = json.loads((self.state / f"promote-{tip[:10]}.gate.json").read_text())
-        self.assertEqual((gate["status"], gate["full"], gate["jobs"], gate["sha"]), ("green", True, 2, tip))
-        self.assertEqual((gate["jobs_decision"]["jobs"], gate["jobs_decision"]["exclusive"]), (2, False))
+        self.assertEqual((gate["status"], gate["full"], gate["jobs"], gate["sha"]), ("green", True, 4, tip))
+        self.assertEqual((gate["jobs_decision"]["jobs"], gate["jobs_decision"]["exclusive"]), (4, False))
         # The gate ran on its own worktree, so landing goes on meanwhile; the integration tree was not read.
         self.assertEqual(self.git(self.repo, "-C", str(self.repo / ".claude" / "worktrees" / "batch-gate"),
                                   "rev-parse", "HEAD"), tip)
@@ -63,7 +63,7 @@ class PromoteGateTests(LaneCase):
     def test_promote_does_not_freeze_at_one_job_when_peers_hold_slots(self):
         """fathers#257: transient peer leases must not lock an interactive batch gate into --jobs 1."""
         sf_log_path = self.state / "slotfather.log"
-        # With slot-range: 3 of 4 slots held -> advise returns 1, but promote requests 2-2 at interactive priority.
+        # With slot-range: 3 of 4 slots held -> advise returns 1, but promote requests 2-4 at interactive priority.
         self.env.update(FAKE_SLOTFATHER_RANGE="1", FAKE_SLOTFATHER_TOTAL="4", FAKE_SLOTFATHER_HELD="3",
                         FAKE_SLOTFATHER_GRANTED="2", FAKE_SLOTFATHER_LOG=str(sf_log_path))
         tip = self.landed("busy-range", {"lib/busy1.txt": "1\n"})
@@ -72,14 +72,14 @@ class PromoteGateTests(LaneCase):
         decision = gate["jobs_decision"]
         self.assertEqual((gate["jobs"], decision["advised_jobs"], decision["min_jobs"], decision["min_slots"],
                           decision["max_jobs"], decision["granted"]),
-                         (2, 1, 2, 2, 2, 2))
+                         (2, 1, 2, 2, 4, 2))
         self.assertTrue(decision["slot_range"])
-        self.assertEqual(self.leases()[-1], f"promote-{tip[:10]} --jobs 2 held 2")
+        self.assertEqual(self.leases()[-1], f"promote-{tip[:10]} --jobs 4 held 2")
         runs = [json.loads(line) for line in sf_log_path.read_text().splitlines() if line]
         gate_runs = [entry["args"] for entry in runs
                      if entry["command"] == "run" and f"promote-{tip[:10]}" in entry["args"]]
         self.assertTrue(gate_runs)
-        self.assertEqual(gate_runs[-1][gate_runs[-1].index("-n") + 1], "2-2")
+        self.assertEqual(gate_runs[-1][gate_runs[-1].index("-n") + 1], "2-4")
 
         # Without slot-range: promote still keeps its 2-slot floor instead of freezing at --jobs 1.
         self.env.pop("FAKE_SLOTFATHER_RANGE", None)
@@ -139,7 +139,7 @@ class PromoteGateTests(LaneCase):
         self.assertNotIn("lane first", bisect)
         self.assertEqual(self.git(self.repo, "rev-parse", "dev"), green)
         self.assertNotIn(self.git(self.repo, "rev-parse", tip + "^{tree}"), self.stamps())
-        self.assertRegex((self.state / "ledger.log").read_text(), rf"promote-gate {tip} red jobs=2")
+        self.assertRegex((self.state / "ledger.log").read_text(), rf"promote-gate {tip} red jobs=4")
 
     def test_a_tree_that_changes_during_the_gate_is_not_stamped_or_promoted(self):
         tip = self.landed("a", {"lib/extra.txt": "a\n"})

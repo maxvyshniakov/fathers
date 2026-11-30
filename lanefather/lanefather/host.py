@@ -34,10 +34,11 @@ LOAD_FACTOR = 1.5
 SMOKE_MAX_JOBS = 3
 FALLBACK_JOBS = 2
 GATE_MIN_JOBS = 2
-GATE_MAX_JOBS = 2
-# A lane check's default ceiling (fathers#262): 1 slot unless a selected step declares a higher [checks.min_slots]
-# floor (fathers#173).
-CHECK_MAX_JOBS = 1
+GATE_MAX_JOBS = 4
+# A lane check's default opportunistic ceiling: up to 4 slots when free via slot-range (minimum=1 so it never blocks
+# waiting for extra slots and scales down when peer lanes are active), or higher when a selected step declares a
+# [checks.min_slots] floor (fathers#173).
+CHECK_MAX_JOBS = 4
 DEFAULT_LOAD_WAIT = 3600.0
 DEFAULT_LOAD_POLL = 30.0
 
