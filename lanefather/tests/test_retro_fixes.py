@@ -443,5 +443,34 @@ class ReviewGateOriginMainScopeTests(LaneCase):
         self.assertIn("Missed edge case after ship", alerts[0]["text"])
 
 
+class CliDidYouMeanTests(unittest.TestCase):
+    def _parse_error(self, argv: list[str]) -> str:
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as ctx:
+            cli.parse(argv)
+        self.assertEqual(ctx.exception.code, 2)
+        return buf.getvalue()
+
+    def test_unknown_command_suggests_canonical_synonym_and_typo(self) -> None:
+        self.assertIn("unknown command 'new' (did you mean 'start'?)", self._parse_error(["new", "a"]))
+        self.assertIn("unknown command 'strt' (did you mean 'start'?)", self._parse_error(["strt", "a"]))
+        unrelated = self._parse_error(["zzzzz"])
+        self.assertIn("unknown command 'zzzzz'", unrelated)
+        self.assertNotIn("did you mean", unrelated)
+
+    def test_unknown_option_suggests_canonical_synonym_and_typo(self) -> None:
+        self.assertIn(
+            "unknown option '--issue' (did you mean '--ticket'?)",
+            self._parse_error(["start", "a", "--issue", "42"]),
+        )
+        self.assertIn(
+            "unknown option '--tikcet' (did you mean '--ticket'?)",
+            self._parse_error(["start", "a", "--tikcet", "42"]),
+        )
+        unrelated = self._parse_error(["start", "a", "--zzzzz"])
+        self.assertIn("unknown option '--zzzzz'", unrelated)
+        self.assertNotIn("did you mean", unrelated)
+
+
 if __name__ == "__main__":
     unittest.main()

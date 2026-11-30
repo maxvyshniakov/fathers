@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import contextlib
+import difflib
 import json
 import os
 from pathlib import Path
@@ -183,6 +184,27 @@ def format_help(prog: str = "lanefather") -> str:
     )
 
 
+_COMMAND_HINTS: dict[str, str] = {
+    "new": "start",
+    "create": "start",
+    "add": "start",
+    "rm": "done",
+    "remove": "done",
+    "delete": "done",
+    "merge": "land",
+    "ls": "list",
+    "ship": "promote",
+}
+
+_OPTION_HINTS: dict[str, str] = {
+    "--issue": "--ticket",
+    "--issues": "--ticket",
+    "--branch": "--base",
+    "--from": "--base",
+    "--dry-run": "--no-push",
+}
+
+
 class Parser(UsageParser):
     """An argparse parser whose usage errors follow docs/cli.md: `<tool>: <reason>` and one more line; for a command,
     that line gives its usage, one example and the pointer to its --help, so an agent recovers without a help turn
@@ -195,10 +217,37 @@ class Parser(UsageParser):
         # An option that is required unless one of these options is given (start's --ticket, or --partial).
         self.required_unless: list[tuple[argparse.Action, tuple[str, ...]]] = []
 
+    def _suggest_command(self, word: str) -> str | None:
+        hint = _COMMAND_HINTS.get(word)
+        if hint and hint in self.children:
+            return hint
+        matches = difflib.get_close_matches(word, self.children.keys(), n=1, cutoff=0.6)
+        return matches[0] if matches else None
+
+    def _suggest_option(self, flag: str) -> str | None:
+        options = [opt for action in self._actions for opt in action.option_strings]
+        hint = _OPTION_HINTS.get(flag)
+        if hint and hint in options:
+            return hint
+        matches = difflib.get_close_matches(flag, options, n=1, cutoff=0.6)
+        return matches[0] if matches else None
+
+    def unknown_option(self, word: str) -> NoReturn:
+        flag = word.partition("=")[0]
+        hint = self._suggest_option(flag)
+        if hint:
+            self.usage_error(
+                f"unknown option {self.option_name(flag)} (did you mean {self.option_name(hint)}?)"
+            )
+        super().unknown_option(word)
+
     def usage_error(self, message: str) -> NoReturn:
         unknown = re.match(r"argument <command>: invalid choice: '?([^' ]+)'?", message)
         if unknown:
-            message = f"unknown command '{unknown.group(1)}'"
+            word = unknown.group(1)
+            hint = self._suggest_command(word)
+            suffix = f" (did you mean '{hint}'?)" if hint else ""
+            message = f"unknown command '{word}'{suffix}"
         if self.row is None:
             pointer = f"Try '{self.tool} --help'."
         else:
