@@ -116,5 +116,5 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
 | --- | --- | --- |
 | Slotfather | fathers#124 | 0 (fathers#124) |
 | Lanefather | fathers#130 | 0 (fathers#175, fathers#130) |
-| Spawnfather | fathers#153 | 17: argparse's error format, no `--version` |
+| Spawnfather | fathers#153 | 0 (fathers#153) |
 | Godfather | fathers#154 | 0 (fathers#154) |

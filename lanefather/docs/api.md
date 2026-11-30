@@ -14,6 +14,8 @@ change, a removed or changed one changes `v`.
 | `lanefather stats --json` | people, dashboards | below |
 | `lanefather findings <sha> --json` | Repo-Kit's `release:publish` | below |
 | `lanefather changelog --json` | Godfather's what's new | below |
+| `lanefather version --json` | people, agents, scripts | below |
+| `lanefather review <id> [--show] --json` | agents, scripts | below |
 | `lanefather start\|check\|land\|promote\|done\|smoke --json` | agents, scripts | below |
 | `<verify> --checks … [--only …]` | Lanefather's check & rerun classification | [check contract](#the-check-contract) |
 
@@ -99,6 +101,13 @@ stdout (progress and diagnostics go to stderr; fathers#130):
 - `lanefather done <id> --json`: `{"v": 1, "lane", "status", "freed_bytes"}`. With `--finished [--dry-run] --json`:
   `{"v": 1, "finished", "freed_bytes", "dry_run", "refused"}`.
 - `lanefather smoke <id> [--rerun | --accept REASON] --json`: `{"v": 1, "lane", "status", "phase", ...}`.
+- `lanefather review <id> [--show] --json`: `{"v": 1, "lane", "status", "verdict", "summary", "allows_promote",
+  "findings", ...}` (optional `model`, `reviewer`, `output` when recorded on the receipt). `--show --json` is read-only
+  and never launches a review run; when a lane is exempt before a receipt is written, `status` is `"exempt"` and
+  `allows_promote` is `true`. Other `review` modes (`--overall`, `--mark`, `--record`, `--compare`, `--fix-lane`,
+  `--recover`, `--audit`) reject `--json` with exit 2.
+- `lanefather version --json`: `{"v": 1, "tool": "lanefather", "version", "commit", "checkout"}` (works without a
+  project configuration; `commit` is `null` and `checkout` is `true` in a checkout).
 
 ## The check contract
 

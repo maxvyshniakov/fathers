@@ -105,7 +105,7 @@ def append(store: state.Store, kind: str, **fields: Any) -> None:
 
 def read(store: state.Store, days: float | None = None) -> list[dict[str, Any]]:
     """Every line of the window (the last `days`, else everything kept), oldest first."""
-    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days else None
+    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days is not None else None
     found: list[dict[str, Any]] = []
     if not store.history_dir.is_dir():
         return []
@@ -1060,7 +1060,7 @@ def _review_stats(
 
 def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -> dict[str, Any]:
     """Check health, lane flow, outcomes, overrides and review metrics over the window."""
-    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days else None
+    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days is not None else None
     lines = [line for line in read(store, days) if lane is None or line.get("lane") == lane]
     table: dict[str, dict[str, Any]] = {}
     for line in lines:
@@ -1143,7 +1143,7 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
 def reviewer_totals(store: state.Store, days: float | None = 7, lane: str | None = None) -> list[dict[str, Any]]:
     """Per reviewer (fathers#151), over the finished review receipts of the window (and lane): reviews, failed
     panel runs, findings by severity and their marks, via ReviewRecord.reviewer_views and review_record.mark_counts."""
-    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days else None
+    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days is not None else None
     table: dict[str, dict[str, Any]] = {}
     for rev in review_record.ReviewRecord.all(store):
         raw = _as_dict(rev.raw) or {}
@@ -1218,7 +1218,7 @@ def command(args: Any, store: state.Store) -> int:
     if args.json:
         print(json.dumps(report))
         return 0
-    window = "everything kept" if not report["days"] else f"the last {report['days']:g} days"
+    window = "everything kept" if report["days"] is None else f"the last {report['days']:g} days"
     print(f"Checks over {window}" + (f", lane {args.lane}" if args.lane else "") + ":")
     if not report["checks"]:
         print("  no recorded runs")

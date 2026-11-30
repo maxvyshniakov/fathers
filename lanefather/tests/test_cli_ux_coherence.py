@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 import unittest
 from unittest import mock
 
-from support import TWO_FINDINGS, LaneCase, run_in_process_streams
+from support import NO_FINDINGS, TWO_FINDINGS, LaneCase, run_in_process_streams
 
-from lanefather import cli, history
+from lanefather import claims, cli, history
 
 # Explicit compatibility aliases that intentionally do not clutter COMMANDS[name].usage.
 ALLOWED_USAGE_ALIASES: dict[str, set[str]] = {
@@ -291,6 +294,155 @@ class CliRuntimeCoherenceTests(LaneCase):
 
         code_bad, _o2, _e2 = self._run("stats", "--since", "not-a-date")
         self.assertEqual(code_bad, 2)
+
+    def test_f1_review_json_after_land_has_no_trailing_settle_prose(self) -> None:
+        wt = self.created("rev-clean", "lib/clean.txt")
+        self.commit(wt, {"lib/clean.txt": "clean\n"})
+        self.lane("check", "rev-clean")
+        self.review_text.write_text(NO_FINDINGS)
+        env_manual = dict(self.env, LANEFATHER_REVIEW_START="manual")
+        code_land, _o, _e = run_in_process_streams(
+            ["land", "rev-clean", "--force-reason", "test"], self.integration, env_manual
+        )
+        self.assertEqual(code_land, 0)
+
+        code, stdout, _err = run_in_process_streams(["review", "rev-clean", "--json"], self.integration, env_manual)
+        self.assertEqual(code, 0)
+        data = json.loads(stdout)
+        self.assertEqual(data["v"], 1)
+        self.assertEqual(data["verdict"], "complete")
+        self.assertTrue(data["allows_promote"])
+
+    def test_f2_brace_alternation_claims_match_and_overlap(self) -> None:
+        self.assertTrue(claims.matches("lib/{b,c}.txt", "lib/b.txt"))
+        self.assertTrue(claims.matches("lib/{b,c}.txt", "lib/c.txt"))
+        self.assertFalse(claims.matches("lib/{b,c}.txt", "lib/d.txt"))
+        self.assertTrue(claims.claims_overlap("lib/{b,c}.txt", "lib/b.txt"))
+        self.assertTrue(claims.claims_overlap("lib/{a,{b,c}}.txt", "lib/c.txt"))
+        self.assertFalse(claims.claims_overlap("lib/{a,{b,c}}.txt", "lib/d.txt"))
+
+        self.lane("start", "brace-a", "--ticket", "30", "--claims", "lib/{b,c}.txt")
+        code, _out, err = self._run("start", "brace-b", "--ticket", "31", "--claims", "lib/b.txt")
+        self.assertEqual(code, 1)
+        self.assertIn("overlap", err.lower())
+
+    def test_f3_adopt_subdir_missing_path_nongit_and_detached_head(self) -> None:
+        self.lane("start", "adopt-sub", "--ticket", "32", "--claims", "lib/sub.txt")
+        wt = self.repo / ".claude" / "worktrees" / "sub-wt"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "lane/adopt-sub", str(wt))
+        sub = wt / "nested" / "dir"
+        sub.mkdir(parents=True)
+
+        # Adopting from a subdirectory records the worktree root and drop succeeds
+        self.lane("adopt", "adopt-sub", cwd=sub)
+        rec = self.record("adopt-sub")
+        self.assertEqual(rec["worktree"], os.path.realpath(wt))
+        self.lane("drop", "adopt-sub")
+
+        # Missing path raises clean LaneError (exit 1), never FileNotFoundError
+        self.lane("start", "adopt-err", "--ticket", "33", "--claims", "lib/err.txt")
+        missing = self.repo / ".claude" / "worktrees" / "does-not-exist"
+        code_miss, _o, err_miss = self._run("adopt", "adopt-err", str(missing))
+        self.assertEqual(code_miss, 1)
+        self.assertIn("adopt refused", err_miss)
+        self.assertNotIn("FileNotFoundError", err_miss)
+
+        # Non-git directory is rejected cleanly, not as detached HEAD
+        with tempfile.TemporaryDirectory() as tmpdir:
+            code_ng, _o, err_ng = self._run("adopt", "adopt-err", tmpdir)
+            self.assertEqual(code_ng, 1)
+            self.assertIn("adopt refused", err_ng)
+            self.assertNotIn("detached HEAD", err_ng)
+
+        # Main checkout and integration worktree are rejected
+        code_main, _o, err_main = self._run("adopt", "adopt-err", str(self.repo))
+        self.assertEqual(code_main, 1)
+        self.assertIn("main checkout", err_main)
+
+        code_int, _o, err_int = self._run("adopt", "adopt-err", str(self.integration))
+        self.assertEqual(code_int, 1)
+        self.assertIn("integration worktree", err_int)
+
+        # Detached HEAD advises git checkout -B <branch> instead of pass <branch> explicitly
+        det_wt = self.repo / ".claude" / "worktrees" / "detached-wt"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(det_wt))
+        code_det, _o, err_det = self._run("adopt", "adopt-err", str(det_wt))
+        self.assertEqual(code_det, 1)
+        self.assertIn("git checkout -B", err_det)
+        self.assertNotIn("pass <branch> explicitly", err_det)
+
+    def test_f4_review_rejects_json_in_unsupported_modes(self) -> None:
+        self.lane("start", "rev-modes", "--ticket", "34", "--claims", "lib/m.txt")
+        for extra in (
+            ["review", "rev-modes", "--compare", "--json"],
+            ["review", "rev-modes", "--mark", "1", "rejected:x", "--json"],
+            ["review", "--overall", "HEAD", "--since", "HEAD", "--json"],
+        ):
+            with self.subTest(argv=extra):
+                code, _out, err = self._run(*extra)
+                self.assertEqual(code, 2)
+                self.assertIn("--json", err)
+                self.assertIn("Try '", err)
+
+    def test_f5_stats_since_zero_and_future_are_not_unbounded(self) -> None:
+        old_time = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        hist_dir = self.state / "history"
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        month = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=30)).strftime("%Y-%m")
+        entry = {"v": 1, "kind": "check", "at": old_time, "lane": "old-lane", "check": "unit", "status": "passed",
+                 "seconds": 1.5}
+        (hist_dir / f"{month}.jsonl").write_text(json.dumps(entry) + "\n", encoding="utf-8")
+
+        for since_val in ("2099-01-01", "0s"):
+            with self.subTest(since=since_val):
+                code, stdout, _err = self._run("stats", "--since", since_val, "--json")
+                self.assertEqual(code, 0)
+                data = json.loads(stdout)
+                self.assertEqual(data["lines"], 0)
+
+    def test_f6_review_show_json_reports_exempt_before_receipt_exists(self) -> None:
+        self.lane("start", "exempt-lane", "--ticket", "35", "--claims", "docs/x.md",
+                  "--review", "none", "--review-reason", "docs")
+        code, stdout, _err = self._run("review", "exempt-lane", "--show", "--json")
+        self.assertEqual(code, 0)
+        data = json.loads(stdout)
+        self.assertEqual(data["v"], 1)
+        self.assertEqual(data["status"], "exempt")
+        self.assertTrue(data["allows_promote"])
+
+    def test_f7_activate_planned_with_comma_separated_lists(self) -> None:
+        # Land two dependency lanes so --after d1,d2 is satisfied on activation
+        for dep, path in (("d1", "lib/d1.txt"), ("d2", "lib/d2.txt")):
+            dwt = self.created(dep, path)
+            self.commit(dwt, {path: f"{dep}\n"})
+            self.lane("check", dep)
+            self.lane("land", dep, "--force-reason", "test")
+        self.lane(
+            "start", "plan-csv", "--ticket", "36",
+            "--claims", "lib/a.txt,lib/b.txt",
+            "--after", "d1,d2",
+            "--scratch", "s1,s2",
+        )
+        self.lane(
+            "start", "plan-csv", "--create",
+            "--claims", "lib/a.txt,lib/b.txt",
+            "--after", "d1,d2",
+            "--scratch", "s1,s2",
+        )
+        rec = self.record("plan-csv")
+        self.assertEqual(rec["status"], "active")
+        self.assertEqual(rec["claims"], ["lib/a.txt", "lib/b.txt"])
+        self.assertEqual(rec["after"], ["d1", "d2"])
+
+    def test_f8_review_record_validation_exits_2_with_help_pointer(self) -> None:
+        for argv in (
+            ["review", "x", "--record", "report.md"],
+            ["review", "x", "--record", "--reviewer", "carbon"],
+        ):
+            with self.subTest(argv=argv):
+                code, _out, err = self._run(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn("Try '", err)
 
 
 if __name__ == "__main__":

@@ -145,9 +145,11 @@ def review_exemption(record: Record, store: state.Store | None = None) -> str | 
     raw_cls = landed_info.get("review_class")
     eff_cls = raw_cls if isinstance(raw_cls, str) and raw_cls in review_class.CLASS_RANK else None
     declared = review_class.declared_class(record)
+    if eff_cls is None and declared in ("none", "evidence"):
+        eff_cls = _effective_lane_review_class(record, store)
     if eff_cls in ("full", "double") or declared in ("full", "double"):
         return None
-    raw_why = landed_info.get("review_class_reason")
+    raw_why = landed_info.get("review_class_reason") or record.get("review_reason")
     eff_why = raw_why.strip() if isinstance(raw_why, str) and raw_why.strip() else ""
     has_rules = store is not None and store.project.review_classes.has_rules()
     if eff_cls == "none":
@@ -1037,7 +1039,7 @@ def _effective_lane_review_class(record: Record, store: state.Store | None = Non
                     if review_class.CLASS_RANK[declared] >= review_class.CLASS_RANK[req.min_class]
                     else req.min_class
                 )
-        except LaneError:
+        except (LaneError, KeyError):
             pass
     return declared
 
@@ -1070,27 +1072,29 @@ def recorded_verdict(args: Any) -> RecordedVerdict:
     raw_ref: str | None = getattr(args, "ref", None)
     raw_note: str | None = getattr(args, "note", None)
     if verdict is not None and verdict not in RECORD_VERDICTS:
-        raise LaneError(f"--verdict {verdict!r}: use {' or '.join(RECORD_VERDICTS)}")
+        raise LaneUsageError(f"--verdict {verdict!r}: use {' or '.join(RECORD_VERDICTS)}")
     ref = raw_ref.strip() if raw_ref is not None else None
     if ref is not None and (not ref or len(ref) > MAX_REF or any(not c.isprintable() for c in ref)):
-        raise LaneError(f"--ref: give one printable line of at most {MAX_REF} characters (a URL or thread link)")
+        raise LaneUsageError(f"--ref: give one printable line of at most {MAX_REF} characters (a URL or thread link)")
     note = raw_note.strip() if raw_note is not None else None
     if note is not None and (not note or len(note) > MAX_NOTE):
-        raise LaneError(f"--note: give a non-blank summary of at most {MAX_NOTE} characters")
+        raise LaneUsageError(f"--note: give a non-blank summary of at most {MAX_NOTE} characters")
     if note is not None and any(not c.isprintable() for c in note.splitlines()[0]):
-        raise LaneError("--note: first line must contain only printable characters")
+        raise LaneUsageError("--note: first line must contain only printable characters")
     record_file: Any = getattr(args, "record", None)
     if record_file is True and verdict is None:
-        raise LaneError("--record without a report FILE requires --verdict approve|changes_requested")
+        raise LaneUsageError("--record without a report FILE requires --verdict approve|changes_requested")
     if record_file is True and verdict == "changes_requested" and note is None:
-        raise LaneError("--verdict changes_requested without a report FILE requires --note <the requested changes>")
+        raise LaneUsageError(
+            "--verdict changes_requested without a report FILE requires --note <the requested changes>"
+        )
     return RecordedVerdict(verdict, ref, note)
 
 
 def _external_meta(alias: str, project: config.Config) -> dict[str, Any]:
     cleaned_alias = alias.strip()
     if not cleaned_alias or cleaned_alias.lower() == "both":
-        raise LaneError("--record requires a concrete --reviewer <alias> (not blank or 'both')")
+        raise LaneUsageError("--record requires a concrete --reviewer <alias> (not blank or 'both')")
     resolved = reviewer.resolve_reviewer(cleaned_alias, project)
     if resolved is not None:
         return {
@@ -1102,8 +1106,10 @@ def _external_meta(alias: str, project: config.Config) -> dict[str, Any]:
             "options": resolved.options,
         }
     if not EXTERNAL_REVIEWER.fullmatch(cleaned_alias):
-        raise LaneError(f"--reviewer {cleaned_alias!r}: an external reviewer's name is letters, digits and . _ + - "
-                        "(at most 64), such as claude-fable-5-2")
+        raise LaneUsageError(
+            f"--reviewer {cleaned_alias!r}: an external reviewer's name is letters, digits and . _ + - "
+            "(at most 64), such as claude-fable-5-2"
+        )
     return {
         "reviewer": cleaned_alias,
         "model": cleaned_alias,
@@ -1144,7 +1150,7 @@ def _read_external_report(
     meta = _external_meta(alias, project)
     if report_path is True or not report_path:
         if given.verdict is None:
-            raise LaneError("--record without a report FILE requires --verdict approve|changes_requested")
+            raise LaneUsageError("--record without a report FILE requires --verdict approve|changes_requested")
         text, findings = _verdict_report(given, meta, tip=expected_tip, tree=expected_tree)
         return text, findings, meta
     path = Path(report_path)
@@ -1337,7 +1343,7 @@ def audit_lane(args: Any, store: state.Store) -> int:
     if record_file:
         alias = getattr(args, "reviewer", None)
         if not alias:
-            raise LaneError("--record requires --reviewer <alias>")
+            raise LaneUsageError("--record requires --reviewer <alias>")
         tree = git(main, "rev-parse", tip + "^{tree}")
         completed = _record_external_review(
             store, label, fields, base=base, tip=tip, tree=tree,
@@ -1427,7 +1433,7 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     fathers#256). Bound to the lane's tip and tree like a review lanefather ran: a later commit makes it stale."""
     alias = getattr(args, "reviewer", None)
     if not alias or not str(alias).strip():
-        raise LaneError("--record requires --reviewer <alias>")
+        raise LaneUsageError("--record requires --reviewer <alias>")
     _external_meta(str(alias), store.project)
     given = recorded_verdict(args)
     record = store.load(args.id)
@@ -1534,13 +1540,22 @@ def _review_json_payload(
     rev: review_record.ReviewRecord,
     *,
     prog: str = "lanefather",
+    exempt_reason: str | None = None,
 ) -> dict[str, Any]:
     """Version-1 JSON summary for `lanefather review <id> [--show] --json`."""
     raw = rev.raw or {}
     verdict = rev.verdict
     _status_word, summary_text = rev.summary(prog=prog)
+    verdict_name = type(verdict).__name__.lower()
+    allows_promote = rev.allows_promote
     if isinstance(verdict, review_record.Absent):
-        status = "none"
+        if exempt_reason:
+            status = "exempt"
+            verdict_name = "exempt"
+            summary_text = f"exempt ({exempt_reason})"
+            allows_promote = True
+        else:
+            status = "none"
     elif isinstance(verdict, review_record.Exempt):
         status = "exempt"
     elif isinstance(verdict, review_record.Running):
@@ -1561,9 +1576,9 @@ def _review_json_payload(
         "v": 1,
         "lane": lane_id,
         "status": status,
-        "verdict": type(verdict).__name__.lower(),
+        "verdict": verdict_name,
         "summary": summary_text,
-        "allows_promote": rev.allows_promote,
+        "allows_promote": allows_promote,
         "findings": list(rev.findings),
     }
     for key in ("model", "reviewer", "output"):
@@ -1579,7 +1594,8 @@ def show_review(args: Any, store: state.Store) -> int:
     record = store.load(args.id)
     existing = review_record.ReviewRecord.load(store, args.id, record=record)
     if as_json:
-        print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+        exempt = review_exemption(record, store) if isinstance(existing.verdict, review_record.Absent) else None
+        print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog, exempt_reason=exempt)))
         return 0
     if isinstance(existing.verdict, review_record.Absent):
         exempt = review_exemption(record, store)
@@ -1634,7 +1650,8 @@ def review_lane(args: Any, store: state.Store) -> int:
                 if not isinstance(completed.verdict, (review_record.Unmarked, review_record.Complete)):
                     return 1
                 if completed.allows_promote:
-                    done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
+                    with state.quiet_stdout() if as_json else contextlib.nullcontext():
+                        done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
                 return 0
         elif not args.force_reason:
             if as_json:
@@ -1734,7 +1751,8 @@ def review_lane(args: Any, store: state.Store) -> int:
     if not isinstance(completed.verdict, (review_record.Unmarked, review_record.Complete)):
         return 1
     if completed.allows_promote:
-        done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
+        with state.quiet_stdout() if as_json else contextlib.nullcontext():
+            done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
     return 0
 
 
@@ -1977,9 +1995,10 @@ AREA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,44}$")
 AREA_LABEL_COLOR = "1D76DB"
 
 
-def _validate_area_name(name: str, *, context: str) -> str:
+def _validate_area_name(name: str, *, context: str, usage: bool = False) -> str:
     if not AREA_NAME_RE.fullmatch(name) or name in (".", ".."):
-        raise LaneError(
+        exc_type = LaneUsageError if usage else LaneError
+        raise exc_type(
             f"{context}: invalid area name {name!r} "
             "(1-45 chars of letters, digits, '.', '_' or '-', starting with a letter or digit)"
         )
@@ -2317,7 +2336,7 @@ def _run_overall_target(
     if record_file:
         alias = getattr(args, "reviewer", None)
         if not alias:
-            raise LaneError("--record requires --reviewer <alias>")
+            raise LaneUsageError("--record requires --reviewer <alias>")
         main = main_checkout(common)
         tree = git(main, "rev-parse", sha + "^{tree}")
         completed = _record_external_review(
@@ -2387,7 +2406,7 @@ def overall_review(args: Any, store: state.Store) -> int:
     areas_file = getattr(args, "areas", None)
     areas = _load_areas(areas_file) if areas_file else []
     raw_area_flag = getattr(args, "area", None)
-    area_flag = _validate_area_name(raw_area_flag, context="--area") if raw_area_flag else None
+    area_flag = _validate_area_name(raw_area_flag, context="--area", usage=True) if raw_area_flag else None
 
     if args.mark:
         label = _resolve_overall_mark_label(store, sha, covered_ids, paths=path_globs, area=area_flag)
@@ -2621,6 +2640,17 @@ def review(args: Any, store: state.Store) -> int:
         raise LaneUsageError("--area does not combine with --paths, --areas or --lanes")
     if (has_paths or areas_file) and has_lanes:
         raise LaneUsageError("--lanes does not combine with --paths or --areas")
+    as_json = bool(getattr(args, "json", False))
+    if as_json and (
+        args.overall
+        or args.mark
+        or record_file
+        or getattr(args, "compare", False)
+        or args.fix_lane
+        or is_recover
+        or is_audit
+    ):
+        raise LaneUsageError("--json is only supported for `review <id>` and `review <id> --show`")
     if args.overall:
         if args.id:
             raise LaneUsageError("--overall does not take a lane id")

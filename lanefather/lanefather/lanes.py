@@ -457,7 +457,7 @@ def check_activation_options(prog: str, lane_id: str, record: Record, args: Any)
             )
     raw_claims = option_list(getattr(args, "claims", None))
     if raw_claims:
-        given_claims = [c for claim in raw_claims for c in claim.split()]
+        given_claims = _split_csv_globs(raw_claims)
         raw_stored_claims: Any = record.get("claims")
         stored_claims = (
             [c for c in cast(list[Any], raw_stored_claims) if isinstance(c, str)]
@@ -469,7 +469,9 @@ def check_activation_options(prog: str, lane_id: str, record: Record, args: Any)
                 f"start {lane_id} --create: --claims ({' '.join(given_claims)}) differs from planned lane's claims "
                 f"({' '.join(stored_claims)}); omit --claims to keep the planned lane's claims"
             )
-    given_after = list(dict.fromkeys(option_list(getattr(args, "after", None))))
+    given_after = list(dict.fromkeys(
+        name for raw in option_list(getattr(args, "after", None)) for name in raw.replace(",", " ").split()
+    ))
     if given_after:
         raw_stored_after: Any = record.get("after")
         stored_after = (
@@ -491,7 +493,9 @@ def check_activation_options(prog: str, lane_id: str, record: Record, args: Any)
                 f"start {lane_id} --create: --fix-of ({', '.join(parents)}) differs from planned lane's fix parents "
                 f"({', '.join(stored_parents) or 'none'})"
             )
-    given_scratch = option_list(getattr(args, "scratch", None))
+    given_scratch = [
+        item.strip() for raw in option_list(getattr(args, "scratch", None)) for item in raw.split(",") if item.strip()
+    ]
     if given_scratch:
         raw_stored_scratch: Any = record.get("scratch")
         stored_scratch = (
@@ -948,12 +952,31 @@ def next_lane(args: Any, store: state.Store) -> int:
     return 0
 
 
+def _resolve_adopt_worktree(worktree: str) -> str:
+    if not os.path.isdir(worktree):
+        raise LaneError(f"adopt refused: {worktree} does not exist or is not a directory")
+    top = git(worktree, "rev-parse", "--show-toplevel", check=False)
+    if not top:
+        raise LaneError(f"adopt refused: {os.path.realpath(worktree)} is not a git worktree")
+    return os.path.realpath(top)
+
+
 def adopt_worktree(store: state.Store, record: Record, worktree: str, branch: str, *,
                    agent: str | None = None) -> Record:
-    path = os.path.realpath(worktree)
-    if not os.path.isdir(path) or common_dir(path) != record["common_dir"]:
-        raise LaneError(f"adopt refused: {path} is not a worktree of {main_checkout(record['common_dir'])}")
+    path = _resolve_adopt_worktree(worktree)
+    main = os.path.realpath(main_checkout(record["common_dir"]))
+    if common_dir(path) != record["common_dir"]:
+        raise LaneError(f"adopt refused: {path} is not a worktree of {main}")
+    if path == main:
+        raise LaneError(f"adopt refused: {path} is the repository's main checkout, not a lane worktree")
     actual = current_branch(path)
+    integration = record.get("integration")
+    if (
+        actual.startswith("integrate/")
+        or branch.startswith("integrate/")
+        or (isinstance(integration, str) and integration and os.path.realpath(integration) == path)
+    ):
+        raise LaneError(f"adopt refused: {path} is an integration worktree ({actual or branch}), not a lane worktree")
     if actual != branch:
         raise LaneError(f"adopt refused: {path} is on {actual or 'a detached HEAD'}, not {branch}")
     with store.locked("state"):
@@ -1030,10 +1053,13 @@ def hand_over_fix_lane(
 
 
 def adopt(args: Any, store: state.Store) -> int:
-    worktree = getattr(args, "worktree", None) or os.getcwd()
+    worktree = _resolve_adopt_worktree(getattr(args, "worktree", None) or os.getcwd())
     branch = getattr(args, "branch", None) or current_branch(worktree)
     if not branch or branch == "HEAD":
-        raise LaneError(f"adopt refused: worktree {worktree} is on detached HEAD; pass <branch> explicitly")
+        raise LaneError(
+            f"adopt refused: worktree {worktree} is on a detached HEAD; create a branch first with "
+            "git checkout -B <branch>"
+        )
     with store.locked("state"):
         record = store.load(args.id)
         if not lifecycle.occupying(record):
