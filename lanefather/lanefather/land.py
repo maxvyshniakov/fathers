@@ -625,7 +625,8 @@ def post_merge(store: state.Store, landed: Landed, slots: int | None) -> Smoke:
                         else f"suites {', '.join(suites)} to run" if rows is None and suites else "nothing to run")
                 print(f"lane: post-merge plan for {lane_id} prepared ({kind}): {left}", flush=True)
                 decision, results, check_results, triaged, stamp, status = run_smoke(
-                    store, record, checkout, suites, selected, f"post-merge-{lane_id}", slots, toolchain
+                    store, record, checkout, suites, selected, f"post-merge-{lane_id}", slots, toolchain,
+                    lane_plan=merged_plan,
                 )
                 jobs = decision["jobs"]
         info = host(store.project)

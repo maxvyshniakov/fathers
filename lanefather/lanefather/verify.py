@@ -973,15 +973,20 @@ def run_smoke(
     label: str,
     slots_override: int | None,
     toolchain: Any,
+    lane_plan: dict[str, Any] | None = None,
 ) -> SmokeTuple:
     """Run a post-merge smoke's suites (land's, or recheck's) in its checkout: (the jobs decision, suite results,
     check results, triage, the verified-tree stamp, green or red)."""
     if not suites:
         decision: dict[str, Any] = {"jobs": 0, "reason": "nothing to run"}
         return decision, [], {}, None, stamp_result("", False), "green"
-    decision = host.given_jobs(slots_override, "--slots") if slots_override else host.post_merge_jobs(
-        host.host(store.project)
-    )
+    if slots_override:
+        decision = host.given_jobs(slots_override, "--slots")
+    else:
+        min_slots, min_for = plan.required_min_slots(
+            lane_plan or {}, selected, suites, project=store.project,
+        )
+        decision = host.post_merge_jobs(host.host(store.project), minimum=min_slots, min_for=min_for)
     slots.warn_outer_lease("land", decision["jobs"], prog=store.prog)
     ids = None if selected is None else [c for s in suites for c in selected[s]]
     selection = Selection.checks(ids) if ids is not None else Selection.suites(suites)

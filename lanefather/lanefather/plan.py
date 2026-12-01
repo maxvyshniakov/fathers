@@ -231,10 +231,12 @@ def required_min_slots(
                 needs[suite] = max(needs.get(suite, 0), default_floor)
     else:
         running = {c for ids in remaining.values() for c in ids}
+        seen: set[str] = set()
         for row in lane_plan.get("selection") or ():
             cid = str(row["id"])
             if cid not in running:
                 continue
+            seen.add(cid)
             matched = False
             declared = declared_slots(row)
             if declared is not None:
@@ -246,6 +248,17 @@ def required_min_slots(
                     matched = True
             if not matched and default_floor is not None:
                 needs[cid] = max(needs.get(cid, 0), default_floor)
+        for suite, cids in remaining.items():
+            for cid in cids:
+                if cid in seen:
+                    continue
+                matched = False
+                for pattern, count in patterns:
+                    if fnmatch.fnmatchcase(cid, pattern) or fnmatch.fnmatchcase(suite, pattern):
+                        needs[cid] = max(needs.get(cid, 0), count)
+                        matched = True
+                if not matched and default_floor is not None:
+                    needs[cid] = max(needs.get(cid, 0), default_floor)
     if not needs:
         return 1, []
     floor = max(needs.values())

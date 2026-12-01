@@ -6,6 +6,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ## Unreleased
 
+### Fixed
+
+- `post_merge_jobs` / `run_smoke` now honours `[checks.min_slots]` (and raises the smoke slot ceiling to `max(SMOKE_MAX_JOBS, minimum)` just like `check_jobs`), and `plan.required_min_slots` matches check IDs in `remaining` even when `lane_plan` has no `selection` (such as `recheck`), preventing 3-slot OOMs on steps declaring a 4-slot floor.
+
 ### Added
 
 - CLI UX and coherence improvements:

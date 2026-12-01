@@ -220,12 +220,15 @@ def jobs_decision(info: dict[str, Any], maximum: int, exclusive: bool = False) -
         return {"jobs": min(FALLBACK_JOBS, maximum), "fallback": f"{type(error).__name__}: {error}"}
 
 
-def post_merge_jobs(info: dict[str, Any]) -> dict[str, Any]:
-    """The post-merge smoke runs beside the lanes' checks: at most SMOKE_MAX_JOBS. Sized like a lane check
-    (fathers#255): with Slotfather's `slot-range`, it queues for `1-SMOKE_MAX_JOBS` and takes whatever is free when
+def post_merge_jobs(
+    info: dict[str, Any], minimum: int = 1, min_for: list[str] | None = None,
+) -> dict[str, Any]:
+    """The post-merge smoke runs beside the lanes' checks: at most SMOKE_MAX_JOBS (or `minimum` when a selected step
+    declares a higher `[checks.min_slots]` floor, matching `check_jobs`). Sized like a lane check (fathers#255): with
+    Slotfather's `slot-range`, it queues for `minimum..max(SMOKE_MAX_JOBS, minimum)` and takes whatever is free when
     the lease is granted, rather than the advice of a busy moment at launch pinning it to one slot for its whole
-    run; without it, the advice applies as before."""
-    return ranged_jobs(info, SMOKE_MAX_JOBS)
+    run; without it, the advice applies and honours `minimum`."""
+    return ranged_jobs(info, max(SMOKE_MAX_JOBS, minimum), minimum, min_for)
 
 
 def gate_jobs(info: dict[str, Any]) -> dict[str, Any]:
