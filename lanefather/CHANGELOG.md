@@ -6,10 +6,6 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ## Unreleased
 
-### Fixed
-
-- `post_merge_jobs` / `run_smoke` now honours `[checks.min_slots]` (and raises the smoke slot ceiling to `max(SMOKE_MAX_JOBS, minimum)` just like `check_jobs`), and `plan.required_min_slots` matches check IDs in `remaining` even when `lane_plan` has no `selection` (such as `recheck`), preventing 3-slot OOMs on steps declaring a 4-slot floor.
-
 ### Added
 
 - CLI UX and coherence improvements:
@@ -534,6 +530,7 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `post_merge_jobs` / `run_smoke` now honours `[checks.min_slots]` (and raises the smoke slot ceiling to `max(SMOKE_MAX_JOBS, minimum)` just like `check_jobs`), and `plan.required_min_slots` matches check IDs in `remaining` even when `lane_plan` has no `selection` (such as `recheck`), preventing 3-slot OOMs on steps declaring a 4-slot floor.
 - `lanefather promote` now fetches `<remote>` and checks fast-forward ancestry against each target remote branch
   (`<remote>/dev`, and `<remote>/main` with `--ship`) before running the batch gate, failing fast and naming the
   diverged ref(s) instead of rejecting only at `git push`.
