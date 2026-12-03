@@ -1,11 +1,15 @@
 """Incremental rollup, deleted-transcript survival, event schema, lane attribution, pricing, and report tests."""
 from __future__ import annotations
 
+import datetime
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
@@ -300,6 +304,253 @@ class RollupAndReportTests(unittest.TestCase):
         from tokenfather import changelog
         filtered = changelog.contract("0.1.0", sample, None)
         self.assertEqual(["0.2.0"], [entry["version"] for entry in filtered["entries"]])
+
+    def _run_cli(self, *args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        package = Path(__file__).resolve().parents[1]
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("TOKENFATHER_", "LANEFATHER_"))}
+        env.update(
+            HOME=str(self.home),
+            LANEFATHER_STATE=str(self.lanes_dir),
+            TOKENFATHER_STATE=str(self.state),
+            TOKENFATHER_EVENTS=str(self.events),
+            PYTHONPATH=str(package),
+            PYTHONDONTWRITEBYTECODE="1",
+            NO_COLOR="1",
+        )
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, "-m", "tokenfather", *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(package),
+            check=False,
+        )
+
+    def test_status_snapshot_is_read_only_and_reports_today_and_lanes(self) -> None:
+        self._seed_all_three_providers()
+        # Uncollected raw transcripts exist, state dir does not exist yet: status must be strictly read-only.
+        empty_run = self._run_cli("status", "--state-dir", str(self.state), "--json")
+        self.assertEqual(0, empty_run.returncode, empty_run.stderr)
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.state / "cursors.json").exists())
+        self.assertFalse((self.state / "daily").exists())
+        self.assertFalse(self.events.exists())
+
+        today_str = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+        empty_payload = json.loads(empty_run.stdout)
+        self.assertEqual(1, empty_payload["v"])
+        self.assertEqual(
+            {
+                "day": today_str,
+                "requests": 0,
+                "weighted_units": 0.0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_pct": 0.0,
+                "cache_misses": 0,
+            },
+            empty_payload["today"],
+        )
+        self.assertEqual([], empty_payload["lanes"])
+
+        empty_plain = self._run_cli("status", "--state-dir", str(self.state))
+        self.assertEqual(0, empty_plain.returncode, empty_plain.stderr)
+        self.assertIn(today_str, empty_plain.stdout)
+
+        # Seed materialized daily rollups (one for today, one for an earlier day) without running collect.
+        daily_dir = self.state / "daily"
+        daily_dir.mkdir(parents=True)
+        from tokenfather.schema import RequestRecord
+
+        rec_today = RequestRecord(
+            provider="claude-code", request_id="r-today", time=f"{today_str}T10:00:00Z", day=today_str,
+            host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
+            agent_type="main", transcript_path="", model="claude-opus-5-5", effort="high",
+            input_tokens=1_000, output_tokens=200, cache_read_tokens=10_000, cache_write_tokens=0,
+            cache_miss=True, cache_miss_reason="resume", lane_id="lane-b", lane_project="proj-a",
+        )
+        rec_old = RequestRecord(
+            provider="codex", request_id="r-old", time="2026-11-16T10:00:00Z", day="2026-11-16",
+            host="h", project="/repo/other", session_id="s2", agent_id="a2", agent_role="main",
+            agent_type="main", transcript_path="", model="gpt-6.1-sol", effort="high",
+            input_tokens=500, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+            cache_miss=False, lane_id="lane-a", lane_project="proj-a",
+        )
+        today_file = daily_dir / f"{today_str}.jsonl"
+        old_file = daily_dir / "2026-11-16.jsonl"
+        today_file.write_text(json.dumps(rec_today.to_dict()) + "\n", encoding="utf-8")
+        old_file.write_text(json.dumps(rec_old.to_dict()) + "\n", encoding="utf-8")
+        before_today = today_file.read_text(encoding="utf-8")
+        before_old = old_file.read_text(encoding="utf-8")
+
+        res = self._run_cli("status", "--state-dir", str(self.state), "--json")
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertFalse((self.state / "cursors.json").exists())
+        self.assertFalse((self.state / "collect.lock").exists())
+        self.assertFalse(self.events.exists())
+        self.assertEqual(before_today, today_file.read_text(encoding="utf-8"))
+        self.assertEqual(before_old, old_file.read_text(encoding="utf-8"))
+
+        snap = json.loads(res.stdout)
+        self.assertEqual(1, snap["v"])
+        self.assertEqual(today_str, snap["today"]["day"])
+        self.assertEqual(1, snap["today"]["requests"])
+        self.assertEqual(1_000, snap["today"]["input_tokens"])
+        self.assertEqual(200, snap["today"]["output_tokens"])
+        self.assertEqual(1, snap["today"]["cache_misses"])
+        self.assertGreater(snap["today"]["weighted_units"], 0.0)
+        self.assertGreater(snap["today"]["cache_read_pct"], 0.0)
+
+        # Lanes sorted deterministically by (project, lane_id).
+        self.assertEqual(
+            [("proj-a", "lane-a"), ("proj-a", "lane-b")],
+            [(row["project"], row["lane_id"]) for row in snap["lanes"]],
+        )
+        self.assertEqual(
+            {"project", "lane_id", "requests", "weighted_units", "output_tokens", "cache_misses"},
+            set(snap["lanes"][0]),
+        )
+        self.assertEqual(0, snap["lanes"][0]["cache_misses"])
+        self.assertEqual(1, snap["lanes"][1]["cache_misses"])
+
+        plain = self._run_cli("status", "--state-dir", str(self.state))
+        self.assertEqual(0, plain.returncode, plain.stderr)
+        self.assertIn("proj-a:lane-a", plain.stdout)
+        self.assertIn("proj-a:lane-b", plain.stdout)
+
+    def test_capabilities_advertises_tokn_tag_and_status_snapshot(self) -> None:
+        res = self._run_cli("capabilities", "--json")
+        self.assertEqual(0, res.returncode, res.stderr)
+        payload = json.loads(res.stdout)
+        dash = payload["dashboard"]
+        self.assertEqual(1, dash["v"])
+        self.assertEqual("tokn", dash["tag"])
+        self.assertRegex(dash["tag"], r"^[a-z][a-z0-9]{0,3}$")
+        self.assertEqual({"argv": ["status", "--json"], "versions": [1], "poll": 10}, dash["snapshot"])
+        self.assertEqual([1], dash["events"]["versions"])
+
+    def test_cli_usage_refusals_and_oserror_exit_codes(self) -> None:
+        cases = (
+            (["report", "--no-collect", "--state-dir", str(self.state), "--since", "not-a-date"],
+             "report", "--since", "not-a-date"),
+            (["report", "--no-collect", "--state-dir", str(self.state), "--until", "bad-ts"],
+             "report", "--until", "bad-ts"),
+            (["changelog", "--since", "latest"],
+             "changelog", "--since", "latest"),
+            (["report", "--no-such-option"],
+             "report", "--no-such-option", "--no-such-option"),
+        )
+        for argv, command, flag, rejected in cases:
+            with self.subTest(argv=argv):
+                res = self._run_cli(*argv)
+                self.assertEqual(2, res.returncode)
+                self.assertEqual("", res.stdout)
+                lines = res.stderr.splitlines()
+                self.assertEqual(2, len(lines), res.stderr)
+                self.assertTrue(lines[0].startswith("tokenfather: "), lines[0])
+                self.assertIn(flag, lines[0])
+                self.assertIn(rejected, lines[0])
+                self.assertEqual(f"Try 'tokenfather {command} --help'.", lines[1])
+
+        # OSError at CLI boundary: passing a regular file as --state-dir for collect triggers FileExistsError.
+        blocker = self.tmp / "not-a-dir"
+        blocker.write_text("file", encoding="utf-8")
+        io_res = self._run_cli("collect", "--state-dir", str(blocker))
+        self.assertEqual(1, io_res.returncode)
+        self.assertEqual("", io_res.stdout)
+        self.assertNotIn("Traceback", io_res.stderr)
+        io_lines = io_res.stderr.splitlines()
+        self.assertEqual(1, len(io_lines), io_res.stderr)
+        self.assertTrue(io_lines[0].startswith("tokenfather: "), io_lines[0])
+
+    def test_strict_json_boundaries_for_cursors_and_daily_rows(self) -> None:
+        cc_sub, cx_file, ag_file = self._seed_all_three_providers()
+        self.state.mkdir(parents=True)
+        # Seed cursors.json with null, string, bool, and negative offsets plus invalid inodes.
+        bad_cursors: dict[str, Any] = {
+            "v": 1,
+            "files": {
+                str(cc_sub): {"inode": True, "offset": None, "size": "bad"},
+                str(cx_file): {"inode": "bad", "offset": "bad", "size": True},
+                str(ag_file): {"inode": -5, "offset": True, "size": -1},
+                "/tmp/neg-offset.jsonl": {"inode": 123, "offset": -10},
+            },
+        }
+        (self.state / "cursors.json").write_text(json.dumps(bad_cursors), encoding="utf-8")
+
+        store = RollupStore(self.state, events_log=self.events)
+        loaded = store.load_cursors()
+        self.assertIsNone(loaded[str(cc_sub)]["inode"])
+        self.assertEqual(0, loaded[str(cc_sub)]["offset"])
+        self.assertEqual(0, loaded[str(cc_sub)]["size"])
+        self.assertIsNone(loaded[str(cx_file)]["inode"])
+        self.assertEqual(0, loaded[str(cx_file)]["offset"])
+        self.assertIsNone(loaded[str(ag_file)]["inode"])
+        self.assertEqual(0, loaded[str(ag_file)]["offset"])
+        self.assertEqual(0, loaded["/tmp/neg-offset.jsonl"]["offset"])
+
+        # Seed daily/2026-11-16.jsonl with malformed rows plus one valid row with missing day & bad optional fields.
+        daily_dir = self.state / "daily"
+        daily_dir.mkdir(parents=True)
+        malformed_lines = [
+            json.dumps({"provider": None, "request_id": "bad1", "time": "2026-11-16T09:00:00Z"}),
+            json.dumps({"provider": "claude-code", "request_id": 123, "time": "2026-11-16T09:01:00Z"}),
+            json.dumps({"provider": "claude-code", "request_id": "bad3", "time": False}),
+            json.dumps({"provider": "", "request_id": "bad4", "time": "2026-11-16T09:02:00Z"}),
+            json.dumps({
+                "provider": "claude-code",
+                "request_id": "valid-existing",
+                "time": "2026-11-16T09:05:00Z",
+                "input_tokens": True,
+                "output_tokens": "bad",
+                "cache_read_tokens": -5,
+                "cache_miss": "yes",
+                "tools": [123, "Edit"],
+            }),
+        ]
+        day_path = daily_dir / "2026-11-16.jsonl"
+        day_path.write_text("\n".join(malformed_lines) + "\n", encoding="utf-8")
+
+        # 1. Incremental collect succeeds despite bad cursors and malformed existing daily rows.
+        collected = store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+        self.assertEqual(3, collected.new_requests)
+
+        # 2. Re-seed malformed rows and verify read_records, status --json, and report --no-collect skip them cleanly.
+        with open(day_path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(malformed_lines[:4]) + "\n")
+
+        records = store.read_records()
+        ids = {r.request_id for r in records}
+        self.assertIn("valid-existing", ids)
+        self.assertNotIn("bad1", ids)
+        self.assertNotIn("bad3", ids)
+        self.assertNotIn("bad4", ids)
+        valid_rec = next(r for r in records if r.request_id == "valid-existing")
+        self.assertEqual("2026-11-16", valid_rec.day)
+        self.assertEqual(0, valid_rec.input_tokens)
+        self.assertEqual(0, valid_rec.output_tokens)
+        self.assertEqual(0, valid_rec.cache_read_tokens)
+        self.assertFalse(valid_rec.cache_miss)
+        self.assertEqual(["Edit"], valid_rec.tools)
+
+        status_res = self._run_cli("status", "--state-dir", str(self.state), "--json")
+        self.assertEqual(0, status_res.returncode, status_res.stderr)
+        report_res = self._run_cli("report", "--no-collect", "--state-dir", str(self.state), "--json")
+        self.assertEqual(0, report_res.returncode, report_res.stderr)
+        self.assertEqual(len(records), json.loads(report_res.stdout)["totals"]["requests"])
+
+        # 3. Rebuild succeeds and drops malformed rows while preserving valid deleted-transcript history.
+        rebuilt = store.collect(home=self.home, lane_dirs=[self.lanes_dir], rebuild=True)
+        self.assertEqual(3, rebuilt.new_requests)
+        rebuilt_rows = [json.loads(line) for line in day_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rebuilt_ids = {row["request_id"] for row in rebuilt_rows}
+        self.assertIn("valid-existing", rebuilt_ids)
+        self.assertNotIn("bad1", rebuilt_ids)
+        self.assertNotIn(123, rebuilt_ids)
+        self.assertNotIn("bad3", rebuilt_ids)
+        self.assertNotIn("bad4", rebuilt_ids)
 
 
 if __name__ == "__main__":

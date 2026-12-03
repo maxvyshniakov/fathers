@@ -379,3 +379,101 @@ def format_report(report: dict[str, Any]) -> str:
         for warning in health["warnings"]:
             lines.append(f"  warning: {warning}")
     return "\n".join(lines)
+
+
+def build_status(
+    records: list[RequestRecord],
+    pricing: PricingTable,
+    *,
+    lane_index: LaneIndex | None = None,
+    today: str | None = None,
+) -> dict[str, Any]:
+    """Compute the read-only tokenfather status snapshot (v: 1) from materialized RequestRecords."""
+    today_day = today if today is not None else datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+
+    today_requests = 0
+    today_input = 0
+    today_output = 0
+    today_w_cread = 0.0
+    today_w_total = 0.0
+    today_misses = 0
+
+    by_lane: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for rec in records:
+        comp = pricing.weighted_components(rec)
+        if rec.day == today_day:
+            today_requests += 1
+            today_input += rec.input_tokens
+            today_output += rec.output_tokens
+            today_w_cread += comp["cache_read"]
+            today_w_total += comp["total"]
+            if rec.cache_miss:
+                today_misses += 1
+
+        if rec.lane_id:
+            lane_meta = lane_index.get_lane(rec.lane_id, rec.lane_project) if lane_index else None
+            lane_proj = rec.lane_project or (lane_meta.project if lane_meta else "")
+            lane_key = (lane_proj, rec.lane_id)
+            lane_row = by_lane.setdefault(lane_key, {
+                "project": lane_proj,
+                "lane_id": rec.lane_id,
+                "requests": 0,
+                "weighted_units": 0.0,
+                "output_tokens": 0,
+                "cache_misses": 0,
+            })
+            lane_row["requests"] += 1
+            lane_row["weighted_units"] += comp["total"]
+            lane_row["output_tokens"] += rec.output_tokens
+            if rec.cache_miss:
+                lane_row["cache_misses"] += 1
+
+    lanes_out: list[dict[str, Any]] = [
+        {
+            "project": row["project"],
+            "lane_id": row["lane_id"],
+            "requests": row["requests"],
+            "weighted_units": round(row["weighted_units"], 2),
+            "output_tokens": row["output_tokens"],
+            "cache_misses": row["cache_misses"],
+        }
+        for _key, row in sorted(by_lane.items(), key=lambda kv: kv[0])
+    ]
+
+    return {
+        "v": 1,
+        "today": {
+            "day": today_day,
+            "requests": today_requests,
+            "weighted_units": round(today_w_total, 2),
+            "input_tokens": today_input,
+            "output_tokens": today_output,
+            "cache_read_pct": _pct(today_w_cread, today_w_total),
+            "cache_misses": today_misses,
+        },
+        "lanes": lanes_out,
+    }
+
+
+def format_status(snapshot: dict[str, Any]) -> str:
+    """Render a concise one-screen human-readable status summary."""
+    today = snapshot["today"]
+    lines = [
+        f"Today ({today['day']}): {today['requests']} reqs, "
+        f"{today['weighted_units']:,.1f} WU, "
+        f"in {today['input_tokens']:,} / out {today['output_tokens']:,}, "
+        f"cache_read {today['cache_read_pct']}%, misses {today['cache_misses']}",
+    ]
+    lanes: list[dict[str, Any]] = snapshot["lanes"]
+    if lanes:
+        lines.append("Lanes:")
+        for row in lanes:
+            label = f"{row['project']}:{row['lane_id']}" if row["project"] else row["lane_id"]
+            lines.append(
+                f"  {label}: {row['requests']} reqs, {row['weighted_units']:,.1f} WU, "
+                f"out {row['output_tokens']:,}, misses {row['cache_misses']}"
+            )
+    else:
+        lines.append("Lanes: none")
+    return "\n".join(lines)

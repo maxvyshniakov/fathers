@@ -23,6 +23,7 @@ TOOL = cliconvention.Tool(
         Command("changelog", json=(), option=("--since", "0.1.0")),
         Command("collect", json=()),
         Command("report", json=("--no-collect",)),
+        Command("status", json=()),
     ),
 )
 EXPECTED: dict[str, str] = {}
