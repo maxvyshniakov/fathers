@@ -32,6 +32,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from . import cpu as _cpu
+from . import defaults as _defaults
 from . import entry as _entry
 from . import events as _events
 from . import owner as _owner
@@ -1140,7 +1141,7 @@ def close_session(
     entry: Entry,
     table: _procs.Table,
     targets: Sequence[_procs.Proc],
-    grace: float = 10.0,
+    grace: float = _defaults.GRACE,
     runner: Optional[Callable[[List[str], float], Any]] = None,
 ) -> bool:
     """Gracefully close an owned foreground `agent-browser` session before signalling any remaining processes.
@@ -1194,7 +1195,7 @@ def close_session(
     if not binary:
         return False
     argv = [binary, "--session", session_name, "close"]
-    timeout = min(10.0, max(grace, 5.0))
+    timeout = min(_defaults.GRACE, max(grace, 5.0))
     try:
         if runner is not None:
             runner(argv, timeout)
