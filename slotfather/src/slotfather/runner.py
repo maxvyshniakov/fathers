@@ -71,6 +71,10 @@ def _group_members(pgid: int, uid: int | None, since: float | None) -> dict[int,
     return _process.group_starts(pgid, uid=uid, since=since)
 
 
+def _look_starts(pids: list[int]) -> dict[int, tuple[str, bool]]:
+    return _process.starts(pids, strict=True)
+
+
 def stop_group(
     pgid: int,
     *,
@@ -80,7 +84,7 @@ def stop_group(
     now: Callable[[], float] = time.monotonic,
     pause: Callable[[float], None] = time.sleep,
     members: GroupMembers = _group_members,
-    look: LookStarts = _process.starts,
+    look: LookStarts = _look_starts,
     kill: Callable[[int, int], None] = os.kill,
     group_alive: Callable[[int], bool] = _group_alive,
 ) -> None:
@@ -105,11 +109,26 @@ def stop_group(
             return None, True
         return {pid: start for pid, start in found.items() if pid > 1 and pid != me}, False
 
-    def alive_targets(expected: Mapping[int, str]) -> list[int]:
+    def alive_targets(expected: Mapping[int, str]) -> list[int] | None:
         if not expected:
             return []
-        here = look(list(expected))
+        try:
+            here = look(list(expected))
+        except _process.PsError:
+            return None
         return [pid for pid, start in expected.items() if pid in here and here[pid][0] == start and not here[pid][1]]
+
+    def wait_for_exit(expected_map: Mapping[int, str], deadline: float) -> list[int]:
+        checked = alive_targets(expected_map)
+        left = list(expected_map) if checked is None else checked
+        while left and now() < deadline:
+            pause(0.05)
+            checked = alive_targets({pid: expected_map[pid] for pid in left})
+            if checked is not None:
+                left = checked
+            elif not group_alive(pgid):
+                return []
+        return left
 
     expected, recycled = scan()
     if recycled or not expected:
@@ -122,10 +141,7 @@ def stop_group(
             kill(pid, signal.SIGTERM)
     watched = {pid: expected[pid] for pid in targets}
     deadline = now() + wait_grace
-    left = alive_targets(watched)
-    while left and now() < deadline:
-        pause(0.05)
-        left = alive_targets({pid: watched[pid] for pid in left})
+    left = wait_for_exit(watched, deadline)
     if not left and not group_alive(pgid):
         return
     kill_map: dict[int, str] = {pid: watched[pid] for pid in left}
@@ -134,18 +150,26 @@ def stop_group(
         if recycled:
             return
         if fresh:
-            kill_map.update(fresh)
+            new_members = {pid: start for pid, start in fresh.items() if pid not in watched}
+            if new_members:
+                new_targets = alive_targets(new_members)
+                if new_targets is None:
+                    return
+                if new_targets:
+                    for pid in new_targets:
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            kill(pid, signal.SIGTERM)
+                    new_watched = {pid: new_members[pid] for pid in new_targets}
+                    new_left = wait_for_exit(new_watched, max(deadline, now() + wait_grace))
+                    for pid in new_left:
+                        kill_map[pid] = new_watched[pid]
     to_kill = alive_targets(kill_map)
     if not to_kill:
         return
     for pid in to_kill:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             kill(pid, signal.SIGKILL)
-    kill_deadline = now() + 2.0
-    remaining = alive_targets({pid: kill_map[pid] for pid in to_kill})
-    while remaining and now() < kill_deadline:
-        pause(0.05)
-        remaining = alive_targets({pid: kill_map[pid] for pid in remaining})
+    wait_for_exit({pid: kill_map[pid] for pid in to_kill}, now() + 2.0)
 
 
 def execute(argv: list[str], environment: dict[str, str], background: bool = False, marker: Path | None = None,
@@ -181,7 +205,8 @@ def execute(argv: list[str], environment: dict[str, str], background: bool = Fal
 
     if on_main:
         for signum in forwarded_signals:
-            previous[signum] = signal.signal(signum, forward)
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                previous[signum] = signal.signal(signum, forward)
     try:
         began = time.monotonic()
         started = time.time() - 1
@@ -212,9 +237,11 @@ def execute(argv: list[str], environment: dict[str, str], background: bool = Fal
                                  marker.parent.parent, entry=marker)
         elif directory is not None:
             watch = _usage.Watch(_usage.TreeUsage(child.pid, started, attributed=attributed), directory)
+        watch_started = False
         if watch is not None:
             with contextlib.suppress(RuntimeError):
                 watch.start()
+                watch_started = True
         try:
             _, raw, rusage = os.wait4(child.pid, 0)  # the rusage holds every descendant reaped inside the tree
             status = os.waitstatus_to_exitcode(raw)
@@ -223,10 +250,12 @@ def execute(argv: list[str], environment: dict[str, str], background: bool = Fal
         reaped = True
         if watch is not None:
             watch.usage.root_gone = True  # before any later look: the pid may be reused from now on
+            if watch_started:
+                watch.stop()  # observe surviving group members before stop_group() tears them down
         child.returncode = status
         stop_group(child.pid, leader=child.pid, since=started)
         usage: dict[str, Any] | None = None
-        if watch is not None and watch.is_alive():
+        if watch is not None and watch_started:
             usage = watch.finish(rusage, time.monotonic() - began)
         return (128 - status if status < 0 else status), usage
     finally:

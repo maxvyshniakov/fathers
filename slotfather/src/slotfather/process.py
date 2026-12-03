@@ -650,12 +650,19 @@ def attributed_browser_helpers(
 
 def group_starts(pgid: int, *, uid: int | None = None, since: float | None = None,
                  timeout: float | None = None) -> dict[int, str]:
-    """pid -> normalized C-locale lstart for live, non-zombie processes in process group `pgid`. Raises PsError
-    when ps cannot give a table (fathers#121)."""
-    rows = table(["-axo", GROUP], caller=False, env=_platform.c_locale(), timeout=timeout)
+    """pid -> normalized C-locale lstart for live, non-zombie processes in process group `pgid`. If PID `pgid`
+    itself appears anywhere in the process table (even as a zombie, under another uid, or started before `since`),
+    it is included so callers that already reaped the group leader can detect PGID reuse. Raises PsError when ps
+    cannot give a table (fathers#121)."""
+    rows = table(["-axo", GROUP], caller=True, env=_platform.c_locale(), timeout=timeout)
     found: dict[int, str] = {}
     for pid, proc in _proc.parse(rows, GROUP, "local").items():
-        if pid <= 1 or proc.zombie or proc.pgid != pgid:
+        if pid <= 1:
+            continue
+        if pid == pgid:
+            found[pid] = proc.start
+            continue
+        if proc.zombie or proc.pgid != pgid:
             continue
         if uid is not None and proc.uid != uid:
             continue

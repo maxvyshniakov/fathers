@@ -357,6 +357,34 @@ class RunUsageTests(SlotCase):
         self.assertTrue(done.exists(), "the detached child did not finish its CPU burn before the holder exited")
         self.assertGreaterEqual(self.history()[-1]["cpu_detached"], 0.25, self.history()[-1])
 
+    def test_short_lived_leader_observes_detached_group_member_before_teardown(self):
+        probe = subprocess.Popen([sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(5)"],
+                                 env={**os.environ, "SLOTFATHER_LEASE": "/probe"},
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: probe.stdout and probe.stdout.close())
+        self.addCleanup(probe.wait)
+        self.addCleanup(probe.kill)
+        assert probe.stdout is not None
+        self.assertEqual("ready", probe.stdout.readline().strip())
+        if probe.pid not in sf_process.carrying([probe.pid], "/probe"):
+            self.skipTest(f"ps shows no environment for {sys.executable} on this host")
+        done = self.tmp / "short-detached-done"
+        release = self.tmp / "short-detached-release"
+        self.addCleanup(release.touch)
+        script = (
+            '( "$PY" -c "$DETACHED_BURN" 0.2 "$DONE" "$RELEASE_CHILD" </dev/null >/dev/null 2>&1 & ); '
+            'n=400; while [ ! -e "$DONE" ] && [ "$n" -gt 0 ]; do sleep 0.02; n=$((n - 1)); done'
+        )
+        # Default SAMPLE_MAX (10s, SAMPLE_FIRST=0.5s) means no background tick fires before sh exits;
+        # watch.stop() must observe the surviving orphan before stop_group() tears it down.
+        result = self.tool("run", "--label", "fast-detached", "--", "sh", "-c", script,
+                           SLOTFATHER_SAMPLE_MAX="10",
+                           DETACHED_BURN=DETACHED_BURN, DONE=str(done), RELEASE_CHILD=str(release))
+        release.touch()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(done.exists(), "the detached child did not finish its CPU burn before the leader exited")
+        self.assertGreaterEqual(self.history()[-1]["cpu_detached"], 0.1, self.history()[-1])
+
     def test_holders_sample_the_machine_while_leases_run(self):
         self.assertEqual(0, self.tool("run", "-n", "2", "--", "sleep", "0.5").returncode)
         samples = [json.loads(line) for line in (self.state / "machine.jsonl").read_text().splitlines()]

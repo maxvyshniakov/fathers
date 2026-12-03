@@ -30,26 +30,31 @@ from slotfather import runner as sf_runner
 from test_slotfather import TOOL, SlotCase
 
 # Helper scripts run by child/grandchild processes in integration tests.
+_WRITE_PID_ATOMIC = (
+    "p = pathlib.Path({arg}); tmp = p.with_suffix(p.suffix + '.tmp'); "
+    "tmp.write_text(f'{{os.getpid()}}\\n'); os.replace(tmp, p)\n"
+)
+
 WAIT_FOREVER = (
     "import os, pathlib, signal, sys\n"
-    "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n')\n"
-    "while True:\n"
+    + _WRITE_PID_ATOMIC.format(arg="sys.argv[1]")
+    + "while True:\n"
     "    signal.pause()\n"
 )
 
 IGNORE_TERM_FOREVER = (
     "import os, pathlib, signal, sys\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n')\n"
-    "while True:\n"
+    + _WRITE_PID_ATOMIC.format(arg="sys.argv[1]")
+    + "while True:\n"
     "    signal.pause()\n"
 )
 
 SPAWN_AND_WAIT = (
     "import os, pathlib, subprocess, sys\n"
     "child = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
-    "pathlib.Path(sys.argv[3]).write_text(f'{os.getpid()}\\n')\n"
-    "child.wait()\n"
+    + _WRITE_PID_ATOMIC.format(arg="sys.argv[3]")
+    + "child.wait()\n"
 )
 
 SPAWN_AND_EXIT = (
@@ -95,6 +100,30 @@ class GroupStartsTests(unittest.TestCase):
         self.assertEqual({42: fresh, 100: fresh}, found)
         mocked.assert_called_once()
         self.assertEqual(["-axo", sf_process.GROUP], mocked.call_args.args[0])
+        self.assertTrue(mocked.call_args.kwargs.get("caller", True))
+
+    def test_group_starts_rejects_ps_table_omitting_caller(self) -> None:
+        fresh = lstart_at(1_800_000_001.0)
+        fake_result = subprocess.CompletedProcess(["ps"], 0, stdout=f"100 42 501 S {fresh}\n", stderr="")
+        with mock.patch.object(sf_process, "run", return_value=fake_result):
+            with self.assertRaises(sf_process.PsError):
+                sf_process.group_starts(42, uid=501)
+
+    def test_group_starts_keeps_zombie_cross_uid_and_old_leader_for_recycle_detection(self) -> None:
+        base = 1_800_000_000.0
+        fresh = lstart_at(base + 1)
+        old = lstart_at(base - 60)
+        for label, leader_row in [
+            ("zombie", f"42 42 501 Z {fresh}"),
+            ("other_uid", f"42 42 502 S {fresh}"),
+            ("pre_since", f"42 42 501 S {old}"),
+        ]:
+            with self.subTest(case=label):
+                rows = [leader_row, f"100 42 501 S {fresh}"]
+                with mock.patch.object(sf_process, "table", return_value=rows):
+                    found = sf_process.group_starts(42, uid=501, since=base)
+                self.assertIn(42, found)
+                self.assertIn(100, found)
 
     def test_group_starts_propagates_ps_error(self) -> None:
         with mock.patch.object(sf_process, "table", side_effect=sf_process.PsError("ps failed", "ps failed")):
@@ -182,7 +211,123 @@ class StopGroupTests(unittest.TestCase):
             group_alive=lambda _pgid: bool(live),
         )
         self.assertEqual((501, signal.SIGTERM), sent[0])
-        self.assertEqual({(501, signal.SIGKILL), (502, signal.SIGKILL)}, set(sent[1:]))
+        self.assertEqual((502, signal.SIGTERM), sent[1])
+        self.assertEqual({(501, signal.SIGKILL), (502, signal.SIGKILL)}, set(sent[2:]))
+
+    def test_child_forked_during_shutdown_gets_sigterm_and_grace_before_sigkill(self) -> None:
+        start_a = "Thu Dec 4 00:00:01 2026"
+        start_b = "Thu Dec 4 00:00:02 2026"
+        live: dict[int, tuple[str, bool]] = {501: (start_a, False)}
+        scans = 0
+        sent: list[tuple[int, int, float]] = []
+        clock = [0.0]
+
+        def fake_members(_pgid: int, _uid: int | None, _since: float | None) -> dict[int, str]:
+            nonlocal scans
+            scans += 1
+            if scans == 1:
+                return {501: start_a}
+            return {502: start_b}
+
+        def fake_kill(pid: int, sig: int) -> None:
+            sent.append((pid, sig, clock[0]))
+            if pid == 501 and sig == signal.SIGTERM:
+                live.pop(501, None)
+                live[502] = (start_b, False)
+            elif sig == signal.SIGKILL:
+                live.pop(pid, None)
+
+        def fake_pause(dt: float) -> None:
+            clock[0] += dt
+
+        sf_runner.stop_group(
+            500, leader=500, since=1000.0, grace=2.0,
+            now=lambda: clock[0],
+            pause=fake_pause,
+            members=fake_members,
+            look=lambda pids: {p: live[p] for p in pids if p in live},
+            kill=fake_kill,
+            group_alive=lambda _pgid: bool(live),
+        )
+        self.assertEqual([(501, signal.SIGTERM), (502, signal.SIGTERM), (502, signal.SIGKILL)],
+                         [(p, s) for p, s, _ in sent])
+        self.assertGreaterEqual(sent[2][2], 2.0, "SIGKILL sent to forked child before grace elapsed")
+
+    def test_transient_ps_error_during_grace_does_not_cause_premature_sigkill(self) -> None:
+        start = "Thu Dec 4 00:00:01 2026"
+        live: dict[int, tuple[str, bool]] = {501: (start, False)}
+        look_calls = 0
+        sent: list[tuple[int, int, float]] = []
+        clock = [0.0]
+
+        def flaky_look(pids: list[int]) -> dict[int, tuple[str, bool]]:
+            nonlocal look_calls
+            look_calls += 1
+            if look_calls == 2:
+                raise sf_process.PsError("ps timeout", "ps timeout")
+            return {p: live[p] for p in pids if p in live}
+
+        def fake_kill(pid: int, sig: int) -> None:
+            sent.append((pid, sig, clock[0]))
+            if sig == signal.SIGKILL:
+                live.pop(pid, None)
+
+        def fake_pause(dt: float) -> None:
+            clock[0] += dt
+
+        sf_runner.stop_group(
+            500, leader=500, since=1000.0, grace=2.0,
+            now=lambda: clock[0],
+            pause=fake_pause,
+            members=lambda _pgid, _uid, _since: {501: start},
+            look=flaky_look,
+            kill=fake_kill,
+            group_alive=lambda _pgid: bool(live),
+        )
+        self.assertEqual([(501, signal.SIGTERM), (501, signal.SIGKILL)], [(p, s) for p, s, _ in sent])
+        self.assertGreaterEqual(sent[1][2], 2.0, "transient PsError during grace cut off SIGTERM grace")
+
+    def test_ps_error_before_sigkill_aborts_signal_delivery(self) -> None:
+        start = "Thu Dec 4 00:00:01 2026"
+        look_calls = 0
+        sent: list[tuple[int, int]] = []
+        clock = [0.0]
+
+        def fail_on_kill_check(_pids: list[int]) -> dict[int, tuple[str, bool]]:
+            nonlocal look_calls
+            look_calls += 1
+            if look_calls == 1:
+                return {501: (start, False)}
+            raise sf_process.PsError("ps unavailable", "ps unavailable")
+
+        def fake_pause(dt: float) -> None:
+            clock[0] += dt
+
+        sf_runner.stop_group(
+            500, leader=500, since=1000.0, grace=0.05,
+            now=lambda: clock[0],
+            pause=fake_pause,
+            members=lambda _pgid, _uid, _since: {501: start},
+            look=fail_on_kill_check,
+            kill=lambda pid, sig: sent.append((pid, sig)),
+            group_alive=lambda _pgid: True,
+        )
+        self.assertEqual([(501, signal.SIGTERM)], sent)
+
+    def test_pgid_recycle_with_zombie_leader_aborts_cleanup(self) -> None:
+        base = 1_800_000_000.0
+        fresh = lstart_at(base + 1)
+        rows = [f"42 42 501 Z {fresh}", f"100 42 501 S {fresh}", f"{os.getpid()} 1 501 S {fresh}"]
+        sent: list[tuple[int, int]] = []
+        with mock.patch.object(sf_process, "table", return_value=rows):
+            sf_runner.stop_group(
+                42, leader=42, since=base, grace=0.1,
+                members=lambda pgid, _uid, since: sf_process.group_starts(pgid, uid=501, since=since),
+                look=lambda pids: {p: (fresh, False) for p in pids},
+                kill=lambda pid, sig: sent.append((pid, sig)),
+                group_alive=lambda _pgid: True,
+            )
+        self.assertEqual([], sent)
 
     def test_pid_reuse_prevents_sigterm_and_sigkill(self) -> None:
         start_orig = "Thu Dec 4 00:00:01 2026"
@@ -276,6 +421,21 @@ class ExecuteSignalLifecycleTests(unittest.TestCase):
         self.assertEqual((127, None), (code, usage))
         self.assertEqual(before, {sig: signal.getsignal(sig) for sig in tracked})
 
+    def test_preserves_sig_ign_disposition_across_popen(self) -> None:
+        for sig in (signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                previous = signal.signal(sig, signal.SIG_IGN)
+                try:
+                    script = (
+                        f"import signal, sys; "
+                        f"sys.exit(0 if signal.getsignal(signal.{sig.name}) == signal.SIG_IGN else 2)"
+                    )
+                    code, _ = sf_runner.execute([sys.executable, "-c", script], {})
+                    self.assertEqual(0, code, f"{sig.name} SIG_IGN was not inherited by child")
+                    self.assertEqual(signal.SIG_IGN, signal.getsignal(sig))
+                finally:
+                    signal.signal(sig, previous)
+
     def test_execute_works_from_non_main_thread(self) -> None:
         result: list[tuple[int, dict[str, Any] | None]] = []
 
@@ -315,6 +475,8 @@ class ExecuteSignalLifecycleTests(unittest.TestCase):
             installed[signal.SIGHUP](signal.SIGHUP, None)
             return 43210, 0, None
 
+        previous_hup = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous_hup)
         with (mock.patch.object(signal, "signal", side_effect=record_signal),
               mock.patch.object(subprocess, "Popen", side_effect=fake_popen),
               mock.patch.object(os, "killpg", side_effect=fake_killpg),
@@ -327,17 +489,40 @@ class ExecuteSignalLifecycleTests(unittest.TestCase):
 
 
 class RunnerProcessGroupIntegrationTests(SlotCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._tracked_pids: dict[pathlib.Path, tuple[int, str | None]] = {}
+
     def held_slots(self) -> int:
         reply = json.loads(self.tool("status", "--json").stdout)
         return int(reply["held"])
 
+    def track_pid(self, pid_file: pathlib.Path) -> int:
+        pid = int(pid_file.read_text().strip())
+        found = sf_process.starts([pid])
+        start = found[pid][0] if pid in found and not found[pid][1] else None
+        self._tracked_pids[pid_file] = (pid, start)
+        return pid
+
     def cleanup_pid(self, pid_file: pathlib.Path) -> None:
+        if pid_file in self._tracked_pids:
+            pid, start = self._tracked_pids[pid_file]
+            if start is None:
+                return
+            found = sf_process.starts([pid])
+            if pid in found and found[pid][0] == start and not found[pid][1]:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            return
         if not pid_file.exists():
             return
         text = pid_file.read_text().strip()
         if text.isdigit():
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(int(text), signal.SIGKILL)
+            pid = int(text)
+            cmds = sf_process.commands([pid])
+            if pid in cmds and "signal.pause()" in cmds[pid]:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
 
     def test_killing_outer_shell_leaves_no_grandchild_on_sigterm_and_sighup(self) -> None:
         for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -355,8 +540,15 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                     f"{shlex.quote(TOOL)} run -n 1 --label pg-{sig.name.lower()} -- "
                     f"sh -c {shlex.quote(inner_cmd)}"
                 )
+                # Reset SIGHUP/SIGTERM to SIG_DFL so the test does not inherit SIGHUP=SIG_IGN from a daemonized runner.
+                reset_exec = (
+                    "import os, signal, sys\n"
+                    "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+                    "os.execvp('sh', ['sh', '-c', sys.argv[1]])\n"
+                )
                 outer = subprocess.Popen(
-                    ["sh", "-c", outer_cmd],
+                    [sys.executable, "-c", reset_exec, outer_cmd],
                     env={**self.env, "SLOTFATHER_GROUP_GRACE": "0.2"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -368,7 +560,8 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                     lambda gf=grandchild_file, cf=child_file: gf.exists() and cf.exists(),
                     f"grandchild for {sig.name} to start",
                 )
-                grandchild_pid = int(grandchild_file.read_text().strip())
+                grandchild_pid = self.track_pid(grandchild_file)
+                self.track_pid(child_file)
                 self.assertTrue(pid_alive(grandchild_pid))
                 self.assertEqual(1, self.held_slots())
 
@@ -377,6 +570,38 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                 outer.wait(timeout=15)
                 self.wait_for(lambda pid=grandchild_pid: not pid_alive(pid), f"grandchild {grandchild_pid} to exit")
                 self.wait_for(lambda: self.held_slots() == 0, "lease to be released")
+
+    def test_nohup_sighup_ignored_survives_hangup(self) -> None:
+        ready_file = self.tmp / "nohup-ready"
+        release_file = self.tmp / "nohup-release"
+        self.addCleanup(release_file.touch)
+        child_script = (
+            "import os, pathlib, signal, sys, time\n"
+            "assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN, signal.getsignal(signal.SIGHUP)\n"
+            "p = pathlib.Path(sys.argv[1]); tmp = p.with_suffix('.tmp'); tmp.write_text('ok\\n'); os.replace(tmp, p)\n"
+            "deadline = time.monotonic() + 15\n"
+            "while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+        )
+        launcher = (
+            "import os, signal, sys\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            "os.execve(sys.argv[1], sys.argv[1:], os.environ)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", launcher, TOOL, "run", "-n", "1", "--label", "nohup-test", "--",
+             sys.executable, "-c", child_script, str(ready_file), str(release_file)],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.processes.append(proc)
+        self.wait_for(ready_file.exists, "nohup child to start with SIGHUP=SIG_IGN")
+        os.kill(proc.pid, signal.SIGHUP)
+        release_file.touch()
+        output, _ = proc.communicate(timeout=15)
+        self.assertEqual(0, proc.returncode, output)
 
     def test_normal_exit_cleans_up_sigterm_responsive_background_grandchild(self) -> None:
         grandchild_file = self.tmp / "bg-term.pid"
@@ -387,7 +612,7 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
             SLOTFATHER_GROUP_GRACE="0.5",
         )
         self.assertEqual(0, result.returncode, result.stderr)
-        grandchild_pid = int(grandchild_file.read_text().strip())
+        grandchild_pid = self.track_pid(grandchild_file)
         self.assertFalse(pid_alive(grandchild_pid), "background grandchild survived normal exit")
         self.assertEqual(0, self.held_slots())
 
@@ -405,10 +630,11 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
         )
         self.processes.append(run_proc)
         self.wait_for(grandchild_file.exists, "stubborn grandchild to start")
-        grandchild_pid = int(grandchild_file.read_text().strip())
-        # While the stubborn grandchild is alive during grace, the lease is still held.
+        grandchild_pid = self.track_pid(grandchild_file)
+        # Sample held_slots() before pid_alive() so grace expiry during status --json cannot flip the assertion.
+        held = self.held_slots()
         if pid_alive(grandchild_pid):
-            self.assertEqual(1, self.held_slots())
+            self.assertEqual(1, held)
         output, _ = run_proc.communicate(timeout=15)
         self.assertEqual(0, run_proc.returncode, output)
         self.assertFalse(pid_alive(grandchild_pid), "SIGTERM-ignoring grandchild survived SIGKILL teardown")
@@ -432,17 +658,17 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                 )
             finally:
                 os._exit(127)
+        status = None
         try:
             self.wait_for(lambda: grandchild_file.exists() and child_file.exists(), "PTY command and grandchild to start")
-            grandchild_pid = int(grandchild_file.read_text().strip())
-            child_pid = int(child_file.read_text().strip())
+            grandchild_pid = self.track_pid(grandchild_file)
+            child_pid = self.track_pid(child_file)
             self.assertTrue(pid_alive(grandchild_pid))
             self.assertEqual(1, self.held_slots())
 
             # Send Ctrl-C (\x03) to the PTY master; the line discipline sends SIGINT to slotfather's foreground group.
             os.write(fd, b"\x03")
 
-            status = None
             deadline = time.monotonic() + 15
             while status is None and time.monotonic() < deadline:
                 ready, _, _ = select.select([fd], [], [], 0.1)
@@ -453,32 +679,43 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                 if done:
                     status = found
             if status is None:
-                os.kill(pid, signal.SIGKILL)
-                _, status = os.waitpid(pid, 0)
                 self.fail("slotfather run did not exit after Ctrl-C in PTY")
+            assert status is not None
             exit_code = os.waitstatus_to_exitcode(status)
             self.assertEqual(130, exit_code)
             self.assertFalse(pid_alive(child_pid), "direct child survived Ctrl-C")
             self.assertFalse(pid_alive(grandchild_pid), "grandchild survived Ctrl-C")
             self.assertEqual(0, self.held_slots())
         finally:
+            if status is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(pid, 0)
             with contextlib.suppress(OSError):
                 os.close(fd)
 
     def test_interactive_command_in_pty_keeps_tty_without_sigttin(self) -> None:
+        script = (
+            "import sys; "
+            "print('tty=' + str(sys.stdin.isatty()), flush=True); "
+            "line = sys.stdin.readline().strip(); "
+            "print('read=' + line, flush=True)"
+        )
         pid, fd = pty.fork()
         if pid == 0:
             try:
                 os.execve(
                     sys.executable,
                     [sys.executable, TOOL, "run", "-n", "1", "--label", "pty-tty", "--",
-                     sys.executable, "-c", "import sys; print('tty=' + str(sys.stdin.isatty()), flush=True)"],
+                     sys.executable, "-c", script],
                     self.env,
                 )
             finally:
                 os._exit(127)
         output = b""
         status = None
+        sent_input = False
         deadline = time.monotonic() + 15
         try:
             while status is None and time.monotonic() < deadline:
@@ -489,12 +726,13 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                     except OSError:
                         chunk = b""
                     output += chunk
+                if not sent_input and b"tty=True" in output:
+                    os.write(fd, b"hello\n")
+                    sent_input = True
                 done, found = os.waitpid(pid, os.WNOHANG)
                 if done:
                     status = found
             if status is None:
-                os.kill(pid, signal.SIGKILL)
-                _, status = os.waitpid(pid, 0)
                 self.fail("interactive PTY command hung (possible SIGTTIN/SIGTTOU)")
             with contextlib.suppress(OSError):
                 while select.select([fd], [], [], 0.2)[0]:
@@ -503,10 +741,18 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                         break
                     output += chunk
         finally:
+            if status is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(pid, 0)
             with contextlib.suppress(OSError):
                 os.close(fd)
+        assert status is not None
         self.assertEqual(0, os.waitstatus_to_exitcode(status))
-        self.assertIn("tty=True", output.decode(errors="replace"))
+        decoded = output.decode(errors="replace")
+        self.assertIn("tty=True", decoded)
+        self.assertIn("read=hello", decoded)
 
 
 if __name__ == "__main__":
