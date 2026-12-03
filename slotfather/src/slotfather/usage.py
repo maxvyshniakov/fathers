@@ -212,15 +212,22 @@ class Watch(threading.Thread):
             self.look()
             interval = min(interval * 1.5, self.most)
 
-    def finish(self, rusage: Any, wall: float) -> dict[str, Any] | None:
-        """Stops sampling, takes the last look (after the command exited) and returns the usage. Waits at most
-        WATCH_JOIN seconds for the sampler, and skips the last look when it is still stuck: the release goes on."""
+    def stop(self) -> None:
+        """Stops the sampler thread and takes a final look before any surviving group members are torn down. Waits at
+        most WATCH_JOIN seconds for the sampler, and skips the last look when it is still stuck."""
         self.usage.root_gone = True
         self.stopped.set()
         self.join(timeout=_config.WATCH_JOIN)
         if not self.is_alive():
             with contextlib.suppress(Exception):
                 self.observe()
+
+    def finish(self, rusage: Any, wall: float) -> dict[str, Any] | None:
+        """Stops sampling (if not already stopped), takes the last look (after the command exited) and returns the
+        usage. Waits at most WATCH_JOIN seconds for the sampler, and skips the last look when it is still stuck: the
+        release goes on."""
+        if not self.stopped.is_set():
+            self.stop()
         if rusage is None or not self.lock.acquire(timeout=_config.WATCH_JOIN):
             return None
         try:
