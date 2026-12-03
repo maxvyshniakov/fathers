@@ -46,7 +46,8 @@ class MetaTests(SlotCase):
         self.assertEqual(lease, entry["lease"], "the lease is what SLOTFATHER_LEASE holds")
         self.assertEqual(os.path.basename(lease)[:-5], entry["id"])
         self.assertEqual(process.pid, entry["pid"], "the holder is `slotfather run`")
-        self.assertEqual(pgid, entry["pgid"])
+        self.assertEqual(os.getpgid(process.pid), entry["pgid"])
+        self.assertEqual(child, pgid, "the command runs in its own process group (fathers#275)")
         self.assertIn(child, entry["tree"])
         self.assertIn(process.pid, entry["tree"])
         self.assertEqual(("held", 1, "lane-650", meta), (entry["state"], entry["count"], entry["label"],
