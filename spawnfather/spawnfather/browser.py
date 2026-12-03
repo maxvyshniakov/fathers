@@ -1104,8 +1104,19 @@ def watch_session(
     )
 
     ended_record = _leftovers.ended(store, owner_session)
-    if ended_record is not None or _owner.alive(who, table) is False:
-        reason = f"session-end ({ended_record.get('reason') or '?'})" if ended_record is not None else "owner gone"
+    ended_at = ended_record.get("at") if isinstance(ended_record, dict) else None
+    raced_end = (
+        ended_record is not None
+        and isinstance(ended_at, (int, float))
+        and not isinstance(ended_at, bool)
+        and float(ended_at) >= before_epoch - 0.001
+    )
+    if raced_end or _owner.alive(who, table) is False:
+        reason = (
+            f"session-end ({ended_record.get('reason') or '?'})"
+            if raced_end and ended_record is not None
+            else "owner gone"
+        )
         (reaper or _reap.reap)(store, entry_id, reason, actor=_events.tool("supervisor"))
         return 0
 

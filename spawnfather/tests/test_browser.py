@@ -862,6 +862,43 @@ class ForegroundOwnershipTests(BrowserCase):
         )
         self.assertEqual(["session-end (logout)"], reaped_reasons)
 
+        # 3. Resumed session: an older ended/<session>.json (at < before_epoch) must NOT reap while owner is alive
+        claude = self.fake_claude("s-resumed")
+        daemon3 = proc(208, ppid=1, pgid=208, start=NEWER, cmd=DAEMON)
+        self.session("resumed-s", age=0, daemon=208)
+        leftovers.record_end(self.store, "s-resumed", "prompt_input_exit", now=self.now - 1000.0)
+        resumed_reaped: List[str] = []
+        resumed_reads = [table(proc(5), daemon3), table(proc(5))]
+
+        def resumed_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> Dict[str, Any]:
+            resumed_reaped.append(reason)
+            return {"id": entry_id, "result": "stopped", "reason": reason, "pids": [208], "how": "leader"}
+
+        class ResumedExitEyes:
+            precise = True
+
+            def add(self, pid: int) -> bool:
+                return True
+
+            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+                clock.advance(min(timeout, 5.0))
+                return [("exit", 208)]
+
+        browser.watch_session(
+            self.store,
+            session_name="resumed-s",
+            browser_dir=self.dir,
+            owner_session="s-resumed",
+            before_epoch=self.now - 1.0,
+            owner_kind="claude",
+            env=self.claude_env("s-resumed", claude),
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: resumed_reads.pop(0) if resumed_reads else table(proc(5)),
+            eyes=ResumedExitEyes(),
+            reaper=resumed_reaper,
+        )
+        self.assertEqual([], resumed_reaped)
+
     def test_find_new_daemon_fails_closed_when_started_is_none(self):
         no_start = proc(210, cmd=DAEMON, start="")
         self.session("no-start", age=0, daemon=210)
