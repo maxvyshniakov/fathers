@@ -238,6 +238,7 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `slotfather run` (and `slotfather lock` / `run --session`) now starts each command in its own process group, forwards `SIGINT`, `SIGTERM`, and `SIGHUP` to the whole group, and after the direct child exits sends `SIGTERM` followed by `SIGKILL` after `SLOTFATHER_GROUP_GRACE` (default 2 s) to any verified survivors still in that group before releasing the lease, preventing orphaned grandchildren while keeping interactive Ctrl-C and `TreeUsage` accounting intact (fathers#275).
 - Detached browser daemons adopted by Linux `systemd --user` (such as `agent-browser` spawning headless Chromium
   workers whose own `/proc/PID/environ` is cleared) are now attributed to their owning lease across `stats`
   (`outside leases` and `history` `cpu_detached`), `procs --json`, `status --json --pid` (`via: "env"`), and

@@ -321,7 +321,8 @@ with the start time the caller saw (`status --json`'s `start`):
 
 `slotfather lock PATH -- COMMAND...` (fathers#159) runs COMMAND holding an exclusive `flock` on PATH (created if
 missing), released when it exits; it exits with COMMAND's status and runs it as `slotfather run` runs its command
-(SIGTERM and SIGHUP passed on, 128 + the signal that ended it). Outside a lease it is a plain lock. When another
+(in its own process group with `SIGINT`, `SIGTERM`, and `SIGHUP` forwarded to the group, post-exit group teardown, and
+128 + the signal that ended it). Outside a lease it is a plain lock. When another
 process holds the lock, the lease the caller runs under (`SLOTFATHER_LEASE`, or a holder among its ancestors):
 
 - **gives up its slots** while it waits, when nothing else runs under it (no process in its holder's tree but the

@@ -36,6 +36,7 @@ CPU = "pid=,ppid=,%cpu=,rss=,comm="  # the dashboard block's CPU sample
 HELPER_SNAPSHOT = "pid=,ppid=,uid=,lstart=,command="  # macOS detached browser/XPC correlation snapshot
 OUTSIDE = "pid=,ppid=,pgid=,uid=,pcpu=,lstart=,command="  # outside_snapshot(): who uses the machine outside leases
 STARTS = "pid=,stat=,lstart="  # the sweep's check before a signal; running()
+GROUP = "pid=,pgid=,uid=,stat=,lstart="  # group_starts(): live members of a command's process group
 OWNER = "uid="  # process_uid()
 NAMES = "pid=,comm="  # names(): the program of a process (the lock wait's helpers)
 ENVIRONMENT = "pid=,command="  # with -wwE: the command and, where shown, the environment
@@ -645,6 +646,23 @@ def attributed_browser_helpers(
         if pid in wanted and pid in usage_rows and pid in ctx.raw_starts
         and _platform.same_holder(str(usage_rows[pid][1]), None, pid, ctx.raw_starts[pid])
     }
+
+
+def group_starts(pgid: int, *, uid: int | None = None, since: float | None = None,
+                 timeout: float | None = None) -> dict[int, str]:
+    """pid -> normalized C-locale lstart for live, non-zombie processes in process group `pgid`. Raises PsError
+    when ps cannot give a table (fathers#121)."""
+    rows = table(["-axo", GROUP], caller=False, env=_platform.c_locale(), timeout=timeout)
+    found: dict[int, str] = {}
+    for pid, proc in _proc.parse(rows, GROUP, "local").items():
+        if pid <= 1 or proc.zombie or proc.pgid != pgid:
+            continue
+        if uid is not None and proc.uid != uid:
+            continue
+        if since is not None and (proc.started is None or proc.started < since - _proc.EPOCH_SLACK):
+            continue
+        found[pid] = proc.start
+    return found
 
 
 def starts(pids: Iterable[int], timeout: float | None = None, strict: bool = False) -> dict[int, tuple[str, bool]]:

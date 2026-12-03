@@ -178,6 +178,9 @@ PS_TIMEOUT = 5  # seconds a ps or sysctl of the sampler may take before its answ
 WATCH_JOIN = 5  # seconds a release waits for the sampler to stop, and for its lock; then it goes without
 
 
+GROUP_GRACE = 2.0  # seconds between SIGTERM and SIGKILL for processes left in a command's group after it exits
+
+
 ALL_NOTE = ("-n all waits until the whole machine is free; once it is the head, later requests start before it only "
             "if they are expected to end before its reserved start; use it only for work that needs the machine to "
             "itself, such as a performance measurement, and otherwise ask for the slots the command uses")

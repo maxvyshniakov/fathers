@@ -1,6 +1,7 @@
-"""The command runner (fathers#37): execute() runs a command with its lease's environment, forwarding SIGTERM and
-SIGHUP, measuring its process tree (usage.Watch) and reaping it with wait4; run() is `slotfather run`: a label,
-a lease (client.acquire()) and the command under it."""
+"""The command runner (fathers#37): execute() runs a command in its own process group with its lease's environment,
+forwarding SIGINT, SIGTERM and SIGHUP to the group, measuring its process tree (usage.Watch), reaping it with wait4,
+and ending any process left in the group after it exits (fathers#275); run() is `slotfather run`: a label, a lease
+(client.acquire()) and the command under it."""
 from __future__ import annotations
 
 import contextlib
@@ -10,8 +11,9 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, Callable, Mapping
 
 from . import client as _client
 from . import config as _config
@@ -50,66 +52,186 @@ def cores_count(label: str, cores: float | str) -> int:
     return int(found["slots"])
 
 
+GroupMembers = Callable[[int, int | None, float | None], Mapping[int, str]]
+LookStarts = Callable[[list[int]], Mapping[int, tuple[str, bool]]]
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether any process (live or zombie) still belongs to process group `pgid`."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # macOS (XNU) returns EPERM when only unreaped zombies remain in the group
+    return True
+
+
+def _group_members(pgid: int, uid: int | None, since: float | None) -> dict[int, str]:
+    return _process.group_starts(pgid, uid=uid, since=since)
+
+
+def stop_group(
+    pgid: int,
+    *,
+    leader: int,
+    since: float,
+    grace: float | None = None,
+    now: Callable[[], float] = time.monotonic,
+    pause: Callable[[float], None] = time.sleep,
+    members: GroupMembers = _group_members,
+    look: LookStarts = _process.starts,
+    kill: Callable[[int, int], None] = os.kill,
+    group_alive: Callable[[int], bool] = _group_alive,
+) -> None:
+    """End live processes remaining in `pgid` after `leader` was reaped: SIGTERM, wait up to `grace` seconds
+    (default SLOTFATHER_GROUP_GRACE / config.GROUP_GRACE), then SIGKILL, verifying each pid's start time before
+    every signal. Aborts if `leader` reappears in the group (PGID recycled) or ps is unavailable."""
+    if pgid <= 1 or not group_alive(pgid):
+        return
+    uid = os.geteuid()
+    me = os.getpid()
+    wait_grace = (
+        max(0.0, _config.number_setting("GROUP_GRACE", _config.GROUP_GRACE))
+        if grace is None else max(0.0, grace)
+    )
+
+    def scan() -> tuple[dict[int, str] | None, bool]:
+        try:
+            found = members(pgid, uid, since)
+        except _process.PsError:
+            return None, False
+        if leader in found:
+            return None, True
+        return {pid: start for pid, start in found.items() if pid > 1 and pid != me}, False
+
+    def alive_targets(expected: Mapping[int, str]) -> list[int]:
+        if not expected:
+            return []
+        here = look(list(expected))
+        return [pid for pid, start in expected.items() if pid in here and here[pid][0] == start and not here[pid][1]]
+
+    expected, recycled = scan()
+    if recycled or not expected:
+        return
+    targets = alive_targets(expected)
+    if not targets:
+        return
+    for pid in targets:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            kill(pid, signal.SIGTERM)
+    watched = {pid: expected[pid] for pid in targets}
+    deadline = now() + wait_grace
+    left = alive_targets(watched)
+    while left and now() < deadline:
+        pause(0.05)
+        left = alive_targets({pid: watched[pid] for pid in left})
+    if not left and not group_alive(pgid):
+        return
+    kill_map: dict[int, str] = {pid: watched[pid] for pid in left}
+    if group_alive(pgid):
+        fresh, recycled = scan()
+        if recycled:
+            return
+        if fresh:
+            kill_map.update(fresh)
+    to_kill = alive_targets(kill_map)
+    if not to_kill:
+        return
+    for pid in to_kill:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            kill(pid, signal.SIGKILL)
+    kill_deadline = now() + 2.0
+    remaining = alive_targets({pid: kill_map[pid] for pid in to_kill})
+    while remaining and now() < kill_deadline:
+        pause(0.05)
+        remaining = alive_targets({pid: kill_map[pid] for pid in remaining})
+
+
 def execute(argv: list[str], environment: dict[str, str], background: bool = False, marker: Path | None = None,
             directory: Path | None = None) -> tuple[int, dict[str, Any] | None]:
-    """Runs argv with `environment` added and waits for it, forwarding SIGTERM and SIGHUP: (its exit status, 128 +
-    the signal when one ended it; what its process tree used, where measured). With `marker`, a held lease's entry,
-    its tree is measured with the processes that carry that lease and its idleness recorded beside the entry; with
-    only `directory`, the tree alone is measured (a run inside a session, which shares its lease with others)."""
+    """Runs argv in its own process group with `environment` added and waits for it, forwarding SIGINT, SIGTERM and
+    SIGHUP to the group and ending any remaining group members after the command exits (fathers#275): (its exit
+    status, 128 + the signal when one ended it; what its process tree used, where measured). With `marker`, a held
+    lease's entry, its tree is measured with the processes that carry that lease and its idleness recorded beside
+    the entry; with only `directory`, the tree alone is measured (a run inside a session, which shares its lease
+    with others)."""
     from . import usage as _usage
     if background:
         prefix = ["/usr/sbin/taskpolicy", "-b", "/usr/bin/nice", "-n", "10"] if os.access(
             "/usr/sbin/taskpolicy", os.X_OK) else ["/usr/bin/nice", "-n", "10"]
         argv = prefix + argv
-    try:
-        child = subprocess.Popen(argv, env={**os.environ, **environment})
-    except OSError as error:
-        print(f"slot: {error}", file=sys.stderr)
-        return 127, None
-    began = time.monotonic()
-    started = time.time() - 1
-    watch = None
-    attributed = None
-    if _platform.macos():
-        def _attributed(pids: list[int], table: dict[int, tuple[Any, ...]]) -> set[int]:
-            return _process.attributed_browser_helpers(pids, table, child.pid, started)
-        attributed = _attributed
-    if marker is not None:
-        text = str(marker)
-        def carrying(pids: list[int]) -> set[int]:
-            return _process.carrying(pids, text)
-        watch = _usage.Watch(_usage.TreeUsage(child.pid, started, carrying, attributed=attributed),
-                             marker.parent.parent, entry=marker)
-    elif directory is not None:
-        watch = _usage.Watch(_usage.TreeUsage(child.pid, started, attributed=attributed), directory)
-    if watch is not None:
-        with contextlib.suppress(RuntimeError):
-            watch.start()
-    reaped: list[bool] = []
+    on_main = threading.current_thread() is threading.main_thread()
+    child_pid: int | None = None
+    reaped = False
+    pending: list[int] = []
+    previous: dict[int, Any] = {}
+    forwarded_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
     def forward(signum: int, _frame: Any) -> None:
-        # os.kill rather than child.send_signal, which polls and could reap the child before wait4 sees it;
-        # until wait4 returns the child (a zombie at worst) keeps its pid.
-        if not reaped:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(child.pid, signum)
-    # The terminal sends SIGINT to the child's process group itself; the lease outlives the child.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, forward)
+        # os.killpg rather than child.send_signal, which polls and could reap the child before wait4 sees it;
+        # until wait4 returns the child (a zombie at worst) keeps its pid and pins its process group.
+        if reaped:
+            return
+        if child_pid is None:
+            pending.append(signum)
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(child_pid, signum)
+
+    if on_main:
+        for signum in forwarded_signals:
+            previous[signum] = signal.signal(signum, forward)
     try:
-        _, raw, rusage = os.wait4(child.pid, 0)  # the rusage holds every descendant reaped inside the tree
-        status = os.waitstatus_to_exitcode(raw)
-    except ChildProcessError:
-        status, rusage = child.wait(), None
-    reaped.append(True)
-    if watch is not None:
-        watch.usage.root_gone = True  # before any later look: the pid may be reused from now on
-    child.returncode = status
-    usage: dict[str, Any] | None = None
-    if watch is not None and watch.is_alive():
-        usage = watch.finish(rusage, time.monotonic() - began)
-    return (128 - status if status < 0 else status), usage
+        began = time.monotonic()
+        started = time.time() - 1
+        try:
+            # start_new_session gives the command its own process group (sid == pgid == child.pid) without
+            # leaving it as a background group of the caller's controlling terminal (where SIGTTIN/SIGTTOU
+            # would stop interactive children; slotfather imports no termios/tty).
+            child = subprocess.Popen(argv, env={**os.environ, **environment}, start_new_session=True)
+        except OSError as error:
+            print(f"slot: {error}", file=sys.stderr)
+            return 127, None
+        child_pid = child.pid
+        while pending:
+            signum = pending.pop(0)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(child_pid, signum)
+        watch = None
+        attributed = None
+        if _platform.macos():
+            def _attributed(pids: list[int], table: dict[int, tuple[Any, ...]]) -> set[int]:
+                return _process.attributed_browser_helpers(pids, table, child.pid, started)
+            attributed = _attributed
+        if marker is not None:
+            text = str(marker)
+            def carrying(pids: list[int]) -> set[int]:
+                return _process.carrying(pids, text)
+            watch = _usage.Watch(_usage.TreeUsage(child.pid, started, carrying, attributed=attributed),
+                                 marker.parent.parent, entry=marker)
+        elif directory is not None:
+            watch = _usage.Watch(_usage.TreeUsage(child.pid, started, attributed=attributed), directory)
+        if watch is not None:
+            with contextlib.suppress(RuntimeError):
+                watch.start()
+        try:
+            _, raw, rusage = os.wait4(child.pid, 0)  # the rusage holds every descendant reaped inside the tree
+            status = os.waitstatus_to_exitcode(raw)
+        except ChildProcessError:
+            status, rusage = child.wait(), None
+        reaped = True
+        if watch is not None:
+            watch.usage.root_gone = True  # before any later look: the pid may be reused from now on
+        child.returncode = status
+        stop_group(child.pid, leader=child.pid, since=started)
+        usage: dict[str, Any] | None = None
+        if watch is not None and watch.is_alive():
+            usage = watch.finish(rusage, time.monotonic() - began)
+        return (128 - status if status < 0 else status), usage
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def run(count: int | str, label: str, argv: list[str], wait: float | None = None, meta: dict[str, str] | None = None,
