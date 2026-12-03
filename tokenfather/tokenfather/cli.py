@@ -141,9 +141,9 @@ def cmd_collect(args: Any) -> int:
 def cmd_report(args: Any) -> int:
     from .schema import parse_timestamp
 
-    if args.since and parse_timestamp(args.since) is None:
+    if args.since is not None and parse_timestamp(args.since) is None:
         raise Usage(f"invalid --since timestamp: {args.since!r}", "report")
-    if args.until and parse_timestamp(args.until) is None:
+    if args.until is not None and parse_timestamp(args.until) is None:
         raise Usage(f"invalid --until timestamp: {args.until!r}", "report")
     store = RollupStore(Path(args.state_dir) if args.state_dir else None)
     if not args.no_collect:
@@ -201,7 +201,7 @@ def cmd_capabilities(args: Any) -> int:
             "v": 1,
             "tag": events.TAG,
             "snapshot": {"argv": ["status", "--json"], "versions": [1], "poll": 10},
-            "events": {"path": str(events.path()), "versions": [1]},
+            "events": {"path": str(events.path().absolute()), "versions": [1]},
         },
     }
     if args.json:

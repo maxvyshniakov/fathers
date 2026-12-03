@@ -1,7 +1,6 @@
 """Incremental rollup, deleted-transcript survival, event schema, lane attribution, pricing, and report tests."""
 from __future__ import annotations
 
-import datetime
 import json
 import os
 from pathlib import Path
@@ -338,8 +337,9 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertFalse((self.state / "daily").exists())
         self.assertFalse(self.events.exists())
 
-        today_str = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
         empty_payload = json.loads(empty_run.stdout)
+        today_str = empty_payload["today"]["day"]
+        self.assertRegex(today_str, r"^\d{4}-\d{2}-\d{2}$")
         self.assertEqual(1, empty_payload["v"])
         self.assertEqual(
             {
@@ -420,6 +420,16 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertIn("proj-a:lane-a", plain.stdout)
         self.assertIn("proj-a:lane-b", plain.stdout)
 
+        # Direct pinned-day build_status check (avoids UTC midnight rollover dependency).
+        from tokenfather.pricing import load_pricing
+        from tokenfather.report import build_status
+
+        pinned = build_status([rec_today, rec_old], load_pricing(), today="2026-11-16")
+        self.assertEqual("2026-11-16", pinned["today"]["day"])
+        self.assertEqual(1, pinned["today"]["requests"])
+        self.assertEqual(500, pinned["today"]["input_tokens"])
+        self.assertEqual(100, pinned["today"]["output_tokens"])
+
     def test_capabilities_advertises_tokn_tag_and_status_snapshot(self) -> None:
         res = self._run_cli("capabilities", "--json")
         self.assertEqual(0, res.returncode, res.stderr)
@@ -430,13 +440,25 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertRegex(dash["tag"], r"^[a-z][a-z0-9]{0,3}$")
         self.assertEqual({"argv": ["status", "--json"], "versions": [1], "poll": 10}, dash["snapshot"])
         self.assertEqual([1], dash["events"]["versions"])
+        self.assertTrue(dash["events"]["path"].startswith("/"), dash["events"]["path"])
+
+        # Relative TOKENFATHER_EVENTS must still be normalized to an absolute path for Godfather.
+        rel_res = self._run_cli("capabilities", "--json", env_extra={"TOKENFATHER_EVENTS": "rel/events.jsonl"})
+        self.assertEqual(0, rel_res.returncode, rel_res.stderr)
+        rel_path = json.loads(rel_res.stdout)["dashboard"]["events"]["path"]
+        self.assertTrue(rel_path.startswith("/"), rel_path)
+        self.assertTrue(rel_path.endswith("rel/events.jsonl"), rel_path)
 
     def test_cli_usage_refusals_and_oserror_exit_codes(self) -> None:
         cases = (
             (["report", "--no-collect", "--state-dir", str(self.state), "--since", "not-a-date"],
              "report", "--since", "not-a-date"),
+            (["report", "--no-collect", "--state-dir", str(self.state), "--since", ""],
+             "report", "--since", "''"),
             (["report", "--no-collect", "--state-dir", str(self.state), "--until", "bad-ts"],
              "report", "--until", "bad-ts"),
+            (["report", "--no-collect", "--state-dir", str(self.state), "--until", ""],
+             "report", "--until", "''"),
             (["changelog", "--since", "latest"],
              "changelog", "--since", "latest"),
             (["report", "--no-such-option"],

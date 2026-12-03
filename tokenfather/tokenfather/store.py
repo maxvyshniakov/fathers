@@ -325,11 +325,11 @@ class RollupStore:
             return []
         from .schema import parse_timestamp
 
-        since_dt = parse_timestamp(since) if since else None
-        if since and since_dt is None:
+        since_dt = parse_timestamp(since) if since is not None else None
+        if since is not None and since_dt is None:
             raise ValueError(f"invalid --since timestamp: {since!r}")
-        until_dt = parse_timestamp(until) if until else None
-        if until and until_dt is None:
+        until_dt = parse_timestamp(until) if until is not None else None
+        if until is not None and until_dt is None:
             raise ValueError(f"invalid --until timestamp: {until!r}")
         # If --until is a bare date YYYY-MM-DD, treat it as exclusive end of that date (midnight UTC).
         records: list[RequestRecord] = []
