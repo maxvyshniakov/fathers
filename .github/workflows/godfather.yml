@@ -10,7 +10,10 @@ on:
       - 'tools/ruff.toml'
       - 'slotfather/slotfather'
       - 'slotfather/src/**'
+      - 'spawnfather/spawnfather/**'
+      - 'lanefather/lanefather/**'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/godfather.yml'
       - '.github/workflows/package.yml'
   pull_request:
@@ -20,7 +23,10 @@ on:
       - 'tools/ruff.toml'
       - 'slotfather/slotfather'
       - 'slotfather/src/**'
+      - 'spawnfather/spawnfather/**'
+      - 'lanefather/lanefather/**'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/godfather.yml'
       - '.github/workflows/package.yml'
   workflow_dispatch:

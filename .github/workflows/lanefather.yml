@@ -7,16 +7,24 @@ on:
     paths:
       - 'lanefather/**'
       - 'common/**'
+      - 'slotfather/slotfather'
+      - 'slotfather/src/**'
+      - 'spawnfather/spawnfather/**'
       - 'tools/ruff.toml'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/lanefather.yml'
       - '.github/workflows/package.yml'
   pull_request:
     paths:
       - 'lanefather/**'
       - 'common/**'
+      - 'slotfather/slotfather'
+      - 'slotfather/src/**'
+      - 'spawnfather/spawnfather/**'
       - 'tools/ruff.toml'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/lanefather.yml'
       - '.github/workflows/package.yml'
   workflow_dispatch:

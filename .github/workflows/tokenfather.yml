@@ -7,16 +7,20 @@ on:
     paths:
       - 'tokenfather/**'
       - 'common/**'
+      - 'godfather/tests/fixtures/changelog/**'
       - 'tools/ruff.toml'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/tokenfather.yml'
       - '.github/workflows/package.yml'
   pull_request:
     paths:
       - 'tokenfather/**'
       - 'common/**'
+      - 'godfather/tests/fixtures/changelog/**'
       - 'tools/ruff.toml'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/tokenfather.yml'
       - '.github/workflows/package.yml'
   workflow_dispatch:

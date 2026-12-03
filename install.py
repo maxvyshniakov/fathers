@@ -12,6 +12,11 @@ import os
 from pathlib import Path
 import sys
 
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "common"))
+
+from fathers_common.installer import HOOKS_PATH_CHECKED_ENV, ensure_hooks_path, git_toplevel  # noqa: E402
+
 PACKAGES = ("slotfather", "lanefather", "spawnfather", "godfather", "tokenfather")
 ALIASES = {"junkfather": "spawnfather"}
 
@@ -23,7 +28,12 @@ def main(argv: list[str]) -> int:
         return 0 if argv[:1] in (["-h"], ["--help"]) else 2
     if argv[0] in ALIASES:
         print(f"install: {argv[0]} is deprecated; installing {target}", file=sys.stderr)
-    installer = Path(__file__).resolve().parent / target / "install.py"
+    if not any(arg in ("-h", "--help") for arg in argv[1:]):
+        top = git_toplevel(ROOT)
+        if top is not None and os.environ.get(HOOKS_PATH_CHECKED_ENV) != str(top):
+            ensure_hooks_path(top, tool="install")
+            os.environ[HOOKS_PATH_CHECKED_ENV] = str(top)
+    installer = ROOT / target / "install.py"
     os.execv(sys.executable, [sys.executable, str(installer), *argv[1:]])
 
 

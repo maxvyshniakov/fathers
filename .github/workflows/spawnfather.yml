@@ -9,6 +9,7 @@ on:
       - 'common/**'
       - 'tools/ruff.toml'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/spawnfather.yml'
       - '.github/workflows/package.yml'
   pull_request:
@@ -17,6 +18,7 @@ on:
       - 'common/**'
       - 'tools/ruff.toml'
       - 'tools/checks.py'
+      - 'tools/verify.py'
       - '.github/workflows/spawnfather.yml'
       - '.github/workflows/package.yml'
   workflow_dispatch:
