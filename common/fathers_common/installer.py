@@ -6,7 +6,7 @@ with byte-for-byte verification, atomic `current` symlink switching, and multi-c
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from contextlib import contextmanager
 import errno
@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, cast
+from typing import Any, TextIO, cast
 
 from .atomic import atomic_symlink, atomic_write, sync_directory
 
@@ -29,9 +29,89 @@ class InstallError(Exception):
     """Raised when an installer check, staging step, or command swap refuses to proceed."""
 
 
+HOOKS_PATH_CHECKED_ENV = "FATHERS_HOOKS_PATH_CHECKED"
+_CHECKED_HOOK_ROOTS: set[Path] = set()
+
+
 def clean_git_env() -> dict[str, str]:
     """Environment stripped of `GIT_*` bindings so hook invocations still inspect the target checkout."""
     return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
+def git_toplevel(source_dir: Path, environment: Mapping[str, str] | None = None) -> Path | None:
+    """Resolved Git checkout root enclosing `source_dir`, or None outside Git or when git is unavailable."""
+    cwd = source_dir if source_dir.is_dir() else source_dir.parent
+    if not cwd.is_dir():
+        return None
+    env = clean_git_env() if environment is None else dict(environment)
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout.strip()
+    return Path(raw).resolve() if raw else None
+
+
+def ensure_hooks_path(source_dir: Path, *, tool: str, err: TextIO | None = None) -> None:
+    """Ensure local `core.hooksPath` is `.githooks` when `source_dir` is in a repo shipping `.githooks/pre-push`."""
+    environment = clean_git_env()
+    top = git_toplevel(source_dir, environment)
+    if top is None or not (top / ".githooks" / "pre-push").is_file():
+        return
+    try:
+        result = subprocess.run(
+            ["git", "config", "--local", "--get", "core.hooksPath"],
+            cwd=top,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+    except OSError:
+        return
+    if result.returncode == 1:
+        stream = sys.stderr if err is None else err
+        try:
+            written = subprocess.run(
+                ["git", "config", "--local", "core.hooksPath", ".githooks"],
+                cwd=top,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+        except OSError as error:
+            print(f"{tool}: warning: could not set git core.hooksPath to '.githooks': {error}", file=stream)
+            return
+        if written.returncode != 0:
+            detail = (written.stderr or written.stdout).strip()
+            suffix = f": {detail}" if detail else f" (exit {written.returncode})"
+            print(f"{tool}: warning: could not set git core.hooksPath to '.githooks'{suffix}", file=stream)
+        return
+    if result.returncode != 0:
+        return
+    current = result.stdout.rstrip("\r\n")
+    if current == ".githooks":
+        return
+    stream = sys.stderr if err is None else err
+    print(f"{tool}: warning: git core.hooksPath is '{current}', not '.githooks'", file=stream)
+
+
+def _ensure_hooks_path_once(source_dir: Path, *, tool: str, err: TextIO | None = None) -> None:
+    """Run `ensure_hooks_path` at most once per resolved checkout root per process (and across `install.py` execv)."""
+    top = git_toplevel(source_dir)
+    if top is None:
+        return
+    if os.environ.get(HOOKS_PATH_CHECKED_ENV) == str(top) or top in _CHECKED_HOOK_ROOTS:
+        return
+    _CHECKED_HOOK_ROOTS.add(top)
+    ensure_hooks_path(top, tool=tool, err=err)
 
 
 @contextmanager
@@ -65,6 +145,7 @@ def resolve_interpreter(
     allow_venv: bool = True,
     allow_explicit_venv: bool = True,
     resolve_which: bool = False,
+    source_dir: Path | None = None,
 ) -> str:
     """Validate and return the interpreter path for installed commands."""
     explicit = bool(python)
@@ -103,6 +184,8 @@ def resolve_interpreter(
         if allow_venv:
             raise InstallError(f"{python or sys.executable} is not Python {min_python[0]}.{min_python[1]} or newer")
         raise InstallError(f"{chosen} is Python {found}; {tool} needs {min_python[0]}.{min_python[1]} or later")
+    if source_dir is not None:
+        _ensure_hooks_path_once(source_dir, tool=tool)
     return chosen
 
 
@@ -112,6 +195,7 @@ def committed_head(
     *,
     unversioned_message: str = "install from a committed Git checkout",
     dirty_message: str = "uncommitted shipping inputs: commit them before installing; nothing was changed",
+    tool: str | None = None,
 ) -> str:
     """Verify `source_dir` is a committed Git checkout with no uncommitted changes in `shipping_paths`."""
     environment = clean_git_env()
@@ -124,6 +208,7 @@ def committed_head(
     )
     if head.returncode:
         raise InstallError(unversioned_message)
+    _ensure_hooks_path_once(source_dir, tool=tool or source_dir.resolve().name or "install")
     changed = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=all", "--", *(str(p) for p in shipping_paths)],
         cwd=source_dir,
@@ -157,6 +242,7 @@ def git_source_identity(
     status_paths: Sequence[str | Path],
     *,
     supplied_file: Path | None = None,
+    tool: str | None = None,
 ) -> dict[str, Any]:
     """Compute `{v, commit, dirty, source_sha256}` for `files`, or verify a streamed `supplied_file`."""
     digest = files_digest(root, files)
@@ -165,6 +251,7 @@ def git_source_identity(
         if data.get("source_sha256") != digest:
             raise InstallError("streamed source does not match its recorded digest")
         return data
+    _ensure_hooks_path_once(root, tool=tool or root.resolve().name or "install")
     environment = clean_git_env()
     result = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "HEAD"],

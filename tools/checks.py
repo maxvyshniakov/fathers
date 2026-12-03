@@ -45,8 +45,8 @@ import verify as runner  # tools/verify.py: the step runner, its lease and cache
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("slotfather", "lanefather", "spawnfather", "godfather", "tokenfather")
-# Packages whose test files use isolated tempdirs and can safely run in parallel across workers (fathers#209, #219).
-PARALLEL_TEST_PACKAGES = frozenset({"slotfather", "lanefather", "spawnfather", "godfather"})
+# Packages whose test files use isolated tempdirs and can run in parallel across workers (fathers#209, #219, #263).
+PARALLEL_TEST_PACKAGES = frozenset(PACKAGES)
 MAX_DEFAULT_TEST_WORKERS = 4
 TEST_TIMINGS_RECORD = "fathers-test-timings.json"
 RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
@@ -239,6 +239,30 @@ def cache_keys(root: Path, tree: str, names: Iterable[str], *, full_tree: bool =
     return runner.tree_keys(root, tree, steps, env=env)
 
 
+def warn_hooks_path(root: Path, environment: Mapping[str, str]) -> None:
+    """Warn once on stderr when `root` ships `.githooks/pre-push` and local `core.hooksPath` is not `.githooks`."""
+    if not (root / ".githooks" / "pre-push").is_file():
+        return
+    try:
+        result = subprocess.run(
+            ["git", "config", "--local", "--get", "core.hooksPath"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            env=runner.clean_environment(environment),
+        )
+    except OSError:
+        return
+    if result.returncode == 0 and result.stdout.rstrip("\r\n") == ".githooks":
+        return
+    if result.returncode not in (0, 1):
+        return
+    print(
+        "checks: warning: git core.hooksPath is not '.githooks'; run 'git config core.hooksPath .githooks'",
+        file=sys.stderr,
+    )
+
+
 def verify(arguments: list[str]) -> int:
     """`checks.py verify [--keep-going] [--fresh]`: the selected checks under one lease, skipping those whose inputs
     passed already (--fresh runs them again)."""
@@ -252,6 +276,8 @@ def verify(arguments: list[str]) -> int:
                                root=ROOT, environment=environment)
     if leased is not None:
         return leased
+    warn_hooks_path(ROOT, environment)
+    environment.setdefault("FATHERS_HOOKS_PATH_CHECKED", str(ROOT.resolve()))
     return runner.gate([step(check) for check in checks], root=ROOT, keep_going="--keep-going" in arguments,
                        use_cache="--fresh" not in arguments, full_tree=full_tree, env=environment)
 
@@ -560,6 +586,7 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
 def run(name: str) -> int:
     owner, _, kind = name.partition(" ")
     environment = {**os.environ, "PYRIGHT_PYTHON_IGNORE_WARNINGS": "1"}
+    environment.setdefault("FATHERS_HOOKS_PATH_CHECKED", str(ROOT.resolve()))
     if owner in PARALLEL_TEST_PACKAGES and kind == "tests":
         workers = test_workers(environment)
         if workers > 1:
