@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from collections.abc import Iterable
 import difflib
 import io
 import json
@@ -19,6 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import checks  # tools/checks.py, beside this file
+import hygiene  # tools/hygiene.py, beside this file
 import verify  # tools/verify.py, beside this file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -321,6 +323,63 @@ class SelectedTests(unittest.TestCase):
             self.assertEqual(2, checks.main(["verify", "--release"]))
         self.assertIn("verify takes --keep-going and --fresh", err.getvalue())
 
+    def test_verify_warns_on_missing_or_custom_hooks_path_without_changing_exit_code(self) -> None:
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(root)], check=False)
+        git = ["git", "-C", str(root)]
+        subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+        (root / ".githooks").mkdir()
+        (root / ".githooks" / "pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        expected_warning = (
+            "checks: warning: git core.hooksPath is not '.githooks'; run 'git config core.hooksPath .githooks'\n"
+        )
+
+        def run_verify(*, leased: int | None = None) -> tuple[int, str]:
+            err = io.StringIO()
+            with mock.patch.object(checks, "ROOT", root), \
+                    mock.patch.object(checks, "_selected_with_full_tree", return_value=([], False)), \
+                    mock.patch.object(checks.runner, "lease_self", return_value=leased), \
+                    mock.patch.object(checks.runner, "gate", return_value=0), \
+                    mock.patch("sys.stderr", err):
+                code = checks.verify([])
+            return code, err.getvalue()
+
+        # 1. Unset -> warns once, exit code unchanged.
+        code, stderr = run_verify()
+        self.assertEqual(0, code)
+        self.assertEqual(expected_warning, stderr)
+
+        # 2. Outer lease re-exec -> does not warn before slotfather re-runs verify.
+        code, stderr = run_verify(leased=0)
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+
+        # 3. Configured to .githooks -> silent.
+        subprocess.run([*git, "config", "--local", "core.hooksPath", ".githooks"], check=True)
+        code, stderr = run_verify()
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+
+        # 4. Custom value -> warns once and leaves custom value untouched.
+        subprocess.run([*git, "config", "--local", "core.hooksPath", "/custom/hooks"], check=True)
+        code, stderr = run_verify()
+        self.assertEqual(0, code)
+        self.assertEqual(expected_warning, stderr)
+        configured = subprocess.run(
+            [*git, "config", "--local", "--get", "core.hooksPath"], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual("/custom/hooks", configured)
+
+        # 5. Non-git directory -> silent no-op.
+        non_git = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(non_git)], check=False)
+        (non_git / ".githooks").mkdir()
+        (non_git / ".githooks" / "pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            checks.warn_hooks_path(non_git, dict(os.environ))
+        self.assertEqual("", err.getvalue())
+
 
 WORKFLOWS = ROOT / ".github/workflows"
 CALLERS = (*checks.PACKAGES, "common")
@@ -330,6 +389,63 @@ def floor(text: str) -> str:
     found = re.search(r"^\s+floor: '(3\.\d+)'$", text, re.M)
     assert found, "no floor"
     return found[1]
+
+
+def parse_workflow_event_paths(text: str) -> dict[str, list[str]]:
+    """Extract `on.push.paths` and `on.pull_request.paths` from a caller workflow without PyYAML."""
+    events: dict[str, list[str]] = {"push": [], "pull_request": []}
+    in_on = False
+    event: str | None = None
+    in_paths = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_on = stripped == "on:"
+            event = None
+            in_paths = False
+            continue
+        if not in_on:
+            continue
+        if indent == 2:
+            in_paths = False
+            key = stripped.partition(":")[0]
+            event = key if key in events else None
+            continue
+        if event is None:
+            continue
+        if indent == 4:
+            in_paths = stripped == "paths:"
+            continue
+        if in_paths and indent >= 6:
+            match = re.match(r"-\s+(?:'([^']+)'|\"([^\"]+)\"|(\S+))\s*$", stripped)
+            if match:
+                events[event].append(match.group(1) or match.group(2) or match.group(3))
+    return events
+
+
+def uncovered_workflow_inputs(workflow: str, text: str, inputs: Iterable[str]) -> list[str]:
+    """Return human-readable failures for any Check.inputs entry not covered by push and pull_request paths."""
+    event_paths = parse_workflow_event_paths(text)
+    failures: list[str] = []
+    for event in ("push", "pull_request"):
+        raw_globs = event_paths.get(event, ())
+        for glob in raw_globs:
+            if glob.startswith("!"):
+                failures.append(f"{workflow}.yml ({event}): negated path pattern {glob!r} is not allowed")
+        patterns = [hygiene.glob_pattern(glob) for glob in raw_globs if not glob.startswith("!")]
+        for spec in inputs:
+            if spec.endswith("/"):
+                shallow = f"{spec}__probe__"
+                deep = f"{spec}nested/deep/__probe__"
+                covered = any(pattern.match(shallow) and pattern.match(deep) for pattern in patterns)
+            else:
+                covered = any(pattern.match(spec) for pattern in patterns)
+            if not covered:
+                failures.append(f"{workflow}.yml ({event}): uncovered input {spec!r}")
+    return failures
 
 
 class WorkflowTests(unittest.TestCase):
@@ -392,6 +508,54 @@ class WorkflowTests(unittest.TestCase):
         for name in CALLERS:
             self.assertIn(f"{name} lint", checks.NAMES)
             self.assertIn(f"{name} tests", checks.NAMES)
+
+    def test_caller_workflows_cover_all_declared_check_inputs(self) -> None:
+        for name in CALLERS:
+            with self.subTest(workflow=name):
+                declared = dict.fromkeys((
+                    *checks.CHECKS_BY_NAME[f"{name} lint"].inputs,
+                    *checks.CHECKS_BY_NAME[f"{name} tests"].inputs,
+                ))
+                text = (WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8")
+                self.assertEqual([], uncovered_workflow_inputs(name, text, declared))
+
+        # Negative test: dropping a cross-package path fails naming the workflow and uncovered input.
+        slotfather_text = (WORKFLOWS / "slotfather.yml").read_text(encoding="utf-8")
+        slotfather_inputs = dict.fromkeys((
+            *checks.CHECKS_BY_NAME["slotfather lint"].inputs,
+            *checks.CHECKS_BY_NAME["slotfather tests"].inputs,
+        ))
+        dropped = slotfather_text.replace("      - 'spawnfather/spawnfather/**'\n", "")
+        self.assertEqual(
+            [
+                "slotfather.yml (push): uncovered input 'spawnfather/spawnfather/'",
+                "slotfather.yml (pull_request): uncovered input 'spawnfather/spawnfather/'",
+            ],
+            uncovered_workflow_inputs("slotfather", dropped, slotfather_inputs),
+        )
+        # Shallow glob (`dir/*`) must not satisfy a directory prefix (`dir/`).
+        shallow = slotfather_text.replace(
+            "      - 'spawnfather/spawnfather/**'\n", "      - 'spawnfather/spawnfather/*'\n",
+        )
+        self.assertEqual(
+            [
+                "slotfather.yml (push): uncovered input 'spawnfather/spawnfather/'",
+                "slotfather.yml (pull_request): uncovered input 'spawnfather/spawnfather/'",
+            ],
+            uncovered_workflow_inputs("slotfather", shallow, slotfather_inputs),
+        )
+        # Negated path patterns (`!pattern`) must be rejected.
+        negated = slotfather_text.replace(
+            "      - 'spawnfather/spawnfather/**'\n",
+            "      - 'spawnfather/spawnfather/**'\n      - '!spawnfather/spawnfather/**'\n",
+        )
+        self.assertEqual(
+            [
+                "slotfather.yml (push): negated path pattern '!spawnfather/spawnfather/**' is not allowed",
+                "slotfather.yml (pull_request): negated path pattern '!spawnfather/spawnfather/**' is not allowed",
+            ],
+            uncovered_workflow_inputs("slotfather", negated, slotfather_inputs),
+        )
 
 
 RECURSIVE_CHECK_OK_RE = re.compile(r"#[ \t]*recursive-check-ok:[ \t]*\S+")
@@ -543,10 +707,10 @@ class CommandTests(unittest.TestCase):
         with mock.patch.object(checks, "run_unittest_parallel", return_value=0) as parallel_mock, \
                 mock.patch.object(checks.subprocess, "run", side_effect=AssertionError("unexpected subprocess")), \
                 mock.patch.dict(os.environ, {"FATHERS_TEST_WORKERS": "3"}):
-            for pkg in ("slotfather", "lanefather", "spawnfather", "godfather"):
+            for pkg in checks.PACKAGES:
                 self.assertIn(pkg, checks.PARALLEL_TEST_PACKAGES)
                 self.assertEqual(0, checks.run(f"{pkg} tests"))
-            self.assertEqual(4, parallel_mock.call_count)
+            self.assertEqual(len(checks.PACKAGES), parallel_mock.call_count)
 
     def test_no_recursive_checks_run_subprocesses_in_test_checks(self) -> None:
         own_source = Path(__file__).read_text(encoding="utf-8")

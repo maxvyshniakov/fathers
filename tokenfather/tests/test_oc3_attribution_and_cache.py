@@ -153,7 +153,7 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
                 "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:00:00Z",
                 "model": "gemini-4-neon-medium", "input_tokens": 35_000, "cache_read_tokens": 0, "output_tokens": 200,
                 "tool_calls": [
-                    {"name": "run_command", "args": json.dumps({"CommandLine": "sleep 5"})},  # sleep-ok: fixture
+                    {"name": "run_command", "args": json.dumps({"CommandLine": "pytest -q"})},
                     {"name": "read_file", "args": {"Path": json.dumps("/home/u/.t3/scratch/notes.md")}},
                 ],
             }),
