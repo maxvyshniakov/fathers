@@ -77,14 +77,22 @@ def ensure_hooks_path(source_dir: Path, *, tool: str, err: TextIO | None = None)
     except OSError:
         return
     if result.returncode == 1:
-        with contextlib.suppress(OSError):
-            subprocess.run(
+        stream = sys.stderr if err is None else err
+        try:
+            written = subprocess.run(
                 ["git", "config", "--local", "core.hooksPath", ".githooks"],
                 cwd=top,
                 capture_output=True,
                 text=True,
                 env=environment,
             )
+        except OSError as error:
+            print(f"{tool}: warning: could not set git core.hooksPath to '.githooks': {error}", file=stream)
+            return
+        if written.returncode != 0:
+            detail = (written.stderr or written.stdout).strip()
+            suffix = f": {detail}" if detail else f" (exit {written.returncode})"
+            print(f"{tool}: warning: could not set git core.hooksPath to '.githooks'{suffix}", file=stream)
         return
     if result.returncode != 0:
         return
@@ -176,13 +184,8 @@ def resolve_interpreter(
         if allow_venv:
             raise InstallError(f"{python or sys.executable} is not Python {min_python[0]}.{min_python[1]} or newer")
         raise InstallError(f"{chosen} is Python {found}; {tool} needs {min_python[0]}.{min_python[1]} or later")
-    resolved_source = source_dir
-    if resolved_source is None and sys.argv and sys.argv[0]:
-        candidate = Path(sys.argv[0])
-        if candidate.exists():
-            resolved_source = candidate.resolve().parent
-    if resolved_source is not None:
-        _ensure_hooks_path_once(resolved_source, tool=tool)
+    if source_dir is not None:
+        _ensure_hooks_path_once(source_dir, tool=tool)
     return chosen
 
 

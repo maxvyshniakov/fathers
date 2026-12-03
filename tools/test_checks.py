@@ -431,7 +431,11 @@ def uncovered_workflow_inputs(workflow: str, text: str, inputs: Iterable[str]) -
     event_paths = parse_workflow_event_paths(text)
     failures: list[str] = []
     for event in ("push", "pull_request"):
-        patterns = [hygiene.glob_pattern(glob) for glob in event_paths.get(event, ())]
+        raw_globs = event_paths.get(event, ())
+        for glob in raw_globs:
+            if glob.startswith("!"):
+                failures.append(f"{workflow}.yml ({event}): negated path pattern {glob!r} is not allowed")
+        patterns = [hygiene.glob_pattern(glob) for glob in raw_globs if not glob.startswith("!")]
         for spec in inputs:
             if spec.endswith("/"):
                 shallow = f"{spec}__probe__"
@@ -539,6 +543,18 @@ class WorkflowTests(unittest.TestCase):
                 "slotfather.yml (pull_request): uncovered input 'spawnfather/spawnfather/'",
             ],
             uncovered_workflow_inputs("slotfather", shallow, slotfather_inputs),
+        )
+        # Negated path patterns (`!pattern`) must be rejected.
+        negated = slotfather_text.replace(
+            "      - 'spawnfather/spawnfather/**'\n",
+            "      - 'spawnfather/spawnfather/**'\n      - '!spawnfather/spawnfather/**'\n",
+        )
+        self.assertEqual(
+            [
+                "slotfather.yml (push): negated path pattern '!spawnfather/spawnfather/**' is not allowed",
+                "slotfather.yml (pull_request): negated path pattern '!spawnfather/spawnfather/**' is not allowed",
+            ],
+            uncovered_workflow_inputs("slotfather", negated, slotfather_inputs),
         )
 
 

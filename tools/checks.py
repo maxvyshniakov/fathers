@@ -277,6 +277,7 @@ def verify(arguments: list[str]) -> int:
     if leased is not None:
         return leased
     warn_hooks_path(ROOT, environment)
+    environment.setdefault("FATHERS_HOOKS_PATH_CHECKED", str(ROOT.resolve()))
     return runner.gate([step(check) for check in checks], root=ROOT, keep_going="--keep-going" in arguments,
                        use_cache="--fresh" not in arguments, full_tree=full_tree, env=environment)
 
@@ -585,6 +586,7 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
 def run(name: str) -> int:
     owner, _, kind = name.partition(" ")
     environment = {**os.environ, "PYRIGHT_PYTHON_IGNORE_WARNINGS": "1"}
+    environment.setdefault("FATHERS_HOOKS_PATH_CHECKED", str(ROOT.resolve()))
     if owner in PARALLEL_TEST_PACKAGES and kind == "tests":
         workers = test_workers(environment)
         if workers > 1:

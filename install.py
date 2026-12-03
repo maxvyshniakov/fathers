@@ -28,10 +28,11 @@ def main(argv: list[str]) -> int:
         return 0 if argv[:1] in (["-h"], ["--help"]) else 2
     if argv[0] in ALIASES:
         print(f"install: {argv[0]} is deprecated; installing {target}", file=sys.stderr)
-    ensure_hooks_path(ROOT, tool="install")
-    top = git_toplevel(ROOT)
-    if top is not None:
-        os.environ[HOOKS_PATH_CHECKED_ENV] = str(top)
+    if not any(arg in ("-h", "--help") for arg in argv[1:]):
+        top = git_toplevel(ROOT)
+        if top is not None and os.environ.get(HOOKS_PATH_CHECKED_ENV) != str(top):
+            ensure_hooks_path(top, tool="install")
+            os.environ[HOOKS_PATH_CHECKED_ENV] = str(top)
     installer = ROOT / target / "install.py"
     os.execv(sys.executable, [sys.executable, str(installer), *argv[1:]])
 

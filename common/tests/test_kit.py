@@ -364,6 +364,18 @@ class InstallerTests(unittest.TestCase):
             err.getvalue(),
         )
 
+        # 8. Locked .git/config while core.hooksPath is unset -> emits warning without raising.
+        subprocess.run([*git, "config", "--local", "--unset", "core.hooksPath"], check=True)
+        lock = repo / ".git" / "config.lock"
+        lock.write_text("", encoding="utf-8")
+        try:
+            err = io.StringIO()
+            installer.ensure_hooks_path(pkg_dir, tool="slotfather", err=err)
+        finally:
+            lock.unlink(missing_ok=True)
+        self.assertEqual((1, ""), self._get_hooks_path(repo))
+        self.assertIn("slotfather: warning: could not set git core.hooksPath to '.githooks'", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
