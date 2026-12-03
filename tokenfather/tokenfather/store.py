@@ -13,7 +13,7 @@ from fathers_common.atomic import atomic_write
 from . import events
 from .adapters import ProviderAdapter, default_adapters
 from .attribution import LaneIndex, discover_lane_dirs, load_lanes
-from .schema import RequestRecord, as_dict, as_list, host_name
+from .schema import RequestRecord, as_dict, as_list, host_name, nonneg_int, valid_daily_row
 
 
 def default_state_dir() -> Path:
@@ -55,9 +55,21 @@ class RollupStore:
             return {}
         result: dict[str, dict[str, Any]] = {}
         for k, v in raw_files.items():
+            if not k:
+                continue
             entry = as_dict(v)
-            if entry is not None:
-                result[str(k)] = dict(entry)
+            if entry is None:
+                continue
+            cleaned = dict(entry)
+            if "inode" in cleaned:
+                cleaned["inode"] = nonneg_int(cleaned["inode"])
+            if "offset" in cleaned:
+                offset = nonneg_int(cleaned["offset"])
+                cleaned["offset"] = offset if offset is not None else 0
+            if "size" in cleaned:
+                size = nonneg_int(cleaned["size"])
+                cleaned["size"] = size if size is not None else 0
+            result[k] = cleaned
         return result
 
     def save_cursors(self, cursors: dict[str, dict[str, Any]]) -> None:
@@ -68,10 +80,11 @@ class RollupStore:
         st = path.stat()
         inode = int(st.st_ino)
         size = int(st.st_size)
-        prev_inode = cursor.get("inode")
-        prev_offset = int(cursor.get("offset", 0))
-        if prev_inode != inode or size < prev_offset:
-            # File was replaced or truncated: re-read from start (seen_ids still prevents duplicate output).
+        prev_inode = nonneg_int(cursor.get("inode"))
+        raw_offset = nonneg_int(cursor.get("offset"))
+        prev_offset = raw_offset if raw_offset is not None else 0
+        if prev_inode is None or prev_inode != inode or size < prev_offset:
+            # File was replaced, truncated, or had an invalid cursor: re-read from start.
             prev_offset = 0
         if size == prev_offset:
             return [], inode, size, prev_offset
@@ -110,12 +123,16 @@ class RollupStore:
                             obj = as_dict(json.loads(stripped))
                         except ValueError:
                             continue
-                        if obj is not None:
-                            k = (str(obj.get("provider", "")), str(obj.get("request_id", "")))
-                            if k not in existing_keys:
-                                existing_keys.add(k)
-                                key_to_idx[k] = len(rows)
-                                rows.append(obj)
+                        if obj is None:
+                            continue
+                        identity = valid_daily_row(obj)
+                        if identity is None:
+                            continue
+                        k = (identity[0], identity[1])
+                        if k not in existing_keys:
+                            existing_keys.add(k)
+                            key_to_idx[k] = len(rows)
+                            rows.append(obj)
             changed = False
             for rec in day_records:
                 k = (rec.provider, rec.request_id)
@@ -173,21 +190,27 @@ class RollupStore:
                             continue
                         if obj is None:
                             continue
-                        key = (str(obj.get("provider", "")), str(obj.get("request_id", "")))
+                        identity = valid_daily_row(obj)
+                        if identity is None:
+                            continue
+                        key = (identity[0], identity[1])
                         if key in day_map:
                             continue
                         tp = obj.get("transcript_path")
                         if not isinstance(tp, str) or not tp or not Path(tp).exists():
                             day_map[key] = obj
 
-            ordered = sorted(
-                day_map.values(),
-                key=lambda row: (
-                    str(row.get("time", "")),
-                    str(row.get("provider", "")),
-                    str(row.get("request_id", "")),
-                ),
-            )
+            def _row_sort_key(row: dict[str, Any]) -> tuple[str, str, str]:
+                t = row.get("time")
+                p = row.get("provider")
+                r = row.get("request_id")
+                return (
+                    t if isinstance(t, str) else "",
+                    p if isinstance(p, str) else "",
+                    r if isinstance(r, str) else "",
+                )
+
+            ordered = sorted(day_map.values(), key=_row_sort_key)
             payload = "".join(
                 json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
                 for row in ordered
@@ -302,11 +325,11 @@ class RollupStore:
             return []
         from .schema import parse_timestamp
 
-        since_dt = parse_timestamp(since) if since else None
-        if since and since_dt is None:
+        since_dt = parse_timestamp(since) if since is not None else None
+        if since is not None and since_dt is None:
             raise ValueError(f"invalid --since timestamp: {since!r}")
-        until_dt = parse_timestamp(until) if until else None
-        if until and until_dt is None:
+        until_dt = parse_timestamp(until) if until is not None else None
+        if until is not None and until_dt is None:
             raise ValueError(f"invalid --until timestamp: {until!r}")
         # If --until is a bare date YYYY-MM-DD, treat it as exclusive end of that date (midnight UTC).
         records: list[RequestRecord] = []
@@ -328,7 +351,7 @@ class RollupStore:
                     obj = as_dict(json.loads(stripped))
                 except ValueError:
                     continue
-                if obj is None:
+                if obj is None or valid_daily_row(obj) is None:
                     continue
                 rec = RequestRecord.from_dict(obj)
                 rec_dt = parse_timestamp(rec.time)

@@ -53,6 +53,45 @@ def as_list(value: Any) -> list[Any] | None:
     return cast(list[Any], value) if isinstance(value, list) else None
 
 
+def nonneg_int(value: Any) -> int | None:
+    """Return `value` when it is a non-negative non-bool int, else None."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def nonempty_str(value: Any) -> str | None:
+    """Return `value` when it is a non-empty str, else None."""
+    if isinstance(value, str) and value != "":
+        return value
+    return None
+
+
+def valid_daily_row(obj: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return (provider, request_id, time) when all three are non-empty strings, else None."""
+    provider = nonempty_str(obj.get("provider"))
+    request_id = nonempty_str(obj.get("request_id"))
+    time = nonempty_str(obj.get("time"))
+    if provider is None or request_id is None or time is None:
+        return None
+    return provider, request_id, time
+
+
+def _opt_str(data: dict[str, Any], key: str, default: str = "") -> str:
+    val = data.get(key)
+    return val if isinstance(val, str) else default
+
+
+def _opt_nonneg_int(data: dict[str, Any], key: str) -> int:
+    val = nonneg_int(data.get(key))
+    return val if val is not None else 0
+
+
+def _opt_bool(data: dict[str, Any], key: str) -> bool:
+    val = data.get(key)
+    return val if isinstance(val, bool) else False
+
+
 def host_name() -> str:
     """Short lowercase host name, matching the shared fathers event schema."""
     name = re.sub(r"[^a-z0-9-]", "-", socket.gethostname().split(".", 1)[0].lower()).strip("-")
@@ -239,38 +278,46 @@ class RequestRecord:
         buckets: dict[str, int] = {}
         if raw_buckets is not None:
             for k, v in raw_buckets.items():
-                if isinstance(v, int) and not isinstance(v, bool):
-                    buckets[str(k)] = v
+                iv = nonneg_int(v)
+                if iv is not None:
+                    buckets[k] = iv
         raw_tools = as_list(data.get("tools"))
-        tools = [str(t) for t in raw_tools] if raw_tools is not None else []
+        tools = [t for t in raw_tools if isinstance(t, str)] if raw_tools is not None else []
         raw_gap = data.get("gap_seconds")
         gap = float(raw_gap) if isinstance(raw_gap, (int, float)) and not isinstance(raw_gap, bool) else None
+        time_str = _opt_str(data, "time")
+        day_str = _opt_str(data, "day")
+        if not day_str and time_str:
+            parsed_time = parse_timestamp(time_str)
+            if parsed_time is not None:
+                day_str = parsed_time.strftime("%Y-%m-%d")
+        agent_role = _opt_str(data, "agent_role", "main") or "main"
         return cls(
-            provider=str(data.get("provider", "")),
-            request_id=str(data.get("request_id", "")),
-            time=str(data.get("time", "")),
-            day=str(data.get("day", "")),
-            host=str(data.get("host", "")),
-            project=str(data.get("project", "")),
-            session_id=str(data.get("session_id", "")),
-            agent_id=str(data.get("agent_id", "")),
-            agent_role=str(data.get("agent_role", "main")),
-            agent_type=str(data.get("agent_type", "")),
-            transcript_path=str(data.get("transcript_path", "")),
-            model=str(data.get("model", "")),
-            effort=str(data.get("effort", "")),
-            input_tokens=int(data.get("input_tokens", 0)),
-            output_tokens=int(data.get("output_tokens", 0)),
-            reasoning_tokens=int(data.get("reasoning_tokens", 0)),
-            cache_read_tokens=int(data.get("cache_read_tokens", 0)),
-            cache_write_tokens=int(data.get("cache_write_tokens", 0)),
+            provider=_opt_str(data, "provider"),
+            request_id=_opt_str(data, "request_id"),
+            time=time_str,
+            day=day_str,
+            host=_opt_str(data, "host"),
+            project=_opt_str(data, "project"),
+            session_id=_opt_str(data, "session_id"),
+            agent_id=_opt_str(data, "agent_id"),
+            agent_role=agent_role,
+            agent_type=_opt_str(data, "agent_type"),
+            transcript_path=_opt_str(data, "transcript_path"),
+            model=_opt_str(data, "model"),
+            effort=_opt_str(data, "effort"),
+            input_tokens=_opt_nonneg_int(data, "input_tokens"),
+            output_tokens=_opt_nonneg_int(data, "output_tokens"),
+            reasoning_tokens=_opt_nonneg_int(data, "reasoning_tokens"),
+            cache_read_tokens=_opt_nonneg_int(data, "cache_read_tokens"),
+            cache_write_tokens=_opt_nonneg_int(data, "cache_write_tokens"),
             cache_write_ttl_buckets=buckets,
             tools=tools,
-            is_wait_turn=bool(data.get("is_wait_turn", False)),
-            is_small_read_turn=bool(data.get("is_small_read_turn", False)),
+            is_wait_turn=_opt_bool(data, "is_wait_turn"),
+            is_small_read_turn=_opt_bool(data, "is_small_read_turn"),
             gap_seconds=gap,
-            cache_miss=bool(data.get("cache_miss", False)),
-            cache_miss_reason=str(data.get("cache_miss_reason", "")),
-            lane_id=str(data.get("lane_id", "")),
-            lane_project=str(data.get("lane_project", "")),
+            cache_miss=_opt_bool(data, "cache_miss"),
+            cache_miss_reason=_opt_str(data, "cache_miss_reason"),
+            lane_id=_opt_str(data, "lane_id"),
+            lane_project=_opt_str(data, "lane_project"),
         )

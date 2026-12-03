@@ -105,7 +105,12 @@ class CommandTests(unittest.TestCase):
         result = run("changelog", "--json", "--since", "latest")
         self.assertEqual(2, result.returncode)
         self.assertEqual("", result.stdout)
-        self.assertIn("--since", result.stderr)
+        lines = result.stderr.splitlines()
+        self.assertEqual(2, len(lines), result.stderr)
+        self.assertTrue(lines[0].startswith("tokenfather: "), lines[0])
+        self.assertIn("--since", lines[0])
+        self.assertIn("latest", lines[0])
+        self.assertEqual("Try 'tokenfather changelog --help'.", lines[1])
 
     def test_an_installed_release_gives_its_commit_as_the_unreleased_source(self) -> None:
         release = Path(tempfile.mkdtemp(prefix="tokenfather-release-"))

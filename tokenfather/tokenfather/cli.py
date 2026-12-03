@@ -5,17 +5,17 @@ import argparse
 import json
 from pathlib import Path
 import re
-import sys
 import textwrap
 from typing import Any, NoReturn
 
 from fathers_common.cli import UsageParser, format_top_help
+from fathers_common.errors import FAILED, Refused, Usage, refuse, say
 
 from . import __version__, events
 from . import changelog as _changelog
 from .attribution import LaneIndex, discover_lane_dirs, load_lanes
 from .pricing import load_pricing
-from .report import build_report, format_report
+from .report import build_report, build_status, format_report, format_status
 from .store import RollupStore
 
 WIDTH = 78
@@ -45,6 +45,11 @@ COMMANDS: dict[str, Command] = {
         "[--since D] [--until D] [--project P] [--no-collect] [--state-dir DIR] [--json]",
         "--since 2026-11-15T22:00Z --until 2026-11-17 --json",
     ),
+    "status": Command(
+        "read-only snapshot of today's usage and active lanes",
+        "[--state-dir DIR] [--json]",
+        "--json",
+    ),
     "changelog": Command(
         "the installed release's changes, Unreleased first",
         "[--json] [--since VERSION]",
@@ -59,21 +64,24 @@ COMMANDS: dict[str, Command] = {
 
 
 class Parser(UsageParser):
-    def __init__(self, *args: Any, row: Command | None = None, tool: str = "tokenfather", **kwargs: Any):
+    def __init__(
+        self,
+        *args: Any,
+        row: Command | None = None,
+        tool: str = "tokenfather",
+        command_name: str | None = None,
+        **kwargs: Any,
+    ):
+        kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
-        self.row, self.tool = row, tool
+        self.row, self.tool, self.command_name = row, tool, command_name
         self.children: dict[str, Parser] = {}
 
     def usage_error(self, message: str) -> NoReturn:
         unknown = re.match(r"argument <command>: invalid choice: '?([^' ]+)'?", message)
         if unknown:
             message = f"unknown command '{unknown.group(1)}'"
-        if self.row is None:
-            pointer = f"Try '{self.tool} --help'."
-        else:
-            example = f" Example: {self.prog} {self.row.example}".rstrip() + "." if self.row.example else ""
-            pointer = f"Usage: {self.prog} {self.row.usage}.{example} Try '{self.prog} --help'."
-        self.exit(2, f"{self.tool}: {message}\n{pointer}\n")
+        raise Usage(message, self.command_name)
 
     def format_help(self) -> str:
         if self.row is None:
@@ -98,6 +106,7 @@ def _add(root: Parser, commands: Any, name: str, details: str = "") -> Parser:
         help=row.summary,
         row=row,
         tool="tokenfather",
+        command_name=name,
         prog=f"tokenfather {name}",
         parent=root,
         usage=f"%(prog)s {row.usage}",
@@ -132,12 +141,10 @@ def cmd_collect(args: Any) -> int:
 def cmd_report(args: Any) -> int:
     from .schema import parse_timestamp
 
-    if args.since and parse_timestamp(args.since) is None:
-        print(f"tokenfather report: invalid --since timestamp: {args.since!r}", file=sys.stderr)
-        return 2
-    if args.until and parse_timestamp(args.until) is None:
-        print(f"tokenfather report: invalid --until timestamp: {args.until!r}", file=sys.stderr)
-        return 2
+    if args.since is not None and parse_timestamp(args.since) is None:
+        raise Usage(f"invalid --since timestamp: {args.since!r}", "report")
+    if args.until is not None and parse_timestamp(args.until) is None:
+        raise Usage(f"invalid --until timestamp: {args.until!r}", "report")
     store = RollupStore(Path(args.state_dir) if args.state_dir else None)
     if not args.no_collect:
         store.collect()
@@ -159,12 +166,24 @@ def cmd_report(args: Any) -> int:
     return 0
 
 
+def cmd_status(args: Any) -> int:
+    store = RollupStore(Path(args.state_dir) if args.state_dir else None)
+    lane_index = LaneIndex(load_lanes(discover_lane_dirs()))
+    records = store.read_records(lane_index=lane_index)
+    pricing = load_pricing()
+    snapshot = build_status(records, pricing, lane_index=lane_index)
+    if args.json:
+        print(json.dumps(snapshot, indent=2))
+    else:
+        print(format_status(snapshot))
+    return 0
+
+
 def cmd_changelog(args: Any) -> int:
     try:
         found = _changelog.contract(args.since)
     except ValueError as err:
-        print(f"tokenfather changelog: {err}", file=sys.stderr)
-        return 2
+        raise Usage(str(err), "changelog") from err
     if args.json:
         print(json.dumps(found))
     else:
@@ -178,7 +197,12 @@ def cmd_capabilities(args: Any) -> int:
         "tool": "tokenfather",
         "version": __version__,
         "providers": ["claude-code", "codex", "antigravity"],
-        "dashboard": {"v": 1, "tag": events.TAG, "events": {"path": str(events.path()), "versions": [1]}},
+        "dashboard": {
+            "v": 1,
+            "tag": events.TAG,
+            "snapshot": {"argv": ["status", "--json"], "versions": [1], "poll": 10},
+            "events": {"path": str(events.path().absolute()), "versions": [1]},
+        },
     }
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -217,6 +241,11 @@ def parser() -> Parser:
     p.add_argument("--json", action="store_true", help="print the full report as JSON")
     p.set_defaults(run=cmd_report)
 
+    p = _add(root, commands, "status", "Reads existing daily rollups without scanning transcripts or writing state.")
+    p.add_argument("--state-dir", metavar="DIR", help="override the state directory")
+    p.add_argument("--json", action="store_true", help="print the status snapshot as JSON")
+    p.set_defaults(run=cmd_status)
+
     p = _add(root, commands, "changelog")
     p.add_argument("--since", metavar="VERSION", help="only Unreleased and releases newer than VERSION")
     p.add_argument("--json", action="store_true", help="print the changelog contract reply as JSON")
@@ -241,5 +270,13 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parsed = parse(argv)
-    return int(parsed.run(parsed))
+    try:
+        parsed = parse(argv)
+        return int(parsed.run(parsed))
+    except Refused as err:
+        return refuse("tokenfather", err)
+    except OSError as err:
+        reason = f"{err.filename}: {err.strerror}" if err.strerror and err.filename else (err.strerror or str(err))
+        first_line = reason.splitlines()[0] if reason else err.__class__.__name__
+        say("tokenfather", first_line)
+        return FAILED

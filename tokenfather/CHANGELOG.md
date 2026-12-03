@@ -7,6 +7,9 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Added
 
+- `tokenfather status [--state-dir DIR] [--json]`: read-only snapshot over materialized `daily/*.jsonl` rollups
+  reporting today's UTC usage totals and per-lane aggregates without scanning raw transcripts or mutating state
+  (`fathers#266`).
 - `tokenfather report` includes a `health` diagnostics block (JSON and text) reporting unattributed-lane weighted-unit
   and request shares, `unknown` cache-miss share, model IDs falling back to `[pricing.default]`, and actionable
   telemetry warnings (`fathers#272`).
@@ -16,6 +19,8 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Changed
 
+- `tokenfather capabilities --json` advertises the 4-character dashboard tag `"tokn"` (matching Godfather's
+  `[a-z][a-z0-9]{0,3}` grammar) and `dashboard.snapshot` (`status --json`, `v: 1`, `poll: 10`) (`fathers#266`).
 - `AntigravityAdapter` resolves `project`, `session_id` (using T3 `thread_id` when available from `statev2.sqlite`,
   while `agent_id` and `request_id` continue using the native conversation ID), and `subagent` role from read-only T3
   `statev2.sqlite`, unwrapped compact `tool_calls[].args` (restoring `shell_cmds` wait/small-read classification and
@@ -41,6 +46,15 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
   under `share/.install.lock`, stages an immutable release that must match an existing one byte for byte, smoke-checks
   it (`--version`, `changelog --json`) before `share/current` switches to it, and switches `current` back when the
   command cannot be written.
+
+### Fixed
+
+- CLI usage refusals (`report --since`/`--until`, `changelog --since`, and parser errors) now follow `docs/cli.md`
+  strictly (exit `2`, empty stdout, two-line stderr with `Try 'tokenfather <command> --help'.`), and `OSError` at the
+  CLI boundary exits `1` with a single-line `tokenfather: <reason>` message and no traceback (`fathers#266`).
+- `RollupStore` and `RequestRecord.from_dict` validate cursor `inode`/`offset`/`size` and daily JSONL row fields
+  strictly without `int()`/`str()` coercion, resetting invalid cursors to `0` and skipping malformed rows cleanly
+  (`fathers#266`).
 
 ## 0.1.0 - 2026-11-21
 

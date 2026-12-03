@@ -16,7 +16,7 @@ from fathers_common import events as _common
 
 SCHEMA = _common.SCHEMA_VERSION
 SOURCE = "tokenfather"
-TAG = "tokens"
+TAG = "tokn"
 MAX_LINE = _common.MAX_LINE
 ROTATE_AT = _common.ROTATE_AT
 MAX_DEPTH = _common.MAX_DEPTH
