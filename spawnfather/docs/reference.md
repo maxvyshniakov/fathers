@@ -44,9 +44,9 @@ characters. An event follows the change it describes; one that cannot be written
 | Kind | Subject | When; details |
 | --- | --- | --- |
 | `entry.owned` | entry | the command started; `argv`, `cwd`, `ttl`, `keep`, `mode`, `pgid`, `log` |
-| `entry.adopted` | entry | `cmd`, `ttl`, `keep`, `pgid`, `group`; a background call's shell also `auto: "background"`, `tool_use_id` |
+| `entry.adopted` | entry | `cmd`, `ttl`, `keep`, `pgid`, `group`; a background call's shell also `auto: "background"`, `tool_use_id`; a foreground `agent-browser` daemon also `auto: "browser"`, `browser_session` |
 | `entry.exited` | entry | the leader exited and nothing of it remains; `exit` |
-| `entry.gone` | entry | the sweep found an owned process entry with nothing left; `how`, plus `exit` if known and safe log metadata (`log`, `log_size`, `log_mtime`) when its log file is readable (bounded `log_tail` goes only into local `sweep --json` and `sweep.json`, never `events.jsonl`) |
+| `entry.gone` | entry | the sweep or supervisor (`via: "supervisor"`) found an owned process entry with nothing left; `how`, plus `exit` if known and safe log metadata (`log`, `log_size`, `log_mtime`) when its log file is readable (bounded `log_tail` goes only into local `sweep --json` and `sweep.json`, never `events.jsonl`) |
 | `entry.extended` | entry | `ttl`, `expires` |
 | `entry.handed` | entry | `from`, `to` (kind, session, agent, lane) |
 | `entry.reaped` | entry | `reason`, `result`, `how`, `signals` (`TERM`, `KILL`), `pids` |
@@ -74,8 +74,9 @@ A command run with `GODFATHER_ACTOR` set carries `via: "godfather"`.
   [{pid, start, cmd, cwd, root, why, age, alive}] from the last sweep, unowned_resources: [{kind, id, name, why},
   and for a worktree also repo, branch, age, size] from the last sweep, sweep: {time, result}, cpu, errors}`; `cpu`
   is the last sweep's CPU report (Sweep), `null` before one wrote it. Version 2 adds `cpu` to version 1 and changes
-  nothing else. Each row also names its owner's kind (`owner_kind`: `claude`, `codex`, `shell` or `lane`) and
-  `lane_project`, a lane owner's project (fathers#171; added within version 2). A resource entry's row has
+  nothing else. Each row also names its owner's kind (`owner_kind`: `claude`, `codex`, `shell` or `lane`),
+  `lane_project` for a lane owner (fathers#171; added within version 2), and `browser_session` for an
+  `auto: "browser"` foreground `agent-browser` entry (fathers#276). A resource entry's row has
   `resource: {kind, id, name}` and
   `processes: null`. It changes nothing.
 - `spawnfather changelog --json [--since VERSION]`: the installed release's CHANGELOG.md for Godfather's what's new

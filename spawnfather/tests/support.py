@@ -118,7 +118,8 @@ class Case(unittest.TestCase):
         # needs one points these at its own fake.
         isolated = {"SPAWNFATHER_STATE": str(self.state), "SPAWNFATHER_CLAUDE_SESSIONS": str(self.sessions),
                     "SPAWNFATHER_SLOTFATHER": str(self.tmp / "no-slotfather"),
-                    "SPAWNFATHER_AGENT_BROWSER": str(self.tmp / "no-agent-browser"), "SPAWNFATHER_REPOS": "",
+                    "SPAWNFATHER_AGENT_BROWSER": str(self.tmp / "no-agent-browser"),
+                    "SPAWNFATHER_AGENT_BROWSER_BIN": "", "SPAWNFATHER_REPOS": "",
                     "SPAWNFATHER_LANEFATHER_STATE": str(self.tmp / "no-lanefather"),
                     "SPAWNFATHER_LANE_RECORDS": str(self.tmp / "no-lanes")}
         self.env.update(isolated, PYTHONDONTWRITEBYTECODE="1")

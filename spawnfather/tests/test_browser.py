@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -334,6 +335,30 @@ class ForegroundParseTests(unittest.TestCase):
                          parse("bash -lc 'AGENT_BROWSER_SESSION=nested agent-browser open https://x'", {}))
         self.assertEqual([browser.BrowserCall("p1", "close")],
                          parse("agent-browser --session p1 close", {}))
+        # F1: multi-line blank lines, compound operators + newline, inline # comments, bash -o, env -u/-i, flags
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("cd /tmp\n\nagent-browser --session p1 open https://x", {}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("echo hi;\nagent-browser --session p1 open https://x", {}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("echo hi &&\nagent-browser --session p1 open https://x", {}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("(echo hi);\nagent-browser --session p1 open https://x", {}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("echo hi # note\nagent-browser --session p1 open https://x", {}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("bash -o pipefail -c 'agent-browser --session p1 open https://x'", {}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("bash -euo pipefail -c 'agent-browser --session p1 open https://x'", {}))
+        self.assertEqual([browser.BrowserCall("default", "use")],
+                         parse("env -u AGENT_BROWSER_SESSION agent-browser open https://x",
+                               {"AGENT_BROWSER_SESSION": "env1"}))
+        self.assertEqual([browser.BrowserCall("default", "use")],
+                         parse("env -i agent-browser open https://x", {"AGENT_BROWSER_SESSION": "env1"}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("agent-browser --session p1 --content-boundaries snapshot", {}))
+        self.assertEqual([browser.BrowserCall("p1", "close")],
+                         parse("agent-browser --session p1 --engine lightpanda close", {}))
 
     def test_skips_non_command_positions_meta_subcommands_dynamic_names_and_owns_itself(self):
         parse = browser.parse_invocations
@@ -355,6 +380,7 @@ class ForegroundParseTests(unittest.TestCase):
             "agent-browser session id",
             'agent-browser --session "$S" open https://x',
             "agent-browser --session '$(echo foo)' open https://x",
+            "agent-browser --session=-foo open https://x",
             "spawnfather own -- agent-browser --session p1 open https://x",
         ):
             with self.subTest(cmd=cmd):
@@ -524,6 +550,7 @@ class ForegroundOwnershipTests(BrowserCase):
                         test_store,
                         now=clock.wall(),
                         where=test_dir,
+                        reader=lambda: here,
                     )
                 return []
 
@@ -623,6 +650,234 @@ class ForegroundOwnershipTests(BrowserCase):
             browser.close_session(entry3, table(daemon), [daemon], runner=lambda argv, timeout: invoked.append(argv))
         )
         self.assertEqual([], invoked)
+
+    def test_close_session_fails_closed_on_pid_file_identity_custom_dir_and_oserror(self):
+        daemon = proc(200, cmd=DAEMON, start=NEWER)
+        self.fake_procs[200] = daemon
+        base_entry = {
+            "id": "jcls1", "state": "running", "mode": "adopted", "pid": 200, "pgid": 200, "start": NEWER,
+            "seen": DAEMON, "group": True, "auto": "browser", "browser_session": "s-safe",
+            "browser_dir": str(self.dir), "keep": "session", "owner": {"kind": "claude", "session": "s1"},
+            "created": self.now, "ttl": 1800.0, "expires": self.now + 1800.0, "argv": [DAEMON],
+        }
+        invoked: List[List[str]] = []
+
+        with mock.patch.dict(os.environ, {"SPAWNFATHER_AGENT_BROWSER_BIN": "/fake/agent-browser"}):
+            # Missing NAME.pid -> False
+            self.assertFalse(browser.close_session(as_entry(base_entry), table(daemon), [daemon],
+                                                   runner=lambda a, t: invoked.append(a)))
+            # Empty NAME.pid -> False
+            (self.dir / "s-safe.pid").write_text("", encoding="utf-8")
+            self.assertFalse(browser.close_session(as_entry(base_entry), table(daemon), [daemon],
+                                                   runner=lambda a, t: invoked.append(a)))
+            # Boolean pid -> False
+            (self.dir / "s-safe.pid").write_text("1", encoding="utf-8")
+            self.assertFalse(browser.close_session(as_entry({**base_entry, "pid": True}), table(daemon), [daemon],
+                                                   runner=lambda a, t: invoked.append(a)))
+            # Stale table where procs.identities shows pid 200 gone -> False
+            (self.dir / "s-safe.pid").write_text("200", encoding="utf-8")
+            del self.fake_procs[200]
+            self.assertFalse(browser.close_session(as_entry(base_entry), table(daemon), [daemon],
+                                                   runner=lambda a, t: invoked.append(a)))
+            # Matching pid file + live identity -> True and runner invoked
+            self.fake_procs[200] = daemon
+            self.assertTrue(browser.close_session(as_entry(base_entry), table(daemon), [daemon],
+                                                  runner=lambda a, t: invoked.append(a)))
+            self.assertEqual([["/fake/agent-browser", "--session", "s-safe", "close"]], invoked)
+
+        # Custom browser_dir with SPAWNFATHER_AGENT_BROWSER_BIN unset must not fall back to host PATH binary
+        invoked.clear()
+        saved = os.environ.pop("SPAWNFATHER_AGENT_BROWSER_BIN", None)
+        try:
+            with mock.patch.object(shutil, "which", return_value="/opt/homebrew/bin/agent-browser"):
+                self.assertFalse(browser.close_session(as_entry(base_entry), table(daemon), [daemon],
+                                                       runner=lambda a, t: invoked.append(a)))
+                self.assertEqual([], invoked)
+        finally:
+            if saved is not None:
+                os.environ["SPAWNFATHER_AGENT_BROWSER_BIN"] = saved
+
+        # Missing binary path (OSError) -> False
+        with mock.patch.dict(os.environ, {"SPAWNFATHER_AGENT_BROWSER_BIN": str(self.tmp / "nonexistent-bin")}):
+            self.assertFalse(browser.close_session(as_entry(base_entry), table(daemon), [daemon]))
+
+    def test_close_then_open_and_stale_or_reaping_entry_spawn_watcher_and_adopt_restarted_daemon(self):
+        claude = self.fake_claude("s1")
+        old_daemon = proc(200, cmd=DAEMON, start=OLD)
+        new_daemon = proc(205, cmd=DAEMON, start=NEWER)
+        self.session("pinprobe", age=0, daemon=200)
+        old_entry = as_entry({
+            "id": "jbrow01", "state": "running", "mode": "adopted", "pid": 200, "pgid": 200, "start": OLD,
+            "seen": DAEMON, "group": True, "known": [[200, OLD]], "known_seen": [[200, OLD, DAEMON]],
+            "daemons": [[200, OLD, DAEMON]], "auto": "browser", "browser_session": "pinprobe",
+            "browser_dir": str(self.dir), "keep": "session", "owner": {"kind": "claude", "session": "s1"},
+            "created": self.now - 100, "ttl": 1800.0, "expires": self.now + 1700.0, "argv": [DAEMON],
+        })
+        self.store.save(old_entry)
+
+        # 1. close && open spawns browser-watch with old daemon PID 200 in --pre-existing
+        spawned: List[List[str]] = []
+        browser.observe_pre_tool_use(
+            {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+             "tool_input": {"command": "agent-browser --session pinprobe close && "
+                                       "agent-browser --session pinprobe open https://x"}},
+            self.store,
+            env=self.claude_env("s1", claude),
+            spawn=spawned.append,
+            now=self.now,
+            where=self.dir,
+            reader=lambda: table(old_daemon),
+        )
+        self.assertEqual(1, len(spawned))
+        self.assertIn("--pre-existing=200", spawned[0])
+
+        # 2. Stale/reaping entry on plain open also spawns browser-watch
+        self.store.save(as_entry({**old_entry, "state": "reaping"}))
+        spawned.clear()
+        browser.observe_pre_tool_use(
+            {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+             "tool_input": {"command": "agent-browser --session pinprobe open https://x"}},
+            self.store,
+            env=self.claude_env("s1", claude),
+            spawn=spawned.append,
+            now=self.now,
+            where=self.dir,
+            reader=lambda: table(proc(5)),
+        )
+        self.assertEqual(1, len(spawned))
+
+        # 3. watch_session adopts new daemon PID 205 even while old entry (PID 200 dead) is still marked running
+        self.store.save(as_entry({**old_entry, "state": "running"}))
+        self.session("pinprobe", age=0, daemon=205)
+        clock = FakeClock(wall=self.now)
+        reads = [table(new_daemon), table(proc(5))]
+
+        class ExitEyes:
+            precise = True
+
+            def add(self, pid: int) -> bool:
+                return True
+
+            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+                clock.advance(min(timeout, 5.0))
+                return [("exit", 205)]
+
+        browser.watch_session(
+            self.store,
+            session_name="pinprobe",
+            browser_dir=self.dir,
+            owner_session="s1",
+            before_epoch=self.now - 1.0,
+            pre_existing_pids={200},
+            env=self.claude_env("s1", claude),
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: reads.pop(0) if reads else table(proc(5)),
+            eyes=ExitEyes(),
+        )
+        pids = {e.get("pid") for e in self.store.entries()}
+        self.assertIn(205, pids)
+
+    def test_codex_owner_resolved_pre_fork_and_raced_session_end_reaps_immediately(self):
+        from spawnfather import leftovers
+
+        # 1. Codex ancestor in PreToolUse is preserved even when browser-watch runs detached (ppid=1)
+        me = os.getpid()
+        codex_proc = proc(400, ppid=1, pgid=400, start=OLD, cmd="codex")
+        hook_proc = proc(me, ppid=400, pgid=me, start=NEWER, cmd="python3")
+        daemon = proc(206, ppid=1, pgid=206, start=NEWER, cmd=DAEMON)
+        self.session("codex-s", age=0, daemon=206)
+
+        spawned: List[List[str]] = []
+        browser.observe_pre_tool_use(
+            {"hook_event_name": "PreToolUse", "session_id": "t-codex", "tool_name": "shell",
+             "tool_input": {"command": ["bash", "-lc", "agent-browser --session codex-s open https://x"]}},
+            self.store,
+            env={"CODEX_THREAD_ID": "t-codex", "CLAUDE_CODE_SESSION_ID": "outer-claude"},
+            spawn=spawned.append,
+            now=self.now,
+            where=self.dir,
+            reader=lambda: table(codex_proc, hook_proc),
+        )
+        self.assertEqual(1, len(spawned))
+        args = spawned[0][3:]
+        self.assertIn("--owner-kind=codex", args)
+        self.assertIn("--owner-pid=400", args)
+        self.assertIn(f"--owner-pid-start={OLD}", args)
+
+        # Run watch_session with ppid=1 (detached) and conflicting CLAUDE_CODE_SESSION_ID in env
+        detached_me = proc(me, ppid=1, pgid=me, start=NEWER, cmd="python3")
+        clock = FakeClock(wall=self.now)
+        reads = [table(codex_proc, detached_me, daemon), table(codex_proc, detached_me)]
+
+        class ExitEyes:
+            precise = True
+
+            def add(self, pid: int) -> bool:
+                return True
+
+            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+                clock.advance(min(timeout, 5.0))
+                return [("exit", 206)]
+
+        browser.watch_session(
+            self.store,
+            session_name="codex-s",
+            browser_dir=self.dir,
+            owner_session="t-codex",
+            before_epoch=self.now - 1.0,
+            owner_kind="codex",
+            owner_pid=400,
+            owner_pid_start=OLD,
+            env={"CODEX_THREAD_ID": "t-codex", "CLAUDE_CODE_SESSION_ID": "outer-claude"},
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: reads.pop(0) if reads else table(codex_proc, detached_me),
+            eyes=ExitEyes(),
+        )
+        (entry,) = self.store.entries()
+        self.assertEqual("codex", entry["owner"]["kind"])
+        self.assertEqual("t-codex", entry["owner"]["session"])
+        self.assertEqual(400, entry["owner"]["pid"])
+        self.assertEqual(OLD, entry["owner"]["pid_start"])
+
+        # 2. SessionEnd recorded before watch_session adopts -> immediately reaps instead of leaving running
+        daemon2 = proc(207, ppid=1, pgid=207, start=NEWER, cmd=DAEMON)
+        self.session("raced-s", age=0, daemon=207)
+        leftovers.record_end(self.store, "s-raced", "logout", now=self.now)
+        reaped_reasons: List[str] = []
+
+        def fake_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> Dict[str, Any]:
+            reaped_reasons.append(reason)
+            return {"id": entry_id, "result": "stopped", "reason": reason, "pids": [207], "how": "leader"}
+
+        browser.watch_session(
+            self.store,
+            session_name="raced-s",
+            browser_dir=self.dir,
+            owner_session="s-raced",
+            before_epoch=self.now - 1.0,
+            owner_kind="claude",
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: table(daemon2),
+            reaper=fake_reaper,
+        )
+        self.assertEqual(["session-end (logout)"], reaped_reasons)
+
+    def test_find_new_daemon_fails_closed_when_started_is_none(self):
+        no_start = proc(210, cmd=DAEMON, start="")
+        self.session("no-start", age=0, daemon=210)
+        clock = FakeClock(wall=self.now)
+        browser.watch_session(
+            self.store,
+            session_name="no-start",
+            browser_dir=self.dir,
+            owner_session="s1",
+            before_epoch=self.now - 10.0,
+            settle=1.0,
+            poll_interval=0.5,
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: table(no_start),
+        )
+        self.assertEqual([], self.store.entries())
 
 
 if __name__ == "__main__":

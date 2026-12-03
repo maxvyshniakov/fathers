@@ -20,7 +20,7 @@ A daemon no entry or lease owns, idle (under 1% CPU, its session unchanged) for 
 """
 from __future__ import annotations
 
-import contextlib
+import io
 import os
 from pathlib import Path
 import re
@@ -361,16 +361,20 @@ def text(report: Mapping[str, Any], dry_run: bool) -> List[str]:
 # Foreground agent-browser daemon ownership (fathers#276)
 
 _OPERATORS = "();<>|&\n"
-_SEPARATORS = frozenset({";", "\n", "&&", "||", "|", "&", "(", ")"})
+_SEPARATORS = frozenset({";", ";;", "\n", "&&", "||", "|", "&", "(", ")"})
+_MULTI_OPS = ("&>>", "&&", "||", ";;", "<<", ">>", "<&", ">&", "<>", ">|", "&>")
 _ASSIGNMENT = re.compile(r"\A([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z", re.DOTALL)
 _SHELLS = frozenset({"sh", "bash", "zsh"})
 _META_SUBCOMMANDS = frozenset({"skills", "install", "upgrade", "doctor", "profiles", "plugin", "session"})
 _HELP_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
 _VALUE_FLAGS = frozenset({
-    "--session", "--session-name", "--cdp", "--profile", "--proxy", "--proxy-bypass", "--user-agent",
+    "--session", "--session-name", "--namespace", "--cdp", "--profile", "--proxy", "--proxy-bypass", "--user-agent",
     "--headers", "--args", "--state", "--config", "--color-scheme", "--viewport", "--timeout", "--provider",
-    "--executable-path", "--extension", "--download-path", "--allowed-domains", "--action-policy",
-    "--max-output", "--content-boundaries", "-p", "-s", "-t",
+    "--executable-path", "--extension", "--init-script", "--enable", "--ca-cert", "--download-path",
+    "--allowed-domains", "--action-policy", "--confirm-actions", "--max-output", "--engine", "--device",
+    "--idle-timeout", "--input-mode", "--model", "--depth", "--selector", "--restore-save", "--restore-check-url",
+    "--restore-check-text", "--restore-check-fn", "--screenshot-dir", "--screenshot-quality", "--screenshot-format",
+    "--hide-scrollbars", "-p", "-s", "-t", "-d",
 })
 _MAX_PARSE_DEPTH = 5
 
@@ -380,18 +384,50 @@ class BrowserCall(NamedTuple):
     action: str  # "use" | "close"
 
 
+class _CommentPreservingStream(io.StringIO):
+    """StringIO whose readline() stops before '\\n' so shlex comments keep '\\n' as a command separator."""
+
+    def readline(self, size: Optional[int] = -1) -> str:
+        line = super().readline() if size is None else super().readline(size)
+        if line.endswith("\n"):
+            self.seek(self.tell() - 1)
+            return line[:-1]
+        return line
+
+
 def _is_redirection(token: str) -> bool:
-    return bool(token) and ("<" in token or ">" in token) and all(ch in "<>&" for ch in token)
+    return token == ">|" or (bool(token) and ("<" in token or ">" in token) and all(ch in "<>&" for ch in token))
+
+
+def _expand_operator_token(token: str) -> List[str]:
+    """Split contiguous shlex punctuation runs (e.g. '\\n\\n', ';\\n', '&&\\n', ');') into individual operators."""
+    if not token or not all(ch in _OPERATORS for ch in token):
+        return [token]
+    parts: List[str] = []
+    idx = 0
+    while idx < len(token):
+        for op in _MULTI_OPS:
+            if token.startswith(op, idx):
+                parts.append(op)
+                idx += len(op)
+                break
+        else:
+            parts.append(token[idx])
+            idx += 1
+    return parts
 
 
 def _split_simple_commands(command: str) -> List[List[str]]:
     """Split a shell string into simple-command word lists, stripping redirections and operators."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=_OPERATORS)
+    lexer = shlex.shlex(_CommentPreservingStream(command), posix=True, punctuation_chars=_OPERATORS)
     lexer.whitespace, lexer.whitespace_split = " \t\r", True
     try:
-        tokens = list(lexer)
+        raw_tokens = list(lexer)
     except ValueError:
         return []
+    tokens: List[str] = []
+    for raw in raw_tokens:
+        tokens.extend(_expand_operator_token(raw))
     commands: List[List[str]] = []
     current: List[str] = []
     idx = 0
@@ -418,7 +454,7 @@ def _split_simple_commands(command: str) -> List[List[str]]:
 
 
 def _valid_session_name(name: str) -> bool:
-    return bool(name) and not name.startswith(".") and bool(_owner.SAFE_NAME.match(name))
+    return bool(name) and not name.startswith((".", "-")) and bool(_owner.SAFE_NAME.match(name))
 
 
 def _parse_agent_browser_args(args: Sequence[str], effective_vars: Mapping[str, str]) -> Optional[BrowserCall]:
@@ -499,7 +535,24 @@ def _parse_simple_command(words: List[str], shell_vars: Dict[str, str], depth: i
                 if tok == "--":
                     idx += 1
                     break
-                if tok in ("-u", "-C", "-S"):
+                if tok in ("-i", "--ignore-environment", "-"):
+                    effective_vars.clear()
+                    idx += 1
+                    continue
+                if tok in ("-u", "--unset"):
+                    if idx + 1 < len(words):
+                        effective_vars.pop(words[idx + 1], None)
+                    idx += 2
+                    continue
+                if tok.startswith("--unset="):
+                    effective_vars.pop(tok.split("=", 1)[1], None)
+                    idx += 1
+                    continue
+                if tok.startswith("-u") and len(tok) > 2:
+                    effective_vars.pop(tok[2:], None)
+                    idx += 1
+                    continue
+                if tok in ("-C", "-S"):
                     idx += 2
                     continue
                 if tok.startswith("-"):
@@ -568,8 +621,11 @@ def _parse_simple_command(words: List[str], shell_vars: Dict[str, str], depth: i
             script: Optional[str] = None
             while scan < len(words):
                 tok = words[scan]
-                if tok == "--":
+                if tok in ("--", "-"):
                     break
+                if tok in ("-o", "+o"):
+                    scan += 2
+                    continue
                 if tok.startswith("--"):
                     scan += 1
                     continue
@@ -577,7 +633,10 @@ def _parse_simple_command(words: List[str], shell_vars: Dict[str, str], depth: i
                     if scan + 1 < len(words):
                         script = words[scan + 1]
                     break
-                if tok.startswith("-"):
+                if tok.startswith("-") and tok.endswith("o"):
+                    scan += 2
+                    continue
+                if tok.startswith(("-", "+")):
                     scan += 1
                     continue
                 break
@@ -623,24 +682,83 @@ def parse_invocations(command: str, env: Optional[Mapping[str, str]] = None) -> 
     return _parse_script(command, initial, 0)
 
 
-def _active_browser_entry(store: Store, browser_dir: Path, session_name: str) -> Optional[Entry]:
+def _active_browser_entries(store: Store, browser_dir: Path, session_name: str) -> List[Entry]:
     target_dir = str(browser_dir)
-    for entry in store.entries():
+    return [
+        entry for entry in store.entries()
         if (entry.get("state") in _entry.ACTIVE
-                and entry.get("auto") == _entry.AUTO_BROWSER
-                and entry.get("browser_session") == session_name
-                and (entry.get("browser_dir") or str(directory())) == target_dir):
-            return entry
-    return None
+            and entry.get("auto") == _entry.AUTO_BROWSER
+            and entry.get("browser_session") == session_name
+            and (entry.get("browser_dir") or str(directory())) == target_dir)
+    ]
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _entry_is_live(entry: Entry, browser_dir: Path, session_name: str, table: Optional[_procs.Table]) -> bool:
+    if entry.get("state") != _entry.RUNNING:
+        return False
+    pid = entry.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    pid_file = browser_dir / f"{session_name}.pid"
+    try:
+        text_pid = pid_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        text_pid = ""
+    if text_pid.isdigit() and int(text_pid) != pid:
+        return False
+    if table is not None:
+        from . import reap as _reap
+        return bool(_reap.members(entry, table)[0])
+    return _pid_exists(pid)
+
+
+def _owner_env(base_env: Mapping[str, str], session_id: str, table: Optional[_procs.Table]) -> Dict[str, str]:
+    session_env = dict(base_env)
+    codex_id = base_env.get("CODEX_THREAD_ID") or base_env.get("CODEX_SESSION_ID")
+    claude_id = base_env.get("CLAUDE_CODE_SESSION_ID")
+    is_codex = (codex_id == session_id) or (
+        claude_id != session_id
+        and table is not None
+        and _owner.nearest(table, os.getpid(), _safety.codex) is not None
+        and _owner.nearest(table, os.getpid(), _safety.claude) is None
+    )
+    if is_codex:
+        session_env.pop("CLAUDE_CODE_SESSION_ID", None)
+        session_env.pop("CLAUDE_PID", None)
+        session_env["CODEX_THREAD_ID"] = session_id
+    else:
+        session_env.pop("CODEX_THREAD_ID", None)
+        session_env.pop("CODEX_SESSION_ID", None)
+        session_env["CLAUDE_CODE_SESSION_ID"] = session_id
+    return session_env
 
 
 def _command_from_hook(data: Mapping[str, Any]) -> Optional[str]:
     if data.get("tool_name") not in ("Bash", "shell", "local_shell", "exec_command"):
         return None
     command = as_dict(data.get("tool_input")).get("command")
+    if isinstance(command, str):
+        return command
     if isinstance(command, list):
-        command = " ".join(str(word) for word in as_list(command))
-    return command if isinstance(command, str) else None
+        words: List[str] = []
+        for word in as_list(command):
+            if not isinstance(word, str):
+                return None
+            words.append(word)
+        return shlex.join(words)
+    return None
 
 
 def observe_pre_tool_use(
@@ -656,8 +774,9 @@ def observe_pre_tool_use(
 ) -> List[List[str]]:
     """Observe a `PreToolUse` Bash event for foreground `agent-browser` calls.
 
-    Touches the idle TTL of already-owned browser sessions; for unowned sessions with no pre-existing live daemon,
-    detaches `spawnfather browser-watch` with a pre-call snapshot so the hook never blocks. Returns spawned argvs.
+    Touches the idle TTL of already-owned live browser sessions; for unowned, restarting, or stale sessions with no
+    pre-existing live daemon (unless restarting), detaches `spawnfather browser-watch` with a pre-call snapshot so the
+    hook never blocks. Returns spawned argvs.
     """
     session_id = data.get("session_id")
     if not isinstance(session_id, str) or not session_id:
@@ -670,27 +789,51 @@ def observe_pre_tool_use(
         return []
 
     active_sessions: List[str] = []
+    restarting: Set[str] = set()
+    saw_close: Set[str] = set()
     for call in calls:
-        if call.action == "use" and call.session not in active_sessions:
-            active_sessions.append(call.session)
+        if call.action == "close":
+            saw_close.add(call.session)
+        elif call.action == "use":
+            if call.session not in active_sessions:
+                active_sessions.append(call.session)
+            if call.session in saw_close:
+                restarting.add(call.session)
     if not active_sessions:
         return []
 
     at = time.time() if now is None else now
     browser_dir = where or directory()
+    table: Optional[_procs.Table] = None
+    table_loaded = False
+
+    def load_table() -> Optional[_procs.Table]:
+        nonlocal table, table_loaded
+        if not table_loaded:
+            table = (reader or _procs.read_or_none)()
+            table_loaded = True
+        return table
+
     to_watch: List[str] = []
     for session_name in active_sessions:
-        existing = _active_browser_entry(store, browser_dir, session_name)
-        if existing is not None:
-            if existing.get("state") in _entry.OPEN:
-                _entry.touch(store, existing["id"], now=at)
+        if session_name in restarting:
+            to_watch.append(session_name)
+            continue
+        existing_entries = _active_browser_entries(store, browser_dir, session_name)
+        check_table = load_table() if (existing_entries and reader is not None) else None
+        live_entry = next(
+            (e for e in existing_entries if _entry_is_live(e, browser_dir, session_name, check_table)),
+            None,
+        )
+        if live_entry is not None:
+            _entry.touch(store, live_entry["id"], now=at)
         else:
             to_watch.append(session_name)
 
     if not to_watch:
         return []
 
-    table = (reader or _procs.read_or_none)()
+    table = load_table()
     if table is None:
         return []
     survey = Survey(table, browser_dir, socket_reader=socket_reader, cached=False)
@@ -703,25 +846,39 @@ def observe_pre_tool_use(
     agent_id = data.get("agent_id")
     agent_type = data.get("agent_type")
     cwd = data.get("cwd")
+    cwd_str = cwd if isinstance(cwd, str) and cwd else "/"
+    agent_str = agent_id if isinstance(agent_id, str) and agent_id else None
+    base_env = os.environ if env is None else env
+    who = _owner.resolve(_owner_env(base_env, session_id, table), table, cwd_str, store,
+                         agent=agent_str, claims=False)
+
     spawned: List[List[str]] = []
     for session_name in to_watch:
-        if session_name in live_by_session:
+        if session_name in live_by_session and session_name not in restarting:
             continue
         args = [
             "browser-watch",
-            "--session-name", session_name,
-            "--browser-dir", str(browser_dir),
-            "--owner-session", session_id,
-            "--before", f"{at:.3f}",
+            f"--session-name={session_name}",
+            f"--browser-dir={browser_dir}",
+            f"--owner-session={session_id}",
+            f"--before={at:.3f}",
         ]
-        if isinstance(agent_id, str) and agent_id:
-            args += ["--agent", agent_id]
+        if isinstance(who.get("kind"), str) and who["kind"]:
+            args.append(f"--owner-kind={who['kind']}")
+        if isinstance(who.get("pid"), int) and not isinstance(who.get("pid"), bool):
+            args.append(f"--owner-pid={who['pid']}")
+        if isinstance(who.get("pid_start"), str) and who["pid_start"]:
+            args.append(f"--owner-pid-start={who['pid_start']}")
+        if isinstance(who.get("lane"), str) and who["lane"]:
+            args.append(f"--owner-lane={who['lane']}")
+        if agent_str:
+            args.append(f"--agent={agent_str}")
         if isinstance(agent_type, str) and agent_type:
-            args += ["--agent-type", agent_type]
+            args.append(f"--agent-type={agent_type}")
         if isinstance(cwd, str) and cwd:
-            args += ["--cwd", cwd]
+            args.append(f"--cwd={cwd}")
         if pre_existing:
-            args += ["--pre-existing", ",".join(map(str, pre_existing))]
+            args.append(f"--pre-existing={','.join(map(str, pre_existing))}")
         argv = self_command(*args)
         (spawn or _hook.detached)(argv)
         spawned.append(argv)
@@ -745,7 +902,7 @@ def _find_new_daemon(
         proc = daemon.proc
         if proc.pid in pre_existing_pids or proc.uid != uid or not is_browser(proc):
             continue
-        if proc.started is not None and proc.started < min_started:
+        if proc.started is None or proc.started < min_started:
             continue
         return proc
     return None
@@ -815,6 +972,10 @@ def watch_session(
     browser_dir: Path,
     owner_session: str,
     before_epoch: float,
+    owner_kind: Optional[str] = None,
+    owner_pid: Optional[int] = None,
+    owner_pid_start: Optional[str] = None,
+    owner_lane: Optional[str] = None,
     agent_id: Optional[str] = None,
     agent_type: Optional[str] = None,
     cwd: str = "/",
@@ -833,6 +994,7 @@ def watch_session(
     if not _valid_session_name(session_name) or not owner_session:
         return 0
     from . import background as _background
+    from . import leftovers as _leftovers
     from . import reap as _reap
     from . import supervise as _supervise
 
@@ -856,11 +1018,7 @@ def watch_session(
     table, daemon = discovered
 
     base_env = os.environ if env is None else env
-    codex_id = base_env.get("CODEX_THREAD_ID") or base_env.get("CODEX_SESSION_ID")
-    if codex_id == owner_session:
-        session_env: Dict[str, str] = dict(base_env)
-    else:
-        session_env = {**base_env, "CLAUDE_CODE_SESSION_ID": owner_session}
+    session_env = _owner_env(base_env, owner_session, table)
 
     entry_id: Optional[str] = None
     adopted_entry: Optional[Entry] = None
@@ -868,13 +1026,20 @@ def watch_session(
     ttl = _settings.value("own.browser_ttl", store.root)
 
     with store.lock():
-        existing = _active_browser_entry(store, browser_dir, session_name)
-        if existing is not None:
-            if existing.get("state") in _entry.OPEN and not existing.get("no_ttl"):
-                existing_ttl = float(existing.get("ttl") or ttl)
+        live_existing = next(
+            (e for e in _active_browser_entries(store, browser_dir, session_name)
+             if e.get("state") == _entry.RUNNING and _reap.members(e, table)[0]),
+            None,
+        )
+        if live_existing is not None:
+            if not live_existing.get("no_ttl"):
+                existing_ttl = float(live_existing.get("ttl") or ttl)
                 if existing_ttl > 0:
-                    existing["expires"] = max(float(existing.get("expires") or 0), active_timer.wall() + existing_ttl)
-                    store.save(existing)
+                    live_existing["expires"] = max(
+                        float(live_existing.get("expires") or 0),
+                        active_timer.wall() + existing_ttl,
+                    )
+                    store.save(live_existing)
             return 0
         if _daemon_already_held(store, daemon.pid, table):
             return 0
@@ -882,6 +1047,14 @@ def watch_session(
             return 0
 
         who = _owner.resolve(session_env, table, cwd or "/", store, agent=agent_id or None, claims=False)
+        if owner_kind:
+            who["kind"] = owner_kind
+            who["session"] = owner_session
+        if owner_pid is not None:
+            who["pid"] = owner_pid
+            who["pid_start"] = owner_pid_start
+        if owner_lane is not None:
+            who["lane"] = owner_lane
         who["agent_type"] = agent_type if who.get("agent") else None
         made = _entry.new(store, [daemon.cmd], ttl, "session", f"agent-browser {session_name}", who, "adopted",
                           cwd or "/", now=active_timer.wall())
@@ -930,6 +1103,12 @@ def watch_session(
         },
     )
 
+    ended_record = _leftovers.ended(store, owner_session)
+    if ended_record is not None or _owner.alive(who, table) is False:
+        reason = f"session-end ({ended_record.get('reason') or '?'})" if ended_record is not None else "owner gone"
+        (reaper or _reap.reap)(store, entry_id, reason, actor=_events.tool("supervisor"))
+        return 0
+
     watcher_eyes = eyes or _background.Eyes(
         os.environ.get("SPAWNFATHER_WATCH") or os.environ.get("JUNKFATHER_WATCH") or ""
     )
@@ -955,17 +1134,18 @@ def close_session(
 ) -> bool:
     """Gracefully close an owned foreground `agent-browser` session before signalling any remaining processes.
 
-    Runs `[agent-browser, "--session", NAME, "close"]` only when the recorded daemon is still among `targets` and
-    `NAME.pid` in `browser_dir` does not name a different PID (never touching a session reused by a human).
-    Returns True when `close` was invoked, False when skipped or `agent-browser` is unavailable.
+    Runs `[agent-browser, "--session", NAME, "close"]` only when `NAME.pid` positively names the recorded daemon PID
+    and `procs.identities` confirms the daemon's `(start, cmd)` right before invoking `close` (never touching a session
+    reused by a human). Returns True when `close` was invoked, False when skipped or `agent-browser` cannot be run.
     """
     session_name = entry.get("browser_session")
     if not isinstance(session_name, str) or not _valid_session_name(session_name):
         return False
     recorded_pid = entry.get("pid")
-    if not isinstance(recorded_pid, int):
+    if not isinstance(recorded_pid, int) or isinstance(recorded_pid, bool):
         return False
-    if recorded_pid not in {p.pid for p in targets}:
+    target = next((p for p in targets if p.pid == recorded_pid), None)
+    if target is None:
         return False
 
     raw_dir = entry.get("browser_dir")
@@ -973,17 +1153,38 @@ def close_session(
     pid_file = where / f"{session_name}.pid"
     try:
         text_pid = pid_file.read_text(encoding="utf-8").strip()
-        if text_pid.isdigit() and int(text_pid) != recorded_pid:
-            return False
     except OSError:
-        pass
+        return False
+    if not text_pid.isdigit() or int(text_pid) != recorded_pid:
+        return False
 
-    binary = os.environ.get("SPAWNFATHER_AGENT_BROWSER_BIN") or shutil.which("agent-browser")
+    from . import reap as _reap
+    try:
+        live = _procs.identities([recorded_pid], command=True)
+    except _procs.ProcError:
+        return False
+    found = live.get(recorded_pid)
+    if found is None or found[0] != target.start or not _reap.command_matches(found[1], target.cmd):
+        return False
+    recorded_start = entry.get("start")
+    if isinstance(recorded_start, str) and recorded_start and found[0] != _procs.norm(recorded_start):
+        return False
+
+    env_bin = os.environ.get("SPAWNFATHER_AGENT_BROWSER_BIN")
+    if env_bin is not None:
+        binary: Optional[str] = env_bin or None
+    else:
+        default_dir = Path.home() / ".agent-browser"
+        try:
+            same_dir = where.resolve() == default_dir.resolve()
+        except OSError:
+            same_dir = str(where) == str(default_dir)
+        binary = shutil.which("agent-browser") if same_dir else None
     if not binary:
         return False
     argv = [binary, "--session", session_name, "close"]
     timeout = min(10.0, max(grace, 5.0))
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+    try:
         if runner is not None:
             runner(argv, timeout)
         else:
@@ -995,4 +1196,8 @@ def close_session(
                 timeout=timeout,
                 check=False,
             )
+    except OSError:
+        return False
+    except subprocess.SubprocessError:
+        return True
     return True
