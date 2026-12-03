@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -272,6 +273,96 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.InstallError, "in progress"), \
                     installer.install_lock(lock_file, wait=0.05):
                 pass
+
+    def _init_git_repo(self, path: Path, *, with_hook: bool = True) -> list[str]:
+        path.mkdir(parents=True, exist_ok=True)
+        git = [
+            "git", "-C", str(path),
+            "-c", "user.name=Fixture",
+            "-c", "user.email=fixture@example.invalid",
+        ]
+        subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+        if with_hook:
+            (path / ".githooks").mkdir()
+            (path / ".githooks" / "pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (path / "slotfather").mkdir()
+        (path / "slotfather" / "install.py").write_text("# stub\n", encoding="utf-8")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "init"], check=True)
+        return git
+
+    def _get_hooks_path(self, repo: Path) -> tuple[int, str]:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "config", "--local", "--get", "core.hooksPath"],
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode, res.stdout.strip()
+
+    def test_ensure_hooks_path_handles_unset_configured_custom_worktrees_and_non_git(self) -> None:
+        repo = self.tmp / "repo"
+        git = self._init_git_repo(repo, with_hook=True)
+        pkg_dir = repo / "slotfather"
+
+        # 1. Unset -> configures local core.hooksPath to .githooks silently.
+        self.assertEqual((1, ""), self._get_hooks_path(repo))
+        err = io.StringIO()
+        installer.ensure_hooks_path(pkg_dir, tool="slotfather", err=err)
+        self.assertEqual("", err.getvalue())
+        self.assertEqual((0, ".githooks"), self._get_hooks_path(repo))
+
+        # 2. Already .githooks -> silent no-op.
+        err = io.StringIO()
+        installer.ensure_hooks_path(pkg_dir, tool="slotfather", err=err)
+        self.assertEqual("", err.getvalue())
+        self.assertEqual((0, ".githooks"), self._get_hooks_path(repo))
+
+        # 3. Custom value -> preserved, exact stderr warning.
+        subprocess.run([*git, "config", "--local", "core.hooksPath", "/custom/hooks"], check=True)
+        err = io.StringIO()
+        installer.ensure_hooks_path(pkg_dir, tool="slotfather", err=err)
+        self.assertEqual(
+            "slotfather: warning: git core.hooksPath is '/custom/hooks', not '.githooks'\n",
+            err.getvalue(),
+        )
+        self.assertEqual((0, "/custom/hooks"), self._get_hooks_path(repo))
+
+        # 4. Linked worktree (.git is a file) -> resolves repo and sets/warns properly.
+        wt = self.tmp / "wt"
+        subprocess.run([*git, "worktree", "add", "-q", "-b", "wt-branch", str(wt)], check=True)
+        subprocess.run([*git, "config", "--local", "--unset", "core.hooksPath"], check=True)
+        err = io.StringIO()
+        installer.ensure_hooks_path(wt / "slotfather", tool="lanefather", err=err)
+        self.assertEqual("", err.getvalue())
+        self.assertEqual((0, ".githooks"), self._get_hooks_path(wt))
+
+        # 5. Repo without .githooks/pre-push -> silent no-op, leaves config unset.
+        no_hook_repo = self.tmp / "no-hook"
+        self._init_git_repo(no_hook_repo, with_hook=False)
+        err = io.StringIO()
+        installer.ensure_hooks_path(no_hook_repo / "slotfather", tool="slotfather", err=err)
+        self.assertEqual("", err.getvalue())
+        self.assertEqual((1, ""), self._get_hooks_path(no_hook_repo))
+
+        # 6. Non-git directory -> silent no-op.
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        err = io.StringIO()
+        installer.ensure_hooks_path(plain, tool="slotfather", err=err)
+        self.assertEqual("", err.getvalue())
+
+        # 7. Deduplicated across resolve_interpreter + committed_head in one process.
+        subprocess.run([*git, "config", "--local", "core.hooksPath", "/other/hooks"], check=True)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(installer.HOOKS_PATH_CHECKED_ENV, None)
+            installer.resolve_interpreter(sys.executable, (3, 11), tool="slotfather", source_dir=pkg_dir)
+            installer.committed_head(pkg_dir, ("install.py",), tool="slotfather")
+        self.assertEqual(
+            "slotfather: warning: git core.hooksPath is '/other/hooks', not '.githooks'\n",
+            err.getvalue(),
+        )
 
 
 if __name__ == "__main__":
