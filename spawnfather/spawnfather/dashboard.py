@@ -24,7 +24,7 @@ from .text import duration, iso
 STATUS_VERSION = 2  # 2: `cpu`, the last sweep's CPU report (fathers#98)
 
 
-class Row(TypedDict):
+class _Row(TypedDict):
     """One entry as `list --json` and `status --json` show it."""
     id: str
     state: Optional[str]
@@ -51,8 +51,12 @@ class Row(TypedDict):
     end: Optional[Dict[str, Any]]
     exit: Optional[int]
     resource: Optional[Dict[str, Any]]  # {kind, id, name} for a resource entry
-    auto: Optional[str]  # "background": owned by the hook's rewrite of a background Bash call
+    auto: Optional[str]  # "background" or "browser"
     no_ttl: bool  # no TTL: a main-session background call's, which the session's end ends
+
+
+class Row(_Row, total=False):
+    browser_session: str  # present on auto-owned foreground agent-browser daemon entries (fathers#276)
 
 
 class UnownedProcess(TypedDict):
@@ -106,17 +110,23 @@ def row(entry: Entry, table: Optional[_procs.Table], now: float) -> Row:
     if table is not None and entry.get("state") in _entry.ACTIVE and resource is None:
         alive = len(_reap.members(entry, table)[0])
     owner = entry.get("owner") or {}
-    return {"id": entry["id"], "state": entry.get("state"), "owner": _owner.describe(owner),
-            "session": owner.get("session"), "agent": owner.get("agent"), "agent_type": owner.get("agent_type"),
-            "lane": owner.get("lane"), "owner_kind": owner.get("kind"), "lane_project": owner.get("lane_project"),
-            "owner_alive": _owner.alive(owner, table) if entry.get("state") in _entry.ACTIVE else None,
-            "age": now - float(entry.get("created") or now), "ttl": entry.get("ttl"),
-            "ttl_left": float(entry.get("expires") or now) - now, "keep": entry.get("keep"),
-            "pid": entry.get("pid"), "pgid": entry.get("pgid"), "processes": alive, "label": entry.get("label"),
-            "mode": entry.get("mode"), "cwd": entry.get("cwd"), "argv": entry.get("argv"), "log": entry.get("log"),
-            "end": entry.get("end"), "exit": entry.get("exit"),
-            "resource": {k: resource.get(k) for k in ("kind", "id", "name")} if isinstance(resource, dict) else None,
-            "auto": entry.get("auto"), "no_ttl": bool(entry.get("no_ttl"))}
+    found: Row = {
+        "id": entry["id"], "state": entry.get("state"), "owner": _owner.describe(owner),
+        "session": owner.get("session"), "agent": owner.get("agent"), "agent_type": owner.get("agent_type"),
+        "lane": owner.get("lane"), "owner_kind": owner.get("kind"), "lane_project": owner.get("lane_project"),
+        "owner_alive": _owner.alive(owner, table) if entry.get("state") in _entry.ACTIVE else None,
+        "age": now - float(entry.get("created") or now), "ttl": entry.get("ttl"),
+        "ttl_left": float(entry.get("expires") or now) - now, "keep": entry.get("keep"),
+        "pid": entry.get("pid"), "pgid": entry.get("pgid"), "processes": alive, "label": entry.get("label"),
+        "mode": entry.get("mode"), "cwd": entry.get("cwd"), "argv": entry.get("argv"), "log": entry.get("log"),
+        "end": entry.get("end"), "exit": entry.get("exit"),
+        "resource": {k: resource.get(k) for k in ("kind", "id", "name")} if isinstance(resource, dict) else None,
+        "auto": entry.get("auto"), "no_ttl": bool(entry.get("no_ttl")),
+    }
+    browser_session = entry.get("browser_session")
+    if isinstance(browser_session, str) and browser_session:
+        found["browser_session"] = browser_session
+    return found
 
 
 def rows(store: Store, table: Optional[_procs.Table], now: float, everything: bool = False) -> List[Row]:

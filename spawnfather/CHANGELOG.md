@@ -6,6 +6,14 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- Foreground `agent-browser` daemons are now owned automatically by the calling agent session (fathers#276).
+  `install.py --mastack` adds `"agent-browser"` to the `PreToolUse` observer's `contains` list, and `spawnfather hook`
+  parses foreground `agent-browser` calls without blocking, adopting newly started daemons under an `auto: "browser"`
+  entry with `keep: "session"`, `browser_session`, and label `[agent-browser <session>]` shown in `spawnfather list`
+  and `list --json`. Subsequent active commands naming the same session refresh its idle TTL (`own.browser_ttl`, 30 m
+  by default); `SessionEnd` or idle-TTL expiry reaps the daemon by running `agent-browser --session <name> close` first
+  and then signalling any remaining verified group/descendant processes. Human-started daemons (pre-existing before
+  `PreToolUse` or reusing a session name after the agent daemon exited) are never touched.
 - The sweep stops what a Claude Code session that has ended left behind (fathers#168). A process in a scratchpad or
   worktree that no entry owns, which launchd adopted after its shell exited, is stopped with its tree once two things
   are certain: its environment names the session it came from (`CLAUDE_CODE_SESSION_ID`, read with `ps -E` on macOS

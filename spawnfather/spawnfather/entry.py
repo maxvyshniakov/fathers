@@ -59,9 +59,11 @@ class Entry(_Written, total=False):
     error: str  # why it failed
     last_error: Dict[str, Any]  # the last reap that failed: {at, ...}
     daemons: List[List[Any]]  # [pid, start, command]: detached daemons its processes started (browser.py)
-    auto: str  # "background": a background Bash call's shell, owned by the hook's rewrite (background.py)
+    auto: str  # "background" (background.py) or "browser" (foreground agent-browser daemon, browser.py)
     tool_use_id: str  # the background call's
     no_ttl: bool  # a main-session background call's: `expires` is far away (defaults.NO_TTL), the session ends it
+    browser_session: str  # the agent-browser session name for an auto-owned foreground daemon (browser.py)
+    browser_dir: str  # the ~/.agent-browser (or $SPAWNFATHER_AGENT_BROWSER) directory holding that session
 
 
 STARTING = "starting"
@@ -72,6 +74,7 @@ REAPED = "reaped"
 GONE = "gone"
 FAILED = "failed"
 AUTO_BACKGROUND = "background"
+AUTO_BROWSER = "browser"
 
 STATES = (STARTING, RUNNING, REAPING, EXITED, REAPED, GONE, FAILED)
 LIVE = (RUNNING, REAPING)  # a resource is held: no second entry may own it
@@ -243,6 +246,19 @@ def extended(store: Store, entry_id: str, ttl: float, now: Optional[float] = Non
     def change(e: Entry) -> None:
         e.update({"ttl": ttl, "expires": at + ttl})
         e.pop("no_ttl", None)
+    return _move(store, entry_id, _from(*OPEN), change)
+
+
+def touch(store: Store, entry_id: str, now: Optional[float] = None) -> Optional[Entry]:
+    """Refresh an open entry's `expires` to `now + ttl` without shortening it or changing `no_ttl`."""
+    at = time.time() if now is None else now
+
+    def change(e: Entry) -> None:
+        if e.get("no_ttl"):
+            return
+        ttl = float(e.get("ttl") or 0)
+        if ttl > 0:
+            e["expires"] = max(float(e.get("expires") or 0), at + ttl)
     return _move(store, entry_id, _from(*OPEN), change)
 
 

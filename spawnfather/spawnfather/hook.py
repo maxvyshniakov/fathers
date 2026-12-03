@@ -107,6 +107,9 @@ def handle(data: Dict[str, Any], store: Store, spawn: Optional[Callable[[List[st
         answer = _background.rewrite(data, store)
         if answer is not None:
             (emit or _background.answer)(answer)
+        elif command is not None and "agent-browser" in command:
+            from . import browser as _browser
+            _browser.observe_pre_tool_use(data, store, spawn=spawn)
         return None
     if event == _reap.Lifecycle.SESSION_END:
         if _is_terminal_session_end(data):

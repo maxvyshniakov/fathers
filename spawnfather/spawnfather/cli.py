@@ -39,6 +39,7 @@ import argparse
 import json
 import math
 import os
+from pathlib import Path
 import shlex
 import sys
 import time
@@ -49,6 +50,7 @@ from fathers_common.cli import UsageParser, format_top_help
 
 from . import __version__
 from . import background as _background
+from . import browser as _browser
 from . import changelog as _changelog
 from . import dashboard as _dashboard
 from . import defaults
@@ -267,6 +269,15 @@ def parser() -> Parser:
     p.add_argument("id")
     p = sub.add_parser("background")  # internal: the line the hook puts before a background Bash command
     p.add_argument("tool_use_id")
+    p = sub.add_parser("browser-watch")  # internal: detached watcher for a foreground agent-browser daemon
+    p.add_argument("--session-name", required=True)
+    p.add_argument("--browser-dir", required=True)
+    p.add_argument("--owner-session", required=True)
+    p.add_argument("--before", type=float, required=True)
+    p.add_argument("--agent")
+    p.add_argument("--agent-type")
+    p.add_argument("--cwd", default="/")
+    p.add_argument("--pre-existing", default="")
     sub.add_parser("version", help="print spawnfather's version")
     return top
 
@@ -674,5 +685,17 @@ COMMANDS: Dict[str, Callable[[Store, argparse.Namespace], int]] = {
     "reap": reap_command, "hand": hand_command, "extend": extend_command, "sweep": sweep_command,
     "hook": lambda store, args: _hook.main(), "supervise": lambda store, args: _launch.supervise(store, args.id),
     "background": lambda store, args: _background.adopt(store, args.tool_use_id, os.environ),
+    "browser-watch": lambda store, args: _browser.watch_session(
+        store,
+        session_name=args.session_name,
+        browser_dir=Path(args.browser_dir),
+        owner_session=args.owner_session,
+        before_epoch=args.before,
+        agent_id=args.agent,
+        agent_type=args.agent_type,
+        cwd=args.cwd,
+        pre_existing_pids={int(p) for p in args.pre_existing.split(",") if p.isdigit()},
+        env=os.environ,
+    ),
     "settings": settings_command, "version": version_command,
 }

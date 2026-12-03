@@ -1,14 +1,16 @@
 """Every tunable of Spawnfather with its default, in one table. Seconds unless said otherwise.
 
-Four of them are settings a person may change (settings.py: own.default_ttl, own.background_ttl, sweep.interval,
-reap.grace): their readers call `settings.value(KEY)` when they run, which layers the saved value over the default
-here, and take None for "the setting" in their default arguments. The rest are imported by name (`from .defaults
-import PS_TIMEOUT`) and bound when the module loads."""
+Five of them are settings a person may change (settings.py: own.default_ttl, own.background_ttl, own.browser_ttl,
+sweep.interval, reap.grace): their readers call `settings.value(KEY)` when they run, which layers the saved value
+over the default here, and take None for "the setting" in their default arguments. The rest are imported by name
+(`from .defaults import PS_TIMEOUT`) and bound when the module loads."""
 from __future__ import annotations
 
 # Owning
 TTL = 7200.0  # `own`, `own-resource` and `adopt` without --ttl (setting own.default_ttl)
 BACKGROUND_TTL = 7200.0  # a subagent's background Bash call's shell, which the hook owns (own.background_ttl)
+BROWSER_IDLE_TTL = 1800.0  # a foreground agent-browser daemon's idle TTL (own.browser_ttl)
+BROWSER_SETTLE = 20.0  # detached browser-watch waits this long for a foreground agent-browser daemon to appear
 NO_TTL = 100 * 365 * 86400.0  # a main-session background call's: no TTL, it ends with the session (a far `expires`
 #                                older readers take as not expired)
 POLL_EVERY = 2.0  # a background shell's watcher looks this often where the kernel does not report exec and exit

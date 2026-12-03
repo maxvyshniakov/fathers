@@ -2,6 +2,7 @@
 tables, and one real daemon that launchd adopted, reaped with its entry."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,7 +14,7 @@ from unittest import mock
 
 from support import Case, as_entry, proc, table
 
-from spawnfather import browser, cpu, procs, reap, sweep
+from spawnfather import browser, cpu, dashboard, procs, reap, supervise, sweep
 
 DAY = 86400.0
 OLD = "Thu Nov 12 10:00:00 2026"  # every fake process started then
@@ -245,6 +246,383 @@ class RealDaemonTests(BrowserCase):
         self.assertIn(daemon, result["pids"])
         self.wait_for(lambda: not self.runs(daemon), what="the daemon to end")
         self.assertEqual(daemon, self.loaded(entry["id"])["daemons"][0][0])
+
+    def test_foreground_daemon_adopted_listed_and_closed_via_agent_browser_close(self):
+        self.use_real_procs()
+        claude = self.fake_claude("s-fg")
+        daemon = self.detached_daemon()
+        (self.dir / "pinprobe.pid").write_text(str(daemon))
+        closed_log = self.tmp / "close-calls.log"
+        fake_ab = self.tmp / "bin" / "agent-browser"
+        fake_ab.parent.mkdir(parents=True, exist_ok=True)
+        fake_ab.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, sys\n"
+            f"with open({str(closed_log)!r}, 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if len(sys.argv) >= 4 and sys.argv[1] == '--session' and sys.argv[3] == 'close':\n"
+            f"    pid = int(open({str(self.dir)!r} + '/' + sys.argv[2] + '.pid').read().strip())\n"
+            "    os.kill(pid, signal.SIGTERM)\n"
+        )
+        fake_ab.chmod(0o755)
+        env = {**self.claude_env("s-fg", claude), "SPAWNFATHER_AGENT_BROWSER": str(self.dir),
+               "SPAWNFATHER_AGENT_BROWSER_BIN": str(fake_ab)}
+
+        class OneShotEyes:
+            precise = False
+
+            def add(self, pid: int) -> bool:
+                return True
+
+            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+                # Reap immediately on first wait so watch_session returns cleanly after adopting
+                reap.reap(self_store, self_store.entries()[0]["id"], "session-end", grace=2)
+                return []
+
+        self_store = self.store
+        with mock.patch.dict(os.environ, env):
+            browser.watch_session(
+                self.store,
+                session_name="pinprobe",
+                browser_dir=self.dir,
+                owner_session="s-fg",
+                before_epoch=time.time() - 5.0,
+                agent_id="a-fg",
+                agent_type="Explore",
+                cwd=str(self.tmp),
+                env=env,
+                eyes=OneShotEyes(),
+            )
+        self.wait_for(lambda: not self.runs(daemon), what="the foreground daemon to close")
+        self.assertEqual(["--session pinprobe close"], closed_log.read_text().splitlines())
+        (entry,) = self.store.entries()
+        self.assertEqual("reaped", entry["state"])
+        self.assertEqual("browser", entry.get("auto"))
+        self.assertEqual("pinprobe", entry.get("browser_session"))
+        self.assertEqual("session", entry.get("keep"))
+        self.assertEqual("agent-browser pinprobe", entry.get("label"))
+
+
+class ForegroundParseTests(unittest.TestCase):
+    def test_parses_session_flags_env_precedence_and_wrappers(self):
+        parse = browser.parse_invocations
+        self.assertEqual([browser.BrowserCall("pinprobe", "use")],
+                         parse("agent-browser --session pinprobe open https://example.com", {}))
+        self.assertEqual([browser.BrowserCall("pinprobe", "use")],
+                         parse("agent-browser --session=pinprobe snapshot", {}))
+        self.assertEqual([browser.BrowserCall("default", "use")],
+                         parse("agent-browser -s '#btn' click", {}))
+        self.assertEqual([browser.BrowserCall("default", "use")],
+                         parse("agent-browser --session-name saved-auth open https://example.com", {}))
+        self.assertEqual([browser.BrowserCall("env1", "use")],
+                         parse("agent-browser open https://example.com", {"AGENT_BROWSER_SESSION": "env1"}))
+        self.assertEqual([browser.BrowserCall("inline1", "use")],
+                         parse("AGENT_BROWSER_SESSION=inline1 agent-browser open https://example.com",
+                               {"AGENT_BROWSER_SESSION": "env1"}))
+        self.assertEqual([browser.BrowserCall("exp1", "use")],
+                         parse("export AGENT_BROWSER_SESSION=exp1; agent-browser open https://example.com", {}))
+        self.assertEqual([browser.BrowserCall("flag1", "use")],
+                         parse("AGENT_BROWSER_SESSION=inline1 agent-browser --session flag1 open https://example.com",
+                               {"AGENT_BROWSER_SESSION": "env1"}))
+        self.assertEqual([browser.BrowserCall("p1", "use")],
+                         parse("npx -y agent-browser@latest --session p1 open https://example.com", {}))
+        self.assertEqual([browser.BrowserCall("p2", "use")],
+                         parse("bunx agent-browser --session p2 snapshot", {}))
+        self.assertEqual([browser.BrowserCall("p3", "use")],
+                         parse("env FOO=1 timeout 30 nohup agent-browser --session p3 open https://x >/dev/null 2>&1",
+                               {}))
+        self.assertEqual([browser.BrowserCall("nested", "use")],
+                         parse("bash -lc 'AGENT_BROWSER_SESSION=nested agent-browser open https://x'", {}))
+        self.assertEqual([browser.BrowserCall("p1", "close")],
+                         parse("agent-browser --session p1 close", {}))
+
+    def test_skips_non_command_positions_meta_subcommands_dynamic_names_and_owns_itself(self):
+        parse = browser.parse_invocations
+        for cmd in (
+            'echo "agent-browser --session foo open https://x"',
+            "grep agent-browser README.md",
+            'git commit -m "fix agent-browser"',
+            "command -v agent-browser",
+            "agent-browser --help",
+            "agent-browser -V",
+            "agent-browser open --help",
+            "agent-browser skills",
+            "agent-browser install",
+            "agent-browser upgrade",
+            "agent-browser doctor",
+            "agent-browser profiles",
+            "agent-browser plugin",
+            "agent-browser session list",
+            "agent-browser session id",
+            'agent-browser --session "$S" open https://x',
+            "agent-browser --session '$(echo foo)' open https://x",
+            "spawnfather own -- agent-browser --session p1 open https://x",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual([], parse(cmd, {}))
+
+
+class FakeClock:
+    def __init__(self, wall: float = 1_794_477_900.0, mono: float = 0.0):
+        self.w = wall
+        self.m = mono
+
+    def wall(self) -> float:
+        return self.w
+
+    def mono(self) -> float:
+        return self.m
+
+    def advance(self, seconds: float) -> None:
+        self.w += seconds
+        self.m += seconds
+
+
+class ForegroundOwnershipTests(BrowserCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = procs.started_at(NEWER) or time.time()
+
+    def test_watch_session_adopts_lists_and_marks_gone_when_closed_manually(self):
+        claude = self.fake_claude("s1")
+        daemon = proc(200, cmd=DAEMON, start=NEWER)
+        chrome = proc(201, ppid=200, cmd="Google Chrome for Testing --headless", start=NEWER)
+        self.session("pinprobe", age=0, daemon=200)
+        tables = [
+            table(proc(5)),  # not started yet
+            table(proc(5), daemon, chrome),  # discovered
+            table(proc(5), daemon, chrome),  # refresh while running
+            table(proc(5)),  # manually closed -> gone
+        ]
+        idx = {"i": 0}
+
+        def reader() -> procs.Table:
+            current = tables[min(idx["i"], len(tables) - 1)]
+            idx["i"] += 1
+            return current
+
+        clock = FakeClock(wall=self.now)
+        listed_snapshots: List[Dict[str, Any]] = []
+        listed_texts: List[str] = []
+        test_store = self.store
+
+        class ScriptedEyes:
+            precise = True
+
+            def add(self, pid: int) -> bool:
+                return True
+
+            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+                if not listed_snapshots:
+                    with mock.patch.object(procs, "read_or_none", return_value=tables[1]):
+                        snap = dashboard.listing(test_store)
+                        listed_snapshots.append(snap)
+                        listed_texts.append(dashboard.rows_text(snap["entries"]))
+                clock.advance(min(timeout, 5.0))
+                return [("exit", 200)]
+
+        browser.watch_session(
+            self.store,
+            session_name="pinprobe",
+            browser_dir=self.dir,
+            owner_session="s1",
+            before_epoch=self.now - 1.0,
+            agent_id="a1",
+            agent_type="Explore",
+            cwd=str(self.tmp),
+            env=self.claude_env("s1", claude),
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=reader,
+            eyes=ScriptedEyes(),
+        )
+        self.assertEqual(1, len(listed_snapshots))
+        (row,) = listed_snapshots[0]["entries"]
+        self.assertEqual("browser", row["auto"])
+        self.assertEqual("pinprobe", row["browser_session"])
+        self.assertEqual("session", row["keep"])
+        self.assertEqual("s1", row["session"])
+        self.assertEqual("a1", row["agent"])
+        self.assertEqual("Explore", row["agent_type"])
+        self.assertEqual("agent-browser pinprobe", row["label"])
+        self.assertIn("[agent-browser pinprobe]", listed_texts[0])
+        self.assertIn("claude s1/a1", listed_texts[0])
+
+        (entry,) = self.store.entries()
+        self.assertEqual("gone", entry["state"])
+        events_lines = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(["entry.adopted", "entry.gone"], [ev["kind"] for ev in events_lines])
+
+    def test_watch_session_exits_cleanly_when_no_daemon_starts_or_daemon_is_pre_existing(self):
+        clock = FakeClock(wall=self.now)
+        # 1. No daemon starts (e.g. failed command)
+        browser.watch_session(
+            self.store,
+            session_name="never",
+            browser_dir=self.dir,
+            owner_session="s1",
+            before_epoch=self.now,
+            settle=1.0,
+            poll_interval=0.5,
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: table(proc(5)),
+        )
+        self.assertEqual([], self.store.entries())
+
+        # 2. Human-started daemon existed before PreToolUse (in pre_existing_pids and older start time)
+        human = proc(300, cmd=DAEMON, start=OLD)
+        self.session("human", age=300, daemon=300)
+        spawned: List[List[str]] = []
+        browser.observe_pre_tool_use(
+            {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+             "tool_input": {"command": "agent-browser --session human snapshot"}},
+            self.store,
+            spawn=spawned.append,
+            now=self.now,
+            where=self.dir,
+            reader=lambda: table(human),
+        )
+        self.assertEqual([], spawned, "pre-existing human daemon spawns no watcher")
+
+        browser.watch_session(
+            self.store,
+            session_name="human",
+            browser_dir=self.dir,
+            owner_session="s1",
+            before_epoch=self.now,
+            pre_existing_pids={300},
+            settle=1.0,
+            poll_interval=0.5,
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: table(human),
+        )
+        self.assertEqual([], self.store.entries())
+
+    def test_idle_ttl_reaps_after_inactivity_and_touch_extends_it(self):
+        claude = self.fake_claude("s1")
+        daemon = proc(200, cmd=DAEMON, start=NEWER)
+        self.session("idle-test", age=0, daemon=200)
+        clock = FakeClock(wall=self.now)
+        here = table(daemon)
+        reap_calls: List[Tuple[str, float]] = []
+        touched = {"done": False}
+        test_now = self.now
+        test_store = self.store
+        test_dir = self.dir
+
+        class TtlEyes:
+            precise = False
+
+            def add(self, pid: int) -> bool:
+                return True
+
+            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+                clock.advance(timeout)
+                if not touched["done"] and clock.wall() >= test_now + 900.0:
+                    touched["done"] = True
+                    browser.observe_pre_tool_use(
+                        {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+                         "tool_input": {"command": "agent-browser --session idle-test snapshot"}},
+                        test_store,
+                        now=clock.wall(),
+                        where=test_dir,
+                    )
+                return []
+
+        def fake_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> Dict[str, Any]:
+            reap_calls.append((reason, clock.wall() - self.now))
+            return {"id": entry_id, "result": "stopped", "reason": reason, "pids": [200], "how": "leader"}
+
+        browser.watch_session(
+            self.store,
+            session_name="idle-test",
+            browser_dir=self.dir,
+            owner_session="s1",
+            before_epoch=self.now - 1.0,
+            env=self.claude_env("s1", claude),
+            timer=supervise.Timer(clock=clock.mono, wall=clock.wall, pause=clock.advance),
+            reader=lambda: here,
+            eyes=TtlEyes(),
+            reaper=fake_reaper,
+        )
+        self.assertTrue(touched["done"])
+        self.assertEqual(1, len(reap_calls))
+        self.assertEqual("ttl expired", reap_calls[0][0])
+        self.assertGreaterEqual(reap_calls[0][1], 2700.0, "touch at +900s extended 1800s idle TTL to +2700s")
+
+    def test_reap_runs_close_first_falls_back_to_signals_and_skips_reused_human_session(self):
+        daemon = proc(200, cmd=DAEMON, start=NEWER)
+        chrome = proc(201, ppid=200, cmd="Google Chrome for Testing --headless", start=NEWER)
+        self.session("s-close", age=0, daemon=200)
+        entry = as_entry({
+            "id": "jclose1", "state": "running", "mode": "adopted", "pid": 200, "pgid": 200, "start": NEWER,
+            "seen": DAEMON, "group": True, "known": [[200, NEWER], [201, NEWER]],
+            "known_seen": [[200, NEWER, DAEMON], [201, NEWER, chrome.cmd]],
+            "daemons": [[200, NEWER, DAEMON]], "auto": "browser", "browser_session": "s-close",
+            "browser_dir": str(self.dir), "keep": "session", "owner": {"kind": "claude", "session": "s1"},
+            "created": self.now, "ttl": 1800.0, "expires": self.now + 1800.0, "argv": [DAEMON],
+        })
+        self.store.save(entry)
+
+        # Case 1: close stops everything cleanly without calling stopper
+        closed_cmds: List[List[str]] = []
+        stopper_called: List[List[int]] = []
+
+        def fake_close(cur: Any, tbl: Any, targets: Any, grace: float = 10.0) -> bool:
+            closed_cmds.append([cur["browser_session"]])
+            return True
+
+        with mock.patch.object(browser, "close_session", side_effect=fake_close):
+            res = reap.reap(
+                self.store, "jclose1", "session-end", grace=2.0,
+                table=table(daemon, chrome),
+                reader=lambda: table(proc(5)),
+                stopper=lambda t, g: stopper_called.append([p.pid for p in t]) or {"result": "stopped",
+                                                                                   "signalled": [], "left": []},
+            )
+        self.assertEqual("stopped", res["result"])
+        self.assertEqual([["s-close"]], closed_cmds)
+        self.assertEqual([200, 201], res["pids"])
+        self.assertEqual([], stopper_called)
+
+        # Case 1b: close stops daemon but leaves Chrome child -> stopper signals remaining child
+        entry1b = as_entry({**entry, "id": "jclose1b", "state": "running"})
+        self.store.save(entry1b)
+        closed_cmds.clear()
+        stopper_called.clear()
+        reads = [table(chrome), table(proc(5))]
+        with mock.patch.object(browser, "close_session", side_effect=fake_close):
+            res1b = reap.reap(
+                self.store, "jclose1b", "session-end", grace=2.0,
+                table=table(daemon, chrome),
+                reader=lambda: reads.pop(0) if reads else table(proc(5)),
+                stopper=lambda t, g: stopper_called.append([p.pid for p in t]) or {
+                    "result": "stopped", "signalled": [p.pid for p in t], "left": [],
+                },
+            )
+        self.assertEqual("stopped", res1b["result"])
+        self.assertEqual([["s-close"]], closed_cmds)
+        self.assertEqual([[201]], stopper_called)
+        self.assertEqual([200, 201], res1b["pids"])
+
+        # Case 2: recorded daemon exited and a human reused --session s-close -> close is NEVER called
+        self.session("s-reused", age=0, daemon=999)
+        human_daemon = proc(999, cmd=DAEMON, start=NEWER)
+        entry2 = as_entry({**entry, "id": "jclose2", "state": "running", "browser_session": "s-reused"})
+        self.store.save(entry2)
+        closed_cmds.clear()
+        with mock.patch.object(browser, "close_session", side_effect=fake_close):
+            res2 = reap.reap(self.store, "jclose2", "session-end", grace=2.0,
+                             table=table(human_daemon), reader=lambda: table(human_daemon))
+        self.assertEqual("gone", res2["result"])
+        self.assertEqual([], closed_cmds, "close must never run when recorded daemon is already gone")
+
+        # Case 3: close_session itself refuses when NAME.pid names a different PID
+        self.session("s-mismatch", age=0, daemon=999)
+        entry3 = as_entry({**entry, "id": "jclose3", "state": "running", "browser_session": "s-mismatch"})
+        invoked: List[List[str]] = []
+        self.assertFalse(
+            browser.close_session(entry3, table(daemon), [daemon], runner=lambda argv, timeout: invoked.append(argv))
+        )
+        self.assertEqual([], invoked)
 
 
 if __name__ == "__main__":
