@@ -1,7 +1,7 @@
 # CLI convention
 
-How the four tools' command lines are to behave, so that learning one teaches the others (fathers#118). This is the
-target for Slotfather, Lanefather, Spawnfather and Godfather, not yet what each does: [Conformance](#conformance) lists
+How the five tools' command lines are to behave, so that learning one teaches the others (fathers#118). This is the
+contract for Slotfather, Lanefather, Spawnfather, Tokenfather and Godfather: [Conformance](#conformance) lists
 each tool's state. [common/cliconvention.py](../common/cliconvention.py) checks a tool against it, and each package's
 tests run that check. Wire behaviour that Godfather or Repo-Kit already reads
 stays accepted where this page says so.
@@ -58,7 +58,7 @@ Try 'slotfather run --help'.
 
 ## Exit codes
 
-One table for all four tools. A code means the same in every tool; a tool that has no use for a code does not use it
+One table for all five tools. A code means the same in every tool; a tool that has no use for a code does not use it
 for something else.
 
 | Code | Meaning | Examples |
@@ -112,9 +112,10 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
         ...  # the same tool with this test's temporary state directory in its environment
 ```
 
-| Tool | Conformance ticket | Failing cases (2026-11-16) |
+| Tool | Conformance ticket | Failing cases |
 | --- | --- | --- |
-| Slotfather | fathers#124 | 49: most rules |
+| Slotfather | fathers#124 | 0 (fathers#124) |
 | Lanefather | fathers#130 | 0 (fathers#175, fathers#130) |
-| Spawnfather | fathers#153 | 17: argparse's error format, no `--version` |
+| Spawnfather | fathers#153 | 0 (fathers#153) |
+| Tokenfather | fathers#199 | 0 (fathers#199) |
 | Godfather | fathers#154 | 0 (fathers#154) |

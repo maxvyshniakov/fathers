@@ -4,7 +4,7 @@
   `gh issue list -R maxvyshniakov/fathers`, `gh issue view <n> -R maxvyshniakov/fathers --comments`,
   `gh issue create -R maxvyshniakov/fathers --title ... --body-file ... --label ...`,
   `gh issue comment <n> -R maxvyshniakov/fathers --body-file ...`, `gh issue close <n> -R maxvyshniakov/fathers`.
-- Labels: `pkg:slotfather`, `pkg:lanefather`, `pkg:spawnfather`, `pkg:godfather` for the package; `bug`,
+- Labels: `pkg:slotfather`, `pkg:lanefather`, `pkg:spawnfather`, `pkg:tokenfather`, `pkg:godfather` for the package; `bug`,
   `enhancement`, `documentation`, `accessibility` for the kind. Cross-package tickets carry no `pkg:` label.
 - States: in progress is a claim comment naming the lane branch; `question` means waiting on the owner; blocked is a
   `Blocked by #N` line in the body (or `**Order.** After #N`); `integrated` means landed on the integration branch,

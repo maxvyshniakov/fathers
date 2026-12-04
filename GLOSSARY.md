@@ -1,17 +1,17 @@
 # Glossary
 
-The terms the four tools share: the words that appear in more than one package, on Godfather's dashboard or in the
+The terms the five tools share: the words that appear in more than one package, on Godfather's dashboard or in the
 shared event schema. Each package keeps its own terms in its own glossary and links here:
 [Slotfather](slotfather/GLOSSARY.md), [Lanefather](lanefather/GLOSSARY.md), [Spawnfather](spawnfather/GLOSSARY.md),
-[Godfather](godfather/GLOSSARY.md). Wire spellings (JSON keys, event kinds, settings keys) stay as published even where
+[Tokenfather](tokenfather/GLOSSARY.md), [Godfather](godfather/GLOSSARY.md). Wire spellings (JSON keys, event kinds, settings keys) stay as published even where
 the prose word differs; each entry says so. Tool names are capitalised as names (Spawnfather) and lowercase only as commands, paths and code (`spawnfather`).
 
 ## The tools
 
 | Term | Meaning |
 | --- | --- |
-| Tool | A program that feeds the dashboard: Slotfather (machine capacity), Lanefather (lanes) or Spawnfather (processes and resources agents spawn). |
-| Source | A tool as the dashboard sees it: its capabilities, snapshot, event log, settings and actions. Also the event field naming the tool. |
+| Tool | A program that feeds the dashboard: Slotfather (machine capacity), Lanefather (lanes), Spawnfather (processes and resources agents spawn) or Tokenfather (agent token usage and lane attribution). |
+| Source | A tool as the dashboard sees it (Slotfather, Lanefather, Spawnfather or Tokenfather): its capabilities, snapshot, event log, settings and actions. Also the event field naming the tool. |
 | Value source | Where a setting's value comes from: saved, environment or project file (`cap_source`, priority source). Not a Source. |
 | Capabilities | A tool's answer saying which contracts and versions it supports (`capabilities --json`). |
 | Contract | A versioned interface a tool offers the dashboard: capabilities, snapshot, events, settings, actions. |
