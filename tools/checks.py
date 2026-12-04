@@ -98,7 +98,14 @@ def _package_inputs(name: str, kind: str) -> tuple[str, ...]:
     if name == "lanefather":
         return (*base, "slotfather/slotfather", "slotfather/src/", "spawnfather/spawnfather/")
     if name == "godfather":
-        return (*base, "slotfather/slotfather", "slotfather/src/", "spawnfather/spawnfather/", "lanefather/lanefather/")
+        return (
+            *base,
+            "slotfather/slotfather",
+            "slotfather/src/",
+            "spawnfather/spawnfather/",
+            "lanefather/lanefather/",
+            "tokenfather/tokenfather/",
+        )
     if name == "tokenfather":
         return (*base, "godfather/tests/fixtures/changelog/")
     return base
