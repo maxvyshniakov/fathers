@@ -117,7 +117,10 @@ def valid_fix_parents(record: Record, store: state.Store) -> Iterator[str]:
 
 
 def review_exemption(record: Record, store: state.Store | None = None) -> str | None:
-    ex = review_class.exemption(record, store)
+    effective_cls: str | None = None
+    if not isinstance(record.get("landed"), dict) and review_class.declared_class(record) in ("none", "evidence"):
+        effective_cls = _effective_lane_review_class(record, store)
+    ex = review_class.exemption(record, store, effective_class=effective_cls)
     return ex.message if ex is not None else None
 
 

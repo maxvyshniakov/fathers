@@ -165,6 +165,7 @@ def is_shipped(cwd: str, record: Record, shipped: str | None) -> bool:
 
 def _collect_audit_alerts(store: state.Store, common: str) -> list[dict[str, Any]]:
     """Collect unmarked P0/P1 audit findings across landed lanes of `common` (fathers#252)."""
+    common = os.path.realpath(common)
     alerts: list[dict[str, Any]] = []
     seen: set[tuple[str, Any]] = set()
     for record in store.lanes():
@@ -217,6 +218,7 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
     promote and a publish read them (#570, fathers#109, fathers#252):
     {v, sha, since, blocks, unfinished, blocking, reported, unknown, exempt_lanes, audit_alerts}."""
     promoted = store.project.promoted
+    common = os.path.realpath(common)
     base = (since or git(cwd, "rev-parse", "--verify", "--quiet", f"refs/heads/{promoted[0]}^{{commit}}", check=False)
             or None)
     shipped = None if since is not None else shipped_ref(cwd, store.project)

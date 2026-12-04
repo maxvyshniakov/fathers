@@ -455,6 +455,7 @@ def exemption(
     store: state.Store | None = None,
     *,
     receipt: dict[str, Any] | None = None,
+    effective_class: str | None = None,
 ) -> Exemption | None:
     """Return why `record` is exempt from independent lane review, or None if a review is required."""
     raw_landed: Any = record.get("landed")
@@ -481,8 +482,11 @@ def exemption(
     raw_cls = landed_info.get("review_class")
     eff_cls = raw_cls if isinstance(raw_cls, str) and raw_cls in CLASS_RANK else None
     declared = declared_class(record)
-    if eff_cls is None and is_landed:
-        eff_cls = declared
+    if eff_cls is None:
+        if effective_class is not None:
+            eff_cls = effective_class
+        elif is_landed:
+            eff_cls = declared
     if eff_cls in ("full", "double") or declared in ("full", "double"):
         return None
     raw_why = landed_info.get("review_class_reason")
