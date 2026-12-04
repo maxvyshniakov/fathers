@@ -42,9 +42,9 @@ Findings past reviews in `fathers` missed (in addition to [checks](checks.md#rev
 ## Implementer brief (fathers-specific)
 
 - Work only in the assigned worktree and claims; another package's files belong to its own worktree/lane.
-- Verification scope: single-package worktrees run package lint, `test hygiene`, and focused/package tests, relying on
-  `pre-push` for the full gate on `dev` — except changes to `common/` or cross-package contracts, which run full
-  `python3 tools/checks.py verify` in the worktree first.
+- Verification scope: single-package worktrees run `tools`, package lint, `test hygiene`, and focused/package tests,
+  relying on `pre-push` for the full gate on `dev` — except changes to `common/` or cross-package contracts, which run
+  full `python3 tools/checks.py verify` in the worktree first.
 - Heavy commands through `slotfather run` with `--ticket` and a label ([checks](checks.md#heavy-checks)). Do NOT wrap
   `lanefather check`, `lanefather land`, or `lanefather promote` in `slotfather run --`: they lease slots for
   themselves, and an outer 1-slot lease pins the whole run and its verifier to a single slot.

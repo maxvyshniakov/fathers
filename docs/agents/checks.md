@@ -38,7 +38,8 @@ The installed commands use only Python's standard library (3.11+: each package's
 
 - Every package carries the same `tools/check.py`: Ruff with the shared rules of [tools/ruff.toml](../../tools/ruff.toml)
   and Pyright with the package's own strictness, against `tools/type-baseline.json`. A diagnostic beyond the budget
-  of its exact file, rule and message fails; a package without a baseline (Spawnfather) allows none. The budget only
+  of its exact file, rule and message fails; a package without a baseline (Slotfather, Spawnfather, Tokenfather) or
+  with an empty baseline allows none. The budget only
   shrinks: `python3 tools/check.py --shrink-baseline` after fixing debt; never grow it or weaken a rule to pass.
 - A package's `[tool.ruff.lint] ignore` lists the shared rules it does not pass yet; drop a code with the fix.
 - `tools/test_checks.py` (in the `tools` check) holds the five `check.py` copies identical and their pins equal:
@@ -62,9 +63,9 @@ The installed commands use only Python's standard library (3.11+: each package's
 
 ## Pins
 
-- Ruff 0.14.3 and Pyright 1.1.407 in each package's `requirements-dev.txt`: Slotfather's and Godfather's baselines
-  key on Pyright's messages, which another version rewrites. Move all five together, with the baselines, when a
-  typing ticket retires those budgets.
+- Ruff 0.14.3 and Pyright 1.1.407 in each package's and `common/`'s `requirements-dev.txt`: every package's
+  type-baseline budget is now retired (removed in Slotfather in fathers#264; empty or absent elsewhere). Move all six
+  pins together.
 - uv 0.13.5 in the Lanefather and Spawnfather workflows, which run the pinned tools through uv.
 
 ## Review
