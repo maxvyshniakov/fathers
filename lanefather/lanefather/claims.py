@@ -19,6 +19,54 @@ from typing import Any
 from . import config, journal, state
 from .state import Record
 
+MAX_BRACE_EXPANSIONS = 1024
+
+
+@functools.cache
+def expand_braces(pattern: str) -> tuple[str, ...]:
+    """Expand balanced `{a,b}` brace alternations (including nested braces). Braces without a top-level comma or
+    unbalanced braces stay literal."""
+    if "{" not in pattern or "}" not in pattern:
+        return (pattern,)
+    start = 0
+    while start < len(pattern):
+        open_idx = pattern.find("{", start)
+        if open_idx == -1:
+            return (pattern,)
+        depth = 0
+        close_idx = -1
+        alts: list[str] = []
+        seg_start = open_idx + 1
+        for i in range(open_idx, len(pattern)):
+            ch = pattern[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    alts.append(pattern[seg_start:i])
+                    close_idx = i
+                    break
+            elif ch == "," and depth == 1:
+                alts.append(pattern[seg_start:i])
+                seg_start = i + 1
+        if close_idx == -1:
+            start = open_idx + 1
+            continue
+        if len(alts) < 2:
+            start = close_idx + 1
+            continue
+        prefix = pattern[:open_idx]
+        suffix = pattern[close_idx + 1:]
+        out: list[str] = []
+        for alt in alts:
+            for expanded in expand_braces(prefix + alt + suffix):
+                out.append(expanded)
+                if len(out) >= MAX_BRACE_EXPANSIONS:
+                    return (pattern,)
+        return tuple(dict.fromkeys(out))
+    return (pattern,)
+
 
 def tokens(segment: str) -> tuple[str, ...]:
     result: list[str] = []
@@ -69,8 +117,9 @@ def prefetch_merge_attrs(literals: Iterable[str], *, root: str | None = None,
                          project: config.Config = config.DEFAULT) -> None:
     """Ask git check-attr for the `merge` attribute of each literal path in one call; fail closed to '' on errors."""
     where = root or project_root(project)
+    expanded = [item for raw in literals for item in expand_braces(raw)]
     paths = list(dict.fromkeys(
-        c.strip("/") for c in literals
+        c.strip("/") for c in expanded
         if c.strip("/") and not c.endswith("/") and "\n" not in c and "\x00" not in c
         and not any(w in c for w in "*?[") and (where, c.strip("/")) not in _merge_attrs
     ))
@@ -128,7 +177,8 @@ def prefetch_kinds(literals: Iterable[str], *, root: str | None = None,
     """Ask the project's HEAD for the type at each claim without wildcards in one git call (a lane check widens
     claims by whole file lists), so head_kind answers them from the cache."""
     where = root or project_root(project)
-    paths = list(dict.fromkeys(c.strip("/") for c in literals if c.strip("/") and "\n" not in c
+    expanded = [item for raw in literals for item in expand_braces(raw)]
+    paths = list(dict.fromkeys(c.strip("/") for c in expanded if c.strip("/") and "\n" not in c
                                and not any(w in c for w in "*?[") and (where, c.strip("/")) not in _head_kinds))
     if not paths:
         return
@@ -190,14 +240,18 @@ def paths_overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
 
 def claims_overlap(a: str, b: str, *, root: str | None = None,
                    project: config.Config = config.DEFAULT) -> bool:
-    return paths_overlap(glob_segments(a, root=root, project=project),
-                         glob_segments(b, root=root, project=project))
+    return any(
+        paths_overlap(glob_segments(ea, root=root, project=project), glob_segments(eb, root=root, project=project))
+        for ea in expand_braces(a)
+        for eb in expand_braces(b)
+    )
 
 
 def matches(claim: str, path: str, *, root: str | None = None,
             project: config.Config = config.DEFAULT) -> bool:
     """A changed path, whose segments carry no wildcards in practice, against a claim."""
-    return paths_overlap(glob_segments(claim, root=root, project=project), tuple(path.split("/")))
+    target = tuple(path.split("/"))
+    return any(paths_overlap(glob_segments(ec, root=root, project=project), target) for ec in expand_braces(claim))
 
 
 def overlapping(claims: Iterable[str], other: Record, *, root: str | None = None,
@@ -233,6 +287,9 @@ def claim_is_unclaimed(claim: str, *, root: str | None = None,
                        project: config.Config = config.DEFAULT) -> bool:
     """Whether a lane claim names only an unclaimed path (never exempting broad globs or directories)."""
     where = root or project_root(project)
+    expanded = expand_braces(claim)
+    if len(expanded) > 1:
+        return all(claim_is_unclaimed(item, root=where, project=project) for item in expanded)
     if not any(w in claim for w in "*?[") and not names_directory(claim, root=where, project=project):
         return unclaimed(claim, project, root=where)
     return claim.startswith(project.unclaimed) or claim in project.unclaimed

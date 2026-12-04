@@ -19,6 +19,25 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   - Surfaced `Specifier:` in the brief header, `specifier` in `start --json`, `show` / `show --json`, `list --json`,
     derived view (`note | waived | exempt | undeclared`) in `status --json` (and `specifier undeclared` in `status`
     text), and a `specifier` block plus `Specifier:` summary line in `stats`.
+- CLI UX and coherence improvements:
+  - Disabled silent option prefix abbreviation (`allow_abbrev=False` in `fathers_common.cli.UsageParser`), added
+    `--claim` as an explicit alias for `--claims`, and added `--force` -> `--force-reason` and `--keep` -> `--keep-branch`
+    option hints (with shared `suggest_word`/`format_did_you_mean` helpers in `fathers_common.cli` at `0.8` cutoff,
+    curated command hints, multi-choice guidance for `rm`/`remove`/`delete`, and removal of the unsafe
+    `--dry-run` -> `--no-push` hint).
+  - Added read-only `lanefather review <id> --show` (never launches a reviewer) and `lanefather review <id> --json`
+    (version-1 JSON with `status`, `verdict`, and `findings`), and converted `review` CLI usage errors to exit 2 with
+    help pointers.
+  - Added compatible aliases `--evidence-check` (for `start --gate`), `--set-gate` / `--set-review-decision` (for
+    `scope --add-gate` / `--add-review-decision`), `--wait` (for `wait --timeout`), `--done` (for `list --all`), and
+    `--no-worktree` on `start` (explicit registration-only mode ahead of a planned future breaking release where `start`
+    will create a worktree by default).
+  - Made `<worktree>` and `<branch>` optional on `adopt <id> [<worktree>] [<branch>]` (defaulting to `cwd` and its
+    current git branch), fixed repeated `--scratch` to extend instead of overwrite, supported comma-separated values on
+    `--claims`/`--after`/`--scratch`, added targeted usage error for `land --partial <N>`, marked `recheck` deprecated
+    in favor of `smoke --rerun`, synced all public long options into `COMMANDS` usage strings, added `help [command]`
+    and `version [--json]`, moved `findings` into `release & system` with a `review <id> --show` hint when passed a lane
+    id, clarified `status` as machine-wide, and added `--since` alongside `--days` on `stats`.
 - `lanefather stats` includes a `health` diagnostics block (JSON and text, plus corresponding fields under `review`)
   reporting promoted lanes that bypassed finished review (for example via `--force-reason`) (excluding exempt
   `docs_only`, fix, `none`, and `evidence` lanes from `promoted_lanes`, and counting batch-covered promoted lanes as
@@ -534,6 +553,25 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   `review --compare`, and API/reference docs; shared review checkout/label naming and agent-family mappings via
   `fathers_common`; and aligned `README.md` and `docs/reference.md` with pre-land review requirements and
   `review.start` scope.
+- `post_merge_jobs` / `run_smoke` now honours `[checks.min_slots]` (and raises the smoke slot ceiling to `max(SMOKE_MAX_JOBS, minimum)` just like `check_jobs`), and `plan.required_min_slots` matches check IDs in `remaining` even when `lane_plan` has no `selection` (such as `recheck`), preventing 3-slot OOMs on steps declaring a 4-slot floor.
+- `lanefather promote` now fetches `<remote>` and checks fast-forward ancestry against each target remote branch
+  (`<remote>/dev`, and `<remote>/main` with `--ship`) before running the batch gate, failing fast and naming the
+  diverged ref(s) instead of rejecting only at `git push`.
+- `lanefather land` (after recording the `landed` transition) and `lanefather promote` (and warm `smoke-*` /
+  `batch-gate` worktree checkouts) now run `bun install --frozen-lockfile` (with a 120s timeout, logging all status
+  and failure/timeout warnings to `stderr` so `--json` stdout stays clean) whenever `bun.lock` changed in the updated
+  worktree and `node_modules/` exists there.
+- `lanefather start` without `--base` (including `start <id> --create` on a planned lane with no recorded base) now
+  defaults to the sole active `integrate/*` branch — one with commits not yet in `dev` / `origin/dev` or recorded on
+  an open lane — or fails fast asking for `--base <branch>` when multiple active `integrate/*` branches exist, while
+  ignoring leftover `integrate/*` refs already merged into `dev`.
+- `lanefather` now normalizes `TMPDIR` to `/tmp` at CLI entry and in subprocess environments when `os.fsencode(TMPDIR)`
+  exceeds 60 bytes (avoiding Unix domain socket path-length failures and handling non-UTF-8 bytes safely), and creating
+  worktrees under `.claude/worktrees/` ensures `.claude/worktrees/` (only) is listed in `.git/info/exclude` unless
+  already ignored by Git.
+- `lanefather land` (`review.landing_findings`) and `lanefather promote` (`review_gate.gate_report`) now skip lanes
+  whose landed merge commit is already an ancestor of `origin/main` (while still counting them as known merges and
+  preserving post-hoc audit alerts), suppressing historical pre-land review findings from already-shipped waves.
 - Red-check classification (`alone` and `base` reruns) no longer treats cached `reused: true` check rows as real
   passes (avoiding false `regression` or `flaky-under-load` verdicts): Lanefather now passes `--no-reuse` when the
   verifier advertises the `no-reuse` capability (including on `lanefather check --rerun`), retries reused rows once

@@ -36,7 +36,7 @@ class HelpTests(unittest.TestCase):
         done = lanefather("--help")
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
-        self.assertLessEqual(len(lines), 48, done.stdout)
+        self.assertLessEqual(len(lines), 50, done.stdout)
         self.assertLessEqual(max(len(line) for line in lines), 80, done.stdout)
         from lanefather import cli
         names = list(cli.COMMANDS)
@@ -56,7 +56,7 @@ class HelpTests(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertEqual(done.stdout, "")
         reason, pointer = done.stderr.splitlines()
-        self.assertEqual(reason, "lanefather: the following arguments are required: --ticket, --claims")
+        self.assertEqual(reason, "lanefather: the following arguments are required: --ticket, --claims/--claim")
         self.assertIn("Usage: lanefather start <id> --ticket N --claims GLOB...", pointer)
         self.assertIn("Example: lanefather start fix-login --ticket 12 --claims 'app/**'", pointer)
         self.assertIn("Try 'lanefather start --help'.", pointer)

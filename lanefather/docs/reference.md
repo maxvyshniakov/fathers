@@ -54,7 +54,11 @@ X`); nothing changes. `show` is read-only and names the lane's project, so it re
 `lanefather --help` lists each command in one line; `lanefather <command> --help` gives its options and an
 example, and a misused command prints its usage and that example in the line after the error (fathers#175). `start`
 and `adopt` end with the lane's next commands: its check, the hand-back with the receipt path, and the wait for its
-land.
+land. When `start` (or `start <id> --create` on a planned lane with no recorded base) runs without `--base` outside an
+`integrate/*` branch, it defaults to the sole active `integrate/*` branch — one that either has commits not yet in
+`[promote] branches[0]` (local or `origin`) or is the recorded integration branch of an open (`planned`/`active`) lane
+— and refuses with `--base` guidance if multiple active `integrate/*` branches exist; leftover `integrate/*` refs
+already merged into `dev` are ignored.
 
 `wait` replaces a loop over `list` for an agent that waits for its coordinator: it reads the lane's record with a
 growing pause (0.2 s up to 5 s) and exits 0 once the lane is registered (planned or later), landed (landed, released,
@@ -289,6 +293,9 @@ findings in the override record.
 The text output from `list` ends with the count of finished reviews with unmarked findings and their
 `lane#number` references, for the repository it runs in (`--all-projects`: the whole Store); `list --json` gives
 them as `pending_reviews`, each `{"lane": id, "findings": [n, ...]}`. The separate batch gate uses its configured `[review] blocks` severities.
+Both `land` and `promote` (`gate_report` without `--since`) ignore lanes whose landed merge commit is already an
+ancestor of `origin/<promoted[-1]>` (typically `origin/main`) so findings from already-shipped waves do not block later
+waves, while still recognizing those merges as known and keeping post-hoc audit alerts visible.
 
 ### Finishing lanes
 
@@ -314,7 +321,9 @@ of its last unmarked finding. `[done] auto = false` turns that off; the lane the
   `--force-reason` skips it.
 
 High load prints an advisory on successful registration. The project's checks wait for Slotfather capacity where
-the verifier uses execution leases. `start --create` runs `git worktree add`. The project's check adapter handles
+the verifier uses execution leases. `start --create` runs `git worktree add`; creating managed worktrees under
+`.claude/worktrees/` ensures `.claude/worktrees/` is listed in `.git/info/exclude` (when not already ignored by Git)
+without hiding other `.claude/` files. The project's check adapter handles
 dependency installation and builds. `capabilities --json` advertises `lane.load_advisory` (fathers#172).
 
 The free-disk floor (fathers#157) is `40 GB reserve + lane cap x lane peak`, in decimal GB (10^9); the lane peak is
@@ -406,6 +415,10 @@ check's base checkout, a review's, the smoke's and the gate's) and the shared ca
   receipt stays), the lane's issue is marked as after a green land, and the lane is finished as land would have
   finished it; red, the lane stays red (`lane.rechecked`, error when red). Rechecks of one lane run one at a
   time: a second waits, then finds the lane green and has nothing to recheck.
+
+`promote <sha>` (without `--no-push`) fetches `<remote>` and verifies fast-forward ancestry against each target remote
+branch (`<remote>/dev`, and `<remote>/main` with `--ship`) before running the batch gate, failing fast and naming the
+diverged ref(s) if `<sha>` is behind.
 
 `lanefather --help` describes the commands. The [glossary](../GLOSSARY.md) distinguishes lane states, receipts,
 reviews and verification gates.

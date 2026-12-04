@@ -1125,6 +1125,9 @@ def main(argv: list[str] | None = None) -> int:
         pointer = f"slotfather {error.command} --help" if error.command else "slotfather --help"
         print(f"slotfather: {error}\nTry '{pointer}'.", file=sys.stderr)
         return 2
+    except _config.SlotNotFound as error:
+        print(f"slotfather: {error}", file=sys.stderr)
+        return 6
     except _config.SlotError as error:
         pointer = f"slotfather {command} --help" if command in COMMAND_MAP else "slotfather --help"
         print(f"slotfather: {error}\nTry '{pointer}'.", file=sys.stderr)

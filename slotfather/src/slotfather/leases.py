@@ -281,7 +281,7 @@ def reprioritize(target: str, priority: str, directory: Path | None = None,
                     raise _config.SlotError(f"{len(chosen)} requests are labelled {target} (pids {pids}): name the pid")
                 chosen = waiting
         if not chosen:
-            raise _config.SlotError(f"no request in the queue has pid or label {target}")
+            raise _config.SlotNotFound(f"no request in the queue has pid or label {target}")
         me = os.geteuid()
         for _, entry in chosen:
             owner = _process.process_uid(entry.get("pid"))

@@ -19,6 +19,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 from typing import Any, TypeGuard, cast
 from xml.etree import ElementTree
@@ -35,7 +36,7 @@ from . import (
     specifier,
     state,
 )
-from .errors import LaneError
+from .errors import LaneError, LaneUsageError
 from .journal import now, parse_time
 
 VERSION = 1
@@ -115,7 +116,7 @@ def append(store: state.Store, kind: str, **fields: Any) -> None:
 
 def read(store: state.Store, days: float | None = None) -> list[dict[str, Any]]:
     """Every line of the window (the last `days`, else everything kept), oldest first."""
-    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days else None
+    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days is not None else None
     found: list[dict[str, Any]] = []
     if not store.history_dir.is_dir():
         return []
@@ -1128,7 +1129,7 @@ def _specifier_stats(
 
 def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -> dict[str, Any]:
     """Check health, lane flow, outcomes, overrides and review metrics over the window."""
-    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days else None
+    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days is not None else None
     lines = [line for line in read(store, days) if lane is None or line.get("lane") == lane]
     table: dict[str, dict[str, Any]] = {}
     for line in lines:
@@ -1214,7 +1215,7 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
 def reviewer_totals(store: state.Store, days: float | None = 7, lane: str | None = None) -> list[dict[str, Any]]:
     """Per reviewer (fathers#151), over the finished review receipts of the window (and lane): reviews, failed
     panel runs, findings by severity and their marks, via ReviewRecord.reviewer_views and review_record.mark_counts."""
-    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days else None
+    cutoff = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)) if days is not None else None
     table: dict[str, dict[str, Any]] = {}
     for rev in review_record.ReviewRecord.all(store):
         raw = _as_dict(rev.raw) or {}
@@ -1251,12 +1252,45 @@ def _fmt_share(value: float | None) -> str:
     return "-" if value is None else f"{value * 100:.0f}%"
 
 
+_SINCE_AGE_RE = re.compile(r"^(\d+(?:\.\d+)?)([smhdw])$")
+_SINCE_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 7 * 86400.0}
+
+
+def parse_since_days(text: str, now_dt: datetime.datetime | None = None) -> float:
+    """Convert `--since WHEN` (age like 90m, 36h, 7d or ISO date/time) into a window length in days."""
+    current = now_dt or datetime.datetime.now(datetime.UTC)
+    cleaned = text.strip()
+    match = _SINCE_AGE_RE.fullmatch(cleaned.lower())
+    if match:
+        amount = float(match.group(1))
+        unit = _SINCE_UNITS[match.group(2)]
+        return (amount * unit) / 86400.0
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+        parsed = datetime.datetime.fromisoformat(iso)
+    except ValueError:
+        raise LaneUsageError(
+            f"--since takes an age like 36h or 7d or a date like 2026-11-02, not {text!r}"
+        ) from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.UTC)
+    return max(0.0, (current - parsed).total_seconds() / 86400.0)
+
+
 def command(args: Any, store: state.Store) -> int:
-    report = stats(store, None if args.days == 0 else args.days, args.lane)
+    since_arg = getattr(args, "since", None)
+    if args.days is not None and since_arg is not None:
+        raise LaneUsageError("pass either --days or --since, not both")
+    if since_arg is not None:
+        days_window: float | None = parse_since_days(str(since_arg))
+    else:
+        raw_days = 7.0 if args.days is None else float(args.days)
+        days_window = None if raw_days == 0 else raw_days
+    report = stats(store, days_window, args.lane)
     if args.json:
         print(json.dumps(report))
         return 0
-    window = "everything kept" if not report["days"] else f"the last {report['days']:g} days"
+    window = "everything kept" if report["days"] is None else f"the last {report['days']:g} days"
     print(f"Checks over {window}" + (f", lane {args.lane}" if args.lane else "") + ":")
     if not report["checks"]:
         print("  no recorded runs")

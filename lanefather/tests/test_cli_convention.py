@@ -27,6 +27,7 @@ TOOL = cliconvention.Tool("lanefather", (sys.executable, "-m", "lanefather"), (
     Command("done"), Command("gc"), Command("show"), Command("status", json=()), Command("settings"),
     Command("results"), Command("stamp"), Command("stats"), Command("list"), Command("wait"), Command("drop"), Command("park"),
     Command("unpark"), Command("abandon"), Command("recheck"), Command("smoke"), Command("keep"), Command("scope"),
+    Command("help"), Command("version", json=()),
 ))
 # fathers#175 gave the usage errors the convention's two lines; nothing is expected to fail.
 EXPECTED: dict[str, str] = {}

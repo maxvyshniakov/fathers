@@ -25,7 +25,7 @@ from typing import Any, cast
 
 from . import config, github, journal, receipts, scope, state
 from .errors import LaneError
-from .gitops import common_dir, git, git_ok
+from .gitops import common_dir, git, git_ok, normalize_tmpdir
 from .state import Record
 
 LABEL = "integrated"
@@ -214,12 +214,11 @@ def repository(common: str, rule: config.Tickets | None = None) -> str | None:
 
 def gh(repo: str, *args: str, project: config.Config | None = None) -> str | None:
     """Run gh without a prompt against repo; None when it succeeded, else what went wrong."""
-    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", NO_COLOR="1")
-    return github._run_status(args, project=project, repo=repo, env=env, timeout=GH_TIMEOUT)  # pyright: ignore[reportPrivateUsage]
+    return github._run_status(args, project=project, repo=repo, env=_gh_env(), timeout=GH_TIMEOUT)  # pyright: ignore[reportPrivateUsage]
 
 
 def _gh_env() -> dict[str, str]:
-    return dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", NO_COLOR="1")
+    return normalize_tmpdir(dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", NO_COLOR="1"))
 
 
 def add_label(repo: str, number: str, *, project: config.Config | None = None) -> str | None:

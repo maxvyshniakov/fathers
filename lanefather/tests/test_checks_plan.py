@@ -450,6 +450,25 @@ class MinSlotsUnitTests(unittest.TestCase):
         self.assertEqual(wrapped_exact[wrapped_exact.index("-n") + 1], "2")
         self.assertEqual(wrapped_default[wrapped_default.index("-n") + 1], "4")
 
+    def test_post_merge_jobs_honours_min_slots_floor_above_smoke_max(self) -> None:
+        from lanefather import config, host, plan, slots
+        cfg = config.Config(
+            min_slots=(("verify:unit%20tests", 4), ("browser:*", 2)),
+        )
+        # Even without a lane_plan selection (e.g. recheck), remaining check IDs match [checks.min_slots].
+        min_slots, min_for = plan.required_min_slots(
+            {}, {"verify": ["verify:lint", "verify:unit%20tests"]}, ["verify"], project=cfg,
+        )
+        self.assertEqual((min_slots, min_for), (4, ["verify:unit%20tests"]))
+        info = {"slots": 6, "free": 6, "held": 0, "waiting": 0, "jobs": 3, "reason": "advised"}
+        with (unittest.mock.patch.object(slots, "supports_range", return_value=True),
+              unittest.mock.patch.object(host, "jobs_decision", return_value=dict(info))):
+            decision = host.post_merge_jobs(info, minimum=min_slots, min_for=min_for)
+        self.assertEqual(decision["jobs"], 4)
+        self.assertEqual(decision["min_jobs"], 4)
+        self.assertEqual(decision["min_slots"], 4)
+        self.assertEqual(decision["min_slots_for"], ["verify:unit%20tests"])
+
 
 class SlotRangeWorkerTests(LaneCase):
     def receipt(self, lane_id: str) -> dict[str, Any]:

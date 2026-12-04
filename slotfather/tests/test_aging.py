@@ -380,9 +380,13 @@ class CommandTests(SlotCase):
         status = json.loads(self.tool("status", "--json").stdout)
         mine = next(e for e in status["entries"] if e["label"] == "gate")
         self.assertEqual(("interactive", "batch", since), (mine["priority"], mine["reprioritized"], mine["since"]))
-        for bad in (("gate",), ("nobody", "normal"), ("gate", "urgent")):
+        for bad in (("gate",), ("gate", "urgent")):
             with self.subTest(bad=bad):
                 self.assertEqual(2, self.tool("reprioritize", *bad).returncode)
+        missing = self.tool("reprioritize", "nobody", "normal")
+        self.assertEqual(6, missing.returncode)
+        self.assertEqual(1, len(missing.stderr.strip().splitlines()))
+        self.assertNotIn("--help", missing.stderr)
         self.release("one")
         self.finish(one)
         self.started("gate")
