@@ -844,24 +844,60 @@ class StatsMetricsTests(ScratchCase):
             "promoted": {"at": self._iso(base, 150), "sha": "bbbb0001"},
         }), encoding="utf-8")
 
+        # 5. Historical promoted fix lane (no landed.review_class, no .review.json) whose parent's findings
+        # are all marked fixed -> still exempt as kind="fix", NOT counted as promoted_without_finished_review.
+        (state_dir / "fixedparent.json").write_text(json.dumps({
+            "id": "fixedparent",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 5),
+            "landed": {"at": self._iso(base, 50), "merge": "aaaa0005"},
+            "promoted": {"at": self._iso(base, 160), "sha": "bbbb0001"},
+        }), encoding="utf-8")
+        (state_dir / "fixedparent.review.json").write_text(json.dumps({
+            "version": 1,
+            "label": "fixedparent",
+            "lane_created": self._iso(base, 5),
+            "status": "finished",
+            "reviewer": "carbon",
+            "model": "gemini-4-carbon",
+            "finished": self._iso(base, 80),
+            "findings": [
+                {"n": 1, "severity": "P1", "title": "bug", "mark": {"kind": "fixed", "merge": "aaaa0006"}},
+            ],
+        }), encoding="utf-8")
+        (state_dir / "histfix.json").write_text(json.dumps({
+            "id": "histfix",
+            "common_dir": "/repo/.git",
+            "kind": "fix",
+            "review_fix_of": "fixedparent",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 40),
+            "landed": {"at": self._iso(base, 100), "merge": "aaaa0006"},
+            "promoted": {"at": self._iso(base, 160), "sha": "bbbb0001"},
+        }), encoding="utf-8")
+
         with (
             mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(self.tmp / "none-events.jsonl")}),
             mock.patch("lanefather.slots.command", return_value=None),
         ):
             report = history.stats(store, days=7)
             self.assertEqual(report["review"]["p0"], 1)
-            self.assertEqual(report["review"]["p1"], 0)
+            self.assertEqual(report["review"]["p1"], 1)
             self.assertEqual(report["review"]["p2"], 1)
             self.assertEqual(report["review"]["p3"], 0)
-            # p0lane (reviewed), bogusfix (bypassed), badev (bypassed); goodev is exempt.
-            self.assertEqual(report["review"]["promoted_lanes"], 3)
+            # p0lane (reviewed), fixedparent (reviewed), bogusfix (bypassed), badev (bypassed);
+            # goodev and histfix are exempt.
+            self.assertEqual(report["review"]["promoted_lanes"], 4)
             self.assertEqual(report["review"]["promoted_without_finished_review"], 2)
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 history.command(argparse.Namespace(days=7, lane=None, json=False), store)
             text = buf.getvalue()
-            self.assertIn("p0 1, p1 0, p2 1, p3 0", text)
+            self.assertIn("p0 1, p1 1, p2 1, p3 0", text)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,8 @@ import subprocess
 import time
 from typing import Any, cast
 
+from fathers_common.reviews import AUDIT_LABEL_PREFIX, DELTA_LABEL_SUFFIX
+
 from . import admission, config, done, lifecycle, lifetimes, review_record, state, worktrees
 from .errors import LaneError
 from .gitops import common_dir, git, git_ok, main_checkout, worktree_list
@@ -594,9 +596,11 @@ def _log_belongs_to_live_lane(name: str, is_dir: bool, live_ids: set[str]) -> bo
             return label.removeprefix("recheck-") in live_ids
         if label.startswith("review-"):
             rest = label.removeprefix("review-")
-            if rest.startswith("_audit."):
-                rest = rest.removeprefix("_audit.")
-            return rest in live_ids or (rest.endswith("-delta") and rest.removesuffix("-delta") in live_ids)
+            if rest.startswith(AUDIT_LABEL_PREFIX):
+                rest = rest.removeprefix(AUDIT_LABEL_PREFIX)
+            return rest in live_ids or (
+                rest.endswith(DELTA_LABEL_SUFFIX) and rest.removesuffix(DELTA_LABEL_SUFFIX) in live_ids
+            )
         if label.startswith("lane-"):
             rest = label.removeprefix("lane-")
             return (

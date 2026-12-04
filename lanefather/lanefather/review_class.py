@@ -427,12 +427,18 @@ def should_audit(lane_id: str, merge_sha: str, audit_every: int) -> bool:
     return int.from_bytes(digest[:8], "big") % audit_every == 0
 
 
-def valid_fix_parents(record: Record, store: state.Store) -> Iterator[str]:
-    """Yield fix parents on `record` whose review receipts still validate as fix parents."""
+def valid_fix_parents(
+    record: Record,
+    store: state.Store,
+    *,
+    require_open: bool = True,
+) -> Iterator[str]:
+    """Yield fix parents on `record` whose review receipts validate as fix parents."""
     for parent in state.fix_parents(record):
         try:
             review_record.ReviewRecord.fix_parent(
-                store, parent, record["common_dir"], "review exemption refused"
+                store, parent, record["common_dir"], "review exemption refused",
+                require_open=require_open,
             )
         except LaneError:
             continue
@@ -451,8 +457,10 @@ def exemption(
     receipt: dict[str, Any] | None = None,
 ) -> Exemption | None:
     """Return why `record` is exempt from independent lane review, or None if a review is required."""
+    raw_landed: Any = record.get("landed")
+    is_landed = isinstance(raw_landed, dict)
     parents = state.fix_parents(record)
-    if store is not None and parents != list(valid_fix_parents(record, store)):
+    if store is not None and parents != list(valid_fix_parents(record, store, require_open=not is_landed)):
         parents = []
     if len(parents) == 1:
         return Exemption(
@@ -469,8 +477,6 @@ def exemption(
             reason="fix lane",
             message=f"the fix round of the reviews of {joined}, which nobody reviews again",
         )
-    raw_landed: Any = record.get("landed")
-    is_landed = isinstance(raw_landed, dict)
     landed_info = cast(dict[str, Any], raw_landed) if is_landed else {}
     raw_cls = landed_info.get("review_class")
     eff_cls = raw_cls if isinstance(raw_cls, str) and raw_cls in CLASS_RANK else None

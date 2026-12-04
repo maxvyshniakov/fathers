@@ -19,7 +19,7 @@ import subprocess
 from typing import Any, cast
 
 from fathers_common import proc
-from fathers_common.reviews import review_checkout_name
+from fathers_common.reviews import DELTA_LABEL_SUFFIX, review_checkout_name
 
 from . import gitops, journal, lifecycle, state
 from .errors import LaneError
@@ -335,8 +335,8 @@ def live_checkout_info(store: state.Store, label: str) -> tuple[set[Path], dict[
     protected: set[Path] = set()
     pid_liveness: dict[int, bool] = {}
     candidate_labels = [label]
-    if label.endswith("-delta"):
-        base_label = label.removesuffix("-delta")
+    if label.endswith(DELTA_LABEL_SUFFIX):
+        base_label = label.removesuffix(DELTA_LABEL_SUFFIX)
         if base_label:
             candidate_labels.append(base_label)
 
@@ -1421,8 +1421,11 @@ class ReviewRecord:
         lane_id: str,
         common: str,
         refusal: str,
+        *,
+        require_open: bool = True,
     ) -> ReviewRecord:
-        """Validate `lane_id` as a landed lane in `common` whose finished review has unmarked findings."""
+        """Validate `lane_id` as a landed lane in `common` whose finished review has findings
+        (and unmarked findings when `require_open` is true)."""
         parent_record = state.read_json(store.record_path(lane_id))
         if parent_record is None:
             raise LaneError(f"{refusal}: no lane by that name")
@@ -1442,8 +1445,11 @@ class ReviewRecord:
                 f"(reviewed {rev.verdict.reviewed_tip[:10]}, landed {rev.verdict.landed_tip[:10]}); "
                 f"run {store.prog} review {lane_id} to cover the post-review commits first"
             )
-        if not rev.open_findings or rev.raw is None:
-            raise LaneError(f"{refusal}: lane {lane_id} has no finished review with unmarked findings")
+        if require_open:
+            if not rev.open_findings or rev.raw is None:
+                raise LaneError(f"{refusal}: lane {lane_id} has no finished review with unmarked findings")
+        elif not rev.has_finished_receipt or not rev.findings or rev.raw is None:
+            raise LaneError(f"{refusal}: lane {lane_id} has no finished review with findings")
         return rev
 
     # ------------------------------------------------------------------
@@ -1637,7 +1643,7 @@ class ReviewRecord:
                 "status": ReceiptPhase.RUNNING.value,
                 "pid": child.pid,
                 "start": child_start,
-                "checkout": str(store.reviews_dir / f"{label}-checkout-{child.pid}"),
+                "checkout": str(store.reviews_dir / review_checkout_name(label, child.pid)),
                 "log": str(log),
                 "started": started_at,
                 "effort": effort,
@@ -2033,7 +2039,7 @@ class ReviewRecord:
                 "status": ReceiptPhase.RUNNING.value,
                 "pid": child.pid,
                 "start": child_start,
-                "checkout": str(store.reviews_dir / f"{label}-delta-checkout-{child.pid}"),
+                "checkout": str(store.reviews_dir / review_checkout_name(label, child.pid, delta=True)),
                 "log": str(log),
                 "started": started_at,
                 "effort": effort,
