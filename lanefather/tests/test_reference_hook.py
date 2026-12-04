@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+from lanefather import events as lane_events
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -22,6 +24,7 @@ class ReferenceHookTests(unittest.TestCase):
             if not key.startswith(('CODEX_', 'ANTIGRAVITY_', 'T3CODE_', 'T3_'))
         }
         self.env.pop('CLAUDECODE', None)
+        self.env.pop('CLAUDE_CODE_SESSION_ID', None)
         self.env.pop('LANDING_TOKEN', None)
         self.git('init', '-q', '-b', 'dev')
         self.git('config', 'user.email', 'hook@example.invalid')
@@ -82,28 +85,32 @@ class ReferenceHookTests(unittest.TestCase):
 
     def test_antigravity_and_t3_agent_sessions_are_refused_while_empty_variables_pass(self) -> None:
         self.env.pop('CLAUDECODE')
-        for var, value in (
-            ('ANTIGRAVITY_AGENT', '1'),
-            ('ANTIGRAVITY_CONVERSATION_ID', 'conv-1'),
-            ('T3CODE_THREAD_ID', 'thread-1'),
-            ('T3_ACP_MCP_ENDPOINT', 'http://127.0.0.1:0/mcp'),
-        ):
+        session_vars = [var for var, _kind in lane_events.AGENTS] + [
+            'ANTIGRAVITY_AGENT',
+            'T3_ACP_MCP_ENDPOINT',
+            'CODEX_SANDBOX',
+        ]
+        for var in session_vars:
             with self.subTest(var=var):
                 saved = dict(self.env)
                 try:
-                    self.env[var] = value
+                    self.env[var] = 'session-1'
                     result = self.git('update-ref', 'refs/heads/main', self.tip)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f'from an agent session ({var} set)', result.stderr)
                     self.assertEqual(self.git('rev-parse', 'main').stdout.strip(), self.before)
                 finally:
                     self.env = saved
-        # Set-but-empty agent variables and static config/service variables pass in plain human shells.
+        # Set-but-empty agent variables and non-session config/service variables pass in plain human shells.
         self.env['ANTIGRAVITY_AGENT'] = ''
         self.env['T3CODE_THREAD_ID'] = ''
         self.env['ANTIGRAVITY_CLI_PATH'] = '/usr/local/bin/agy'
+        self.env['ANTIGRAVITY_APP_DATA_DIR'] = '/tmp/antigravity-data'
         self.env['T3CODE_HOME'] = '/tmp/t3'
+        self.env['T3_PORT'] = '4040'
+        self.env['T3CODE_CUSTOM_FLAG'] = '1'
         self.env['CODEX_HOME'] = '/tmp/codex'
+        self.env['CODEX_MODEL'] = 'gpt-5.4'
         self.env['T3CODE_LAN'] = '1'
         self.env['T3_BOOT_SERVICE_UNIT'] = 't3.service'
         self.env['T3_SERVICE_LAUNCHER_CONTEXT'] = 'systemd'

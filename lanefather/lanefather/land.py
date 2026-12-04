@@ -439,8 +439,8 @@ def merge(
             eff_cls_onto, _ = review_class.effective_class(
                 record, lane_stats, store.project, root=main, is_fix_lane=is_fix_lane, receipt=receipt,
             )
-            class_exempt = eff_cls_onto in ("none", "evidence") and not class_problems
-            if not reviewed and not class_exempt and not review.review_exemption(record, store):
+            class_exempt = review_class.is_class_exempt(eff_cls_onto, class_problems)
+            if not reviewed and not class_exempt and review_class.exemption(record, store, receipt=receipt) is None:
                 if not force_reason:
                     raise LaneError(f"land refused: {integration} is on {onto}, which promote would not hold for "
                                     f"this lane's review ({words}); run {prog} review {lane_id} and mark its "

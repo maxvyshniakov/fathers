@@ -180,16 +180,20 @@ ticket.`
 
 ### Review before landing
 
-`lanefather review <id>` also works on an active lane with a clean worktree and commits beyond its base, beside
-`lanefather check` (fathers#242). The review receipt records `tip`, `tree` and `pre_land: true`. Findings can be fixed
-in the same lane and marked with `--mark N fixed:<sha|id>` or `rejected:<reason>` before landing.
+Non-exempt lanes require a finished pre-land review before `lanefather land <id>` will merge them (fathers#242). Run
+`lanefather review <id>` on an active lane with a clean worktree and commits beyond its base, beside `lanefather check`
+(or record an external review with `lanefather review <id> --record <file> --reviewer <alias>`). The review receipt
+records `tip`, `tree` and `pre_land: true`. Findings can be fixed in the same lane and marked with
+`--mark N fixed:<sha|id>` or `rejected:<reason>` before landing.
 
-- When a lane's pre-land review is finished and every finding is marked, `land` counts the lane as reviewed: no
-  post-land review is started and the lane is not held for its review (unless `--keep` was passed).
-- `land` refuses if the pre-land review is still running, incomplete, or has unmarked findings, or if the lane has
-  unreviewed commits after the reviewed SHA that are not referenced by a `fixed:<sha>` mark (a clean merge of the
-  integration branch that leaves the lane's own diff unchanged does not invalidate the review). `--force-reason`
-  overrides and is logged.
+- When a lane's pre-land review is finished and every blocking finding is marked, `land` counts the lane as reviewed:
+  no post-land review is started and the lane is not held for its review (unless `--keep` was passed).
+- `land` refuses if the lane has no pre-land review (`Absent`), if the pre-land review died (`Died`), failed
+  (`Failed`), has incomplete recovered evidence (`PartialEvidence`), is still running (`Running`), has an incomplete
+  required panel (`PartialPanel`), has unmarked blocking findings, is `double`-class with fewer than two distinct
+  finished reviewers, or has unreviewed commits after the reviewed SHA that are not referenced by a `fixed:<sha>` mark
+  (a clean merge of the integration branch that leaves the lane's own diff unchanged does not invalidate the review).
+  `--force-reason` overrides and is logged.
 - `list`, `status` and `show` display `reviewed before land at <sha>` for a lane with a completed pre-land review.
 
 ### Stale reviews and delta reviews
@@ -1014,7 +1018,7 @@ Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tab
 - `overrides`: `--force-reason` override counts (`total`, `lane`, `promote`, `by_command`), ranked `reasons` and
   `promote_reasons`, per-batch `batches` (grouped by promote SHA or `"unpromoted"`, with override counts, reasons, and
   fix lanes), and `fix_lanes` (`total`, `single`, `batch`, `lanes` with `id`, `fix_of`, `batch`).
-- `review`: `reviewed_lanes`, `findings` (plus `p1`, `p2`, `p3`, `fixed`, `rejected`, `unmarked`), `findings_per_lane`,
+- `review`: `reviewed_lanes`, `findings` (plus `p0`, `p1`, `p2`, `p3`, `fixed`, `rejected`, `unmarked`), `findings_per_lane`,
   `fixed_share`, `rejected_share`, `unmarked_share`, `promoted_lanes`, `promoted_without_finished_review`,
   `promoted_without_finished_review_share`, `unreadable_answers`, and `gate` (`held`, `overridden`) counting held items
   and override events recorded in review-gate `override` events.
@@ -1033,7 +1037,7 @@ writes them; Godfather's Settings section goes through it.
 
 | Key | Values | Read by | Environment that wins |
 | --- | --- | --- | --- |
-| `review.start` | `auto` (default), `manual` | land: start the lane's review in the background, or leave it for `review ID` | `LANEFATHER_REVIEW_START` |
+| `review.start` | `auto` (default), `manual` | forced lands (`--force-reason`), stale delta reviews (`land`/`promote`), post-hoc audit samples (`promote`), and `promote --ship` overall reviews: start them in the background or print the `review` command instead | `LANEFATHER_REVIEW_START` |
 | `rerun.wait` | seconds, `90`, `15m`, `1h` (default 3300, at most 86400) | a red check's rerun: how long it waits for its lease | `LANEFATHER_RERUN_WAIT` |
 | `slots.priority.<phase>` | `project` (default), `interactive`, `normal`, `batch` | each phase's [slot priority](#slot-priorities), above the project's `[slots.priority]` | `LANEFATHER_PRIORITY_<PHASE>`, `LANEFATHER_PRIORITY` |
 | `host.min_disk_gb` | `auto` (default; shown and saved as `0`), or decimal GB up to 100000 (`150`, `60.5`, `1.5e2`) | start, `capabilities` and a project hook: the [free-disk floor](#finishing-lanes) | `LANEFATHER_MIN_DISK_GB` (and its other names) |

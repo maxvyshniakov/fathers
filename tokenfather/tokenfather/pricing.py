@@ -7,13 +7,11 @@ from pathlib import Path
 import tomllib
 from typing import Any
 
+from fathers_common.agents import HARNESS_FAMILIES
+
 from .schema import LONG_TTL_SECONDS, SHORT_TTL_SECONDS, ProviderCachePolicy, RequestRecord, as_dict
 
-ADAPTER_FAMILY: dict[str, str] = {
-    "claude-code": "anthropic",
-    "antigravity": "google",
-    "codex": "openai",
-}
+ADAPTER_FAMILY: dict[str, str] = HARNESS_FAMILIES
 
 DEFAULT_PROVIDER_CACHE_POLICIES: dict[str, ProviderCachePolicy] = {
     "anthropic": ProviderCachePolicy(

@@ -26,6 +26,8 @@ import re
 import subprocess
 from typing import Any
 
+from fathers_common.reviews import DELTA_LABEL_SUFFIX
+
 from . import admission, config, events, host, journal, lifecycle, receipts, registry, state
 from .errors import LaneError
 from .gitops import main_checkout
@@ -66,8 +68,12 @@ def latest_logs(directory: Path, ids: set[str]) -> dict[str, dict[str, str]]:
                     continue
                 if rest in ids:
                     owner, phase = rest, name
-                elif name == "review" and rest.endswith("-delta") and rest.removesuffix("-delta") in ids:
-                    owner, phase = rest.removesuffix("-delta"), name
+                elif (
+                    name == "review"
+                    and rest.endswith(DELTA_LABEL_SUFFIX)
+                    and rest.removesuffix(DELTA_LABEL_SUFFIX) in ids
+                ):
+                    owner, phase = rest.removesuffix(DELTA_LABEL_SUFFIX), name
                 elif name == "check":
                     for suffix, kind in (("-alone", "rerun"), ("-base", "base")):
                         if rest.endswith(suffix) and rest.removesuffix(suffix) in ids:

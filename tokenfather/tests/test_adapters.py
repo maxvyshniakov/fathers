@@ -341,6 +341,100 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertTrue(r2[1].cache_miss)
         self.assertEqual("wake_after_ttl", r2[1].cache_miss_reason)
 
+    def test_antigravity_t3_role_is_authoritative_and_text_matches_only_explicit_headers(self) -> None:
+        from unittest import mock
+
+        from tokenfather.adapters.antigravity import T3ThreadInfo
+
+        logs_dir = (self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "abc" / "brain" / "conv-main"
+                    / ".system_generated" / "logs")
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        lines = [
+            json.dumps({
+                "type": "SYSTEM_MESSAGE", "created_at": "2026-11-21T04:00:00Z",
+                "content": "<subagents>\nYou can invoke a subagent using invoke_subagent.\n</subagents>",
+            }),
+            json.dumps({
+                "type": "USER_INPUT", "created_at": "2026-11-21T04:00:01Z",
+                "content": "Please check why the subagent failed yesterday.",
+            }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "created_at": "2026-11-21T04:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 50,
+            }),
+        ]
+
+        # Without T3 metadata: <subagents> docs and incidental mentions stay "main".
+        adapter = AntigravityAdapter()
+        cursor: dict[str, object] = {}
+        recs = adapter.parse_lines(transcript, lines, cursor, "testhost")
+        self.assertEqual("main", recs[0].agent_role)
+
+        # Without T3 metadata: explicit header "Act as the implementation sub-agent" -> "subagent".
+        sub_lines = [
+            json.dumps({
+                "type": "USER_INPUT", "created_at": "2026-11-21T04:00:01Z",
+                "content": "Act as the implementation sub-agent for this task.",
+            }),
+            lines[2],
+        ]
+        recs_sub = adapter.parse_lines(transcript, sub_lines, {}, "testhost")
+        self.assertEqual("subagent", recs_sub[0].agent_role)
+
+        # With T3 metadata saying is_subagent=False: overrides stale cursor and even an explicit header.
+        fake_index = mock.Mock()
+        fake_index.lookup.return_value = T3ThreadInfo(
+            thread_id="t3-main-1", workspace="/Users/test/fathers", is_subagent=False,
+        )
+        with mock.patch.object(adapter, "_get_t3_index", return_value=fake_index):
+            recs_t3_main = adapter.parse_lines(
+                transcript, sub_lines, {"agent_role": "subagent"}, "testhost",
+            )
+            self.assertEqual("main", recs_t3_main[0].agent_role)
+
+        # With T3 metadata saying is_subagent=True: authoritative "subagent".
+        fake_index.lookup.return_value = T3ThreadInfo(
+            thread_id="t3-sub-1", workspace="/Users/test/fathers", is_subagent=True,
+        )
+        with mock.patch.object(adapter, "_get_t3_index", return_value=fake_index):
+            recs_t3_sub = adapter.parse_lines(transcript, lines, {}, "testhost")
+            self.assertEqual("subagent", recs_t3_sub[0].agent_role)
+
+    def test_antigravity_load_full_steps_streams_slim_needed_steps_only(self) -> None:
+        from tokenfather.adapters import antigravity
+
+        load_full_steps = antigravity._load_full_steps  # pyright: ignore[reportPrivateUsage]
+
+        logs_dir = (self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "abc" / "brain" / "conv-full"
+                    / ".system_generated" / "logs")
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        full = logs_dir / "transcript_full.jsonl"
+        full.write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "content": "old content", "tool_output": "x" * 10000}),
+                json.dumps({"step_index": 1, "content": "unneeded", "tool_output": "y" * 10000}),
+                json.dumps({
+                    "step_index": 2,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.py"}}],
+                    "tool_output": "z" * 10000,
+                }),
+                json.dumps({"step_index": 0, "content": "Worktree: /Users/test/fathers/.claude/worktrees/lane-x"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # Empty needed_steps -> empty dict.
+        self.assertEqual({}, load_full_steps(transcript, set()))
+
+        # Only needed steps returned, slimmed to content/tool_calls, last-write-wins for step 0.
+        loaded = load_full_steps(transcript, {0, 2})
+        self.assertEqual({0, 2}, set(loaded))
+        self.assertEqual({"content": "Worktree: /Users/test/fathers/.claude/worktrees/lane-x"}, loaded[0])
+        self.assertEqual({"tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.py"}}]}, loaded[2])
+        self.assertNotIn("tool_output", loaded[2])
+
 
 if __name__ == "__main__":
     unittest.main()

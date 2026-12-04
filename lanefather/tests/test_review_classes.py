@@ -565,6 +565,108 @@ double = ["lib/core/**"]
         # Audit label cannot collide with valid lane ids.
         self.assertEqual(review_class.audit_label("flaglane"), "_audit.flaglane")
 
+    def test_unified_exemption_and_is_class_exempt(self) -> None:
+        self.assertTrue(review_class.is_class_exempt("none"))
+        self.assertTrue(review_class.is_class_exempt("evidence"))
+        self.assertFalse(review_class.is_class_exempt("none", ["problem"]))
+        self.assertFalse(review_class.is_class_exempt("full"))
+        self.assertFalse(review_class.is_class_exempt("double"))
+
+        # Unlanded `--review none` lane is not exempted by `exemption()` so direct `review <id>` still runs.
+        unlanded = {"id": "u1", "review_class": "none", "common_dir": str(self.repo / ".git")}
+        self.assertIsNone(review_class.exemption(unlanded))
+
+        # Landed `none` lane is exempt; `kind == "fix"` without valid fix_parents is not.
+        landed_none = {
+            "id": "l1",
+            "review_class": "none",
+            "common_dir": str(self.repo / ".git"),
+            "landed": {"review_class": "none", "review_class_reason": "docs"},
+        }
+        ex = review_class.exemption(landed_none)
+        self.assertIsNotNone(ex)
+        assert ex is not None
+        self.assertEqual((ex.kind, ex.review_class), ("none", "none"))
+
+        bogus_fix = {"id": "f1", "kind": "fix", "common_dir": str(self.repo / ".git")}
+        self.assertIsNone(review_class.exemption(bogus_fix))
+
+        bad_ev = {
+            "id": "e1",
+            "review_class": "evidence",
+            "review_evidence": {"decision": "2026-11-24: ok"},
+            "common_dir": str(self.repo / ".git"),
+            "landed": {"review_class": "evidence"},
+        }
+        self.assertIsNone(review_class.exemption(bad_ev))
+
+    def test_landed_fix_lane_keeps_fix_kind_after_parent_findings_marked_fixed(self) -> None:
+        from lanefather import config as lf_config
+        from lanefather import review_gate
+        from lanefather import state as lf_state
+
+        self._configure_classes("""\
+[review.classes]
+none = ["docs/**"]
+full = ["lib/**"]
+audit_every = 1
+""")
+        self.git(self.repo, "branch", "dev")
+
+        # 1. Parent lane lands and gets a finished review with an unmarked P1 finding.
+        wt = self.created("parent", "lib/**")
+        self.commit(wt, {"lib/api.txt": "foo\nparent\n"})
+        self.lane("check", "parent")
+        self.lane("land", "parent", "--force-reason", "test post-land review")
+        report = self.tmp / "parent-p1.md"
+        report.write_text(ONE_P1_REPORT)
+        self.lane("review", "parent", "--record", str(report), "--reviewer", "carbon")
+
+        # 2. Create and land the follow-up fix lane while parent finding #1 is still open.
+        self.lane("review", "parent", "--fix-lane")
+        fix_rec = self.record("parent-review-fixes")
+        fix_wt = pathlib.Path(fix_rec["worktree"])
+        self.git(fix_wt, "checkout", "-B", fix_rec["branch"])
+        self.commit(fix_wt, {"lib/api.txt": "foo\nparent\nfixed\n"})
+        self.lane("check", "parent-review-fixes")
+        self.lane("land", "parent-review-fixes")
+
+        # 3. Also start an unlanded second fix lane before marking parent #1 fixed.
+        self.lane("start", "active-fix", "--ticket", "404", "--claims", "lib/**", "--fix-of", "parent", "--create")
+
+        # 4. Mark parent finding #1 fixed (required before promote).
+        self.lane("review", "parent", "--mark", "1", "fixed:parent-review-fixes")
+
+        cfg = lf_config.load(self.integration / ".lanefather.toml")
+        store = lf_state.Store(cfg, directory=self.state)
+
+        # Active (unlanded) fix lane loses exemption once parent findings are all marked.
+        self.assertIsNone(review_class.exemption(store.load("active-fix"), store))
+
+        # Landed fix lane with landed.review_class="none" keeps kind="fix" (not kind="none").
+        landed_fix = store.load("parent-review-fixes")
+        self.assertEqual(landed_fix["landed"]["review_class"], "none")
+        ex = review_class.exemption(landed_fix, store)
+        self.assertIsNotNone(ex)
+        assert ex is not None
+        self.assertEqual(ex.kind, "fix")
+
+        # Historical landed fix lane without landed.review_class also keeps kind="fix".
+        hist_fix = dict(landed_fix)
+        hist_fix["landed"] = {k: v for k, v in landed_fix["landed"].items() if k != "review_class"}
+        ex_hist = review_class.exemption(hist_fix, store)
+        self.assertIsNotNone(ex_hist)
+        assert ex_hist is not None
+        self.assertEqual(ex_hist.kind, "fix")
+
+        # Promote and review_gate never include the fix lane in exempt_lanes or spawn --audit.
+        sha = self.tip()
+        gate = review_gate.gate_report(store, str(self.integration), str(self.repo / ".git"), sha)
+        self.assertEqual(gate["exempt_lanes"], [])
+        promote_out = self.lane("promote", sha, "--no-push", "--wait", "0")
+        self.assertNotIn("review class none: lane parent-review-fixes", promote_out)
+        self.assertFalse((self.state / f"{review_class.audit_label('parent-review-fixes')}.review.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -680,6 +680,21 @@ class VerifyArchitectureGuardTests(unittest.TestCase):
                             imported_checks.append(f"{mod_name}:{node.lineno}: from {node.module} import checks")
             self.assertEqual(imported_checks, [])
 
+    def test_no_hardcoded_review_naming_literals_outside_common_reviews(self) -> None:
+        """Review checkout/audit/delta naming constants live in `fathers_common.reviews` (fathers#273)."""
+        forbidden = ("-checkout-", "_audit.", "-delta")
+        violations: list[str] = []
+        for path in _pkg_files():
+            idx = _index_file(path)
+            for const in idx.str_constants:
+                if id(const) in idx.docstring_ids:
+                    continue
+                val = str(const.value)
+                for token in forbidden:
+                    if token in val:
+                        violations.append(f"{path.name}:{const.lineno}: hardcoded {token!r} in {val!r}")
+        self.assertEqual(violations, [], "\n".join(violations))
+
 
 if __name__ == "__main__":
     unittest.main()

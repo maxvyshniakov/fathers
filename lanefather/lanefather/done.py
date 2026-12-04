@@ -208,13 +208,17 @@ def evaluate_completion(
 
 
 def _effective_review_verdict(store: state.Store, record: Record) -> review_record.ReviewVerdict:
-    """Resolve a lane's review verdict, including batch coverage and `double` 2-reviewer enforcement."""
+    """Resolve a lane's review verdict, including batch coverage, exemptions, and `double` 2-reviewer enforcement."""
     lane_id = str(record["id"])
     rev = review_record.ReviewRecord.load(store, lane_id, record=record)
     if isinstance(rev.verdict, (review_record.Absent, review_record.Failed, review_record.Died)):
         batch_rev = review_gate.covering_batch_review(store, record)
         if batch_rev is not None:
             rev = batch_rev
+    if isinstance(rev.verdict, review_record.Absent):
+        ex = review_class.exemption(record, store)
+        if ex is not None:
+            return review_record.Exempt(reason=ex.message)
     raw_landed: Any = record.get("landed")
     eff_cls = (
         cast(dict[str, Any], raw_landed).get("review_class")

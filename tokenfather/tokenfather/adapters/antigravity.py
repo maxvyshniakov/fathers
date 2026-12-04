@@ -13,6 +13,8 @@ import re
 import sqlite3
 from typing import Any
 
+from fathers_common.reviews import extract_review_checkout_root
+
 from ..pricing import policy_for_provider
 from ..schema import (
     ProviderCachePolicy,
@@ -31,7 +33,14 @@ WORKTREE_HEADER_RE = re.compile(r"(?:^|\n)\s*Worktree:\s*(/\S+)")
 GIT_C_RE = re.compile(r"""git\s+-C\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 CD_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 WORKTREE_PATH_RE = re.compile(r"^(.+/\.claude/worktrees/[^/]+)(?:/.*)?$")
-CHECKOUT_PATH_RE = re.compile(r"^(.+/[^/]+-checkout-\d+)(?:/.*)?$")
+SUBAGENT_HEADER_RE = re.compile(
+    r"(?:^|\n)\s*(?:"
+    r"you are (?:running as )?(?:a |an |the )?(?:[\w-]+\s+){0,3}?sub-?agent\b"
+    r"|act as (?:a |an |the )?(?:[\w-]+\s+){0,3}?sub-?agent\b"
+    r"|role:\s*[^\n]*\bsub-?agent\b"
+    r")",
+    re.IGNORECASE,
+)
 
 PATH_ARG_KEYS = (
     "Cwd",
@@ -251,11 +260,10 @@ def _infer_repo_root(raw_path: str, cache: dict[str, str]) -> str:
         result = wt_match.group(1)
         cache[cleaned] = result
         return result
-    co_match = CHECKOUT_PATH_RE.match(cleaned)
-    if co_match:
-        result = co_match.group(1)
-        cache[cleaned] = result
-        return result
+    co_root = extract_review_checkout_root(cleaned)
+    if co_root:
+        cache[cleaned] = co_root
+        return co_root
 
     cache[cleaned] = ""
     return ""
@@ -285,7 +293,9 @@ def _extract_text_workspace(content: str) -> str:
     return ""
 
 
-def _load_full_steps(path: Path) -> dict[int, dict[str, Any]]:
+def _load_full_steps(path: Path, needed_steps: set[int]) -> dict[int, dict[str, Any]]:
+    if not needed_steps:
+        return {}
     full_path = path.with_name("transcript_full.jsonl")
     if not full_path.is_file():
         return {}
@@ -303,8 +313,15 @@ def _load_full_steps(path: Path) -> dict[int, dict[str, Any]]:
                 if obj is None:
                     continue
                 step_idx = obj.get("step_index")
-                if isinstance(step_idx, int) and not isinstance(step_idx, bool):
-                    steps[step_idx] = obj
+                if isinstance(step_idx, int) and not isinstance(step_idx, bool) and step_idx in needed_steps:
+                    slim: dict[str, Any] = {}
+                    content = obj.get("content")
+                    if isinstance(content, str):
+                        slim["content"] = content
+                    tool_calls = as_list(obj.get("tool_calls"))
+                    if tool_calls is not None:
+                        slim["tool_calls"] = tool_calls
+                    steps[step_idx] = slim
     except OSError:
         return {}
     return steps
@@ -384,28 +401,19 @@ class AntigravityAdapter:
         explicit_cwd = str(cursor.get("explicit_cwd") or "")
         cwd = str(explicit_cwd or t3_workspace or cursor.get("cwd") or meta_cwd or "")
 
-        agent_role = str(cursor.get("agent_role") or meta.get("agent_role") or "main")
-        if t3_info is not None and t3_info.is_subagent:
-            agent_role = "subagent"
-        meta_role = str(meta.get("role", "")).lower()
-        if "subagent" in meta_role or "sub-agent" in meta_role:
-            agent_role = "subagent"
+        if t3_info is not None:
+            agent_role = "subagent" if t3_info.is_subagent else "main"
+        else:
+            agent_role = str(cursor.get("agent_role") or meta.get("agent_role") or "main")
+            meta_role = str(meta.get("role", "")).lower()
+            if "subagent" in meta_role or "sub-agent" in meta_role:
+                agent_role = "subagent"
         agent_type = str(cursor.get("agent_type") or meta.get("agent_type") or "antigravity")
         compacted = bool(cursor.get("compacted", False))
         prefix_mutated = bool(cursor.get("prefix_mutated", False))
 
-        full_steps: dict[int, dict[str, Any]] | None = None
-        root_cache: dict[str, str] = {}
-
-        def _get_full_step(step_idx: Any) -> dict[str, Any] | None:
-            nonlocal full_steps
-            if not isinstance(step_idx, int) or isinstance(step_idx, bool):
-                return None
-            if full_steps is None:
-                full_steps = _load_full_steps(path)
-            return full_steps.get(step_idx)
-
-        records: list[RequestRecord] = []
+        parsed_lines: list[tuple[int, dict[str, Any], set[str]]] = []
+        needed_steps: set[int] = set()
         for idx, raw in enumerate(lines):
             line_no = line_offset + idx
             stripped = raw.strip()
@@ -417,10 +425,30 @@ class AntigravityAdapter:
                 continue
             if obj is None:
                 continue
-
-            step_type = obj.get("type")
             trunc_raw = as_list(obj.get("truncated_fields"))
             trunc_fields: set[str] = {str(f) for f in trunc_raw} if trunc_raw is not None else set()
+            parsed_lines.append((line_no, obj, trunc_fields))
+            raw_step_idx = obj.get("step_index")
+            if isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool):
+                step_type = obj.get("type")
+                if (step_type in ("USER_INPUT", "SYSTEM_MESSAGE") and "content" in trunc_fields) or (
+                    step_type == "PLANNER_RESPONSE"
+                    and "tool_calls" in trunc_fields
+                    and f"{conv_id}:step:{raw_step_idx}" not in seen_ids
+                ):
+                    needed_steps.add(raw_step_idx)
+
+        full_steps: dict[int, dict[str, Any]] = _load_full_steps(path, needed_steps) if needed_steps else {}
+        root_cache: dict[str, str] = {}
+
+        def _get_full_step(step_idx: Any) -> dict[str, Any] | None:
+            if not isinstance(step_idx, int) or isinstance(step_idx, bool):
+                return None
+            return full_steps.get(step_idx)
+
+        records: list[RequestRecord] = []
+        for line_no, obj, trunc_fields in parsed_lines:
+            step_type = obj.get("type")
 
             if step_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
                 content = obj.get("content")
@@ -433,8 +461,7 @@ class AntigravityAdapter:
                     if extracted_ws:
                         explicit_cwd = extracted_ws
                         cwd = extracted_ws
-                    lower_content = content.lower()
-                    if "sub-agent" in lower_content or "subagent" in lower_content:
+                    if t3_info is None and SUBAGENT_HEADER_RE.search(content):
                         agent_role = "subagent"
                 continue
 

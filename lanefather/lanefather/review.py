@@ -29,6 +29,9 @@ import time
 import tomllib
 from typing import Any, cast
 
+from fathers_common import agents as _common_agents
+from fathers_common.reviews import delta_label
+
 from . import (
     claims,
     config,
@@ -70,18 +73,9 @@ def asked_reviewers(args: Any, project: config.Config = config.DEFAULT) -> tuple
 
 # The family of a harness that runs one family only (lanefather.events.actor), for the role's `not_family`. T3 Code
 # runs Claude, Codex or Antigravity, so only its recorded model tells (fathers#201).
-FAMILIES = {"claude-code": "anthropic", "codex": "openai", "antigravity": "google"}
-MODEL_FAMILIES = (("claude-", "anthropic"), ("gpt-", "openai"), ("gemini-", "google"))
-
-
-def _agent_family(kind: str, model: str) -> str | None:
-    """The family of one recorded agent: its model's when the model names one, else its harness's when that runs
-    one family only."""
-    lowered = model.strip().lower()
-    for prefix, family in MODEL_FAMILIES:
-        if lowered.startswith(prefix):
-            return family
-    return FAMILIES.get(kind)
+FAMILIES = _common_agents.HARNESS_FAMILIES
+MODEL_FAMILIES = _common_agents.MODEL_FAMILIES
+_agent_family = _common_agents.agent_family
 
 
 def implementer_family(store: state.Store, lane_id: str) -> str | None:
@@ -117,49 +111,12 @@ def documentation_only(paths: list[str], project: config.Config = config.DEFAULT
 
 
 def valid_fix_parents(record: Record, store: state.Store) -> Iterator[str]:
-    for parent in state.fix_parents(record):
-        try:
-            review_record.ReviewRecord.fix_parent(
-                store, parent, record["common_dir"], "review exemption refused"
-            )
-        except LaneError:
-            continue
-        yield parent
+    return review_class.valid_fix_parents(record, store)
 
 
 def review_exemption(record: Record, store: state.Store | None = None) -> str | None:
-    parents = state.fix_parents(record)
-    if store is not None and parents != list(valid_fix_parents(record, store)):
-        parents = []
-    if len(parents) == 1:
-        return f"the fix round of {parents[0]}'s review, which nobody reviews again"
-    if parents:
-        return (
-            f"the fix round of the reviews of {', '.join(parents[:-1])} and {parents[-1]}, which nobody reviews "
-            "again"
-        )
-    raw_landed: Any = record.get("landed")
-    landed_info = cast(dict[str, Any], raw_landed) if isinstance(raw_landed, dict) else {}
-    raw_cls = landed_info.get("review_class")
-    eff_cls = raw_cls if isinstance(raw_cls, str) and raw_cls in review_class.CLASS_RANK else None
-    declared = review_class.declared_class(record)
-    if eff_cls in ("full", "double") or declared in ("full", "double"):
-        return None
-    raw_why = landed_info.get("review_class_reason")
-    eff_why = raw_why.strip() if isinstance(raw_why, str) and raw_why.strip() else ""
-    has_rules = store is not None and store.project.review_classes.has_rules()
-    if eff_cls == "none":
-        if landed_info.get("docs_only") and declared is None and not has_rules:
-            return "documentation only: it changes only *.md and docs/** outside the steering files"
-        return f"review class none: {eff_why}" if eff_why else "review class none"
-    if eff_cls == "evidence":
-        if declared != "evidence" or review_class.evidence_problem(record) is not None:
-            return None
-        detail = eff_why or review_class.evidence_summary(record)
-        return f"review class evidence: {detail}"
-    if not has_rules and landed_info.get("docs_only"):
-        return "documentation only: it changes only *.md and docs/** outside the steering files"
-    return None
+    ex = review_class.exemption(record, store)
+    return ex.message if ex is not None else None
 
 
 def review_range(record: Record) -> tuple[str, str]:
@@ -725,7 +682,7 @@ def spawn_delta_review(
     lane_id = str(record["id"])
     main = main_checkout(record["common_dir"])
     tree = git(main, "rev-parse", landed_tip + "^{tree}")
-    log = store.log_path(f"review-{lane_id}-delta")
+    log = store.log_path(f"review-{delta_label(lane_id)}")
     rev = review_record.ReviewRecord.spawn_and_begin_delta(
         store,
         lane_id,
@@ -805,10 +762,11 @@ def perform_delta_review(
     evidence: dict[str, Any] = {}
     error_text: str | None = None
     try:
-        with terminable(), worktrees.review_checkout(store, main, f"{lane_id}-delta", landed_tip) as checkout:
+        d_label = delta_label(lane_id)
+        with terminable(), worktrees.review_checkout(store, main, d_label, landed_tip) as checkout:
             standards = coding_standards(main, landed_tip, store.project)
             answer = runner.run(
-                f"{lane_id}-delta",
+                d_label,
                 checkout,
                 reviewer.Request(
                     standards,
@@ -1665,7 +1623,8 @@ def compare(args: Any, store: state.Store) -> int:
         lines.append(
             f"  {view.get('reviewer')!s:<{width}}  {view.get('model')} {view.get('effort')}: "
             + (
-                f"{counts['findings']} findings (p1 {counts['p1']}, p2 {counts['p2']}, p3 {counts['p3']}), "
+                f"{counts['findings']} findings "
+                f"(p0 {counts['p0']}, p1 {counts['p1']}, p2 {counts['p2']}, p3 {counts['p3']}), "
                 f"fixed {counts['fixed']}, rejected {counts['rejected']}, unmarked {counts['unmarked']}"
                 if view.get("status") == "finished"
                 else f"{view.get('status')}: {view.get('error') or view.get('reason')}"
@@ -2631,7 +2590,7 @@ def pre_land_review_problem(
         eff_cls, _ = review_class.effective_class(
             record, lane_stats, store.project, root=main, is_fix_lane=False, receipt=receipt,
         )
-        exempt = eff_cls in ("none", "evidence") and not cls_problems
+        exempt = review_class.is_class_exempt(eff_cls, cls_problems)
     if exempt and isinstance(
         verdict, (review_record.Absent, review_record.Failed, review_record.Died, review_record.PartialEvidence)
     ):

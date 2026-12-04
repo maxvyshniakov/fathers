@@ -49,6 +49,10 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Fixed
 
+- `AntigravityAdapter` now treats `t3_info.is_subagent` as authoritative when T3 knows the thread (falling back to
+  explicit subagent headers only when T3 metadata is absent), streams `transcript_full.jsonl` in a single pass keeping
+  only `content` and `tool_calls` for needed truncated steps, and shares review-label/checkout and agent-family
+  mappings with Lanefather via `fathers_common` (`fathers#273`).
 - CLI usage refusals (`report --since`/`--until`, `changelog --since`, and parser errors) now follow `docs/cli.md`
   strictly (exit `2`, empty stdout, two-line stderr with `Try 'tokenfather <command> --help'.`), and `OSError` at the
   CLI boundary exits `1` with a single-line `tokenfather: <reason>` message and no traceback (`fathers#266`).

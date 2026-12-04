@@ -406,6 +406,60 @@ class OC4PreLandReviewAndPromotePruneTests(LaneCase):
             )
         )
 
+    def test_review_gate_excludes_landed_fix_lane_from_exempt_lanes_after_parent_marked_fixed(self) -> None:
+        from lanefather import review_class, review_gate
+        from lanefather import state as lf_state
+
+        self.git(self.repo, "branch", "dev")
+        wt = self.created("par", "lib/par.txt")
+        self.commit(wt, {"lib/par.txt": "parent\n"})
+        self.lane("check", "par")
+        self.lane("land", "par", "--force-reason", "test post-land review")
+
+        p1_report = self.tmp / "par-p1.md"
+        p1_report.write_text(textwrap.dedent("""\
+            Bug found.
+
+            ```json
+            {"findings": [{"severity": "P1", "category": "bug", "file": "lib/par.txt", "line": 1,
+                           "title": "missing check", "detail": "add guard"}]}
+            ```
+        """))
+        self.lane("review", "par", "--record", str(p1_report), "--reviewer", "carbon")
+        self.lane("review", "par", "--fix-lane")
+        fix_rec = self.record("par-review-fixes")
+        fix_wt = pathlib.Path(fix_rec["worktree"])
+        self.git(fix_wt, "checkout", "-B", fix_rec["branch"])
+        self.commit(fix_wt, {"lib/par.txt": "parent\nfixed\n"})
+        self.lane("check", "par-review-fixes")
+        self.lane("land", "par-review-fixes")
+        self.lane("review", "par", "--mark", "1", "fixed:par-review-fixes")
+
+        cfg = config.load(self.integration / ".lanefather.toml")
+        store = lf_state.Store(cfg, directory=self.state)
+        sha = self.tip()
+
+        # With landed.review_class="none" (post-fathers#252).
+        gate = review_gate.gate_report(store, str(self.integration), str(self.repo / ".git"), sha)
+        self.assertEqual(gate["exempt_lanes"], [])
+        self.assertEqual(gate["unfinished"], [])
+        self.assertEqual(gate["blocking"], [])
+
+        # Historical fix lane without landed.review_class and without .review.json still passes gate as kind="fix".
+        fix_path = store.record_path("par-review-fixes")
+        fix_data = json.loads(fix_path.read_text(encoding="utf-8"))
+        fix_data["landed"].pop("review_class", None)
+        fix_path.write_text(json.dumps(fix_data), encoding="utf-8")
+        (self.state / "par-review-fixes.review.json").unlink(missing_ok=True)
+        ex = review_class.exemption(store.load("par-review-fixes"), store)
+        self.assertIsNotNone(ex)
+        assert ex is not None
+        self.assertEqual(ex.kind, "fix")
+        hist_gate = review_gate.gate_report(store, str(self.integration), str(self.repo / ".git"), sha)
+        self.assertEqual(hist_gate["exempt_lanes"], [])
+        self.assertEqual(hist_gate["unfinished"], [])
+        self.assertEqual(hist_gate["blocking"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

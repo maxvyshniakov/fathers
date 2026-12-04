@@ -20,9 +20,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
     derived view (`note | waived | exempt | undeclared`) in `status --json` (and `specifier undeclared` in `status`
     text), and a `specifier` block plus `Specifier:` summary line in `stats`.
 - `lanefather stats` includes a `health` diagnostics block (JSON and text, plus corresponding fields under `review`)
-  reporting promoted lanes that bypassed finished review via `--override` (excluding exempt `docs_only`, fix, `none`,
-  and `evidence` lanes from `promoted_lanes`, and counting batch-covered promoted lanes as reviewed) and the count of
-  unreadable JSON review answers (`fathers#272`).
+  reporting promoted lanes that bypassed finished review (for example via `--force-reason`) (excluding exempt
+  `docs_only`, fix, `none`, and `evidence` lanes from `promoted_lanes`, and counting batch-covered promoted lanes as
+  reviewed) and the count of unreadable JSON review answers (`fathers#272`).
 - `P0` review severity, finding `id`/`falsifier` fields, `done` promoted-branch ancestry fallback, and post-promote
   auto-pruning (fathers#262):
   - `SEVERITIES` and `[review] blocks` validation now support `P0` alongside `P1`, `P2`, and `P3` (`P0` always blocks);
@@ -401,9 +401,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   `lanefather.reviewer`, and updated `fathers/.lanefather.toml`'s review panel from `["sol", "opus"]` to
   `["carbon", "fable"]`; legacy `cli = "codex"` entries in `models.toml` are skipped offline with zero `codex`
   subprocesses (`fathers#272`).
-- `hooks/reference-transaction` now refuses unlocked `main` and `dev` ref updates in Antigravity (`ANTIGRAVITY_*`)
-  and T3 Code (`T3CODE_*`, `T3_*`) agent sessions alongside `CLAUDECODE=1` and `CODEX_*`, ignoring set-but-empty
-  variables and naming the matched variable in the refusal message (`maxvyshniakov/package-kit#29`).
+- `hooks/reference-transaction` now refuses unlocked `main` and `dev` ref updates when `CLAUDECODE=1` or an explicit
+  session-identity variable is set (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_SANDBOX`,
+  `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_SESSION_ID`, `ANTIGRAVITY_AGENT`, `T3CODE_THREAD_ID`, `T3_THREAD_ID`,
+  `T3_CODE_THREAD_ID`, `T3_SESSION_ID`, or `T3_ACP_MCP_ENDPOINT`), ignoring set-but-empty and non-session config
+  variables and naming the matched variable in the refusal message (`maxvyshniakov/package-kit#29`, `fathers#273`).
 - Pre-land review closure, report-file recording, two-family reviewer defaults, and 1-slot ceilings (fathers#262):
   - `pre_land_review_problem` (`lanefather land`) now refuses non-exempt, non-fix lanes whose review is `Absent`,
     `Died`, `Failed`, or `PartialEvidence` (in addition to `Running`, `PartialPanel`, `Stale`, and unmarked findings
@@ -526,6 +528,12 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- Overall review fixes (`fathers#273`): narrowed `hooks/reference-transaction` to explicit session-identity variables;
+  unified review exemption logic in `lanefather.review_class` across `land`, `review_gate`, `done`, and `stats`;
+  enforced `active_families` in `lanefather.reviewer`; included `p0` counts in `stats` (JSON and text),
+  `review --compare`, and API/reference docs; shared review checkout/label naming and agent-family mappings via
+  `fathers_common`; and aligned `README.md` and `docs/reference.md` with pre-land review requirements and
+  `review.start` scope.
 - Red-check classification (`alone` and `base` reruns) no longer treats cached `reused: true` check rows as real
   passes (avoiding false `regression` or `flaky-under-load` verdicts): Lanefather now passes `--no-reuse` when the
   verifier advertises the `no-reuse` capability (including on `lanefather check --rerun`), retries reused rows once
