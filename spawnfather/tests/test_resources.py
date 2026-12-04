@@ -12,8 +12,7 @@ import sys
 import time
 from typing import Any
 
-import eventcheck
-from support import ROOT, Case, plain
+from support import ROOT, Case, eventcheck, plain
 
 from spawnfather import procs, resources
 

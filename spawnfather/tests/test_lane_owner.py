@@ -14,8 +14,7 @@ import time
 from typing import Any
 import unittest
 
-import eventcheck
-from support import as_entry
+from support import as_entry, eventcheck
 from test_worktrees import WorktreeCase
 
 from spawnfather import dirs, entry, owner, reap, sweep

@@ -13,8 +13,7 @@ import time
 from typing import Any
 import unittest
 
-import eventcheck
-from support import ROOT, Case
+from support import ROOT, Case, eventcheck
 
 from spawnfather import resources, sweep, worktrees
 

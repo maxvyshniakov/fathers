@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent / "common"))  # eventcheck: common/eventcheck.py, the shared validator
 
+import eventcheck as eventcheck  # noqa: E402, PLC0414
+
 from spawnfather import browser, cli, procs, settings  # noqa: E402
 from spawnfather.entry import Entry  # noqa: E402
 from spawnfather.state import Store  # noqa: E402
