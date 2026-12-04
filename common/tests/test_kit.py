@@ -266,6 +266,290 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual("old-a\n", (bin_dir / "cmd-a").read_text(encoding="utf-8"))
         self.assertEqual("old-b\n", (bin_dir / "cmd-b").read_text(encoding="utf-8"))
 
+    def test_swap_commands_rolls_back_symlinks_and_refuses_directories(self) -> None:
+        bin_dir = self.tmp / "swap-bin"
+        bin_dir.mkdir()
+        share = self.tmp / "swap-share"
+        r1 = share / "releases" / "r1"
+        r2 = share / "releases" / "r2"
+        r1.mkdir(parents=True)
+        r2.mkdir(parents=True)
+        current = share / "current"
+        installer.switch_symlink(current, r1, relative_to=share)
+        (bin_dir / "cmd-a").write_text("v1-a\n", encoding="utf-8")
+        (bin_dir / "cmd-b").write_text("v1-b\n", encoding="utf-8")
+
+        def fail_second(_target: Path) -> None:
+            raise OSError("write failed")
+
+        with self.assertRaisesRegex(installer.InstallError, "restored previous commands"):
+            installer.swap_commands(
+                bin_dir,
+                [
+                    ("cmd-a", lambda target: installer.write_launcher(target, "v2-a\n")),
+                    ("cmd-b", fail_second),
+                ],
+                symlinks=[(current, r2, share)],
+            )
+        self.assertEqual(r1.resolve(), current.resolve())
+        self.assertEqual("v1-a\n", (bin_dir / "cmd-a").read_text(encoding="utf-8"))
+        self.assertEqual("v1-b\n", (bin_dir / "cmd-b").read_text(encoding="utf-8"))
+
+        # BaseException (e.g. KeyboardInterrupt) also rolls back before reraising.
+        def interrupt_second(_target: Path) -> None:
+            raise KeyboardInterrupt("aborted")
+
+        with self.assertRaises(KeyboardInterrupt):
+            installer.swap_commands(
+                bin_dir,
+                [
+                    ("cmd-a", lambda target: installer.write_launcher(target, "v2-a\n")),
+                    ("cmd-b", interrupt_second),
+                ],
+                symlinks=[(current, r2, share)],
+            )
+        self.assertEqual(r1.resolve(), current.resolve())
+        self.assertEqual("v1-a\n", (bin_dir / "cmd-a").read_text(encoding="utf-8"))
+
+        # Refuses real directory at symlink or command target before mutating anything.
+        dir_target = bin_dir / "dir-cmd"
+        dir_target.mkdir()
+        with self.assertRaisesRegex(installer.InstallError, "refusing to replace directory"):
+            installer.swap_commands(
+                bin_dir,
+                [("cmd-a", lambda target: installer.write_launcher(target, "v2-a\n")),
+                 ("dir-cmd", lambda target: installer.write_launcher(target, "x\n"))],
+                symlinks=[(current, r2, share)],
+            )
+        self.assertEqual(r1.resolve(), current.resolve())
+        self.assertEqual("v1-a\n", (bin_dir / "cmd-a").read_text(encoding="utf-8"))
+
+        dir_link = share / "dir-link"
+        dir_link.mkdir()
+        with self.assertRaisesRegex(installer.InstallError, "refusing to replace directory"):
+            installer.swap_commands(
+                bin_dir,
+                [("cmd-a", lambda target: installer.write_launcher(target, "v2-a\n"))],
+                symlinks=[(dir_link, r2, share)],
+            )
+        self.assertEqual("v1-a\n", (bin_dir / "cmd-a").read_text(encoding="utf-8"))
+
+        # Directory refusal does not create a previously absent bin_dir.
+        absent_bin = self.tmp / "never-created-bin"
+        with self.assertRaisesRegex(installer.InstallError, "refusing to replace directory"):
+            installer.swap_commands(
+                absent_bin,
+                [("cmd-a", lambda target: installer.write_launcher(target, "v2-a\n"))],
+                symlinks=[(dir_link, r2, share)],
+            )
+        self.assertFalse(absent_bin.exists())
+
+        # First-install rollback unlinks previously absent current symlink and command wrapper.
+        fresh_bin = self.tmp / "fresh-bin"
+        fresh_current = share / "fresh-current"
+        with self.assertRaisesRegex(installer.InstallError, "restored previous commands"):
+            installer.swap_commands(
+                fresh_bin,
+                [
+                    ("cmd-a", lambda target: installer.write_launcher(target, "v1-a\n")),
+                    ("cmd-b", fail_second),
+                ],
+                symlinks=[(fresh_current, r2, share)],
+            )
+        self.assertFalse(os.path.lexists(fresh_current))
+        self.assertFalse(os.path.lexists(fresh_bin / "cmd-a"))
+        self.assertFalse(os.path.lexists(fresh_bin / "cmd-b"))
+
+        # Rollback restores across regular-file vs symlink state transitions.
+        mixed_bin = self.tmp / "mixed-bin"
+        mixed_bin.mkdir()
+        link_was_file = share / "current-was-file"
+        link_was_file.write_bytes(b"legacy-file\n")
+        link_was_file.chmod(0o640)
+        wrapper_target = self.tmp / "orig-target"
+        wrapper_target.write_text("orig\n", encoding="utf-8")
+        cmd_was_symlink = mixed_bin / "cmd-a"
+        cmd_was_symlink.symlink_to(wrapper_target)
+        with self.assertRaisesRegex(installer.InstallError, "restored previous commands"):
+            installer.swap_commands(
+                mixed_bin,
+                [
+                    ("cmd-a", lambda target: installer.write_launcher(target, "new-file\n")),
+                    ("cmd-b", fail_second),
+                ],
+                symlinks=[(link_was_file, r2, share)],
+            )
+        self.assertFalse(link_was_file.is_symlink())
+        self.assertEqual(b"legacy-file\n", link_was_file.read_bytes())
+        self.assertEqual(0o640, link_was_file.stat().st_mode & 0o777)
+        self.assertTrue(cmd_was_symlink.is_symlink())
+        self.assertEqual(str(wrapper_target), os.readlink(cmd_was_symlink))
+
+    def test_resolve_common_tree_and_hardened_copy_python_tree(self) -> None:
+        real_common = self.tmp / "repo" / "common" / "fathers_common"
+        real_common.mkdir(parents=True)
+        (real_common / "__init__.py").write_text("", encoding="utf-8")
+        (real_common / "mod.py").write_text("VAL = 1\n", encoding="utf-8")
+
+        # Sibling ../common/fathers_common
+        pkg_sibling = self.tmp / "repo" / "tool_a"
+        pkg_sibling.mkdir(parents=True)
+        self.assertEqual(real_common.resolve(), installer.resolve_common_tree(pkg_sibling))
+
+        # src/fathers_common symlink
+        pkg_src = self.tmp / "repo" / "tool_b"
+        (pkg_src / "src").mkdir(parents=True)
+        (pkg_src / "src" / "fathers_common").symlink_to(real_common)
+        self.assertEqual(real_common.resolve(), installer.resolve_common_tree(pkg_src))
+
+        # Dereferenced copy has zero symlinks
+        linked_file = self.tmp / "external.py"
+        linked_file.write_text("EXT = 2\n", encoding="utf-8")
+        (real_common / "linked.py").symlink_to(linked_file)
+        dest = self.tmp / "staged_common"
+        installer.copy_python_tree(pkg_src / "src" / "fathers_common", dest)
+        self.assertFalse(any(p.is_symlink() for p in dest.rglob("*")))
+        self.assertEqual("EXT = 2\n", (dest / "linked.py").read_text(encoding="utf-8"))
+
+        # Dangling symlink converts to InstallError
+        dangling_pkg = self.tmp / "dangling"
+        (dangling_pkg / "src").mkdir(parents=True)
+        (dangling_pkg / "src" / "fathers_common").symlink_to(self.tmp / "does-not-exist")
+        with self.assertRaisesRegex(installer.InstallError, "broken fathers_common"):
+            installer.resolve_common_tree(dangling_pkg)
+
+        dangling_src = self.tmp / "dangling_src"
+        dangling_src.mkdir()
+        (dangling_src / "broken.py").symlink_to(self.tmp / "missing-target.py")
+        with self.assertRaisesRegex(installer.InstallError, "failed to copy Python source tree"):
+            installer.copy_python_tree(dangling_src, self.tmp / "out_dangling")
+
+        # Missing altogether
+        isolated = self.tmp / "isolated" / "pkg"
+        isolated.mkdir(parents=True)
+        with self.assertRaisesRegex(installer.InstallError, "cannot locate fathers_common"):
+            installer.resolve_common_tree(isolated)
+
+    def test_clean_stale_pending_stage_smoke_check_version_and_prune(self) -> None:
+        releases = self.tmp / "rels"
+        releases.mkdir()
+        stale = releases / ".pending-99999999-abc"
+        stale.mkdir()
+        (stale / "junk").write_text("x", encoding="utf-8")
+        live = releases / f".pending-{os.getpid()}-keep"
+        live.mkdir()
+        cleaned = installer.clean_stale_pending(releases)
+        self.assertEqual([stale], cleaned)
+        self.assertFalse(stale.exists())
+        self.assertTrue(live.is_dir())
+        live.rmdir()
+
+        # stage_release cleans up new release when smoke_check fails, but keeps pre-existing release.
+        def populate_ok(pending: Path) -> None:
+            pkg = pending / "demo"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text('__version__ = "1.2.3"  # comment\n', encoding="utf-8")
+            (pkg / "cli.py").write_text(
+                "import json, os, sys\n"
+                "def main():\n"
+                "    if '--version' in sys.argv:\n"
+                "        print('demo 1.2.3')\n"
+                "        return 0\n"
+                "    print(json.dumps({'ok': True, 'stripped': 'DEMO_BAD' not in os.environ, "
+                "'extra': os.environ.get('DEMO_EXTRA')}))\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
+
+        with self.assertRaisesRegex(installer.InstallError, "forced smoke failure"):
+            installer.stage_release(
+                releases,
+                "1.2.3-bad",
+                populate_ok,
+                smoke_check=lambda _rel: (_ for _ in ()).throw(installer.InstallError("forced smoke failure")),
+            )
+        self.assertFalse((releases / "1.2.3-bad").exists())
+        self.assertEqual([], list(releases.glob(".pending-*")))
+
+        with mock.patch.dict(os.environ, {"DEMO_BAD": "leak"}, clear=False):
+            staged = installer.stage_release(
+                releases,
+                "1.2.3-good",
+                populate_ok,
+                smoke_check=lambda rel: installer.smoke_check_release(
+                    rel,
+                    sys.executable,
+                    ((["--version"], False), (["capabilities", "--json"], True)),
+                    entry_module="demo.cli",
+                    env_overrides=lambda scratch: {"DEMO_EXTRA": str(scratch)},
+                    strip_prefixes=("DEMO_",),
+                ),
+            )
+        self.assertTrue(staged.is_dir())
+
+        # Ambient PYTHONPATH is stripped when entry_module is set so missing vendored deps cannot pass.
+        leak_dir = self.tmp / "ambient-pypath"
+        leak_dir.mkdir()
+        (leak_dir / "external_leak_mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+        broken_rel = releases / "broken-pypath"
+        (broken_rel / "demo").mkdir(parents=True)
+        (broken_rel / "demo" / "__init__.py").write_text("", encoding="utf-8")
+        (broken_rel / "demo" / "cli.py").write_text(
+            "import external_leak_mod\ndef main():\n    print(external_leak_mod.VALUE)\n    return 0\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(leak_dir)}, clear=False):
+            with self.assertRaisesRegex(installer.InstallError, "smoke check failed"):
+                installer.smoke_check_release(
+                    broken_rel,
+                    sys.executable,
+                    ((["--version"], False),),
+                    entry_module="demo.cli",
+                )
+        shutil.rmtree(broken_rel)
+
+        # Pre-existing release stays intact if a subsequent smoke_check fails.
+        with self.assertRaisesRegex(installer.InstallError, "smoke boom"):
+            installer.stage_release(
+                releases,
+                "1.2.3-good",
+                populate_ok,
+                smoke_check=lambda _rel: (_ for _ in ()).throw(installer.InstallError("smoke boom")),
+            )
+        self.assertTrue(staged.is_dir())
+
+        # prune_old_releases keeps newest `keep` plus `protected`.
+        r_old = releases / "r-old"
+        r_mid = releases / "r-mid"
+        r_new = releases / "r-new"
+        for idx, path in enumerate((r_old, r_mid, r_new), start=1):
+            path.mkdir()
+            os.utime(path, (1000 + idx * 10, 1000 + idx * 10))
+        os.utime(staged, (1005, 1005))
+        removed = installer.prune_old_releases(releases, 1, protected={r_old})
+        self.assertIn(r_mid, removed)
+        self.assertIn(staged, removed)
+        self.assertTrue(r_new.is_dir())
+        self.assertTrue(r_old.is_dir())
+        self.assertFalse(r_mid.exists())
+
+        # Failed rmtree does not report still-existing directories as removed/cleaned.
+        stuck_pending = releases / ".pending-99999998-stuck"
+        stuck_pending.mkdir()
+        stuck_old = releases / "r-stuck"
+        stuck_old.mkdir()
+        os.utime(stuck_old, (500, 500))
+        def _noop_rmtree(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        with mock.patch.object(installer.shutil, "rmtree", _noop_rmtree):
+            self.assertEqual([], installer.clean_stale_pending(releases))
+            self.assertEqual([], installer.prune_old_releases(releases, 1, protected={r_old}))
+        self.assertTrue(stuck_pending.is_dir())
+        self.assertTrue(stuck_old.is_dir())
+        stuck_pending.rmdir()
+        stuck_old.rmdir()
+
     def test_install_lock_times_out_when_held(self) -> None:
         lock_file = self.tmp / "install.lock"
         with lock_file.open("a", encoding="utf-8") as held:

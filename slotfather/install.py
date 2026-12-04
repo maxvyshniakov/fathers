@@ -50,13 +50,18 @@ for _extra in (_ROOT_DIR / "src", _ROOT_DIR.parent / "common"):
 from fathers_common.atomic import atomic_write  # noqa: E402
 from fathers_common.installer import (  # noqa: E402
     InstallError,
+    clean_stale_pending,
     copy_python_tree,
     files_digest,
     git_source_identity,
     install_lock,
+    prune_old_releases,
+    resolve_common_tree,
     resolve_interpreter,
+    smoke_check_release,
     stage_release,
     swap_commands,
+    write_launcher,
 )
 
 MIN_PYTHON = (3, 11)
@@ -65,8 +70,8 @@ COMMANDS = ("slotfather", "slotfather-stats", "slotfather-sweep")
 # Commands an earlier release installed and this one removes: the dashboard moved to Godfather (slotfather#28).
 RETIRED = ("slotfather-dashboard",)
 FLAGS = ("--rollback", "--prune", "--uninstall")
-VALUE_OPTIONS = ("--python", "--user", "--bin", "--cgroup", "--host")
-USAGE = ("usage: python3 install.py [--python /path/to/python3] [--user NAME] [--bin DIR] "
+VALUE_OPTIONS = ("--python", "--user", "--bin", "--prefix", "--cgroup", "--host")
+USAGE = ("usage: python3 install.py [--python /path/to/python3] [--user NAME] [--bin DIR] [--prefix DIR] "
          "[--cgroup /A.slice/B.slice] [--host SSH_ALIAS] [--rollback | --prune | --uninstall]")
 STATE_LINE = b'DEFAULT_DIR = "~/.local/state/slotfather"\n'  # in slotfather; --user replaces it
 CGROUP_LINE = b"DEFAULT_CGROUP = None  "  # in slotfather; --cgroup replaces the None
@@ -489,7 +494,14 @@ def options(argv: list[str]) -> dict[str, str]:
 def interpreter(python: str | None = None) -> str:
     """The interpreter the commands will name: --python PATH, else this one unless it belongs to a virtual
     environment, whose interpreter disappears with the project. It must exist and be Python 3.11 or later."""
-    return resolve_interpreter(python, MIN_PYTHON, tool="slotfather", allow_venv=False, allow_explicit_venv=True)
+    return resolve_interpreter(
+        python,
+        MIN_PYTHON,
+        tool="slotfather",
+        allow_venv=False,
+        allow_explicit_venv=True,
+        source_dir=_ROOT_DIR,
+    )
 
 
 def install_binary(source: Path, target: Path, python: str, state: Path | None = None,
@@ -510,35 +522,54 @@ def install_binary(source: Path, target: Path, python: str, state: Path | None =
     atomic_write(target, payload, mode=0o755)
 
 
+def _source_entries(root: Path) -> list[tuple[str, Path]]:
+    """Logical archive/digest paths paired with on-disk files for the portable runtime payload."""
+    entries: list[tuple[str, Path]] = [("install.py", root / "install.py"), *((name, root / name) for name in COMMANDS)]
+    package = root / "src" / "slotfather"
+    if package.is_dir():
+        for path in sorted(p for p in package.rglob("*.py") if "__pycache__" not in p.parts):
+            entries.append((path.relative_to(root).as_posix(), path))
+    common_resolved = resolve_common_tree(root)
+    common_source = root / "src" / "fathers_common"
+    if not (common_source.is_dir() and common_source.resolve() == common_resolved):
+        common_source = common_resolved
+    for path in sorted(p for p in common_source.rglob("*.py") if "__pycache__" not in p.parts):
+        entries.append((f"src/fathers_common/{path.relative_to(common_source).as_posix()}", path))
+    if (root / "CHANGELOG.md").is_file():  # shipped with the package: capabilities --json names it for Godfather
+        entries.append(("CHANGELOG.md", root / "CHANGELOG.md"))
+    if (root / "PROVENANCE.json").is_file():
+        entries.append(("PROVENANCE.json", root / "PROVENANCE.json"))
+    return entries
+
+
 def source_files(root: Path) -> list[Path]:
     """The portable runtime payload, excluding bytecode, git data and unrelated checkout files."""
-    files = [root / "install.py", *(root / name for name in COMMANDS)]
-    for sub in ("slotfather", "fathers_common"):
-        package = root / "src" / sub
-        if package.is_dir():
-            files.extend(sorted(p for p in package.rglob("*.py") if "__pycache__" not in p.parts))
-    if (root / "CHANGELOG.md").is_file():  # shipped with the package: capabilities --json names it for Godfather
-        files.append(root / "CHANGELOG.md")
-    return files
+    return [path for _, path in _source_entries(root)]
 
 
 def source_digest(root: Path) -> str:
-    return files_digest(root, source_files(root))
+    return files_digest(root, _source_entries(root))
 
 
 def source_identity(root: Path) -> dict[str, Any]:
     """Installed and streamed checkouts identify exactly the same runtime bytes."""
     status_paths: list[str] = ["install.py", *COMMANDS, "src", "CHANGELOG.md"]
+    if (root / "PROVENANCE.json").is_file():
+        status_paths.append("PROVENANCE.json")
     common_source = root.parent / "common" / "fathers_common"
     if common_source.exists():
         status_paths.append(str(common_source))
-    return git_source_identity(root, source_files(root), status_paths, supplied_file=root / ".slotfather-source.json")
+    return git_source_identity(
+        root, _source_entries(root), status_paths, supplied_file=root / ".slotfather-source.json"
+    )
 
 
-def releases_dir(home: Path, bin_dir: Path | None = None) -> Path:
+def releases_dir(home: Path, bin_dir: Path | None = None, prefix: Path | None = None) -> Path:
     # System entry points must never load runner-writable modules during a root status query.
-    prefix = home / ".local" if bin_dir is None or home in bin_dir.parents else bin_dir.parent
-    return prefix / "lib/slotfather/releases"
+    if prefix is not None:
+        return prefix / "lib/slotfather/releases"
+    resolved_prefix = home / ".local" if bin_dir is None or home in bin_dir.parents else bin_dir.parent
+    return resolved_prefix / "lib/slotfather/releases"
 
 
 def history_path(releases: Path) -> Path:
@@ -587,20 +618,27 @@ def wrapper_release(path: Path) -> Path | None:
     return Path(value) if isinstance(value, str) else None
 
 
-def install_package(home: Path, root: Path, state: Path | None = None, cgroup: str | None = None,
-                    bin_dir: Path | None = None) -> Path:
+def install_package(
+    home: Path,
+    root: Path,
+    state: Path | None = None,
+    cgroup: str | None = None,
+    bin_dir: Path | None = None,
+    *,
+    prefix: Path | None = None,
+    python: str | None = None,
+) -> Path:
     """Prepare a complete immutable release before any command can reference it."""
     identity = source_identity(root)
     defaults = {"state": str(state) if state is not None else None, "cgroup": cgroup}
     descriptor = {"identity": identity, "defaults": defaults}
     suffix = hashlib.sha256(json.dumps(descriptor, sort_keys=True).encode()).hexdigest()[:12]
-    releases = releases_dir(home, bin_dir)
+    releases = releases_dir(home, bin_dir, prefix=prefix)
     release_name = f"{identity['source_sha256']}-{suffix}"
 
     def populate(pending: Path) -> None:
         copy_python_tree(root / "src/slotfather", pending / "slotfather")
-        if (root / "src/fathers_common").is_dir():
-            copy_python_tree(root / "src/fathers_common", pending / "fathers_common")
+        copy_python_tree(resolve_common_tree(root), pending / "fathers_common")
         config = pending / "slotfather" / "config.py"
         payload = config.read_bytes()
         if state is not None:
@@ -615,15 +653,26 @@ def install_package(home: Path, root: Path, state: Path | None = None, cgroup: s
         (pending / "slotfather" / "version.json").write_text(json.dumps(identity, sort_keys=True) + "\n")
         if (root / "CHANGELOG.md").is_file():
             shutil.copyfile(root / "CHANGELOG.md", pending / "slotfather" / "CHANGELOG.md")
+        if (root / "PROVENANCE.json").is_file():
+            shutil.copyfile(root / "PROVENANCE.json", pending / "slotfather" / "PROVENANCE.json")
         if source_digest(root) != identity["source_sha256"]:
             raise InstallError("source changed during install; retry from a stable checkout")
 
-    return stage_release(releases, release_name, populate, world_readable=True)
+    smoke: Callable[[Path], None] | None = None
+    if python is not None:
+        smoke_python = python
+
+        def _smoke(staged: Path) -> None:
+            smoke_check(staged, smoke_python)
+
+        smoke = _smoke
+    return stage_release(releases, release_name, populate, world_readable=True, smoke_check=smoke)
 
 
-def package_wrapper(release: Path, name: str) -> bytes:
+def package_wrapper(release: Path, name: str, python: str | None = None) -> bytes:
     module = "cli" if name == "slotfather" else name.removeprefix("slotfather-")
-    return ("#!/usr/bin/env python3\nimport os, sys\n"
+    shebang = f"#!{python}\n" if python else "#!/usr/bin/env python3\n"
+    return (shebang + "import os, sys\n"
             "os.environ['SLOTFATHER_RELEASE'] = " + repr(str(release)) + "\n"
             "sys.path.insert(0, " + repr(str(release)) + ")\n"
             "from slotfather." + module + " import main\nif __name__ == '__main__':\n    sys.exit(main())\n").encode()
@@ -631,37 +680,18 @@ def package_wrapper(release: Path, name: str) -> bytes:
 
 def smoke_check(release: Path, python: str) -> None:
     """Verify the new release answers `--version` and `capabilities --json` before swapping any wrapper."""
-    with tempfile.TemporaryDirectory(prefix="slotfather-smoke-") as tmp_dir:
-        tmp = Path(tmp_dir)
-        wrapper = tmp / "slotfather"
-        payload = package_wrapper(release, "slotfather")
-        if payload.startswith(ENV_SHEBANG):
-            payload = b"#!" + os.fsencode(python) + b"\n" + payload[len(ENV_SHEBANG):]
-        wrapper.write_bytes(payload)
-        wrapper.chmod(0o755)
-        smoke_state = tmp / "state"
-        smoke_env = {**os.environ, "SLOTFATHER_DIR": str(smoke_state), "SLOTFATHER_LEGACY_DIRS": ""}
-        for args, expect_json in ((["--version"], False), (["capabilities", "--json"], True)):
-            try:
-                result = subprocess.run([str(wrapper), *args], env=smoke_env, capture_output=True, text=True,
-                                        timeout=20)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                raise InstallError(f"smoke check failed for {release.name} ({' '.join(args)}): {error}") from None
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout).strip().splitlines()
-                reason = detail[0] if detail else f"exit {result.returncode}"
-                raise InstallError(f"smoke check failed for {release.name} ({' '.join(args)}): {reason}")
-            if not result.stdout.strip():
-                raise InstallError(f"smoke check failed for {release.name} ({' '.join(args)}): empty output")
-            if expect_json:
-                try:
-                    parsed: object = json.loads(result.stdout)
-                except ValueError as error:
-                    raise InstallError(f"smoke check failed for {release.name} (capabilities --json): "
-                                       f"invalid JSON: {error}") from None
-                if not isinstance(parsed, dict):
-                    raise InstallError(f"smoke check failed for {release.name} (capabilities --json): "
-                                       "expected a JSON object")
+    smoke_check_release(
+        release,
+        python,
+        ((["--version"], False), (["capabilities", "--json"], True)),
+        entry_module="slotfather.cli",
+        env_overrides=lambda scratch: {
+            "SLOTFATHER_RELEASE": str(release),
+            "SLOTFATHER_DIR": str(scratch / "state"),
+            "SLOTFATHER_LEGACY_DIRS": "",
+        },
+        strip_prefixes=("SLOTFATHER_",),
+    )
 
 
 def swap_wrappers(bin_dir: Path, writers: list[tuple[str, Callable[[Path], None]]]) -> None:
@@ -670,18 +700,17 @@ def swap_wrappers(bin_dir: Path, writers: list[tuple[str, Callable[[Path], None]
 
 
 def _write_release_wrappers(bin_dir: Path, release: Path, python: str) -> None:
-    def make_writer(cmd_name: str) -> Callable[[Path], None]:
-        def _write(target: Path) -> None:
-            with tempfile.NamedTemporaryFile(dir=release, prefix=".wrapper-", delete=False) as handle:
-                wrapper = Path(handle.name)
-                handle.write(package_wrapper(release, cmd_name))
-            try:
-                install_binary(wrapper, target, python)
-            finally:
-                wrapper.unlink(missing_ok=True)
-        return _write
+    releases = release.parent
 
-    swap_wrappers(bin_dir, [(name, make_writer(name)) for name in reversed(COMMANDS)])
+    def make_writer(cmd_name: str) -> Callable[[Path], None]:
+        payload = package_wrapper(release, cmd_name, python)
+        return lambda target: write_launcher(target, payload, mode=0o755)
+
+    swap_commands(
+        bin_dir,
+        [(name, make_writer(name)) for name in reversed(COMMANDS)],
+        symlinks=[(releases.parent / "current", release, releases.parent)],
+    )
 
 
 def in_use_releases(releases: Path) -> set[str]:
@@ -730,11 +759,12 @@ def in_use_releases(releases: Path) -> set[str]:
     return found
 
 
-def rollback(home: Path, bin_dir: Path | None = None, python: str | None = None) -> None:
+def rollback(home: Path, bin_dir: Path | None = None, python: str | None = None,
+             *, prefix: Path | None = None) -> None:
     """Swap installed wrappers back to the previous release after smoke-checking it."""
-    bin_dir = bin_dir or home / ".local/bin"
+    bin_dir = bin_dir or (prefix / "bin" if prefix is not None else home / ".local/bin")
     state = home / ".local/state"
-    releases = releases_dir(home, bin_dir)
+    releases = releases_dir(home, bin_dir, prefix=prefix)
     with lock(state / ".slotfather-install.lock"):
         data = load_history(releases)
         entries: list[str] = list(data["releases"])
@@ -755,15 +785,16 @@ def rollback(home: Path, bin_dir: Path | None = None, python: str | None = None)
         print(f"Rolled back {bin_dir / 'slotfather'}, slotfather-stats and slotfather-sweep to {target_name}")
 
 
-def prune(home: Path, bin_dir: Path | None = None) -> None:
+def prune(home: Path, bin_dir: Path | None = None, *, prefix: Path | None = None) -> None:
     """Remove old releases, keeping current, previous, wrapper-pinned, and any in-use release."""
-    bin_dir = bin_dir or home / ".local/bin"
+    bin_dir = bin_dir or (prefix / "bin" if prefix is not None else home / ".local/bin")
     state = home / ".local/state"
-    releases = releases_dir(home, bin_dir)
+    releases = releases_dir(home, bin_dir, prefix=prefix)
     with lock(state / ".slotfather-install.lock"):
         if not releases.is_dir():
             print("No installed releases to prune")
             return
+        clean_stale_pending(releases)
         data = load_history(releases)
         entries: list[str] = list(data["releases"])
         keep: set[str] = set()
@@ -775,23 +806,26 @@ def prune(home: Path, bin_dir: Path | None = None) -> None:
             ref = wrapper_release(bin_dir / name)
             if ref is not None and ref.parent == releases:
                 keep.add(ref.name)
+        current_link = releases.parent / "current"
+        if current_link.is_symlink() or current_link.exists():
+            try:
+                current_target = current_link.resolve(strict=True)
+            except OSError:
+                current_target = None
+            if current_target is not None and current_target.is_dir() and current_target.parent == releases.resolve():
+                keep.add(current_target.name)
         live = in_use_releases(releases)
         keep.update(live)
-        removed: list[str] = []
-        spared_live: list[str] = []
-        for path in sorted(releases.iterdir()):
-            if not path.is_dir():
-                continue
-            if path.name in keep:
-                if path.name in live and path.name not in entries[-2:]:
-                    spared_live.append(path.name)
-                continue
-            shutil.rmtree(path)
-            removed.append(path.name)
+        spared_live = [
+            path.name
+            for path in sorted(releases.iterdir())
+            if path.is_dir() and not path.name.startswith(".") and path.name in live and path.name not in entries[-2:]
+        ]
+        removed = prune_old_releases(releases, 0, protected=keep)
         remaining = [name for name in entries if (releases / name).is_dir()]
         save_history(releases, remaining, data.get("python"))
         note = f"; spared {len(spared_live)} in-use release(s)" if spared_live else ""
-        kept = len(keep & {p.name for p in releases.iterdir()})
+        kept = len(keep & {p.name for p in releases.iterdir() if p.is_dir() and not p.name.startswith(".")})
         print(f"Pruned {len(removed)} release(s) from {releases}; kept {kept}{note}")
 
 
@@ -811,12 +845,12 @@ def _is_slotfather_command(path: Path) -> bool:
         return False
 
 
-def uninstall(home: Path, bin_dir: Path | None = None) -> None:
+def uninstall(home: Path, bin_dir: Path | None = None, *, prefix: Path | None = None) -> None:
     """Remove installed commands and unused releases while preserving queue state."""
-    bin_dir = bin_dir or home / ".local/bin"
+    bin_dir = bin_dir or (prefix / "bin" if prefix is not None else home / ".local/bin")
     state = home / ".local/state"
     destination = state / "slotfather"
-    releases = releases_dir(home, bin_dir)
+    releases = releases_dir(home, bin_dir, prefix=prefix)
     with lock(state / ".slotfather-install.lock"):
         removed_cmds: list[str] = []
         for name in (*COMMANDS, *RETIRED):
@@ -826,7 +860,11 @@ def uninstall(home: Path, bin_dir: Path | None = None) -> None:
                 removed_cmds.append(name)
         removed_releases = 0
         spared_live: list[str] = []
+        current_link = releases.parent / "current"
+        if current_link.is_symlink() or current_link.is_file():
+            current_link.unlink(missing_ok=True)
         if releases.is_dir():
+            clean_stale_pending(releases)
             live = in_use_releases(releases)
             for path in sorted(releases.iterdir()):
                 if not path.is_dir():
@@ -859,8 +897,8 @@ def install_remote(root: Path, host: str, argv: list[str]) -> None:
     identity = source_identity(root)
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as archive:
-        for path in source_files(root):
-            archive.add(path, arcname=str(path.relative_to(root)), recursive=False)
+        for arcname, path in _source_entries(root):
+            archive.add(path, arcname=arcname, recursive=False)
         payload = (json.dumps(identity, sort_keys=True) + "\n").encode()
         info = tarfile.TarInfo(".slotfather-source.json")
         info.size = len(payload)
@@ -901,10 +939,10 @@ def retire_command(path: Path) -> bool:
 
 
 def install(home: Path, source: Path, python: str, bin_dir: Path | None = None,
-            pinned: bool = False, cgroup: str | None = None) -> None:
-    """Install into `bin_dir` (default HOME/.local/bin) for the queue in HOME/.local/state/slotfather; `pinned`
-    writes that queue into slotfather as its default, `cgroup` the cgroup v2 path its leases share."""
-    bin_dir = bin_dir or home / ".local/bin"
+            pinned: bool = False, cgroup: str | None = None, *, prefix: Path | None = None) -> None:
+    """Install into `bin_dir` (default HOME/.local/bin or PREFIX/bin) for the queue in HOME/.local/state/slotfather;
+    `pinned` writes that queue into slotfather as its default, `cgroup` the cgroup v2 path its leases share."""
+    bin_dir = bin_dir or (prefix / "bin" if prefix is not None else home / ".local/bin")
     state = home / ".local/state"
     destination = state / "slotfather"
     old_paths = (state / "machine-slots", state / "straylight-verification/slots")
@@ -950,8 +988,15 @@ def install(home: Path, source: Path, python: str, bin_dir: Path | None = None,
             history_source = destination if not new_guard else old_paths[0] if old_paths[0] in old_directories else None
             updates = history_updates(history_source)
             if (source.parent / "src/slotfather").is_dir():
-                release = install_package(home, source.parent, destination if pinned else None, cgroup, bin_dir)
-                smoke_check(release, python)
+                release = install_package(
+                    home,
+                    source.parent,
+                    destination if pinned else None,
+                    cgroup,
+                    bin_dir,
+                    prefix=prefix,
+                    python=python,
+                )
             backup = state / "slotfather-migrations" / uuid.uuid4().hex
             for old in old_directories:
                 if new_guard and old == old_paths[0]:
@@ -986,7 +1031,7 @@ def install(home: Path, source: Path, python: str, bin_dir: Path | None = None,
                         destination if pinned and main_command else None, cgroup if main_command else None)
                 swap_wrappers(bin_dir, [(name, make_plain_writer(name)) for name in reversed(COMMANDS)])
             else:
-                releases = releases_dir(home, bin_dir)
+                releases = releases_dir(home, bin_dir, prefix=prefix)
                 previous_wrapper = wrapper_release(bin_dir / "slotfather")
                 _write_release_wrappers(bin_dir, release, python)
                 data = load_history(releases)
@@ -1068,18 +1113,25 @@ def main() -> int:
             if user.pw_uid != os.getuid() and os.getuid() != 0:
                 raise InstallError(f"installing for {user.pw_name} needs root (sudo)")
             home = Path(user.pw_dir)
-        bin_dir = Path(os.path.expanduser(found["--bin"])) if "--bin" in found else None
+        prefix = Path(os.path.expanduser(found["--prefix"])) if "--prefix" in found else None
+        if prefix is not None and not prefix.is_absolute():
+            raise InstallError("--prefix takes an absolute directory")
+        bin_dir = (
+            Path(os.path.expanduser(found["--bin"]))
+            if "--bin" in found
+            else (prefix / "bin" if prefix is not None else None)
+        )
         if bin_dir is not None and not bin_dir.is_absolute():
             raise InstallError("--bin takes an absolute directory")
         if "--prune" in found:
-            prune(home, bin_dir)
+            prune(home, bin_dir, prefix=prefix)
             return 0
         if "--uninstall" in found:
-            uninstall(home, bin_dir)
+            uninstall(home, bin_dir, prefix=prefix)
             return 0
         if "--rollback" in found:
             try:
-                rollback(home, bin_dir, found.get("--python"))
+                rollback(home, bin_dir, found.get("--python"), prefix=prefix)
             finally:
                 if user is not None and os.getuid() == 0 and user.pw_uid != 0:
                     give(home, user, bin_dir or home / ".local/bin")
@@ -1090,7 +1142,7 @@ def main() -> int:
             raise InstallError("--cgroup takes a cgroup v2 path such as /ci.slice/ci-runners.slice")
         try:
             install(home, Path(__file__).resolve().with_name("slotfather"), python, bin_dir, pinned=user is not None,
-                    cgroup=cgroup)
+                    cgroup=cgroup, prefix=prefix)
         finally:
             # Also after a failure part-way: what it created under the user's home is the user's.
             if user is not None and os.getuid() == 0 and user.pw_uid != 0:

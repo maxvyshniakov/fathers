@@ -29,8 +29,8 @@ and leaves `old -> new` as a symbolic link so live old helpers share the migrate
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Mapping
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -51,10 +51,14 @@ if str(SOURCE.parent / "common") not in sys.path:
 from fathers_common.atomic import atomic_write  # noqa: E402
 from fathers_common.installer import (  # noqa: E402
     InstallError,
+    clean_stale_pending,
     committed_head,
     copy_python_tree,
     install_lock,
+    prune_old_releases,
+    resolve_common_tree,
     resolve_interpreter,
+    smoke_check_release,
     stage_release,
     swap_commands,
     switch_symlink,
@@ -85,6 +89,7 @@ __all__ = [
 
 MIN_PYTHON = (3, 11)
 KEEP_RELEASES = 3
+SHIPPING = ("spawnfather", "install.py", "CHANGELOG.md", str(COMMON))
 LABEL = "com.spawnfather.sweep"
 LEGACY_LABEL = "com.junkfather.sweep"
 TOOL_NAMES = ("spawnfather", "junkfather")
@@ -126,18 +131,47 @@ def _home(env: Mapping[str, str] | None = None) -> Path:
 
 
 def interpreter(python: str | None) -> str:
-    return resolve_interpreter(python, MIN_PYTHON, tool="spawnfather", allow_venv=True, resolve_which=True)
+    return resolve_interpreter(
+        python,
+        MIN_PYTHON,
+        tool="spawnfather",
+        allow_venv=True,
+        resolve_which=True,
+        source_dir=SOURCE,
+    )
 
 
 def commit() -> str:
-    return committed_head(SOURCE, ("spawnfather", "install.py", str(COMMON)))
+    return committed_head(SOURCE, SHIPPING, tool="spawnfather")
 
 
 def version() -> str:
-    for line in (SOURCE / "spawnfather" / "__init__.py").read_text(encoding="utf-8").splitlines():
-        if line.startswith("__version__"):
-            return line.split("=", 1)[1].split("#")[0].strip().strip('"')
-    raise InstallError("spawnfather/__init__.py names no __version__")
+    init_py = SOURCE / "spawnfather" / "__init__.py"
+    try:
+        tree = ast.parse(init_py.read_text(encoding="utf-8"), filename=str(init_py))
+    except (OSError, SyntaxError, UnicodeError) as error:
+        raise InstallError(f"cannot read __version__ from {init_py}: {error}") from None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "__version__"
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                    and node.value.value
+                ):
+                    return node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__version__"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and node.value.value
+        ):
+            return node.value.value
+    raise InstallError(f"{init_py} names no __version__")
 
 
 def write_atomic(path: Path, text: str, mode: int) -> None:
@@ -296,24 +330,20 @@ def migrate_state_dir(
         return new_state
 
     old_state.mkdir(parents=True, exist_ok=True)
-    with open(old_state / "lock", "a", encoding="utf-8") as lock_handle:
-        fcntl.flock(lock_handle, fcntl.LOCK_EX)
+    with install_lock(old_state / "lock", label="spawnfather state migration"):
+        _check_state_conflict(old_state, new_state)
+        if old_state.is_symlink() and old_state.exists() and _same_resolved(old_state, new_state):
+            return new_state
+        new_state.parent.mkdir(parents=True, exist_ok=True)
+        if new_state.is_symlink():
+            new_state.unlink()
+        elif new_state.exists() and not _dir_nonempty(new_state):
+            new_state.rmdir()
         try:
-            _check_state_conflict(old_state, new_state)
-            if old_state.is_symlink() and old_state.exists() and _same_resolved(old_state, new_state):
-                return new_state
-            new_state.parent.mkdir(parents=True, exist_ok=True)
-            if new_state.is_symlink():
-                new_state.unlink()
-            elif new_state.exists() and not _dir_nonempty(new_state):
-                new_state.rmdir()
-            try:
-                os.replace(old_state, new_state)
-            except OSError:
-                shutil.move(str(old_state), str(new_state))
-            _link_old_to_new(old_state, new_state)
-        finally:
-            fcntl.flock(lock_handle, fcntl.LOCK_UN)
+            os.replace(old_state, new_state)
+        except OSError:
+            shutil.move(str(old_state), str(new_state))
+        _link_old_to_new(old_state, new_state)
     return new_state
 
 
@@ -360,13 +390,28 @@ def migrate_config_dir(
 
 # Release staging & launchers
 
+def smoke_check(release: Path, python: str) -> None:
+    """Verify the staged release answers `--version` and `capabilities --json` before activating it."""
+    smoke_check_release(
+        release,
+        python,
+        ((["--version"], False), (["capabilities", "--json"], True)),
+        entry_module="spawnfather.cli",
+        env_overrides=lambda scratch: {
+            "SPAWNFATHER_STATE": str(scratch / "state"),
+            "XDG_CONFIG_HOME": str(scratch / "config"),
+        },
+        strip_prefixes=("SPAWNFATHER_", "JUNKFATHER_"),
+    )
+
+
 def install(share: Path, bin_dir: Path, python: str, *, built: str | None = None) -> Path:
     head = built or commit()
     release_name = f"{version()}-{head[:12]}"
 
     def populate(pending: Path) -> None:
         copy_python_tree(SOURCE / "spawnfather", pending / "spawnfather")
-        copy_python_tree(COMMON, pending / COMMON.name)
+        copy_python_tree(resolve_common_tree(SOURCE), pending / "fathers_common")
         shutil.copy2(SOURCE / "CHANGELOG.md", pending / "CHANGELOG.md")
         (pending / "spawnfather" / "COMMIT").write_text(head + "\n", encoding="utf-8")
 
@@ -374,23 +419,22 @@ def install(share: Path, bin_dir: Path, python: str, *, built: str | None = None
     shim_text = LEGACY_SHIM.format(python=python, spawnfather=str(bin_dir / "spawnfather"))
 
     with install_lock(share / ".install.lock"):
-        release = stage_release(share / "releases", release_name, populate)
-        switch_symlink(share / "current", release, relative_to=share)
+        release = stage_release(
+            share / "releases",
+            release_name,
+            populate,
+            smoke_check=lambda staged: smoke_check(staged, python),
+        )
         swap_commands(
             bin_dir,
             [
                 ("spawnfather", lambda target: write_launcher(target, launcher_text, 0o755)),
                 ("junkfather", lambda target: write_launcher(target, shim_text, 0o755)),
             ],
+            symlinks=[(share / "current", release, share)],
         )
-        releases = sorted(
-            (p for p in (share / "releases").iterdir() if not p.name.startswith(".")),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for old in releases[KEEP_RELEASES:]:
-            if old.resolve() != release.resolve():
-                shutil.rmtree(old, ignore_errors=True)
+        clean_stale_pending(share / "releases")
+        prune_old_releases(share / "releases", KEEP_RELEASES, protected={release})
     return release
 
 

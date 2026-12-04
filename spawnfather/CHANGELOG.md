@@ -6,6 +6,9 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `install.py` now smoke-checks every staged release (`--version` and `capabilities --json`) before switching `current`
+  or launchers, rolls back both `current` and command wrappers atomically if activation fails, cleans up broken staged
+  releases and stale `.pending-*` directories, and includes `CHANGELOG.md` in its clean-checkout check (fathers#268).
 - Foreground `agent-browser` daemons are now owned automatically by the calling agent session (fathers#276).
   `install.py --mastack` adds `"agent-browser"` to the `PreToolUse` observer's `contains` list, and `spawnfather hook`
   parses foreground `agent-browser` calls without blocking, adopting newly started daemons under an `auto: "browser"`
