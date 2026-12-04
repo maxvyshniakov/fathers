@@ -3,8 +3,9 @@ effects for the app to carry out. Every one of the 14 `Mode` values is derived f
 dispatched through `MODES` without scattered boolean flags."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
-from typing import Any, Callable, Union, cast
+from typing import Any, cast
 
 from . import events as _events_view
 from . import keys as _keys
@@ -438,7 +439,7 @@ def page_select_key(target: Callable[[int, int], int]) -> Handler:
 # Help and what's new
 
 def scroll_overlay(state: AppState, key: str, _: float = 0.0) -> Result:
-    overlay = cast(Union[Help, News], state.ui.modal)
+    overlay = cast(Help | News, state.ui.modal)
     view = overlay_box(state, overlay)
     page, last = max(1, view.visible - 1), _layout.last_offset(view.total, view.visible)
     moves = {"j": 1, "down": 1, "k": -1, "up": -1, "page_down": page, " ": page, "page_up": -page}
@@ -884,7 +885,7 @@ def click(state: AppState, event: Mouse, now: float) -> Result:
         row = event.y - int(view["top"])
         if code == LEFT and 0 <= row < min(int(view["visible"]), int(view["count"]) - int(view["offset"])):
             position = int(view["offset"]) + row
-            row_items = cast(Union[list[Any], None], view.get("row_items"))
+            row_items = cast(list[Any] | None, view.get("row_items"))
             if name in ("lanes", "spawns") and row_items is not None and row_items[position] is not None:
                 return page_select(state, state.ui.page, int(row_items[position])), []
             if row_items is not None and row_items[position] is not None:
@@ -897,7 +898,7 @@ def click(state: AppState, event: Mouse, now: float) -> Result:
     return state, []
 
 
-def panel_at(state: AppState, x: int, y: int) -> Union[str, None]:
+def panel_at(state: AppState, x: int, y: int) -> str | None:
     """The focusable panel under a click."""
     for name in _layout.FOCUSABLE:
         view = state.frame.tables.get(name)
@@ -906,7 +907,7 @@ def panel_at(state: AppState, x: int, y: int) -> Union[str, None]:
     return None
 
 
-def dispatch(state: AppState, event: Union[Key, Mouse], now: float) -> Result:
+def dispatch(state: AppState, event: Key | Mouse, now: float) -> Result:
     """A key or a mouse event at `now` (Settings times its changes): a click on a footer hint is the hint's key."""
     if isinstance(event, Mouse):
         return click(state, event, now)

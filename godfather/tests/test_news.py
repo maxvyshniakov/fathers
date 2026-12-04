@@ -2,16 +2,16 @@
 from fixture replies (docs/contracts/changelog.md)."""
 from __future__ import annotations
 
-import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
-
 import json
 import os
+from pathlib import Path
 import shutil
 import tempfile
-import unittest
-from pathlib import Path
 from typing import Any
+import unittest
 from unittest import mock
+
+import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
 
 from godfather import news
 
@@ -89,7 +89,10 @@ class TimelineTests(Fixtures):
         (self.root / "spawnfather" / "replies.json").write_text(json.dumps({"changelog --json": changelog(
             "spawnfather", "0.1.0", [("0.1.0", "2026-11-12", "Added", "j1")])}))
         found = news.load(OWN, stale=True)
-        self.assertEqual(["godfather", "slotfather", "lanefather", "spawnfather", "tokenfather"], [r.tool for r in found.installed])
+        self.assertEqual(
+            ["godfather", "slotfather", "lanefather", "spawnfather", "tokenfather"],
+            [r.tool for r in found.installed],
+        )
         self.assertEqual(["stale", "ok", "absent", "ok", "absent"], [r.state for r in found.installed])
         self.assertEqual([("godfather", "", "Not out yet (fathers#17)."),
                           ("godfather", "0.1.0", "godfather opens the dashboard."), ("slotfather", "0.2.0", "s2"),

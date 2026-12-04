@@ -7,12 +7,12 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
-import unittest
 from typing import Any
+import unittest
 
-import view as _view
 from helpers import frame_of, logged, rows_of
 from test_goldens import goldens_tool
+import view as _view
 
 from godfather.layout import Rect
 
@@ -46,9 +46,9 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual([("slotfather", "slot")], model.get("sources"))
 
     def test_a_slotfather_whose_capabilities_name_no_log_shows_none_and_says_why(self) -> None:
+        from pathlib import Path
         import shutil
         import tempfile
-        from pathlib import Path
 
         tool = goldens_tool()
         folder = Path(tempfile.mkdtemp(prefix="godfather-old-"))
@@ -69,9 +69,9 @@ class ReplayTests(unittest.TestCase):
                          "no fallback to the snapshot's described events")
 
     def test_a_slotfather_whose_log_has_only_newer_versions_needs_a_newer_godfather(self) -> None:
+        from pathlib import Path
         import shutil
         import tempfile
-        from pathlib import Path
 
         tool = goldens_tool()
         folder = Path(tempfile.mkdtemp(prefix="godfather-new-"))
@@ -92,8 +92,8 @@ class ReplayTests(unittest.TestCase):
     def test_a_rows_identity_survives_reading_its_log_again(self) -> None:
         """fathers#84 review: a Tail made anew numbers lines from one again; `↑ N new` must not take that for new
         rows."""
-        import tempfile
         from pathlib import Path
+        import tempfile
 
         from godfather import events
 
@@ -116,8 +116,8 @@ class ReplayTests(unittest.TestCase):
         load in flight when Live closes cannot reopen or read a tail after close."""
         import gc
         import threading
-        import warnings
         from unittest import mock
+        import warnings
 
         from godfather import app
 
@@ -457,13 +457,15 @@ class LogViewTests(unittest.TestCase):
         self.assertRegex(body[3], r"spawn owned +vite dev · ttl 2h00m")
         self.assertRegex(body[4], r"lane checked +710-speech · green · 2 suites")
         y = next(n for n, line in enumerate(lines) if "spawn owned" in line)
-        self.assertEqual("source-spawn", canvas.cells[y][lines[y].index("spawn owned")][1], "the type in its tool's colour")
+        self.assertEqual(
+            "source-spawn", canvas.cells[y][lines[y].index("spawn owned")][1], "the type in its tool's colour",
+        )
 
     def test_mixed_junkfather_and_spawnfather_event_history_normalizes_without_skips(self) -> None:
         """fathers#170: a migrated events.jsonl holding historical `source: junkfather` lines followed by
         `source: spawnfather` lines reads cleanly into SPAWNS LOG and FULL LOG without counting source skips."""
-        import tempfile
         from pathlib import Path
+        import tempfile
 
         from godfather import events
 
@@ -725,10 +727,10 @@ class LiveFilterTests(unittest.TestCase):
     whose logs gain lines while it runs."""
 
     def test_keys_switch_the_live_log_and_new_rows_count_through_it(self) -> None:
+        from pathlib import Path
         import shutil
         import sys
         import tempfile
-        from pathlib import Path
 
         import terminal
 

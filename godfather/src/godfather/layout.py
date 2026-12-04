@@ -22,7 +22,8 @@ column (fathers#140), so as a terminal grows taller panels only ever arrive.
 Tab goes by columns, left to right and each top to bottom."""
 from __future__ import annotations
 
-from typing import Callable, NamedTuple, Optional
+from collections.abc import Callable
+from typing import NamedTuple
 
 
 class Rect(NamedTuple):
@@ -107,7 +108,7 @@ class Overview(NamedTuple):
     panels: dict[str, Rect]  # slots, requests, events, details, machine: those that get rows
     order: tuple[str, ...]  # Tab's order
     slots: Rect  # where the slot blocks and their labels go
-    note_row: Optional[int] = None  # the small screen's note
+    note_row: int | None = None  # the small screen's note
 
 
 def framed(rows: int) -> int:
@@ -158,7 +159,7 @@ def overview(width: int, height: int, rows: int, machine_natural: Callable[[int]
     show)."""
     if width < SMALL_WIDTH or height < SMALL_HEIGHT:
         return Overview("small", {}, ("requests",), Rect(min(2, height - 4), 3, 2, width - 6),
-                        SMALL_NOTE_ROW if SMALL_NOTE_ROW < height - 1 else None)
+                        SMALL_NOTE_ROW if height - 1 > SMALL_NOTE_ROW else None)
     queue = queue_height(rows)
     available = height - 1 - SLOTS_HEIGHT  # the footer row and SLOTS
     panels: dict[str, Rect] = {}
@@ -176,8 +177,12 @@ def overview(width: int, height: int, rows: int, machine_natural: Callable[[int]
             heights = stack(available, (Tier((("requests", min(queue, QUEUE_MIN)), ("events", EVENTS_MIN)),
                                              grow=("requests",), rest=("events", "requests")),), {"requests": queue})
             column(panels, ("requests", "events"), heights, SLOTS_HEIGHT, 0, left)
-            sides = stack(height - 1, (Tier((("details", DETAILS_WIDE_MIN), ("machine", MACHINE_MIN)),
-                                            grow=("machine",), rest=("details",)),), {"machine": machine_natural(right)})
+            sides = stack(
+                height - 1,
+                (Tier((("details", DETAILS_WIDE_MIN), ("machine", MACHINE_MIN)),
+                      grow=("machine",), rest=("details",)),),
+                {"machine": machine_natural(right)},
+            )
             column(panels, ("details", "machine"), sides, 0, left + 1, right)
         arrangement = "wide"
         slots_width = left
@@ -260,9 +265,9 @@ def tab_order(panels: dict[str, Rect]) -> tuple[str, ...]:
 
 class Machine(NamedTuple):
     side: bool  # the chart beside the rows (else under them)
-    rows: Optional[Rect]  # the three resource rows
-    compact: Optional[Rect]  # or, short of rows, one line with all three
-    chart: Optional[Rect]  # the chart's rows; its axis line is the row under them
+    rows: Rect | None  # the three resource rows
+    compact: Rect | None  # or, short of rows, one line with all three
+    chart: Rect | None  # the chart's rows; its axis line is the row under them
 
 
 def machine_side_by_side(width: int) -> bool:
@@ -279,9 +284,10 @@ def machine(panel: Rect, values: int) -> Machine:
     """MACHINE's inside; `values` is the widest resource value. Wide (owner, 2026-11-12): the chart beside the rows,
     its rows level with theirs, its axis under it alone. Stacked: a blank row, the rows, the chart and its axis line,
     which the bottom frame follows directly; the chart has CHART_ROWS at MACHINE's natural height and every row a
-    taller panel gives it (one column's bottom row beside a taller DETAILS, fathers#169). Short of rows the chart gives up height first, 4 → 3 → 2 rows and then
-    entirely (never one row); then the blank rows; then the rows become one compact line. Without the chart a blank
-    row stays under the rows as well as over them (owner); with room for one only, it is the lower one."""
+    taller panel gives it (one column's bottom row beside a taller DETAILS, fathers#169). Short of rows the chart gives
+    up height first, 4 → 3 → 2 rows and then entirely (never one row); then the blank rows; then the rows become one
+    compact line. Without the chart a blank row stays under the rows as well as over them (owner); with room for one
+    only, it is the lower one."""
     y, x, height, width = panel
     inner, interior, rows = width - 6, height - 2, MACHINE_RESOURCES
     if machine_side_by_side(width) and interior >= 1 + rows + 1:
@@ -292,8 +298,8 @@ def machine(panel: Rect, values: int) -> Machine:
     chart_rows = interior - 1 - rows - 1  # all the rows it has: more than CHART_ROWS only in a taller bottom row
     chart_rows = chart_rows if chart_rows >= MIN_CHART_ROWS else 0
     row = y + 2 if interior >= rows + (1 if chart_rows else 2) else y + 1
-    lines: Optional[Rect] = None
-    compact: Optional[Rect] = None
+    lines: Rect | None = None
+    compact: Rect | None = None
     if interior >= rows:
         lines, row = Rect(row, x + 3, rows, inner), row + rows
     elif interior >= 1:
@@ -352,7 +358,7 @@ def slot_cells(x: int, width: int, slots: int) -> list[tuple[int, int]]:
 FREE_LABEL = 4  # "free", right-aligned under the free slots
 
 
-def slot_labels(area: Rect, starts: list[int], free: bool) -> tuple[list[tuple[int, int]], Optional[int]]:
+def slot_labels(area: Rect, starts: list[int], free: bool) -> tuple[list[tuple[int, int]], int | None]:
     """The labels under the slot blocks: each lease's from its first block to two cells before the next label (or
     the free label), (x, width) each; and where "free" goes, right-aligned, while any slot is free."""
     end = area.x + area.width

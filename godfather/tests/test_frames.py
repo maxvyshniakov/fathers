@@ -12,8 +12,8 @@ import select as selector
 import signal
 import tempfile
 import threading
-import unittest
 from typing import Any
+import unittest
 from unittest import mock
 
 from test_state import Case, entry, model  # puts src/ on sys.path

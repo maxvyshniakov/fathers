@@ -2,9 +2,10 @@
 stepping and visibility rules (`when`), with no UI state, geometry or canvas imports."""
 from __future__ import annotations
 
-import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, NamedTuple, Optional, Sequence, cast
+import math
+from typing import Any, NamedTuple, cast
 
 from . import theme as _theme
 from .text import span, tilde
@@ -38,8 +39,8 @@ class Section:
     never read, its problem says why. `generation` goes up with each write, so a read started before one is
     dropped when it lands."""
     tool: str
-    reply: Optional[dict[str, Any]] = None
-    problem: Optional[str] = None
+    reply: dict[str, Any] | None = None
+    problem: str | None = None
     readable: bool = True
     read_at: float = -math.inf
     reading: bool = False
@@ -55,7 +56,7 @@ class Row(NamedTuple):
     value: Any
     writable: bool
     source: str
-    revision: Optional[str]
+    revision: str | None
     description: str
     schema: dict[str, Any]
 
@@ -164,7 +165,7 @@ def step_value(row: Row, current: Any, direction: int) -> tuple[Any, bool]:
 
 # Sections and rows
 
-def section(sections: Sequence[Section], tool: str) -> Optional[Section]:
+def section(sections: Sequence[Section], tool: str) -> Section | None:
     return next((found for found in sections if found.tool == tool), None)
 
 
@@ -200,7 +201,7 @@ def visible_rows(
     interval: float,
     theme: str,
     tool: str,
-    shown_override: Optional[Callable[[str, str, Any], Any]] = None,
+    shown_override: Callable[[str, str, Any], Any] | None = None,
 ) -> list[Row]:
     """A section's rows as shown now: a row whose `when` names another row's values shows only while that row
     shows one of them (Slotfather's Slots in Fixed, GiB per slot in the memory modes)."""
@@ -234,18 +235,18 @@ def tools(sections: Sequence[Section]) -> list[str]:
     return [tool for tool in ORDER if tool == GODFATHER or tool in present]
 
 
-def basis_of(reply: Optional[dict[str, Any]]) -> dict[str, Any]:
+def basis_of(reply: dict[str, Any] | None) -> dict[str, Any]:
     return cast(dict[str, Any], (reply or {}).get("basis") or {})
 
 
-def revision_of(sections: Sequence[Section], tool: str, key: str) -> Optional[str]:
+def revision_of(sections: Sequence[Section], tool: str, key: str) -> str | None:
     found = section(sections, tool)
     item = next((item for item in schema_rows(found) if item["key"] == key), None) if found else None
     revision = item.get("revision") if item else None
     return str(revision) if revision is not None else None
 
 
-def revisions_of(reply: Optional[dict[str, Any]]) -> dict[str, str]:
+def revisions_of(reply: dict[str, Any] | None) -> dict[str, str]:
     """Each setting key's revision string (`""` when `None`) in `reply`."""
     if reply is None:
         return {}
@@ -264,7 +265,7 @@ def saved_value(sections: Sequence[Section], interval: float, theme: str, tool: 
     return item.get("value") if item else None
 
 
-def saved_text(row: Optional[Row], sections: Sequence[Section], interval: float, theme: str, key: str) -> str:
+def saved_text(row: Row | None, sections: Sequence[Section], interval: float, theme: str, key: str) -> str:
     if row is None:
         return f"Saved · {key}"
     if row.tool == "slotfather" and row.key in CAPACITY:
@@ -274,7 +275,7 @@ def saved_text(row: Optional[Row], sections: Sequence[Section], interval: float,
     return f"Saved · {row.label} {value_text(row, saved_value(sections, interval, theme, row.tool, row.key))}"
 
 
-def conflict_text(row: Optional[Row], sections: Sequence[Section], interval: float, theme: str, tool: str, key: str,
+def conflict_text(row: Row | None, sections: Sequence[Section], interval: float, theme: str, tool: str, key: str,
                   ending: str) -> str:
     if tool == "slotfather" and key in CAPACITY:
         found = section(sections, tool)

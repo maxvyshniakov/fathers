@@ -8,10 +8,19 @@ the renderers moved from Slotfather expect: times into aware datetimes, arrays b
 from __future__ import annotations
 
 import datetime
-from typing import Any, Optional
+from typing import Any
 
-from ..model import (ADVICE_REQUIRED, DASHBOARD_REQUIRED, REQUEST_REQUIRED, Dashboard, Expected, HistoryStep, Request,
-                     TreeRow, missing)
+from ..model import (
+    ADVICE_REQUIRED,
+    DASHBOARD_REQUIRED,
+    REQUEST_REQUIRED,
+    Dashboard,
+    Expected,
+    HistoryStep,
+    Request,
+    TreeRow,
+    missing,
+)
 from . import decoding as _decoding
 from . import settings as _settings
 
@@ -26,7 +35,7 @@ class Unsupported(ValueError):
     """A snapshot this Godfather cannot read: an unknown version, or not the documented shape."""
 
 
-def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
+def unsupported(capabilities: dict[str, Any]) -> str | None:
     """Why a capabilities answer names no contract this Godfather reads, None when it names one."""
     block: Any = capabilities.get("dashboard")
     if capabilities.get("v") not in CAPABILITIES_VERSIONS or not isinstance(block, dict):
@@ -42,16 +51,16 @@ def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def settings_supported(capabilities: Optional[dict[str, Any]]) -> bool:
+def settings_supported(capabilities: dict[str, Any] | None) -> bool:
     return _settings.supported(capabilities)
 
 
-def changelog(capabilities: Optional[dict[str, Any]]) -> Optional[str]:
+def changelog(capabilities: dict[str, Any] | None) -> str | None:
     path: Any = _decoding.as_object((capabilities or {}).get("dashboard")).get("changelog")
     return path if isinstance(path, str) and path.startswith("/") else None
 
 
-def parse_time(value: Any) -> Optional[datetime.datetime]:
+def parse_time(value: Any) -> datetime.datetime | None:
     """An RFC 3339 time (`2026-11-12T04:25:56Z`, with or without fractions, `Z` or an offset) as an aware UTC
     datetime; None for null or anything else."""
     if not isinstance(value, str) or not value:
@@ -74,7 +83,7 @@ def parse_time(value: Any) -> Optional[datetime.datetime]:
     return moment.astimezone(datetime.UTC)
 
 
-def expected_of(raw: Any) -> Optional[Expected]:
+def expected_of(raw: Any) -> Expected | None:
     """A status entry's `expected` (fathers#106) when it is the documented shape: `key`, `p50` and `p90` seconds and
     `runs`, `fallback`; None for null or anything else."""
     value = _decoding.as_object(raw)
@@ -111,7 +120,7 @@ def _tree(raw: Any) -> list[TreeRow]:
     return found
 
 
-def _item(raw: Any, entries: Optional[Entries] = None) -> Request:
+def _item(raw: Any, entries: Entries | None = None) -> Request:
     """One request, checked once (fathers#142): its required keys present and numbers, the rest defaulted."""
     if not isinstance(raw, dict):
         raise Unsupported("a request is not an object")
@@ -203,7 +212,8 @@ def decode(snapshot: Any) -> Dashboard:
         holders = [_item(raw, entries) for raw in _decoding.as_list(block.get("holders"))]
         waiters = [_item(raw, entries) for raw in _decoding.as_list(block.get("waiters"))]
         history = _history(block.get("history"))
-        averages = tuple(float(value) for value in _decoding.as_list(block.get("averages"))) or (0.0, 0.0, 0.0)
+        raw_averages = tuple(float(value) for value in _decoding.as_list(block.get("averages")))
+        averages = raw_averages if raw_averages else (0.0, 0.0, 0.0)
     except (TypeError, IndexError, KeyError, AttributeError, ValueError) as error:
         if isinstance(error, Unsupported):
             raise

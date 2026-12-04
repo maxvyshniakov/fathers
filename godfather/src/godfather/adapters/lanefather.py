@@ -7,6 +7,7 @@ A lane is known by its project's state directory and its id, never by its id alo
 lane `710-speech-paste-phase` (SPEC, Open risks 5)."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import datetime
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ import posixpath
 import re
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional, cast
+from typing import Any, cast
 
 from .. import sources as _sources
 from ..events import dashboard_block
@@ -26,10 +27,10 @@ CAPABILITIES_VERSIONS = (1,)
 DASHBOARD_VERSIONS = (1,)
 SNAPSHOT_VERSIONS = (1,)  # `status --json` versions this Godfather reads
 SHOW_VERSIONS = (1,)  # `show --json` versions this Godfather reads
-Decoded = Optional[Mapping[str, Any]]  # a decoded snapshot as the screen keeps it (Lanes), or none
+Decoded = Mapping[str, Any] | None  # a decoded snapshot as the screen keeps it (Lanes), or none
 
 
-def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
+def unsupported(capabilities: dict[str, Any]) -> str | None:
     """Why a capabilities answer names no status snapshot this Godfather reads, None when it names one."""
     block = dashboard_block(capabilities)
     if capabilities.get("v") not in CAPABILITIES_VERSIONS or block.get("v") not in DASHBOARD_VERSIONS:
@@ -44,14 +45,14 @@ def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def show_supported(capabilities: Optional[dict[str, Any]]) -> bool:
+def show_supported(capabilities: dict[str, Any] | None) -> bool:
     """Whether the capabilities advertise `show --json` in a version this Godfather reads (`dashboard.show`)."""
     show: Any = dashboard_block(capabilities).get("show")
     versions: Any = cast(dict[str, Any], show).get("versions") if isinstance(show, dict) else None
     return isinstance(versions, list) and any(v in SHOW_VERSIONS for v in cast(list[Any], versions))
 
 
-def actions(capabilities: Optional[dict[str, Any]]) -> tuple[str, ...]:
+def actions(capabilities: dict[str, Any] | None) -> tuple[str, ...]:
     found: Any = dashboard_block(capabilities).get("actions")
     return tuple(str(name) for name in cast(list[Any], found)) if isinstance(found, list) else ()
 
@@ -59,7 +60,7 @@ def actions(capabilities: Optional[dict[str, Any]]) -> tuple[str, ...]:
 # The snapshot
 
 
-def parse_time(value: Any) -> Optional[datetime.datetime]:
+def parse_time(value: Any) -> datetime.datetime | None:
     """An RFC 3339 UTC time with or without fractions (`2026-11-12T04:26:00Z`)."""
     if not isinstance(value, str):
         return None
@@ -123,7 +124,7 @@ def decode(snapshot: Any) -> Lanes:
             continue
         gate = _decoding.as_object(item.get("gate"))
         cap: Any = item.get("cap")
-        found_gate: Optional[Gate] = {"status": _decoding.text(gate.get("status")),
+        found_gate: Gate | None = {"status": _decoding.text(gate.get("status")),
                                       "sha": _decoding.text(gate.get("sha")),
                                       "at": parse_time(gate.get("at"))} if gate else None
         project.update(cap=cap if isinstance(cap, int) else None, active=_decoding.whole(item.get("active")),
@@ -149,7 +150,7 @@ def lanes(decoded: Decoded) -> list[Lane]:
     return [lane for project in projects(decoded) for lane in project["lanes"]]
 
 
-def find(decoded: Decoded, key: Any) -> Optional[Lane]:
+def find(decoded: Decoded, key: Any) -> Lane | None:
     return next((lane for lane in lanes(decoded) if lane["key"] == tuple(key or ())), None)
 
 
@@ -184,7 +185,7 @@ def inside(path: Any, root: Any) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
-def lane_of(item: Mapping[str, Any], decoded: Decoded, cwd: Optional[str] = None) -> Optional[Lane]:
+def lane_of(item: Mapping[str, Any], decoded: Decoded, cwd: str | None = None) -> Lane | None:
     """The lane a request runs for: its `meta.lane` in the project whose state directory its `meta.lanefather.state`
     names; with only `meta.lane`, the lane of that id whose worktree holds the request's directory (its working
     directory, else the holder's `cwd`). None otherwise."""
@@ -242,7 +243,7 @@ def review_text(lane: Mapping[str, Any]) -> str:
     return review["status"] + (f" · {review['open']} open" if review["open"] else "")
 
 
-def latest_log(lane: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+def latest_log(lane: Mapping[str, Any]) -> tuple[str, str] | None:
     """The newest run log Lanefather lists for the lane: (phase, path), by its file name's time stamp."""
     logs: dict[str, str] = lane.get("logs") or {}
     if not logs:
@@ -282,7 +283,7 @@ class ShowCache:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 
-    def get(self, key: tuple[str, str, str]) -> Optional[dict[str, Any]]:
+    def get(self, key: tuple[str, str, str]) -> dict[str, Any] | None:
         with self._lock:
             cached = self._entries.get(key)
             if cached is None:
@@ -317,10 +318,10 @@ _DEFAULT_CACHE = ShowCache()
 def fetch(
     context: dict[str, str],
     cwd: str = "",
-    capabilities: Optional[dict[str, Any]] = None,
-    executable: Optional[str] = None,
-    runner: Optional[_sources.Runner] = None,
-    cache: Optional[ShowCache] = None,
+    capabilities: dict[str, Any] | None = None,
+    executable: str | None = None,
+    runner: _sources.Runner | None = None,
+    cache: ShowCache | None = None,
 ) -> dict[str, Any]:
     """The lane summary of a request's lane, asked only of a Lanefather whose capabilities advertise `show` (else
     `lanefather too old`); errors come back as {"error": why}."""

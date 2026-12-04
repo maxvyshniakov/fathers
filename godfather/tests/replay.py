@@ -10,9 +10,10 @@ the others not at all, and the leases in FAILED exited 1. Each is a fixture's fa
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import datetime as dt
 import json
-from typing import Any, Callable, Optional
+from typing import Any
 
 FAILED = (21199,)  # leases the scene shows as failed (exit 1), as tests/fixtures/expected did
 HOST = "mbp"
@@ -27,8 +28,8 @@ def when_of(value: Any) -> dt.datetime:
     return value if isinstance(value, dt.datetime) else dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
-def lines(events: list[dict[str, Any]], live: Optional[dict[int, tuple[Any, Any]]] = None,
-          lease: Optional[Callable[[int], Optional[str]]] = None) -> list[str]:
+def lines(events: list[dict[str, Any]], live: dict[int, tuple[Any, Any]] | None = None,
+          lease: Callable[[int], str | None] | None = None) -> list[str]:
     """Slotfather's event-log lines for snapshot-style events ({"when", "verb", "count", "label", "pid"}), in
     their order. `live`: {pid: (since, granted)} of the leases still running, whose wait is known; `lease` names a
     pid's lease id (fathers#101) where the scene has them."""

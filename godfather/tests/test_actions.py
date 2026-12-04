@@ -5,39 +5,46 @@ real Spawnfather's extend and reap in a temporary state directory, and the real 
 ask-yield on live leases in an isolated SLOTFATHER_DIR."""
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 import dataclasses
 import datetime
 import json
 import os
+from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Any, ClassVar, cast
 import unittest
-from collections.abc import Callable
-from pathlib import Path
-from typing import Any, cast
 from unittest import mock
 
 from helpers import ROOT
-from test_expected import raw_item as expected_raw_item, snapshot as expected_snapshot
-from test_lanes import STRAYLIGHT, decoded as lanes_decoded, request
-from test_procs import PROCS, PageTests, decoded as procs_decoded
-from test_state import entry
-
-import eventcheck
-from godfather import actions, app, reducer, sources, state as state_module
-from godfather.adapters import lanefather, slotfather as slotfather_adapter, spawnfather
-from godfather.layout import Rect
-from godfather.model import Dashboard, Lane, Processes, ProcessTableRow
-from godfather.tui import Canvas
-from godfather.views.queue import draw_requests
 
 START = "Tue Nov  4 09:00:00 2026"
 SLOTFATHER = ROOT.parent / "slotfather" / "slotfather"  # the sibling checkout: both packages at one commit
 HOLD = 'echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done'  # runs until released
+
+import eventcheck
+from test_expected import raw_item as expected_raw_item
+from test_expected import snapshot as expected_snapshot
+from test_lanes import STRAYLIGHT, request
+from test_lanes import decoded as lanes_decoded
+from test_procs import PROCS, PageTests
+from test_procs import decoded as procs_decoded
+from test_state import entry
+
+from godfather import actions, app, reducer, sources
+from godfather import state as state_module
+from godfather.adapters import lanefather, spawnfather
+from godfather.adapters import slotfather as slotfather_adapter
+from godfather.layout import Rect
+from godfather.model import Dashboard, Lane, Processes, ProcessTableRow
+from godfather.tui import Canvas
+from godfather.views.queue import draw_requests
 
 
 def names(found: list[actions.Action]) -> list[str]:
@@ -45,7 +52,7 @@ def names(found: list[actions.Action]) -> list[str]:
 
 
 class RequestTests(unittest.TestCase):
-    advertised = ["reprioritize", "ask-yield", "land"]
+    advertised: ClassVar[list[str]] = ["reprioritize", "ask-yield", "land"]
 
     def test_reprioritize_to_each_other_class(self) -> None:
         item = entry(0, pid=42, start=START, priority="batch")
@@ -523,7 +530,7 @@ class EveryRowTests(unittest.TestCase):
     the menu (and the confirmation or the reason), and the argv recorded, never run."""
 
     LOG = "/fixture/straylight/lanes/logs/lane-644-build-once-20261104T0950110.log"
-    CASES = [  # name, keys to the row, keys in the menu and after, the exact recorded argv
+    CASES: ClassVar[list[tuple[str, str, str, list[str]]]] = [  # name, keys to the row, keys in menu/after, argv
         ("reprioritize", "", "j\r",
          ["slotfather", "reprioritize", "10000", "interactive", "--start", "Tue Nov  4 08:40:00 2026"]),
         ("ask to yield", "j", "jjj\r",
@@ -712,10 +719,8 @@ class SlotfatherContractTests(unittest.TestCase):
     def stop_all(self) -> None:
         """Each request runs in a session of its own: stopping its group stops its work too."""
         for process in self.processes:
-            try:
+            with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: exited unreaped leader
                 os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):  # macOS: a group whose leader exited unreaped
-                pass
             process.wait()
 
     def slotfather(self, *argv: str) -> subprocess.CompletedProcess[str]:

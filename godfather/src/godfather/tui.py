@@ -16,13 +16,12 @@ import select
 import termios
 import threading
 import tty
-from urllib.parse import urlsplit
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from . import keys as _keys
 from . import theme as _theme
 from .text import clip, cluster_width, clusters, dashboard_text, hint_at, text_width
-
 
 # Styles come from the theme (#14, theme.py): style -> (colour, attributes: b bold, d dim, r reverse), where the
 # colour is None for the terminal's default foreground, a palette index or RGB. Frames are drawn in the muted "dim"
@@ -37,10 +36,14 @@ def set_theme(theme: _theme.Theme) -> None:
     current_theme = theme
 
 
-ASCII = str.maketrans({"▀": "#", "🆗": "+", "🔥": "!", "🮅": "#", "■": "#", "▪": "#", "◌": "o", "□": "o", "▫": "o", "▶": ">", "▉": "#", "▌": ">", "▐": "<", "█": "#", "▓": "%", "▒": "=", "░": ".", "·": ".", "●": "*", "…": "~", "─": "-", "│": "|",
-                       "╭": "+", "╮": "+", "╰": "+", "╯": "+", "↑": "^", "↓": "v", "↗": "/", "↘": "\\", "→": ">",
-                       "←": "<", "≈": "~", "×": "x", "—": "-", "⏸": "=", "▭": "o", "−": "-", "╻": "#", "╹": "#",  "┃": "#", "━": "=", "┏": "+", "┓": "+", "┗": "+", "┛": "+", "❮": "<", "❯": ">", "╴": "-", "╶": "-", "╸": "-", "╺": "-", "▁": "_", "▂": "_", "▃": "-", "▄": "-",
-                       "▅": "=", "▆": "=", "▇": "#"})
+ASCII = str.maketrans({
+    "▀": "#", "🆗": "+", "🔥": "!", "🮅": "#", "■": "#", "▪": "#", "◌": "o", "□": "o", "▫": "o", "▶": ">",
+    "▉": "#", "▌": ">", "▐": "<", "█": "#", "▓": "%", "▒": "=", "░": ".", "·": ".", "●": "*", "…": "~",
+    "─": "-", "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "↑": "^", "↓": "v", "↗": "/", "↘": "\\",
+    "→": ">", "←": "<", "≈": "~", "×": "x", "—": "-", "⏸": "=", "▭": "o", "−": "-", "╻": "#", "╹": "#",
+    "┃": "#", "━": "=", "┏": "+", "┓": "+", "┗": "+", "┛": "+", "❮": "<", "❯": ">", "╴": "-", "╶": "-",
+    "╸": "-", "╺": "-", "▁": "_", "▂": "_", "▃": "-", "▄": "-", "▅": "=", "▆": "=", "▇": "#",
+})
 
 
 class Canvas:
@@ -252,13 +255,16 @@ def hints_width(hints: list[tuple[str, str]]) -> int:
 # multibyte character with REP by sending only its last byte, and terminals with REP in their terminfo, such as
 # Ghostty and cmux, then draw each run of █ or ─ as garbage. Writing the canvas ourselves avoids every such quirk.
 
-KEYS = {"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down", "\x1b[H": "home", "\x1bOH": "home",
-        "\x1b[1~": "home", "\x1b[F": "end", "\x1bOF": "end", "\x1b[4~": "end", "\x1b[5~": "page_up", "\x1b[6~": "page_down",
-        "\x1b[C": "right", "\x1bOC": "right", "\x1b[D": "left", "\x1bOD": "left", "\x1b[Z": "back_tab"}
+KEYS = {
+    "\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down", "\x1b[H": "home", "\x1bOH": "home",
+    "\x1b[1~": "home", "\x1b[F": "end", "\x1bOF": "end", "\x1b[4~": "end", "\x1b[5~": "page_up",
+    "\x1b[6~": "page_down", "\x1b[C": "right", "\x1bOC": "right", "\x1b[D": "left", "\x1bOD": "left",
+    "\x1b[Z": "back_tab",
+}
 KEY_PENDING: dict[int, str] = {}
 MOUSE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 SEQUENCE = re.compile(r"\x1b(\[[0-9;:?<]*[ -/]*[@-~]|O.)")
-PARTIAL = re.compile(r"\x1b(\[(?:<[0-9;]*|[0-9;:?]*[ -/]*)|O|%s)?$" % _theme.OSC_PARTIAL)  # \x1b]: an OSC report
+PARTIAL = re.compile(rf"\x1b(\[(?:<[0-9;]*|[0-9;:?]*[ -/]*)|O|{_theme.OSC_PARTIAL})?$")  # \x1b]: an OSC report
 
 
 def read_keys(fd: int, reports: list[str] | None = None) -> list[str | tuple[str, int, int, int, bool]]:
@@ -402,7 +408,7 @@ class Loader:
             failure: BaseException | None = None
             try:
                 value = self.work(argument)
-            except Exception as error:  # noqa: BLE001 - a failed load is shown, never the end of the view
+            except Exception as error:
                 failure = error
             with self.lock:
                 self.results.append((key, value, failure))
@@ -447,7 +453,7 @@ class Jobs(Loader):
             failure: BaseException | None = None
             try:
                 value = self.work(argument)
-            except Exception as error:  # noqa: BLE001 - a failed call is shown, never the end of the view
+            except Exception as error:
                 failure = error
             with self.lock:
                 self.results.append((key, value, failure))

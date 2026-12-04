@@ -1,15 +1,16 @@
 """Shared test seams: the package on sys.path, a time zone, a fake Slotfather on PATH."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 import contextlib
 import importlib
 import json
 import os
+from pathlib import Path
 import sys
 import tempfile
 import time
-from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,7 +75,7 @@ class FakeSlotfather:
                 "XDG_CONFIG_HOME": str(self.root / "config")}
 
     @contextlib.contextmanager
-    def active(self) -> Iterator["FakeSlotfather"]:
+    def active(self) -> Iterator[FakeSlotfather]:
         with mock.patch.dict(os.environ, self.environ()):
             os.environ.pop("GODFATHER_FIXTURES", None)
             yield self

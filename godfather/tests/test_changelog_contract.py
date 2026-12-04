@@ -1,26 +1,28 @@
 """Contract tests for `<tool> changelog --json` across Slotfather, Lanefather and Spawnfather (fathers#119).
 
-One set of changelog fixtures in `tests/fixtures/changelog/` is run against all three tools' parsers (and their CLIs in
-temporary layouts), asserting that every tool produces the identical reply shape for `godfather/docs/contracts/changelog.md`
-and that `godfather.news.from_reply()` reads all three without per-tool handling.
+One set of changelog fixtures in `tests/fixtures/changelog/` is run against all three tools' parsers (and their CLIs
+in temporary layouts), asserting that every tool produces the identical reply shape for
+`godfather/docs/contracts/changelog.md` and that `godfather.news.from_reply()` reads all three without per-tool
+handling.
 """
 from __future__ import annotations
 
-import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
-
+from collections.abc import Callable
 import importlib
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any, cast
 import unittest
-from pathlib import Path
-from typing import Any, Callable, cast
+
+import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
+from helpers import ROOT
 
 from godfather import news
-from helpers import ROOT
 
 REPOSITORY = ROOT.parent
 FIXTURES = ROOT / "tests" / "fixtures" / "changelog"
@@ -149,7 +151,9 @@ class ChangelogContractTests(unittest.TestCase):
                 shutil.copytree(REPOSITORY / "common" / "fathers_common", sf_rel / "fathers_common",
                                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             (sf_rel / "slotfather" / "CHANGELOG.md").write_bytes(changelog_bytes)
-            (sf_rel / "slotfather" / "version.json").write_text(json.dumps({"v": 1, "commit": commit}), encoding="utf-8")
+            (sf_rel / "slotfather" / "version.json").write_text(
+                json.dumps({"v": 1, "commit": commit}), encoding="utf-8",
+            )
 
             spf_rel = tmp / "spf-release"
             shutil.copytree(REPOSITORY / "spawnfather" / "spawnfather", spf_rel / "spawnfather",

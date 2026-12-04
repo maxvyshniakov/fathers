@@ -5,9 +5,11 @@ from 83 columns (fathers#169), the small
 screen under 50 columns or 14 rows, MACHINE's chart beside its rows from 62 columns."""
 from __future__ import annotations
 
+from typing import ClassVar
 import unittest
 
 import helpers
+
 from godfather import layout
 from godfather.layout import Rect
 
@@ -21,7 +23,7 @@ def natural(width: int) -> int:
 
 class OverviewTests(unittest.TestCase):
     # (width, height, queue rows): {panel: (y, x, height, width)}, Tab order
-    CASES: list[tuple[tuple[int, int, int], dict[str, tuple[int, int, int, int]], tuple[str, ...]]] = [
+    CASES: ClassVar[list[tuple[tuple[int, int, int], dict[str, tuple[int, int, int, int]], tuple[str, ...]]]] = [
         # wide: QUEUE and EVENTS on the left, DETAILS and MACHINE on the right (2/5, at least 52)
         ((156, 43, 1), {"slots": (0, 0, 5, 93), "requests": (5, 0, 5, 93), "events": (10, 0, 32, 93),
                         "details": (0, 94, 35, 62), "machine": (35, 94, 7, 62)}, ("requests", "events", "details")),
@@ -96,7 +98,7 @@ class OverviewTests(unittest.TestCase):
                 self.assertEqual({}, found.panels)
                 self.assertEqual(("requests",), found.order)
                 self.assertEqual(Rect(min(2, height - 4), 3, 2, width - 6), found.slots)
-                self.assertEqual(6 if 6 < height - 1 else None, found.note_row)
+                self.assertEqual(6 if height - 1 > 6 else None, found.note_row)
 
     def test_the_thresholds_in_one_place(self) -> None:
         self.assertEqual((110, 50, 14), (layout.WIDE, layout.SMALL_WIDTH, layout.SMALL_HEIGHT))
@@ -154,7 +156,7 @@ class AllocateTests(unittest.TestCase):
     """fathers#169: one column's rows by floors and priorities. Each case: (width, height, queue rows, DETAILS'
     wanted rows) and the heights of QUEUE, the band and the bottom row (MACHINE's, and DETAILS' beside it)."""
 
-    CASES: list[tuple[tuple[int, int, int, int], dict[str, int]]] = [
+    CASES: ClassVar[list[tuple[tuple[int, int, int, int], dict[str, int]]]] = [
         # tall, few queue rows: QUEUE its rows, the bottom row DETAILS' key fields, EVENTS the rest
         ((100, 50, 6, 13), {"requests": 10, "events": 21, "machine": 13}),
         ((100, 40, 6, 13), {"requests": 10, "events": 11, "machine": 13}),
@@ -240,8 +242,10 @@ class StackTests(unittest.TestCase):
 
 class MachineTests(unittest.TestCase):
     # (width, height): side by side, the rows' rectangle, the compact line, the chart (rows)
-    CASES: list[tuple[tuple[int, int], bool, tuple[int, int, int, int] | None, tuple[int, int, int, int] | None,
-                      tuple[int, int, int, int] | None]] = [
+    CASES: ClassVar[list[tuple[
+        tuple[int, int], bool, tuple[int, int, int, int] | None, tuple[int, int, int, int] | None,
+        tuple[int, int, int, int] | None,
+    ]]] = [
         ((62, 7), True, (2, 3, 3, 30), None, (2, 35, 3, 24)),
         ((62, 11), True, (2, 3, 3, 30), None, (2, 35, 4, 24)),
         ((61, 11), False, (2, 3, 3, 55), None, (5, 3, 4, 55)),

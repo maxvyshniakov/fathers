@@ -13,16 +13,17 @@ order. Godfather never writes an event log; it reads only the path a tool's capa
 GODFATHER_FIXTURES, DIR/<tool>/events.jsonl)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
+from dataclasses import dataclass, field
 import datetime
 import json
 import os
+from pathlib import Path
 import re
 import socket
+from typing import Any, BinaryIO, cast
 import zlib
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, BinaryIO, Mapping, Optional, cast
 
 import eventcheck as _eventcheck
 
@@ -58,7 +59,7 @@ def stamp(moment: datetime.datetime) -> str:
     return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
 
 
-def parse_time(value: Any) -> Optional[datetime.datetime]:
+def parse_time(value: Any) -> datetime.datetime | None:
     """An event's `time` (`2026-11-12T02:24:16.204Z`) as an aware UTC datetime."""
     if not isinstance(value, str):
         return None
@@ -94,7 +95,7 @@ class Event:
         return cast(dict[str, Any], found) if isinstance(found, dict) else {}
 
 
-def scalar(value: Any) -> Optional[str]:
+def scalar(value: Any) -> str | None:
     """A detail value in a few words: a number, a word, or a list of them joined by commas; None for an object."""
     if isinstance(value, bool):
         return "yes" if value else "no"
@@ -129,10 +130,10 @@ class Tail:
     """One source's log followed by inode and offset (the module's docstring has the rules)."""
     source: str
     path: Path
-    host: Optional[str] = None  # None: this machine's name, looked up again on every read (it follows the network)
+    host: str | None = None  # None: this machine's name, looked up again on every read (it follows the network)
     skipped: dict[str, int] = field(default_factory=lambda: dict.fromkeys(SKIPS, 0))
-    handle: Optional[BinaryIO] = None
-    inode: Optional[int] = None
+    handle: BinaryIO | None = None
+    inode: int | None = None
     pending: bytes = b""  # a last line not whole yet
     discarding: bool = False  # inside a line longer than LINE_MAX: skipped up to its newline
     order: int = 0
@@ -247,7 +248,7 @@ class Tail:
             self.pending = rest
         return found
 
-    def parse(self, line: bytes) -> Optional[Event]:
+    def parse(self, line: bytes) -> Event | None:
         """One line as an event, or None, counted by why it was skipped. A hostile line (deeply nested, oversized,
         not UTF-8) is only ever counted."""
         if not line.strip():
@@ -282,12 +283,12 @@ class Feed:
     """Every source's Tail and the newest KEEP events each read; follow() names a source's log, poll() reads what
     each log gained."""
 
-    def __init__(self, host: Optional[str] = None) -> None:
+    def __init__(self, host: str | None = None) -> None:
         self.host = host
         self.tails: dict[str, Tail] = {}
         self.kept: dict[str, list[Event]] = {}
 
-    def follow(self, source: str, path: Optional[str]) -> None:
+    def follow(self, source: str, path: str | None) -> None:
         """Follows `path` for `source` (a new path starts over); None stops following it and forgets its events."""
         tail = self.tails.get(source)
         if tail is not None and (path is None or Path(path) != tail.path):
@@ -332,12 +333,12 @@ DEFAULT_TAGS = {
 }
 
 
-def dashboard_block(capabilities: Optional[dict[str, Any]]) -> dict[str, Any]:
+def dashboard_block(capabilities: dict[str, Any] | None) -> dict[str, Any]:
     block = (capabilities or {}).get("dashboard")
     return cast(dict[str, Any], block) if isinstance(block, dict) else {}
 
 
-def log_path(capabilities: Optional[dict[str, Any]]) -> Optional[str]:
+def log_path(capabilities: dict[str, Any] | None) -> str | None:
     """The event log's absolute path when the capabilities name one of a schema version this Godfather reads."""
     log: Any = dashboard_block(capabilities).get("events")
     if not isinstance(log, dict):
@@ -349,7 +350,7 @@ def log_path(capabilities: Optional[dict[str, Any]]) -> Optional[str]:
     return path if isinstance(path, str) and path.startswith("/") else None
 
 
-def tag_of(capabilities: Optional[dict[str, Any]], name: str) -> str:
+def tag_of(capabilities: dict[str, Any] | None, name: str) -> str:
     """The source's tag as its capabilities give it (`slot`, `lane`, `spwn`), else the one Godfather knows it by."""
     tag = dashboard_block(capabilities).get("tag")
     if tag == "junk" and name in ("spawnfather", "junkfather"):
@@ -407,11 +408,11 @@ class Shown:
     detail: tuple[Part, ...] = ()
     count: int = 0
     filled: bool = False
-    label: Optional[str] = None  # where the subject's label or id says less (an unowned process: its command)
-    slot_detail: Optional[Part] = None  # a short outcome for SLOTS LOG's fixed-width column
+    label: str | None = None  # where the subject's label or id says less (an unowned process: its command)
+    slot_detail: Part | None = None  # a short outcome for SLOTS LOG's fixed-width column
 
 
-def slotfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
+def slotfather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
     """Slotfather's kinds as today's EVENTS shows them: `wait 32s` or `no wait`, `ok 3m25s` or `exit 1 · 26s`,
     `gave up 5m`, `owner died · 12m` (red for a lease, yellow for a waiter), `batch → interactive`, `waiting 45m`."""
     count = _count(details)
@@ -489,7 +490,7 @@ def slotfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
     return None
 
 
-def lanefather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
+def lanefather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
     """Lanefather's kinds (lanefather/events.py KINDS) from their structured fields."""
     status = details.get("status")
     judged = "bad" if status in ("red", "failed") else "dim"
@@ -562,7 +563,7 @@ def lanefather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
     return None
 
 
-def spawnfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
+def spawnfather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
     """Spawnfather's kinds (spawnfather/events.py KINDS) from their structured fields."""
     ttl = f"ttl {_minutes(details.get('ttl'))}" if _number(details.get("ttl")) else ""
     if kind in ("entry.owned", "entry.adopted", "entry.extended"):
@@ -595,7 +596,7 @@ def spawnfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
                      label=str(details["cmd"]) if details.get("cmd") else None)
     if kind == "hook.failed":
         return Shown("hook fail", ((str(details.get("error") or ""), "bad"),))
-    if kind == "sweep.finished":  # its result: lists of ids (reaped, failed, gone) and positive counts, not notes/errors
+    if kind == "sweep.finished":  # lists of ids (reaped, failed, gone) and positive counts, not notes/errors
         counts: list[str] = []
         for key, value in details.items():
             if key in ("notes", "errors"):
@@ -612,11 +613,11 @@ def spawnfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
     return None
 
 
-def tokenfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
+def tokenfather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
     """Tokenfather's kinds (`usage.collected`, `usage.daily`) from their structured fields (never `details.message`)."""
     from .text import short
 
-    def whole_pos(name: str) -> Optional[int]:
+    def whole_pos(name: str) -> int | None:
         value = details.get(name)
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
@@ -643,7 +644,11 @@ def tokenfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
         cache: Any = details.get("cache_read_pct")
         misses = whole_pos("cache_misses")
         wu_text = f"{short(float(wu))}u" if isinstance(wu, (int, float)) and not isinstance(wu, bool) else ""
-        cache_text = f"cache {short(float(cache))}%" if isinstance(cache, (int, float)) and not isinstance(cache, bool) else ""
+        cache_text = (
+            f"cache {short(float(cache))}%"
+            if isinstance(cache, (int, float)) and not isinstance(cache, bool)
+            else ""
+        )
         return Shown(
             "daily",
             ((_words(
@@ -696,8 +701,8 @@ def row(event: Event, tag: str) -> dict[str, Any]:
             "kind": event.kind, "event": found.event, "count": found.count, "filled": found.filled,
             "label": found.label or subject_label(event), "id": str(event.subject.get("id") or ""),
             "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
-            "detail": list(found.detail), "slot_detail": found.slot_detail, "lease": event.subject.get("lease_id"), "details": event.details,
-            "ticket": event.subject.get("ticket"), "subject": event.subject,
+            "detail": list(found.detail), "slot_detail": found.slot_detail, "lease": event.subject.get("lease_id"),
+            "details": event.details, "ticket": event.subject.get("ticket"), "subject": event.subject,
             "level": str(event.data.get("level") or "info")}
 
 
@@ -721,7 +726,7 @@ def rows(events: list[Event], tags: dict[str, str]) -> list[dict[str, Any]]:
         found.append(row(event, tags.get(event.source, DEFAULT_TAGS.get(event.source, event.source[:4]))))
     releases = [item for item in found if item["source"] == "slotfather" and item["kind"] == "lease.released"]
 
-    def nearest(moment: Optional[datetime.datetime], before: bool = False) -> Optional[dict[str, Any]]:
+    def nearest(moment: datetime.datetime | None, before: bool = False) -> dict[str, Any] | None:
         if moment is None:
             return None
         close = [item for item in releases if abs((item["when"] - moment).total_seconds()) <= RUN_MATCH
@@ -753,7 +758,7 @@ def rows(events: list[Event], tags: dict[str, str]) -> list[dict[str, Any]]:
     return kept
 
 
-def _parse_any_time(value: Any) -> Optional[datetime.datetime]:
+def _parse_any_time(value: Any) -> datetime.datetime | None:
     """An RFC 3339 time with or without fractions (a run's `ended`)."""
     from .adapters.slotfather import parse_time as rfc3339
 
@@ -783,7 +788,7 @@ def same_run(grant: dict[str, Any], end: dict[str, Any]) -> bool:
     return grant.get("pid") is not None and grant.get("pid") == end.get("pid")
 
 
-def run_row(grant: Optional[dict[str, Any]], end: Optional[dict[str, Any]]) -> dict[str, Any]:
+def run_row(grant: dict[str, Any] | None, end: dict[str, Any] | None) -> dict[str, Any]:
     """One run: `granted` its grant (when, its wait), `end` what ended it (None while it runs), `when` the newest of
     the two, its identity the grant's (it keeps its place as a filter counts what is new), the run's marks."""
     first = cast(dict[str, Any], grant or end)
@@ -843,7 +848,7 @@ class Filter:
     """What EVENTS shows (fathers#84, fathers#152): the log (a tool's name or ALL; None: the default), the text
     matched against kind, subject id, label and detail, whether the text field is open, and `raw`: every event as
     logged instead of one row per run. They last until Godfather restarts."""
-    source: Optional[str] = None
+    source: str | None = None
     text: str = ""
     editing: bool = False
     raw: bool = False
@@ -852,19 +857,19 @@ class Filter:
         return bool(self.text)
 
 
-def present(model: Optional[Model]) -> list[tuple[str, str]]:
+def present(model: Model | None) -> list[tuple[str, str]]:
     """The sources EVENTS reads, (name, tag) in the order slotfather, lanefather, spawnfather."""
     pairs = cast(list[Any], (model or {}).get("sources") or [])
     return [(str(pair[0]), str(pair[1])) for pair in pairs]
 
 
-def views(model: Optional[Model]) -> list[str]:
+def views(model: Model | None) -> list[str]:
     """The logs the title cycles through: each present tool's, then ALL where there are several."""
     names = [name for name, _ in present(model)]
     return names + [ALL] if len(names) > 1 else names
 
 
-def view_of(model: Optional[Model], found: Filter) -> str:
+def view_of(model: Model | None, found: Filter) -> str:
     """The log shown: the one chosen while it is there, else Slotfather's, else the first present one."""
     shown = views(model)
     if found.source in shown:
@@ -879,7 +884,7 @@ def view_of(model: Optional[Model], found: Filter) -> str:
 SWITCH_FLASH = {-1: "events:previous", 1: "events:next"}
 
 
-def cycled(model: Optional[Model], found: Filter, step: int) -> Optional[str]:
+def cycled(model: Model | None, found: Filter, step: int) -> str | None:
     """The log `step` along the cycle from the one shown; None where there is nothing to switch to."""
     shown = views(model)
     if len(shown) < 2:
@@ -887,12 +892,12 @@ def cycled(model: Optional[Model], found: Filter, step: int) -> Optional[str]:
     return shown[(shown.index(view_of(model, found)) + step) % len(shown)]
 
 
-def newest_first(model: Optional[Model], found: Filter) -> list[dict[str, Any]]:
+def newest_first(model: Model | None, found: Filter) -> list[dict[str, Any]]:
     """EVENTS' rows as drawn, newest first: what its cursor (fathers#152) moves over."""
     return shown_rows(model, found)[::-1]
 
 
-def shown_rows(model: Optional[Model], found: Filter) -> list[dict[str, Any]]:
+def shown_rows(model: Model | None, found: Filter) -> list[dict[str, Any]]:
     """The rows the log and the filter let through, oldest first: one row per run unless `raw`."""
     rows = cast(list[dict[str, Any]], (model or {}).get("events") or [])
     view = view_of(model, found)

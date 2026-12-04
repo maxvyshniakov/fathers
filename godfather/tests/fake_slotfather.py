@@ -26,7 +26,7 @@ for _extra in (_ROOT.parent / "common", _ROOT / "src"):
     if _extra.is_dir() and str(_extra) not in sys.path:
         sys.path.insert(0, str(_extra))
 
-import eventcheck  # noqa: E402
+import eventcheck
 
 CORES_PER_SLOT, AUTO_GIB_PER_SLOT, CAPACITY_PER_CORE = 3, 4.0, 4
 # From the default row of the real `slotfather settings --json` in an isolated queue. Per-read fields belong below.
@@ -423,7 +423,10 @@ def main(argv: list[str]) -> int:
             answer["preview"] = effect(answer["slots"], state)
         return reply(answer)
     expected = args[args.index("--revision") + 1] if "--revision" in args else None
-    args = [arg for index, arg in enumerate(args) if arg != "--revision" and (index == 0 or args[index - 1] != "--revision")]
+    args = [
+        arg for index, arg in enumerate(args)
+        if arg != "--revision" and (index == 0 or args[index - 1] != "--revision")
+    ]
     if not state["writable"]:
         return reply({"ok": False, "error": FOREIGN}, 4)
     if args[0] == "set" and len(args) == 3:

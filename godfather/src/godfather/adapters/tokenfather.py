@@ -3,9 +3,10 @@ rollup and per-lane usage, joined to Lanefather lanes by `(project, lane_id)` (n
 projects). No dependency on Tokenfather's storage schema."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 import posixpath
-from typing import Any, Mapping, Optional, cast
+from typing import Any, cast
 
 from .. import sources as _sources
 from .. import text as _text
@@ -17,10 +18,10 @@ TAG = "tokn"
 CAPABILITIES_VERSIONS = (1,)
 DASHBOARD_VERSIONS = (1,)
 SNAPSHOT_VERSIONS = (1,)  # `status --json` versions this Godfather reads
-Decoded = Optional[Mapping[str, Any]]  # a decoded snapshot as the screen keeps it (TokenUsage), or none
+Decoded = Mapping[str, Any] | None  # a decoded snapshot as the screen keeps it (TokenUsage), or none
 
 
-def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
+def unsupported(capabilities: dict[str, Any]) -> str | None:
     """Why a capabilities answer names no status snapshot this Godfather reads, None when it names one."""
     block = dashboard_block(capabilities)
     cap_v = capabilities.get("v")
@@ -50,12 +51,12 @@ def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def actions(capabilities: Optional[dict[str, Any]] = None) -> tuple[str, ...]:
+def actions(capabilities: dict[str, Any] | None = None) -> tuple[str, ...]:
     del capabilities
     return ()
 
 
-def show_supported(capabilities: Optional[dict[str, Any]] = None) -> bool:
+def show_supported(capabilities: dict[str, Any] | None = None) -> bool:
     del capabilities
     return False
 
@@ -128,7 +129,7 @@ def decode(snapshot: Any) -> TokenUsage:
     return {"v": cast(int, version), "today": today, "lanes": lanes}
 
 
-def for_lane(lane: Mapping[str, Any], decoded: Decoded) -> Optional[TokenLane]:
+def for_lane(lane: Mapping[str, Any], decoded: Decoded) -> TokenLane | None:
     """The Tokenfather row matching `lane` by `(project, lane_id)` (never by bare `lane_id` across projects).
     Falls back to a unique checkout-basename match when `lane['project']` does not match directly."""
     if decoded is None or not lane or lane.get("error"):
@@ -156,7 +157,7 @@ def for_lane(lane: Mapping[str, Any], decoded: Decoded) -> Optional[TokenLane]:
 
 
 def lane_tokens_text(row: TokenLane) -> str:
-    """One-line lane usage summary: `<N> reqs · <W>u`, plus ` · <M> cache miss`/`cache misses` when `cache_misses > 0`."""
+    """One-line lane usage summary: `<N> reqs · <W>u`, plus ` · <M> cache miss`/`cache misses` when > 0."""
     text = f"{row['requests']} reqs · {_text.short(row['weighted_units'])}u"
     misses = row["cache_misses"]
     if misses > 0:
@@ -165,7 +166,7 @@ def lane_tokens_text(row: TokenLane) -> str:
     return text
 
 
-def today_summary(decoded: Decoded) -> Optional[str]:
+def today_summary(decoded: Decoded) -> str | None:
     """Compact top-border rollup for `TOKENS LOG` when `today.requests > 0`, else None."""
     if decoded is None:
         return None

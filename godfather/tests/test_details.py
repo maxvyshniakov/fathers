@@ -4,17 +4,19 @@ from __future__ import annotations
 import datetime
 import json
 import os
-import tempfile
-from unittest import mock
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 import unittest
+from unittest import mock
 
 from helpers import mouse
 import view as _view
+
 from godfather.adapters import lanefather as _lanefather
 from godfather.layout import Rect
+
 view = _view.current()
 
 
@@ -52,14 +54,20 @@ class DetailsTests(unittest.TestCase):
         held = model["holders"][0]
         waiting = dict(held, key=(124, 'now'), label='waiter', kind='waiting', pid=124, granted=None, tree=[])
         yielded = dict(waiting, key=(125, 'now'), label='yielded', pid=125, yields=1)
-        model.update(waiters=[waiting, yielded], free=0, used=1, memory_block=None, admission=0, start=None, limit=600.0, order="backfill")
+        model.update(
+            waiters=[waiting, yielded], free=0, used=1, memory_block=None, admission=0, start=None, limit=600.0,
+            order="backfill",
+        )
         titles: list[str] = []
         for selected in range(3):
             canvas = view.Canvas(80, 12)
             view.draw_detail(canvas, Rect(0, 0, 12, 80), model, selected, '/project', now)
             first = canvas.render(False).splitlines()[0]
-            titles.append('LEASE DETAILS' if 'LEASE DETAILS' in first else 'REQUEST DETAILS' if 'REQUEST DETAILS' in first
-                          else first)
+            titles.append(
+                'LEASE DETAILS' if 'LEASE DETAILS' in first
+                else 'REQUEST DETAILS' if 'REQUEST DETAILS' in first
+                else first
+            )
         self.assertEqual(['LEASE DETAILS', 'REQUEST DETAILS', 'REQUEST DETAILS'], titles)
         canvas = view.Canvas(80, 12)
         view.draw_detail(canvas, Rect(0, 0, 12, 80), dict(model, holders=[], waiters=[]), 0, None, now)
@@ -133,10 +141,15 @@ class DetailsTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {'PATH': tmp}):
                 view.enrich_details(item, shows)
                 self.assertEqual('source-project', item['lane']['project'])
-                self.assertEqual(['show', 'compiler', '--state-dir', '/project/state', '--json'], json.loads(calls.read_text()))
+                self.assertEqual(
+                    ['show', 'compiler', '--state-dir', '/project/state', '--json'],
+                    json.loads(calls.read_text()),
+                )
                 command.unlink()
                 view.enrich_details(item, shows)
-                self.assertEqual('source-project', item['lane']['project'], 'unchanged identity should reuse the cached response')
+                self.assertEqual(
+                    'source-project', item['lane']['project'], 'unchanged identity should reuse the cached response',
+                )
             item['context'] = {'lane': 'compiler', 'lanefather.state': '/another-project/state'}
             with mock.patch.dict(os.environ, {'PATH': '/does-not-exist'}):
                 view.enrich_details(item)

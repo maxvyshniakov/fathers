@@ -3,16 +3,17 @@ axis, or, while the load outside leases is high, the processes behind it (father
 layout.machine()."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import datetime
 import math
-from typing import Any, Mapping, NamedTuple, Optional, Sequence, cast
+from typing import Any, NamedTuple, cast
 
 from .. import layout as _layout
 from .. import theme as _theme
 from ..layout import Rect
 from ..model import PsRow, TreeRow
-from ..tui import Canvas
 from ..text import clip, text_width
+from ..tui import Canvas
 from ..widgets import Panel, Part
 from . import common as _common
 from .common import Model, ramp_bar
@@ -125,7 +126,7 @@ def admission_note(model: Model) -> list[Part]:
                   and (holder.get("all") or int(holder.get("count") or 0) >= slots)), None)
     waiting = len(cast(list[Any], model.get("waiters") or []))
     if int(model.get("draining") or 0):
-        why: Optional[Part] = (f"draining · {used} of {slots} held", "warn")
+        why: Part | None = (f"draining · {used} of {slots} held", "warn")
     elif whole is not None:
         why = (f"whole machine: {whole.get('label') or whole.get('pid') or '?'}", "status-normal")
     elif used >= slots:
@@ -143,7 +144,7 @@ class Resource(NamedTuple):
     """A MACHINE row: its short label, how full (None: unknown), its used/total value in full and short, and whether
     it is critical by the rules that turn its bar red."""
     label: str
-    fraction: Optional[float]
+    fraction: float | None
     value: str
     short: str
     critical: bool
@@ -283,7 +284,7 @@ def unleased_top(table: Sequence[PsRow], holders: Sequence[Mapping[str, Any]],
 def unleased_rows(model: Model) -> list[TreeRow]:
     """The top unleased processes MACHINE lists now: the model's, only while unleased load is high and the listed
     processes actually use at least UNLEASED_CPU_MIN percent CPU (one core); none without them (an older Godfather's
-    model, a failed `ps`, a fake that gives none, or Linux loadavg inflation from leased I/O-wait), so the chart stays."""
+    model, a failed `ps`, a fake with none, or Linux loadavg inflation from leased I/O-wait), so the chart stays."""
     if not unleased_high(model):
         return []
     rows = list(model.get("unleased_top") or [])
@@ -407,7 +408,7 @@ def chart_cells(buckets: list[int], slots: int, rows: int, half_gaps: bool = Tru
     return grid
 
 
-def gigabytes(value_mb: Optional[float], total: bool = False) -> str:
+def gigabytes(value_mb: float | None, total: bool = False) -> str:
     """Megabytes as a short GB number for the compact resource line: 24.1, or a total as 32 or 0.5."""
     if value_mb is None:
         return "?"
@@ -415,8 +416,8 @@ def gigabytes(value_mb: Optional[float], total: bool = False) -> str:
     return (f"{value:.1f}".rstrip("0").rstrip(".") or "0") if total else f"{value:.1f}"
 
 
-def compact_resources(resources: list[tuple[str, Optional[float], str, bool]], width: int,
-                      shorts: Optional[list[str]], marks: _common.Marks, track: str) -> list[Part]:
+def compact_resources(resources: list[tuple[str, float | None, str, bool]], width: int,
+                      shorts: list[str] | None, marks: _common.Marks, track: str) -> list[Part]:
     """Load, memory and swap on one line (owner, 2026-11-12) when MACHINE is too short for their rows: short ramp
     bars (6 to 4 cells, red when critical), else the numbers alone, a critical one in red; at the narrowest the
     short values (`23/32G`), then no marks. Never drops one."""
@@ -426,9 +427,8 @@ def compact_resources(resources: list[tuple[str, Optional[float], str, bool]], w
              (0, " ", False, True)]
     for bar_width, separator, marked, shortened in forms:
         parts = []
-        for index, (label, fraction, value, critical) in enumerate(resources):
-            if shortened and shorts:
-                value = shorts[index]
+        for index, (label, fraction, raw_value, critical) in enumerate(resources):
+            value = shorts[index] if shortened and shorts else raw_value
             if index:
                 parts.append((separator, "dim"))
             if marked:

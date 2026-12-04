@@ -4,9 +4,9 @@ below it, so the reducer (state, reducer) reads no view, and the views read the 
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 import re
 import unittest
-from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "godfather"
 LAYERS = {

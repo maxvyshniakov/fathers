@@ -1035,6 +1035,29 @@ class RepositoryRuleTests(unittest.TestCase):
                 self.assertIn('extend = "../tools/ruff.toml"', text)
                 self.assertNotRegex(text, r"(?m)^(extend-)?select\s*=")
 
+    def test_no_package_carries_a_type_baseline(self) -> None:
+        for name in checks.PACKAGES:
+            with self.subTest(package=name):
+                self.assertFalse(
+                    (ROOT / name / "tools/type-baseline.json").exists(),
+                    f"{name}/tools/type-baseline.json must not exist; all packages run at zero baseline",
+                )
+
+    def test_no_package_overrides_shared_ruff_ignores(self) -> None:
+        for name in checks.PACKAGES:
+            with self.subTest(package=name):
+                data = tomllib.loads((ROOT / name / "pyproject.toml").read_text(encoding="utf-8"))
+                lint = data.get("tool", {}).get("ruff", {}).get("lint", {})
+                self.assertNotIn(
+                    "ignore",
+                    lint,
+                    f"{name}/pyproject.toml must not define tool.ruff.lint.ignore (clobbers ../tools/ruff.toml)",
+                )
+                self.assertFalse(
+                    lint.get("extend-ignore"),
+                    f"{name}/pyproject.toml must not define a non-empty tool.ruff.lint.extend-ignore",
+                )
+
     def test_no_cross_package_near_copy_test_files(self) -> None:
         files_by_package: dict[str, dict[str, str]] = {}
         for pkg in checks.PACKAGES:

@@ -4,10 +4,10 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import json
+from pathlib import Path
 import re
 import sys
-from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 VERSION = "0.1.0"  # the release; CHANGELOG.md says what each one changed
 NAME = "Godfather"
@@ -30,7 +30,7 @@ def info() -> dict[str, Any]:
     return dict(installer.source_identity(root), version=VERSION)
 
 
-def text(value: Optional[dict[str, Any]] = None) -> str:
+def text(value: dict[str, Any] | None = None) -> str:
     """A revision and content digest; a dirty checkout never masquerades as a clean commit."""
     value = info() if value is None else value
     commit = (value.get("commit") or "unversioned")[:7]
@@ -57,11 +57,11 @@ def running_version() -> str:
     return commit + ("+" if commit and found.get("dirty") else "")
 
 
-def running_source() -> Optional[str]:
+def running_source() -> str | None:
     return running_identity().get("source_sha256")
 
 
-def installed_source(entry: Optional[str] = None) -> Optional[str]:
+def installed_source(entry: str | None = None) -> str | None:
     """The source digest of the release the installed `godfather` command runs now, from its entry point; None
     where it cannot be told (a checkout, a missing file). One other than running_source() means a newer install,
     and the footer shows ↻."""
@@ -76,7 +76,7 @@ def installed_source(entry: Optional[str] = None) -> Optional[str]:
     return str(digest) if digest else None
 
 
-def installed_release() -> Optional[Path]:
+def installed_release() -> Path | None:
     """The package directory the installed `godfather` command runs now, from its entry point."""
     with contextlib.suppress(OSError, UnicodeDecodeError):
         found = INSTALLED_RELEASE.search(Path(sys.argv[0]).read_text())

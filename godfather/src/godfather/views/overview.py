@@ -6,15 +6,17 @@ decodes from `slotfather status --json --full` (docs/contracts/slotfather.md) on
 (fathers#138): the moment comes from the state, the theme and marks with the canvas, and nothing is written back."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import datetime
-from typing import TYPE_CHECKING, Any, Mapping, Optional, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from .. import actions as _actions
 from .. import layout as _layout
 from .. import version as _version
-from ..tui import Canvas
-from ..text import clock
+from ..adapters import spawnfather as _spawnfather
 from ..events import Filter, newest_first
+from ..text import clock
+from ..tui import Canvas
 from ..widgets import Footer, Panel, Part
 from . import common as _common
 from . import details as _details
@@ -22,7 +24,6 @@ from . import events as _events
 from . import machine as _machine
 from . import overlays as _overlays
 from . import pages as _pages
-from ..adapters import spawnfather as _spawnfather
 from . import queue as _queue
 from . import settings as _settings_view
 from .common import Model
@@ -50,7 +51,7 @@ def footer_hints(focus: str, pages: str = "", actions: bool = False) -> list[Par
     return [*found, *FOOTER_HINTS[2:]]
 
 
-def proc_actions(page: str, page_row: Optional[int], tools: Optional[dict[str, Any]]) -> Optional[bool]:
+def proc_actions(page: str, page_row: int | None, tools: dict[str, Any] | None) -> bool | None:
     """Whether the selected SPAWNS row has actions: True/False on a selectable row, None elsewhere."""
     if page != "spawns" or page_row is None or not tools or "spawnfather" not in tools:
         return None
@@ -63,7 +64,7 @@ def proc_actions(page: str, page_row: Optional[int], tools: Optional[dict[str, A
     return bool(_actions.for_process(rows[page_row], tool.actions))
 
 
-def page_keys(tools: Optional[dict[str, Any]]) -> str:
+def page_keys(tools: dict[str, Any] | None) -> str:
     """`1 2 3`: the overview's key and those of the pages whose tool is present; empty with none."""
     keys = [key for page, key in _pages.PAGE_KEYS.items()
             if (tools or {}).get("lanefather" if page == "lanes" else "spawnfather") is not None
@@ -74,9 +75,9 @@ def page_keys(tools: Optional[dict[str, Any]]) -> str:
 WHATS_NEW = "what's new?"
 
 
-def draw_footer(canvas: Canvas, model: Optional[Model], error: Optional[str], message: Optional[str],
-                moment: Optional[datetime.datetime] = None, pages: str = "", message_style: str = "bad",
-                actions: Optional[bool] = None, page: str = "overview") -> None:
+def draw_footer(canvas: Canvas, model: Model | None, error: str | None, message: str | None,
+                moment: datetime.datetime | None = None, pages: str = "", message_style: str = "bad",
+                actions: bool | None = None, page: str = "overview") -> None:
     """`Godfather what's new?` (fathers#102: the name in the title style; what's new? always muted like the key
     hints, unread or not, which only the overlay marks (owner, 2026-11-13); ↻ after it
     while a newer install waits for a restart; a click opens what's new), the hints (with `pages` first and the
@@ -99,13 +100,13 @@ def draw_footer(canvas: Canvas, model: Optional[Model], error: Optional[str], me
                         active_page=_pages.PAGE_KEYS.get(page, "1"))
 
 
-def dashboard_draw(canvas: Canvas, model: Optional[Model], selected: int = 0, overlay: Any = None,
-                   error: Optional[str] = None, cwd: Optional[str] = None, scroll: Optional[dict[str, int]] = None,
-                   notice: Optional[list[str]] = None, message: Optional[str] = None,
-                   failure: Optional[str] = None, news: Any = None, read: Optional[dict[str, str]] = None,
-                   moment: Optional[datetime.datetime] = None, events_filter: Optional[_events.Filter] = None,
-                   settings: Any = None, event: Optional[int] = None, tools: Optional[dict[str, Any]] = None,
-                   page: str = "overview", page_row: Optional[int] = None, message_style: str = "bad") -> None:
+def dashboard_draw(canvas: Canvas, model: Model | None, selected: int = 0, overlay: Any = None,
+                   error: str | None = None, cwd: str | None = None, scroll: dict[str, int] | None = None,
+                   notice: list[str] | None = None, message: str | None = None,
+                   failure: str | None = None, news: Any = None, read: dict[str, str] | None = None,
+                   moment: datetime.datetime | None = None, events_filter: _events.Filter | None = None,
+                   settings: Any = None, event: int | None = None, tools: dict[str, Any] | None = None,
+                   page: str = "overview", page_row: int | None = None, message_style: str = "bad") -> None:
     """The whole screen at `moment` (where None, the model's own update time: the screen never reads the clock).
     `overlay` is the one open (state.Help, Changelog or SettingsOverlay); `error` the refresh's
     failure, `message` a passing notice; `notice` stands in for the panels when Slotfather is absent or unsupported;
@@ -117,7 +118,7 @@ def dashboard_draw(canvas: Canvas, model: Optional[Model], selected: int = 0, ov
     sources (state.Tool by name), `page` the page shown and `page_row` its selected row (fathers#85)."""
     canvas.scroll = scroll if scroll is not None else {}
     if moment is None and model is not None:
-        moment = cast(Optional[datetime.datetime], model.get("updated"))
+        moment = cast(datetime.datetime | None, model.get("updated"))
     draw_footer(canvas, model, error, message, moment, page_keys(tools), message_style,
                 proc_actions(page, page_row, tools), page)
     if notice:
@@ -135,9 +136,9 @@ def dashboard_draw(canvas: Canvas, model: Optional[Model], selected: int = 0, ov
         draw_overlay(canvas, overlay, model, news, read, settings)
 
 
-def draw_panels(canvas: Canvas, model: Model, selected: int, cwd: Optional[str], failure: Optional[str],
-                moment: datetime.datetime, events_filter: Optional[_events.Filter] = None,
-                event: Optional[int] = None, tools: Optional[dict[str, Any]] = None) -> None:
+def draw_panels(canvas: Canvas, model: Model, selected: int, cwd: str | None, failure: str | None,
+                moment: datetime.datetime, events_filter: _events.Filter | None = None,
+                event: int | None = None, tools: dict[str, Any] | None = None) -> None:
     screen = _layout.overview(canvas.width, canvas.height, _queue.queue_rows(model), _layout.machine_height,
                               details_wanted(canvas, model, moment, events_filter, event))
     panels = screen.panels
@@ -167,8 +168,8 @@ def draw_panels(canvas: Canvas, model: Model, selected: int, cwd: Optional[str],
         dim_panels(canvas)
 
 
-def details_wanted(canvas: Canvas, model: Model, moment: datetime.datetime, events_filter: Optional[_events.Filter],
-                   event: Optional[int]) -> int:
+def details_wanted(canvas: Canvas, model: Model, moment: datetime.datetime, events_filter: _events.Filter | None,
+                   event: int | None) -> int:
     """The rows DETAILS asks the layout for: its key fields in its frame, the most any QUEUE entry has; with the
     queue empty, the shown event's facts, else its least."""
     rows = _details.key_rows(model, moment, _common.marks_of(canvas), canvas.theme.track)
@@ -179,14 +180,14 @@ def details_wanted(canvas: Canvas, model: Model, moment: datetime.datetime, even
     return _layout.framed(rows) if rows else _layout.DETAILS_MIN
 
 
-def readable(tools: Optional[dict[str, Any]], name: str) -> Optional[dict[str, Any]]:
+def readable(tools: dict[str, Any] | None, name: str) -> dict[str, Any] | None:
     """A tool's snapshot where it has one to show (dimmed while stale), else None."""
     tool = (tools or {}).get(name)
     return cast(dict[str, Any], tool.snapshot) if tool is not None and tool.readable else None
 
 
-def draw_page(canvas: Canvas, page: str, tools: dict[str, Any], row: Optional[int], model: Model,
-              moment: Optional[datetime.datetime]) -> None:
+def draw_page(canvas: Canvas, page: str, tools: dict[str, Any], row: int | None, model: Model,
+              moment: datetime.datetime | None) -> None:
     """A page instead of the overview's panels (fathers#85)."""
     spawns = readable(tools, "spawnfather")
     if page == "lanes" and "lanefather" in tools:
@@ -200,8 +201,8 @@ def draw_page(canvas: Canvas, page: str, tools: dict[str, Any], row: Optional[in
         _pages.draw_spawns(canvas, tools["spawnfather"], row, model, readable(tools, "lanefather"), moment)
 
 
-def draw_overlay(canvas: Canvas, overlay: Any, model: Optional[Model], news: Any = None,
-                 read: Optional[dict[str, str]] = None, settings: Any = None) -> None:
+def draw_overlay(canvas: Canvas, overlay: Any, model: Model | None, news: Any = None,
+                 read: dict[str, str] | None = None, settings: Any = None) -> None:
     kind = str(overlay.kind)
     if kind in ("actions", "reason", "confirm"):  # fathers#88
         _overlays.draw_actions(canvas, overlay)
@@ -234,7 +235,7 @@ def draw_notice(canvas: Canvas, lines: list[str]) -> None:
         panel.put(row, line, "text" if row == 0 else "dim")
 
 
-def render(canvas: Canvas, state: AppState, now: float, notice: Optional[list[str]] = None) -> None:
+def render(canvas: Canvas, state: AppState, now: float, notice: list[str] | None = None) -> None:
     """An app state drawn at its moment: the focus, the details' spinner while they load, the thumbs that flash, then
     the screen. The selected entry's lane is in the model already (the reducer joins it, state.settle())."""
     from .. import state as _state

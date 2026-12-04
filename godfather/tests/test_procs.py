@@ -8,19 +8,21 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
-from pathlib import Path
 from typing import Any
+import unittest
 
 from helpers import ROOT
-from test_lanes import STRAYLIGHT, Case, decoded as lanes_decoded, request
+from test_lanes import STRAYLIGHT, Case, request
+from test_lanes import decoded as lanes_decoded
 from test_state import entry
 
-from godfather import events, sources, state as state_module
+from godfather import events, sources
+from godfather import state as state_module
 from godfather.adapters import lanefather, spawnfather
 from godfather.model import Processes
 
@@ -131,7 +133,9 @@ class JoinTests(unittest.TestCase):
     def test_by_the_requests_lane_and_its_worktree(self) -> None:
         lane = lanefather.find(lanes_decoded(), (STRAYLIGHT, "710-speech-paste-phase"))
         assert lane is not None
-        self.assertEqual(["j3f9a1c"], [found["id"] for found in spawnfather.of_request(entry(0, pid=1), decoded(), lane)])
+        self.assertEqual(
+            ["j3f9a1c"], [found["id"] for found in spawnfather.of_request(entry(0, pid=1), decoded(), lane)],
+        )
         self.assertEqual(["j3f9a1c"], [found["id"] for found in spawnfather.of_lane(lane, decoded())])
 
     def test_the_same_lane_id_in_another_project_takes_none(self) -> None:
@@ -355,7 +359,8 @@ class PageTests(Case):
         screen = self.text()
         _, row_y = self.at("bg dev server")
         table = self.canvas.tables["spawns"]
-        row_text = "".join(str(cell[0]) for cell in self.canvas.cells[row_y][table["x"] + 1:table["x"] + table["width"] - 1])
+        row_cells = self.canvas.cells[row_y][table["x"] + 1:table["x"] + table["width"] - 1]
+        row_text = "".join(str(cell[0]) for cell in row_cells)
         self.assertIn("—", row_text)
         self.assertNotIn("876000h", row_text)
         self.assertNotIn("875999h", row_text)

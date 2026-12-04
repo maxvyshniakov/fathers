@@ -8,20 +8,20 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any, cast
 import unittest
-from pathlib import Path
-from typing import Any, Optional, cast
 
 from helpers import ROOT, lines_within
 
 REPOSITORY = ROOT.parent
 
 
-def wrapper(folder: Path, tool: str) -> Optional[Path]:
+def wrapper(folder: Path, tool: str) -> Path | None:
     """`tool` as the sibling package runs it, on a PATH of its own; None where the package is not there."""
     target = folder / tool
     if tool == "slotfather":
@@ -44,8 +44,8 @@ class EventsContractTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         (self.tmp / "bin").mkdir()
         (self.tmp / "home").mkdir()
-        self.environ = {key: value for key, value in os.environ.items()
-                        if not key.startswith(("SLOTFATHER_", "GODFATHER_", "SPAWNFATHER_", "JUNKFATHER_", "LANEFATHER_"))}
+        prefixes = ("SLOTFATHER_", "GODFATHER_", "SPAWNFATHER_", "JUNKFATHER_", "LANEFATHER_")
+        self.environ = {key: value for key, value in os.environ.items() if not key.startswith(prefixes)}
         self.environ.update(PATH=f"{self.tmp / 'bin'}:/usr/bin:/bin", HOME=str(self.tmp / "home"),
                             SLOTFATHER_DIR=str(self.tmp / "slot"), SLOTFATHER_LEGACY_DIRS="", SLOTFATHER_CORES="12",
                             SLOTFATHER_MEMORY_GIB="64", SPAWNFATHER_STATE=str(self.tmp / "spawn"),
@@ -57,7 +57,7 @@ class EventsContractTests(unittest.TestCase):
             if path is None or self.log(tool) is None:
                 self.skipTest(f"../{tool} with an event log in its capabilities is not in this checkout")
 
-    def log(self, tool: str) -> Optional[str]:
+    def log(self, tool: str) -> str | None:
         try:
             result = subprocess.run([tool, "capabilities", "--json"], capture_output=True, text=True, timeout=30,
                                     env=self.environ)

@@ -2,23 +2,48 @@
 one, and its process tree; a spinner while its slow facts load, and why they could not be (fathers#23)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import datetime
-import textwrap
 from pathlib import Path
-from typing import Any, Mapping, Optional, cast
+import textwrap
+from typing import Any, cast
 
 from ..adapters import lanefather as _lanefather
 from ..adapters import spawnfather as _spawnfather
 from ..adapters import tokenfather as _tokenfather
 from ..layout import Rect
+from ..text import (
+    clip,
+    clock,
+    cluster_width,
+    clusters,
+    dashboard_text,
+    megabytes,
+    minutes,
+    short,
+    span,
+    text_width,
+    tilde,
+)
 from ..tui import SPINNER, Canvas, safe_link
-from ..text import clip, clock, clusters, cluster_width, dashboard_text, megabytes, minutes, short, span, text_width, tilde
 from ..widgets import Panel, Part, Table, label_column
-from .common import (Item, Marks, Model, bar, expected_run, marks_of, meta_text, priority_mark, priority_of, share,
-                     share_style, ticket_of)
+from .common import (
+    Item,
+    Marks,
+    Model,
+    bar,
+    expected_run,
+    marks_of,
+    meta_text,
+    priority_mark,
+    priority_of,
+    share,
+    share_style,
+    ticket_of,
+)
 
 Fact = tuple[str, list[Part]]
-Link = Optional[tuple[Any, ...]]  # a document row's target (state.Target), or none
+Link = tuple[Any, ...] | None  # a document row's target (state.Target), or none
 BUILTIN_CONTEXT = {"class", "priority", "ticket", "lane", "phase", "kind", "check", "sha", "on", "session",
                    "lanefather.state"}
 PROCESS_COLUMNS = [("name", "process", 0, False, 0), ("cpu", "cpu", 6, True, 1), ("rss", "memory", 8, True, 2),
@@ -41,14 +66,14 @@ def detail_ticket(item: Item, lane: dict[str, Any]) -> tuple[str, str]:
     return ("#" + value if value.isdigit() else value), url
 
 
-def detail_title(item: Optional[Item]) -> str:
+def detail_title(item: Item | None) -> str:
     """A request holding slots or waiting on a lock under a lease has LEASE DETAILS."""
     if item is not None and (item["kind"] != "waiting" or item.get("lock")):
         return "LEASE DETAILS"
     return "REQUEST DETAILS"
 
 
-def queue_policy(model: Model, moment: Optional[datetime.datetime] = None) -> dict[str, str]:
+def queue_policy(model: Model, moment: datetime.datetime | None = None) -> dict[str, str]:
     """Admission estimates and deadlines for the head, exposed as table fields; times off `moment`'s day say it."""
     head = next((item for item in model["waiters"] if not item.get("lock")), None)
     if head is None or head["count"] <= model["free"]:
@@ -169,7 +194,7 @@ def expected_facts(item: Item) -> list[Fact]:
 
 
 def lane_facts(context: dict[str, str], lane: dict[str, Any], value_width: int,
-               tokens: Optional[Mapping[str, Any]] = None) -> list[Fact]:
+               tokens: Mapping[str, Any] | None = None) -> list[Fact]:
     """The lane a request runs for, from Lanefather: its project, stage, branches, receipt, review, claims and
     Tokenfather usage when matched."""
     facts: list[Fact] = [("", []), ("lane", [(dashboard_text(context["lane"]), "bold")])]
@@ -223,10 +248,10 @@ def lock_path_lines(path: str, width: int) -> list[str]:
     return lines
 
 
-def draw_detail(canvas: Canvas, rect: Rect, model: Model, selected: int, cwd: Optional[str],
-                moment: datetime.datetime, failure: Optional[str] = None,
-                lanes: Optional[dict[str, Any]] = None, procs: Optional[dict[str, Any]] = None,
-                tokens: Optional[Mapping[str, Any]] = None) -> None:
+def draw_detail(canvas: Canvas, rect: Rect, model: Model, selected: int, cwd: str | None,
+                moment: datetime.datetime, failure: str | None = None,
+                lanes: dict[str, Any] | None = None, procs: dict[str, Any] | None = None,
+                tokens: Mapping[str, Any] | None = None) -> None:
     """The selected request's details. `lanes` is Lanefather's status snapshot, decoded: the lane the request joins
     to there (fathers#85) gives its lane facts and makes the `lane` row a link to the Lanes page; `procs` is
     Spawnfather's, whose entries the request owns are `spawns` rows, links to the Spawns page (fathers#86)."""
@@ -277,9 +302,8 @@ def draw_detail(canvas: Canvas, rect: Rect, model: Model, selected: int, cwd: Op
         blocks.append(("meta", metadata))
     for name, text in blocks:
         lines = textwrap.wrap(text, value_width, break_on_hyphens=False) or ["—"]
-        for index, line in enumerate(lines[:3]):
-            if index == 2 and len(lines) > 3:
-                line = clip(line + " …", value_width)
+        for index, raw_line in enumerate(lines[:3]):
+            line = clip(raw_line + " …", value_width) if index == 2 and len(lines) > 3 else raw_line
             facts.append((name if index == 0 else "", [(line, "dim")]))
     if where:
         facts.append(("cwd", [(where, "dim")]))
@@ -337,10 +361,10 @@ def clip_start(path: str, width: int) -> str:
 
 def enrich_details(
     item: Item,
-    capabilities: Optional[dict[str, Any]] = None,
-    executable: Optional[str] = None,
-    runner: Optional[Any] = None,
-    cache: Optional[_lanefather.ShowCache] = None,
+    capabilities: dict[str, Any] | None = None,
+    executable: str | None = None,
+    runner: Any | None = None,
+    cache: _lanefather.ShowCache | None = None,
 ) -> None:
     """A request's lane summary from `lanefather show`, asked only of a Lanefather whose capabilities advertise it
     (fathers#85); `lanefather too old` otherwise."""
@@ -404,7 +428,7 @@ def mark_facts(row: dict[str, Any], marks: Marks) -> list[Fact]:
     return facts
 
 
-def scalar_text(value: Any) -> Optional[str]:
+def scalar_text(value: Any) -> str | None:
     if isinstance(value, bool):
         return "yes" if value else "no"
     if isinstance(value, float):
@@ -416,7 +440,7 @@ def scalar_text(value: Any) -> Optional[str]:
     return None
 
 
-def blocker_text(blocker: dict[str, Any]) -> Optional[str]:
+def blocker_text(blocker: dict[str, Any]) -> str | None:
     """One blocker from `request.head_dropped` (`blocked_by`): its label, id and pid when present."""
     label = scalar_text(blocker.get("label"))
     ident = scalar_text(blocker.get("id"))
@@ -449,13 +473,13 @@ def field_facts(details: dict[str, Any], skip: tuple[str, ...] = ()) -> list[Fac
     return facts
 
 
-def event_facts(row: dict[str, Any], moment: Optional[datetime.datetime], marks: Marks) -> list[Fact]:
+def event_facts(row: dict[str, Any], moment: datetime.datetime | None, marks: Marks) -> list[Fact]:
     """The facts of an EVENTS row: a run's label, slots, wait, run time, outcome, pid and its marks explained; any
     other event's tool, kind, time, subject and structured fields."""
-    when = cast(Optional[datetime.datetime], row.get("when"))
+    when = cast(datetime.datetime | None, row.get("when"))
     tool = TOOLS.get(str(row.get("source")), str(row.get("source") or "?"))
     if row.get("kind") == "run":
-        start = cast(Optional[datetime.datetime], row.get("start"))
+        start = cast(datetime.datetime | None, row.get("start"))
         count = int(row.get("count") or 0)
         facts: list[Fact] = [("label", [(dashboard_text(row.get("label") or "?"), "bold")])]
         if row.get("running"):
@@ -557,8 +581,8 @@ def draw_facts(canvas: Canvas, rect: Rect, title: str, facts: list[tuple[str, li
 
 
 
-def draw_event_detail(canvas: Canvas, rect: Rect, row: Optional[dict[str, Any]],
-                      moment: Optional[datetime.datetime]) -> None:
+def draw_event_detail(canvas: Canvas, rect: Rect, row: dict[str, Any] | None,
+                      moment: datetime.datetime | None) -> None:
     """DETAILS for EVENTS' selected row: its facts as a scrolling document, long values wrapped."""
     if row is None:
         draw_facts(canvas, rect, "EVENT DETAILS", [("", [("No events logged yet", "dim")], None)])

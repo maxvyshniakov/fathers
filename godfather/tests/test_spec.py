@@ -2,9 +2,9 @@
 and every numbered behaviour item has a status, built with its version or planned with its open ticket."""
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import unittest
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "godfather"

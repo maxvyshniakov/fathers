@@ -1,11 +1,11 @@
 """The QUEUE state column (#15): one emoji per row, two cells, before the label; no cursor glyph."""
 from __future__ import annotations
 
-import view as _view
-
 import datetime
-import unittest
 from typing import Any
+import unittest
+
+import view as _view
 
 from godfather import theme
 from godfather.layout import Rect
@@ -142,7 +142,7 @@ class MarkTests(unittest.TestCase):
 
     def test_the_selected_row_is_marked_on_the_left_frame_in_its_colour(self) -> None:
         model = self.model()
-        for index, style, sgr in ((0, "f0", "\x1b[0;38;2;%d;%d;%dm" % self.tool.current_theme.styles["f0"][0]),
+        for index, style, sgr in ((0, "f0", "\x1b[0;38;2;{};{};{}m".format(*self.tool.current_theme.styles["f0"][0])),
                                   (6, "text", "\x1b[0m")):  # a running lease: its colour; a waiter: the text colour
             with self.subTest(index=index):
                 canvas = self.tool.Canvas(120, 14)
@@ -281,17 +281,22 @@ class TintTests(unittest.TestCase):
         return self.tool.sgr(canvas.cells[y][label][1], canvas.cells[y][label][2]), canvas.cells[y]
 
     def test_a_running_row_in_its_tint_and_a_waiting_row_neutral(self) -> None:
-        for environ, bg, fg in ((LIGHT, (0xFD, 0xFC, 0xFA), (0x2A, 0x2A, 0x2A)), (DARK, (0x28, 0x2C, 0x34), (255, 255, 255))):
+        for environ, bg, fg in (
+            (LIGHT, (0xFD, 0xFC, 0xFA), (0x2A, 0x2A, 0x2A)),
+            (DARK, (0x28, 0x2C, 0x34), (255, 255, 255)),
+        ):
             self.tool.set_theme(theme.resolve("auto", environ=environ))
             code, cells = self.selected_sgr(0)
             unselected = self.tool.sgr("h0", False)
             self.assertTrue(code.startswith(unselected[:-1] + ";48;2;"), "the same text colour as unselected")
-            self.assertEqual(unselected[:-1] + ";48;2;%d;%d;%dm" % self.tool.current_theme.tints["h0"], code)
-            self.assertNotIn("38;2;%d;%d;%d" % fg, code)  # not the foreground
+            self.assertEqual(unselected[:-1] + ";48;2;{};{};{}m".format(*self.tool.current_theme.tints["h0"]), code)
+            self.assertNotIn("38;2;{};{};{}".format(*fg), code)  # not the foreground
             self.assertEqual(["▌", "f0"], cells[0][:2], "the frame marker in its fill")
             self.assertEqual("f0", next(cell[1] for cell in cells if cell[0] == "▪"), "slot cells too")
             code, _ = self.selected_sgr(6)
-            self.assertEqual("\x1b[0;48;2;%d;%d;%dm" % theme.mix(bg, fg, theme.SELECTION_MIX), code, "waiting: neutral")
+            self.assertEqual(
+                "\x1b[0;48;2;{};{};{}m".format(*theme.mix(bg, fg, theme.SELECTION_MIX)), code, "waiting: neutral",
+            )
 
     def test_every_holder_tint_mixes_its_fill_and_keeps_nine_tenths_of_its_inks_contrast(self) -> None:
         for environ in (LIGHT, {"SLOTFATHER_TERMINAL_BG": "#1e1e1e", "SLOTFATHER_TERMINAL_FG": "#e6e6e6"},
@@ -365,7 +370,9 @@ class FrameTests(unittest.TestCase):
         canvas = self.tool.Canvas(20, 13)
         canvas.glow = {"events"}
         self.tool.Panel(canvas, Rect(0, 0, 13, 20), "events").scrollbar(15, 30, 100, height=10)
-        self.assertEqual({"text"}, {canvas.cells[row][18][1] for row in (3, 4, 5, 6)}, "while scrolling: the foreground")
+        self.assertEqual(
+            {"text"}, {canvas.cells[row][18][1] for row in (3, 4, 5, 6)}, "while scrolling: the foreground",
+        )
         self.assertEqual(" #### ", "".join(canvas.lines(False, ascii_only=True)[row][18] for row in range(2, 8)),
                          "ASCII: whole cells")
         for offset, drawn in ((0, "╹         "), (2970, "         ╻")):  # the shortest thumb: half a cell

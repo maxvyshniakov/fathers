@@ -2,19 +2,19 @@
 filters, from the layout overlay_text.py gives (fathers#141: the reducer reads that geometry without a view)."""
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 from .. import layout as _layout
 from .. import news as _news
 from .. import overlay_text
 from ..overlay_text import overlay_view
-from ..tui import Canvas
 from ..text import text_width
+from ..tui import Canvas
 from ..widgets import Panel, Part
 
 
-def draw_overlay(canvas: Canvas, kind: str, offset: int = 0, tab: int = 0, news: Optional[_news.News] = None,
-                 read: Optional[_news.Read] = None) -> None:
+def draw_overlay(canvas: Canvas, kind: str, offset: int = 0, tab: int = 0, news: _news.News | None = None,
+                 read: _news.Read | None = None) -> None:
     """A centred, scrollable overlay (help, what's new): the frame, scrollbar, counts and centred footer are the
     same for every one."""
     view, lines, title, shown = overlay_view(kind, canvas.width, canvas.height, offset, tab, news, read)
@@ -66,8 +66,8 @@ def draw_help(canvas: Canvas, offset: int = 0) -> None:
     draw_overlay(canvas, "help", offset)
 
 
-def draw_changelog(canvas: Canvas, tab: int = 0, offset: int = 0, news: Optional[_news.News] = None,
-                   read: Optional[_news.Read] = None) -> None:
+def draw_changelog(canvas: Canvas, tab: int = 0, offset: int = 0, news: _news.News | None = None,
+                   read: _news.Read | None = None) -> None:
     draw_overlay(canvas, "changelog", offset, tab, news, read)
 
 

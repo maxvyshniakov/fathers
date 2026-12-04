@@ -1,14 +1,13 @@
 """Dashboard hotkeys on any keyboard layout (#13)."""
 from __future__ import annotations
 
+import os
+from typing import Any
+import unittest
+
 import view as _view
 
-import os
-import unittest
-from typing import Any
-
 from godfather import keys as sf_keys
-
 
 RUSSIAN = {"й": "q", "Й": "Q", "ы": "s", ",": "?", "з": "p", "к": "r", "ь": "m", "в": "d", "В": "D", "о": "j",
            "л": "k", "п": "g", "П": "G", "р": "h", "д": "l"}

@@ -5,10 +5,11 @@ dashboard's own section (Refresh every, Colour theme). The panel is a frozen val
 requests the app carries out, with no layout, geometry or canvas imports."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import dataclasses
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, NamedTuple, Optional, Sequence, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from . import settings_schema as _schema
 from . import theme as _theme
@@ -136,7 +137,7 @@ class Pending:
     key: str
     value: Any
     at: float
-    revision: Optional[str] = None
+    revision: str | None = None
     confirmed: bool = False
 
 
@@ -163,9 +164,9 @@ class WriteOp:
     write of the same tool (`queued`) so `set`, row `reset` and section `reset` serialize per tool."""
     kind: Literal["set", "reset"]
     tool: str
-    key: Optional[str]
+    key: str | None
     value: Any = None
-    revision: Optional[str] = None
+    revision: str | None = None
 
     def to_request(self) -> Request:
         if self.kind == "set":
@@ -193,13 +194,13 @@ class Refusal:
 class Panel:
     sections: tuple[Section, ...] = ()
     focus: Focus = ("", "")
-    edit: Optional[EditState] = None
-    pending: Optional[Pending] = None
-    armed: Optional[ArmedReset] = None
+    edit: EditState | None = None
+    pending: Pending | None = None
+    armed: ArmedReset | None = None
     saving: tuple[WriteOp, ...] = ()  # writes sent, at most one per tool in flight
     queued: tuple[WriteOp, ...] = ()  # writes made while one of the same tool is in flight: sent after its answer
-    flash: Optional[Flash] = None
-    refusal: Optional[Refusal] = None
+    flash: Flash | None = None
+    refusal: Refusal | None = None
     loading: bool = False  # the tools' sections are being read: the cursor goes to the first tool's when they come
     offset: int = 0
     reveal: bool = True  # the next placement scrolls the focused row into view
@@ -229,8 +230,8 @@ class Context(NamedTuple):
     slots, the capacity the queue read), the refresh error, the screen's size, and discovered tools."""
     interval: float = DEFAULT_INTERVAL
     theme: str = _theme.DEFAULT_MODE
-    model: Optional[Mapping[str, Any]] = None
-    problem: Optional[str] = None
+    model: Mapping[str, Any] | None = None
+    problem: str | None = None
     width: int = 0
     height: int = 0
     tools: Mapping[str, Any] = MappingProxyType({})
@@ -242,9 +243,9 @@ class Request:
     (this dashboard's own settings changed), changed (a tool saved: the model reloads), close, quit."""
     kind: str
     tool: str = ""
-    key: Optional[str] = None
-    value: Optional[str] = None
-    revision: Optional[str] = None
+    key: str | None = None
+    value: str | None = None
+    revision: str | None = None
     generation: int = 0
     interval: float = DEFAULT_INTERVAL
     theme: str = _theme.DEFAULT_MODE
@@ -255,7 +256,7 @@ Result = tuple[Panel, Context, list[Request]]
 
 # Row queries over (Panel, Context)
 
-def section(panel: Panel, tool: str) -> Optional[Section]:
+def section(panel: Panel, tool: str) -> Section | None:
     return _schema.section(panel.sections, tool)
 
 
@@ -296,12 +297,12 @@ def selectable(panel: Panel, context: Context) -> list[Row]:
     return [row for row in all_rows(panel, context) if row.editable]
 
 
-def row_of(panel: Panel, context: Context, focus: Optional[Focus] = None) -> Optional[Row]:
+def row_of(panel: Panel, context: Context, focus: Focus | None = None) -> Row | None:
     wanted = focus or panel.focus
     return next((row for row in all_rows(panel, context) if row.focus == wanted), None)
 
 
-def focused(panel: Panel, context: Context) -> Optional[Row]:
+def focused(panel: Panel, context: Context) -> Row | None:
     found = row_of(panel, context)
     return found if found is not None and found.editable else None
 
@@ -318,7 +319,7 @@ def check_key(row: Row, text: str) -> CheckKey:
     return row.tool, row.key, text, row.revision or ""
 
 
-def check_reply(panel: Panel, row: Row, text: str) -> Optional[dict[str, Any]]:
+def check_reply(panel: Panel, row: Row, text: str) -> dict[str, Any] | None:
     return panel.checked.get(check_key(row, text))
 
 
@@ -502,7 +503,7 @@ def cancel_pending(panel: Panel, context: Context, now: float) -> Panel:
     return settle_focus(say(replace(panel, pending=None), "Change cancelled · nothing was saved", "dim", now), context)
 
 
-def move_to(panel: Panel, context: Context, target: Optional[Focus], now: float, cancel_edit: bool = False) -> Result:
+def move_to(panel: Panel, context: Context, target: Focus | None, now: float, cancel_edit: bool = False) -> Result:
     """The cursor to `target`; a pending change is saved first, an edit cancelled (and said, for a click)."""
     if panel.flash and panel.flash.style == "bad":
         panel = replace(panel, flash=None)  # an earlier refusal belongs to the row it was about
@@ -697,8 +698,8 @@ def take_reply(panel: Panel, context: Context, tool: str, reply: dict[str, Any],
     return settle_focus(panel, context)
 
 
-def read_done(panel: Panel, context: Context, tool: str, generation: int, reply: Optional[dict[str, Any]],
-              problem: Optional[str], now: float) -> Panel:
+def read_done(panel: Panel, context: Context, tool: str, generation: int, reply: dict[str, Any] | None,
+              problem: str | None, now: float) -> Panel:
     found = section(panel, tool)
     if found is None:
         return panel
@@ -710,7 +711,7 @@ def read_done(panel: Panel, context: Context, tool: str, generation: int, reply:
     return take_reply(panel, context, tool, reply)
 
 
-def check_done(panel: Panel, context: Context, tool: str, key: str, text: str, revision: Optional[str],
+def check_done(panel: Panel, context: Context, tool: str, key: str, text: str, revision: str | None,
                reply: dict[str, Any], now: float) -> Result:
     """A check answered; a change waiting on it (Enter, Tab, the settle or moving on came first) is saved if it said
     yes, and dropped with why if not."""
@@ -739,7 +740,7 @@ def check_done(panel: Panel, context: Context, tool: str, key: str, text: str, r
     return panel, context, []
 
 
-def write_done(panel: Panel, context: Context, request: Request, outcome: str, reply: Optional[dict[str, Any]],
+def write_done(panel: Panel, context: Context, request: Request, outcome: str, reply: dict[str, Any] | None,
                message: str, now: float) -> tuple[Panel, list[Request]]:
     """A set or reset answered: `outcome` is ok, conflict, read-only, refused or failed; `reply` the tool's settings
     when it printed them. A refusal shows under its row (a whole-section reset's in the notes); the settings are read

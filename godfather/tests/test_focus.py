@@ -1,10 +1,10 @@
 """The focused panel shows by shape as well as colour (fathers#139): its frame is heavy on all four sides
-(fathers#165: `┏━┓ ┃ ┗━┛`, `+=+ # +=+` on ASCII), so Tab changes what a terminal without colour shows. The glyphs on a live screen are tests/test_live.py's frame test; these are the
-ASCII fallback and a panel without a name."""
+(fathers#165: `┏━┓ ┃ ┗━┛`, `+=+ # +=+` on ASCII), so Tab changes what a terminal without colour shows. The glyphs on a
+live screen are tests/test_live.py's frame test; these are the ASCII fallback and a panel without a name."""
 from __future__ import annotations
 
-import unittest
 from typing import Any
+import unittest
 
 import view as _view
 

@@ -5,13 +5,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
-from pathlib import Path
 from typing import Any
+import unittest
 from unittest import mock
 
 from helpers import ROOT
@@ -98,9 +98,12 @@ class InstallTests(unittest.TestCase):
         self.assertIsNone(version.installed_source(str(self.home / "missing")))
 
     def test_a_virtual_environment_interpreter_is_refused(self) -> None:
-        with mock.patch.object(self.tool.sys, "prefix", "/venv"), mock.patch.object(self.tool.sys, "base_prefix", "/usr"):
-            with self.assertRaisesRegex(self.tool.InstallError, "virtual environment"):
-                self.tool.interpreter()
+        with (
+            mock.patch.object(self.tool.sys, "prefix", "/venv"),
+            mock.patch.object(self.tool.sys, "base_prefix", "/usr"),
+            self.assertRaisesRegex(self.tool.InstallError, "virtual environment"),
+        ):
+            self.tool.interpreter()
 
     def test_python_310_is_refused(self) -> None:
         old = self.home / "python3.10"

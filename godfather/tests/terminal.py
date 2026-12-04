@@ -5,6 +5,7 @@ The fake prints state["snapshot"] for `status --json --full`; snapshot() builds 
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import datetime
 import fcntl
@@ -19,8 +20,8 @@ import subprocess
 import sys
 import termios
 import time
+from typing import Any
 import unittest
-from typing import Any, Callable
 
 from helpers import ROOT, FakeSlotfather
 
@@ -99,7 +100,7 @@ def environ(fake: FakeSlotfather, **extra: str) -> dict[str, str]:
     return env
 
 
-# Run in the child, after setsid: its stdin, the PTY, becomes its controlling terminal, then the command runs in its place
+# Run in the child, after setsid: its stdin, the PTY, becomes its controlling terminal, then execs the command
 CONTROLLING = ("import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
                "os.execvp(sys.argv[1], sys.argv[1:])")
 
@@ -140,10 +141,8 @@ class Terminal:
 
     def read(self, seconds: float = 0.05) -> None:
         if select.select([self.master], [], [], seconds)[0]:
-            try:
+            with contextlib.suppress(OSError):
                 self.raw.extend(os.read(self.master, 65536))
-            except OSError:
-                pass
 
     def plain(self, since: int = 0) -> str:
         return PLAIN.sub("", bytes(self.raw[since:]).decode("utf-8", "replace"))

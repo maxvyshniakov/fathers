@@ -15,8 +15,7 @@ from helpers import ROOT
 from terminal import LiveCase, environ, item
 
 from godfather import keys as sf_keys
-from godfather import theme
-from godfather import tui
+from godfather import theme, tui
 
 LIGHT_BG, LIGHT_FG = (0xFD, 0xFC, 0xFA), (0x2A, 0x2A, 0x2A)
 DARK_BG, DARK_FG = (0x28, 0x2C, 0x34), (0xFF, 0xFF, 0xFF)
@@ -31,9 +30,12 @@ class FakeTerminalTests(LiveCase):
         screen = self.start()
 
         def answer(background: tuple[int, int, int], foreground: tuple[int, int, int]) -> None:
-            screen.write(("\x1b]11;rgb:%02x%02x/%02x%02x/%02x%02x\x1b\\" % (
-                background[0], background[0], background[1], background[1], background[2], background[2])
-                + "\x1b]10;rgb:%02x/%02x/%02x\x07" % foreground).encode())
+            r, g, b = background
+            fr, fg, fb = foreground
+            screen.write((
+                f"\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\"
+                f"\x1b]10;rgb:{fr:02x}/{fg:02x}/{fb:02x}\x07"
+            ).encode())
 
         screen.raw_until(lambda data: b"\x1b]11;?" in data and theme.DEVICE_ATTRIBUTES in data, what="the query")
         self.assertNotIn(sf_keys.KITTY_ON, screen.raw, "asked before the kitty push")
@@ -42,7 +44,7 @@ class FakeTerminalTests(LiveCase):
         screen.raw_until(lambda data: b"QUEUE" in data, what="the dashboard")
         self.assertIn(theme.SCHEME_ON, screen.raw, "colour-scheme changes are subscribed to")
         screen.write(b"s")  # Settings: its focused row is selected
-        light = ("48;2;%d;%d;%dm" % theme.mix(LIGHT_BG, LIGHT_FG, 0.10)).encode()
+        light = "48;2;{};{};{}m".format(*theme.mix(LIGHT_BG, LIGHT_FG, 0.10)).encode()
         screen.raw_until(lambda data: b"SLOTFATHER" in data and light in data, what="the light selection")
         self.assertNotIn(b"56;62;74", screen.raw)
         self.assertNotIn(b"38;5;255", screen.raw)
@@ -50,7 +52,7 @@ class FakeTerminalTests(LiveCase):
         screen.write(b"\x1b[?997;1n")  # the terminal switched to dark
         screen.raw_until(lambda data: b"\x1b]11;?" in data[answered:], what="a second query after the notification")
         answer(DARK_BG, DARK_FG)
-        dark = ("48;2;%d;%d;%dm" % theme.mix(DARK_BG, DARK_FG, 0.10)).encode()
+        dark = "48;2;{};{};{}m".format(*theme.mix(DARK_BG, DARK_FG, 0.10)).encode()
         screen.raw_until(lambda data: dark in data[answered:], what="the dark selection after the answer")
         screen.write(b"\x1b")
         self.assertEqual(0, screen.quit())
@@ -67,9 +69,8 @@ class FakeTerminalTests(LiveCase):
         master, slave = pty.openpty()
         read, write = os.pipe()
         try:
-            with self.assertRaises(RuntimeError):
-                with tui.full_screen(slave, write, theme.Answers()):
-                    raise RuntimeError("boom")
+            with self.assertRaises(RuntimeError), tui.full_screen(slave, write, theme.Answers()):
+                raise RuntimeError("boom")
             out = b""
             while select.select([read], [], [], 0.1)[0]:
                 out += os.read(read, 65536)
@@ -89,7 +90,7 @@ class OnceTests(LiveCase):
         self.queue(holders=[item("painted", 600)])
         light = self.once(**LIGHT_ENV)
         self.assertEqual(0, light.returncode, light.stderr)
-        self.assertIn("48;2;%d;%d;%dm" % theme.resolve("auto", None, LIGHT_ENV).tints["h0"], light.stdout,
+        self.assertIn("48;2;{};{};{}m".format(*theme.resolve("auto", None, LIGHT_ENV).tints["h0"]), light.stdout,
                       "the selected lease on its own tint (#15)")
         self.assertNotIn("56;62;74", light.stdout)
         self.assertNotIn("38;5;255", light.stdout, "no white text on a light background")
@@ -98,10 +99,10 @@ class OnceTests(LiveCase):
         for environment, bg, fg in ((LIGHT_ENV, LIGHT_BG, LIGHT_FG), (DARK_ENV, DARK_BG, DARK_FG)):
             drawn = self.once(**environment).stdout
             for share in (theme.TRACK_MIX, theme.FREE_MIX):  # the bar tracks and the free slots
-                self.assertIn("\x1b[0;38;2;%d;%d;%dm" % theme.mix(bg, fg, share), drawn)
+                self.assertIn("\x1b[0;38;2;{};{};{}m".format(*theme.mix(bg, fg, share)), drawn)
             dim = theme.muted(fg, bg)  # ours, from the theme's own fg and bg
-            self.assertIn("\x1b[0;38;2;%d;%d;%dm" % theme.frame(dim, bg) + "╭", drawn, "frames, a little paler")
-            self.assertIn("\x1b[0;38;2;%d;%d;%dm" % dim + "status", drawn, "muted text")
+            self.assertIn("\x1b[0;38;2;{};{};{}m".format(*theme.frame(dim, bg)) + "╭", drawn, "frames, a little paler")
+            self.assertIn("\x1b[0;38;2;{};{};{}m".format(*dim) + "status", drawn, "muted text")
         unknown = self.once()
         self.assertNotIn("48;2;", unknown.stdout, "nothing known: no background colour at all")
         self.assertIn("\x1b[0;1m", unknown.stdout)
@@ -116,7 +117,7 @@ class OnceTests(LiveCase):
     def test_the_slotfather_names_still_set_the_theme_where_the_new_ones_are_unset(self) -> None:
         self.queue(holders=[item("painted", 600)])
         old = {"SLOTFATHER_TERMINAL_BG": "#fdfcfa", "SLOTFATHER_TERMINAL_FG": "#2a2a2a"}
-        tint = "48;2;%d;%d;%dm" % theme.resolve("auto", None, LIGHT_ENV).tints["h0"]
+        tint = "48;2;{};{};{}m".format(*theme.resolve("auto", None, LIGHT_ENV).tints["h0"])
         self.assertIn(tint, self.once(**old).stdout, "SLOTFATHER_TERMINAL_BG/_FG as GODFATHER_ ones")
         builtin = self.once(SLOTFATHER_THEME="builtin", **LIGHT_ENV)
         self.assertIn("48;2;56;62;74m", builtin.stdout)

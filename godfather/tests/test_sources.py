@@ -11,15 +11,17 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
-from typing import Any, Optional
+from typing import Any, ClassVar
 import unittest
 from unittest import mock
 
 from helpers import ROOT, FakeSlotfather
 import view as _view
 
-from godfather import app, entries, news, reducer, settings_layout, settings_model, sources, state as state_module, theme, tui
-from godfather.adapters import lanefather, slotfather as adapter, spawnfather
+from godfather import app, entries, news, reducer, settings_layout, settings_model, sources, theme, tui
+from godfather import state as state_module
+from godfather.adapters import lanefather, spawnfather
+from godfather.adapters import slotfather as adapter
 from godfather.views import overlays, overview
 
 SCENE = ROOT / "tests" / "fixtures" / "scene"
@@ -157,7 +159,10 @@ class RediscoveryTests(FixtureCase):
     def test_a_failed_capabilities_call_after_a_good_one_keeps_the_screen_stale(self) -> None:
         screen = app.Screen()
         self.assertIn("lane-644-build-once", self.frame(screen))
-        self.reply("capabilities --json", {"code": 124, "stderr": "slotfather capabilities --json took longer than 2 s"})
+        self.reply(
+            "capabilities --json",
+            {"code": 124, "stderr": "slotfather capabilities --json took longer than 2 s"},
+        )
         screen.clients["slotfather"].discover(force=True)
         text = self.frame(screen)
         self.assertIn("lane-644-build-once", text, "the screen stays")
@@ -213,7 +218,10 @@ class RecordTests(FixtureCase):
     def test_writes_are_recorded_and_never_run(self) -> None:
         record = self.tmp / "writes.jsonl"
         os.environ["GODFATHER_FIXTURES_RECORD"] = str(record)
-        self.reply("settings set order.safety 4 --json", {"code": 0, "json": replies(self.root)["settings --json"]["json"]})
+        self.reply(
+            "settings set order.safety 4 --json",
+            {"code": 0, "json": replies(self.root)["settings --json"]["json"]},
+        )
         before = len(sources.recorded)
         code, _, _ = sources.run_json("slotfather", ["settings", "set", "order.safety", "4", "--json"], 1)
         self.assertEqual(0, code)
@@ -292,12 +300,12 @@ class WhatsNewTests(FixtureCase):
         calls: list[tuple[str, list[str]]] = []
 
         class CountingRunner(sources.FixtureRunner):
-            def which(self, tool: str) -> Optional[str]:
+            def which(self, tool: str) -> str | None:
                 calls.append((tool, ["which"]))
                 return super().which(tool)
 
-            def run_json(self, tool: str, argv: list[str], timeout: Optional[float],
-                         executable: Optional[str] = None) -> tuple[int, Any, str]:
+            def run_json(self, tool: str, argv: list[str], timeout: float | None,
+                         executable: str | None = None) -> tuple[int, Any, str]:
                 calls.append((tool, list(argv)))
                 return super().run_json(tool, argv, timeout, executable)
 
@@ -318,7 +326,7 @@ class WhatsNewTests(FixtureCase):
 class PureTransitionTableTests(unittest.TestCase):
     """Table tests for pure Discovery / SnapshotState / ToolState transitions."""
 
-    GOOD_CAPS: dict[str, Any] = {
+    GOOD_CAPS: ClassVar[dict[str, Any]] = {
         "v": 1,
         "tool": "lanefather",
         "version": "0.4.0",
@@ -357,7 +365,7 @@ class PureTransitionTableTests(unittest.TestCase):
                                         expected_generation=ok_disc.generation)
         self.assertEqual("ok", sources.build_tool_state("lanefather", lanefather, ok_disc, good_snap).state)
 
-        cases: list[tuple[str, Optional[str], int, Any, str, str, bool, Optional[str]]] = [
+        cases: list[tuple[str, str | None, int, Any, str, str, bool, str | None]] = [
             (
                 "transient timeout while ok preserves capabilities and snapshot, marks stale",
                 "/bin/lane", 124, None, "lanefather capabilities --json took longer than 2 s",
@@ -462,14 +470,14 @@ class ConcurrencyTests(unittest.TestCase):
         count_lock = threading.Lock()
 
         class CoordinatedRunner(sources.SystemRunner):
-            def which(self, tool: str) -> Optional[str]:
+            def which(self, tool: str) -> str | None:
                 return f"/bin/{tool}"
 
             def realpath(self, path: str) -> str:
                 return path
 
-            def run_json(self, tool: str, argv: list[str], timeout: Optional[float],
-                         executable: Optional[str] = None) -> tuple[int, Any, str]:
+            def run_json(self, tool: str, argv: list[str], timeout: float | None,
+                         executable: str | None = None) -> tuple[int, Any, str]:
                 nonlocal cap_calls
                 del tool, argv, timeout, executable
                 with count_lock:
@@ -511,14 +519,14 @@ class ConcurrencyTests(unittest.TestCase):
         status = raw_snapshot["status --json"]["json"]
 
         class FastRunner(sources.SystemRunner):
-            def which(self, tool: str) -> Optional[str]:
+            def which(self, tool: str) -> str | None:
                 return f"/bin/{tool}"
 
             def realpath(self, path: str) -> str:
                 return path
 
-            def run_json(self, tool: str, argv: list[str], timeout: Optional[float],
-                         executable: Optional[str] = None) -> tuple[int, Any, str]:
+            def run_json(self, tool: str, argv: list[str], timeout: float | None,
+                         executable: str | None = None) -> tuple[int, Any, str]:
                 nonlocal polls
                 del tool, timeout, executable
                 if argv == ["capabilities", "--json"]:
@@ -537,7 +545,7 @@ class ConcurrencyTests(unittest.TestCase):
                 for _ in range(15):
                     state = client.refresh()
                     assert state.state == "ok" and state.snapshot is not None
-            except BaseException as err:  # noqa: BLE001
+            except BaseException as err:
                 errors.append(err)
 
         def fresh_poller() -> None:
@@ -546,7 +554,7 @@ class ConcurrencyTests(unittest.TestCase):
                 for _ in range(15):
                     fresh = client.poll_fresh()
                     assert "entries" in fresh
-            except BaseException as err:  # noqa: BLE001
+            except BaseException as err:
                 errors.append(err)
 
         def reader() -> None:
@@ -555,7 +563,7 @@ class ConcurrencyTests(unittest.TestCase):
                 for _ in range(30):
                     state = client.state()
                     assert state.state == "ok"
-            except BaseException as err:  # noqa: BLE001
+            except BaseException as err:
                 errors.append(err)
 
         threads = [threading.Thread(target=fn) for fn in (refresher, fresh_poller, reader)]
@@ -580,7 +588,7 @@ class ConcurrencyTests(unittest.TestCase):
                     cache.put(key, {"id": key[1], "n": i})
                     found = cache.get(key)
                     assert found is None or "id" in found
-            except BaseException as err:  # noqa: BLE001
+            except BaseException as err:
                 errors.append(err)
 
         threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]

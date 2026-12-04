@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """godfather from a checkout: the same entry point install.py writes, on this checkout's src/."""
-import sys
 from pathlib import Path
+import sys
 
 _ROOT = Path(__file__).resolve().parent
 for _extra in (_ROOT.parent / "common", _ROOT / "src"):

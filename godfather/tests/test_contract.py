@@ -1,24 +1,25 @@
 """Godfather against the real Slotfather CLI in an isolated SLOTFATHER_DIR: its capabilities, snapshot and settings
 decode as docs/contracts/slotfather.md says. It runs the sibling checkout's ../slotfather/slotfather in the fathers
 repository, so both packages are tested at the same commit; SLOTFATHER_BIN names another executable. Outside the
-repository it falls back to the installed `slotfather`, and is skipped where that lacks SF-1 / SF-2 (slotfather#26, #27)."""
+repository it falls back to the installed `slotfather`, and is skipped where that lacks SF-1 / SF-2
+(slotfather#26, #27)."""
 from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any, ClassVar, cast
 import unittest
-from pathlib import Path
-from typing import Any, cast
 from unittest import mock
-
-from helpers import ROOT
 
 import fake_slotfather
 import fake_tool
+from helpers import ROOT
+
 from godfather import app, sources
 from godfather.adapters import slotfather as adapter
 
@@ -116,7 +117,7 @@ class ContractTests(unittest.TestCase):
 
     def test_the_fake_settings_reply_is_the_real_one(self) -> None:
         """Exact parity applies to the sibling checkout. External clients use the v1 behavioral checks above."""
-        if EXECUTABLE != str(SIBLING):
+        if str(SIBLING) != EXECUTABLE:
             self.skipTest("the fixture describes the sibling Slotfather settings")
         if not adapter.settings_supported(self.capabilities):
             self.skipTest("slotfather settings (SF-2) is not installed")
@@ -235,11 +236,10 @@ class ToolContractTests(unittest.TestCase):
         refused = subprocess.run([str(executable), "settings", "set", changed, "120", "--json"], capture_output=True,
                                  text=True, env=environment, cwd=os.getcwd(), timeout=30)
         self.assertEqual(self.READ_ONLY[name], refused.returncode, f"{name}: a row its environment sets is read-only")
-        with mock.patch.dict(os.environ, {variable: "60"}):
-            with self.assertRaises(adapter.ReadOnly):
-                client.set(changed, "120")
+        with mock.patch.dict(os.environ, {variable: "60"}), self.assertRaises(adapter.ReadOnly):
+            client.set(changed, "120")
 
-    READ_ONLY = {"lanefather": 5, "spawnfather": 5}  # what each tool exits with for a read-only row (fathers#118, #130)
+    READ_ONLY: ClassVar[dict[str, int]] = {"lanefather": 5, "spawnfather": 5}  # read-only exit codes (#118, #130)
 
     def test_lanefather(self) -> None:
         self.check_tool("lanefather", "rerun.wait", "600", ("LANEFATHER_RERUN_WAIT", "rerun.wait"))

@@ -11,15 +11,16 @@ pages come from those recorded fixtures too, while the clock and MACHINE chart h
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import copy
 import datetime as dt
 import json
 import os
+from pathlib import Path
 import sys
 import time
 import types
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 if TYPE_CHECKING:

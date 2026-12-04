@@ -3,7 +3,7 @@ JSON held and gives the documented type or the documented empty value, never rai
 is checked by its adapter, which raises the source's notice."""
 from __future__ import annotations
 
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 
 def as_object(value: Any) -> dict[str, Any]:
@@ -26,7 +26,7 @@ def is_whole(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def number(value: Any) -> Optional[float]:
+def number(value: Any) -> float | None:
     return float(value) if is_number(value) else None
 
 
@@ -35,16 +35,16 @@ def whole(value: Any) -> int:
     return int(value) if is_whole(value) else 0
 
 
-def pid(value: Any) -> Optional[int]:
+def pid(value: Any) -> int | None:
     """A process id: a positive whole number, else None."""
     return int(value) if is_whole(value) and value > 0 else None
 
 
-def flag(value: Any) -> Optional[bool]:
+def flag(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def text(value: Any) -> Optional[str]:
+def text(value: Any) -> str | None:
     """A string that is not empty, else None."""
     return value if isinstance(value, str) and value else None
 
@@ -59,6 +59,6 @@ def strings(value: Any) -> list[str]:
     return [item for item in as_list(value) if isinstance(item, str)]
 
 
-def str_or_none(value: Any) -> Optional[str]:
+def str_or_none(value: Any) -> str | None:
     """Any value but null as its string."""
     return str(value) if value is not None else None

@@ -6,16 +6,15 @@ it goes comes from layout.py and from these."""
 from __future__ import annotations
 
 import itertools
-from typing import Any, Optional, Union
+from typing import Any
 
-from .layout import clamp_scroll, Rect
-from .text import Part
+from .layout import Rect, clamp_scroll
+from .text import Part, text_width
 from .tui import HINT_GAP, Canvas, hints_width
-from .text import text_width
 
 Placed = tuple[str, str, int, int, bool]  # (key, title, x, width, right-aligned)
 Spec = tuple[str, str, int, bool, int]  # (key, title, width (0: the flexible one), right-aligned, drop priority)
-Value = Union[str, Part, list[Part]]
+Value = str | Part | list[Part]
 
 # A panel's corners, its top and bottom rule and its sides: at rest rounded and light; focused, heavy all round
 # (fathers#139, fathers#165)
@@ -79,7 +78,7 @@ class Panel:
         self.canvas.fill(*self.rect)
         return self.frame(title, note)
 
-    def border(self, parts: list[Part], title: str, margin: int = 2) -> Optional[int]:
+    def border(self, parts: list[Part], title: str, margin: int = 2) -> int | None:
         """`parts` set into the top border at the right, padded by a space each side, where they fit `margin` cells
         after the title: the column of that leading space; None where they do not fit."""
         y, x, _, width = self.rect
@@ -95,8 +94,8 @@ class Panel:
         y, x, height, width = self.rect
         self.canvas.put(y + height - 1, x + 2, text, style, width - 4)
 
-    def viewport(self, count: int, selected: Optional[int] = None, offset: Optional[int] = None,
-                 row_items: Optional[list[Optional[int]]] = None, base: Optional[int] = None) -> tuple[int, int]:
+    def viewport(self, count: int, selected: int | None = None, offset: int | None = None,
+                 row_items: list[int | None] | None = None, base: int | None = None) -> tuple[int, int]:
         """The rows from the top that painting, hit testing and wheel scrolling share: (offset, visible). The offset
         is the one asked for, else the panel's scroll (Canvas.scroll), else the one that keeps `selected` in view, kept
         in range; the scrollbar's thumb runs in the same rows and shows what overflows (no row counts)."""
@@ -112,7 +111,7 @@ class Panel:
             self.scrollbar(offset, visible, count)
         return offset, visible
 
-    def scrollbar(self, offset: int, visible: int, total: int, height: Optional[int] = None) -> None:
+    def scrollbar(self, offset: int, visible: int, total: int, height: int | None = None) -> None:
         """The thumb alone, no track (owner), in the content's rows (`height`, the visible rows unless given), as
         long as the visible share, at the bottom on the last page, in half cells so it moves in half-cell steps
         (owner); in the muted token at rest and in the foreground for a flash while the panel scrolls (owner).
@@ -130,9 +129,9 @@ class Panel:
                 glyph = SCROLL_THUMB if upper and lower else THUMB_LOWER if lower else THUMB_UPPER
                 self.canvas.put(top + row, column, glyph, "text" if self.name in self.canvas.glow else "dim")
 
-    def mark(self, row: int, style: str, tint: Union[bool, str] = True) -> None:
+    def mark(self, row: int, style: str, tint: bool | str = True) -> None:
         """A selected row: its background between the frames (a holder's own tint, or the neutral selection) and
-        both frames at that row a bar in its colour, thicker than the frame's sides (SELECTED_FRAME): no cursor glyph."""
+        both frames at that row a bar in its colour, thicker than the frame's sides (SELECTED_FRAME); no cursor."""
         x, width = self.rect.x, self.rect.width
         self.canvas.select(row, x + 1, x + width - 1, tint)
         for frame, marker in zip((x, x + width - 1), SELECTED_FRAME[self.focused], strict=True):
@@ -174,7 +173,7 @@ class Panel:
         y, x, _, width = self.rect
         self.canvas.put(y + 1, x + 2, text, "dim", max(0, width - 4))
 
-    def document(self, document: Canvas, height: int, offset: Optional[int] = None) -> None:
+    def document(self, document: Canvas, height: int, offset: int | None = None) -> None:
         """A document as wide as the panel, its content at the panel's own columns, drawn offscreen and scrolled
         within the panel: the rows the viewport shows, links and all."""
         start, visible = self.viewport(height, offset=offset)
@@ -282,7 +281,8 @@ class Table:
             value = title if index == 0 else label.lower()
             if not value:  # a column too narrow for a label (EVENTS' one-cell source mark)
                 continue
-            start = x + 3 if index == 0 else x + 3 + gutter + column + (max(0, size - text_width(value)) if right else 0)
+            offset = max(0, size - text_width(value)) if right else 0
+            start = x + 3 if index == 0 else x + 3 + gutter + column + offset
             canvas.put(y, start - 1, " ", "text")
             canvas.put(y, start, value, "title" if index == 0 else "text" if panel.focused else "dim", size)
             canvas.put(y, min(x + width - 2, start + min(size, text_width(value))), " ", "text")
@@ -332,7 +332,10 @@ class Footer:
         shown, right, tail = [], end, ""
         for dropped, form in FOOTER_STEPS:
             # `1 2 3 pages` (fathers#85) goes by its label: its keys are the pages of the tools present
-            shown = [hint for hint in hints if hint[0] not in dropped and not (hint[1] == "pages" and "pages" in dropped)]
+            shown = [
+                hint for hint in hints
+                if hint[0] not in dropped and not (hint[1] == "pages" and "pages" in dropped)
+            ]
             tail = ("updated " + stamp if form == "updated" else stamp) if stamp and form else ""
             right = end - text_width(status[0]) - (text_width(tail) + 2 if tail else 0)
             if right - left >= hints_width(shown) + 2 * FOOTER_PAD and right >= left + 2:

@@ -17,7 +17,7 @@ from godfather import tui
 class SettingsKeyTests(LiveCase):
     def test_hotkeys_translate_and_typed_values_stay_as_typed(self) -> None:
         """Keys reach Settings through the mode table, which translates them once (reducer.press())."""
-        from test_settings import SAFETY, INTERVAL, Clock, Settings
+        from test_settings import INTERVAL, SAFETY, Clock, Settings
 
         with mock.patch.dict(os.environ, self.fake.environ()):
             settings = Settings(Clock())
@@ -68,9 +68,8 @@ class TerminalTests(LiveCase):
         master, slave = pty.openpty()
         read, write = os.pipe()  # the screen: a pipe, so that restoring the terminal never waits for a reader
         try:
-            with self.assertRaises(RuntimeError):
-                with tui.full_screen(slave, write):
-                    raise RuntimeError("boom")
+            with self.assertRaises(RuntimeError), tui.full_screen(slave, write):
+                raise RuntimeError("boom")
             out = b""
             while select.select([read], [], [], 0.1)[0]:
                 out += os.read(read, 65536)
