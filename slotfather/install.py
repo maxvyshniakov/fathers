@@ -39,7 +39,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 import uuid
 
 _ROOT_DIR = Path(__file__).resolve().parent
@@ -285,9 +285,56 @@ def history_bytes(path: Path) -> bytes:
         raise InstallError(f"cannot read history for migration at {path}: {error}") from None
 
 
-def history_updates(directory: Path | None) -> list[tuple[str, bytes, bytes]]:
+class HistoryUpdate(NamedTuple):
+    name: str
+    original: bytes
+    payload: bytes
+    quarantined: tuple[tuple[int, bytes], ...] = ()
+
+
+def _migrate_history_line(line: str) -> str:
+    raw = json.loads(line)
+    if not isinstance(raw, dict):
+        raise ValueError("history record is not an object")
+    record = cast(dict[str, Any], raw)
+    updated = dict(record)
+    raw_meta = record.get("meta")
+    if raw_meta is not None and not isinstance(raw_meta, dict):
+        raise ValueError("history metadata is not a mapping")
+    meta = cast(dict[str, Any], raw_meta) if raw_meta is not None else {}
+    priority = (
+        record["priority"]
+        if "priority" in record
+        else meta.get("priority", meta.get("class", "normal"))
+    )
+    if priority not in ("interactive", "normal", "batch"):
+        raise ValueError(f"unsupported priority {priority!r}")
+    updated["priority"] = priority
+    if "ticket" in record:
+        updated["ticket"] = history_ticket(record["ticket"])
+    elif "ticket" in meta:
+        ticket = history_ticket(meta["ticket"])
+        if ticket is not None:
+            updated["ticket"] = ticket
+    if isinstance(raw_meta, dict):
+        updated["meta"] = {key: value for key, value in meta.items()
+                           if key not in ("class", "priority", "ticket")}
+    if updated == record:
+        return line
+    ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+    return json.dumps(updated, ensure_ascii=False, separators=(",", ":")) + ending
+
+
+def _format_line_numbers(numbers: list[int], limit: int = 10) -> str:
+    shown = ", ".join(str(number) for number in numbers[:limit])
+    if len(numbers) > limit:
+        return f"{shown}, ... ({len(numbers)} total)"
+    return shown
+
+
+def history_updates(directory: Path | None) -> list[HistoryUpdate]:
     """Plan the complete finite conversion before any history or release is changed."""
-    updates: list[tuple[str, bytes, bytes]] = []
+    updates: list[HistoryUpdate] = []
     if directory is None:
         return updates
     for name in ("history.jsonl", "history.jsonl.1"):
@@ -297,77 +344,73 @@ def history_updates(directory: Path | None) -> list[tuple[str, bytes, bytes]]:
         if not path.exists():
             continue
         original = history_bytes(path)
-        try:
-            lines = original.decode("utf-8").splitlines(keepends=True)
-        except UnicodeError as error:
-            raise InstallError(f"cannot migrate {path}: {error}") from None
         converted: list[str] = []
-        for number, line in enumerate(lines, 1):
+        quarantined: list[tuple[int, bytes]] = []
+        for number, raw_line in enumerate(original.splitlines(keepends=True), 1):
+            if b"\x00" in raw_line:
+                rest = raw_line.lstrip(b"\x00")
+                if rest.strip() and b"\x00" not in rest:
+                    try:
+                        migrated = _migrate_history_line(rest.decode("utf-8"))
+                    except (UnicodeError, ValueError, TypeError):
+                        quarantined.append((number, raw_line))
+                    else:
+                        prefix = raw_line[: len(raw_line) - len(rest)]
+                        quarantined.append((number, prefix))
+                        if not migrated.endswith("\n"):
+                            migrated += "\n"
+                        converted.append(migrated)
+                else:
+                    quarantined.append((number, raw_line))
+                continue
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeError as error:
+                raise InstallError(f"cannot migrate {path} line {number}: {error}") from None
             if not line.strip():
                 converted.append(line)
                 continue
             try:
-                raw = json.loads(line)
-                if not isinstance(raw, dict):
-                    raise ValueError("history record is not an object")
-                record = cast(dict[str, Any], raw)
-                updated = dict(record)
-                raw_meta = record.get("meta")
-                if raw_meta is not None and not isinstance(raw_meta, dict):
-                    raise ValueError("history metadata is not a mapping")
-                meta = cast(dict[str, Any], raw_meta) if raw_meta is not None else {}
-                priority = (
-                    record["priority"]
-                    if "priority" in record
-                    else meta.get("priority", meta.get("class", "normal"))
-                )
-                if priority not in ("interactive", "normal", "batch"):
-                    raise ValueError(f"unsupported priority {priority!r}")
-                updated["priority"] = priority
-                if "ticket" in record:
-                    updated["ticket"] = history_ticket(record["ticket"])
-                elif "ticket" in meta:
-                    ticket = history_ticket(meta["ticket"])
-                    if ticket is not None:
-                        updated["ticket"] = ticket
-                if isinstance(raw_meta, dict):
-                    updated["meta"] = {key: value for key, value in meta.items()
-                                       if key not in ("class", "priority", "ticket")}
-                if updated == record:
-                    converted.append(line)
-                else:
-                    ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
-                    converted.append(json.dumps(updated, ensure_ascii=False, separators=(",", ":")) + ending)
+                converted.append(_migrate_history_line(line))
             except (ValueError, TypeError) as error:
                 raise InstallError(f"cannot migrate {path} line {number}: {error}") from None
         payload = "".join(converted).encode("utf-8")
         if payload != original:
-            updates.append((name, original, payload))
+            updates.append(HistoryUpdate(name, original, payload, tuple(quarantined)))
     return updates
 
 
-def migrate_history(directory: Path, updates: list[tuple[str, bytes, bytes]], backup: Path) -> None:
+def migrate_history(directory: Path, updates: list[HistoryUpdate], backup: Path) -> None:
     """Back up all originals before replacing any file; the current queue lock remains held."""
     if not updates:
         return
-    for name, original, _ in updates:
-        if history_bytes(directory / name) != original:
-            raise InstallError(f"history changed during installation at {directory / name}; retry")
+    for update in updates:
+        if history_bytes(directory / update.name) != update.original:
+            raise InstallError(f"history changed during installation at {directory / update.name}; retry")
     saved = backup / "history"
     pending: list[tuple[Path, Path]] = []
     try:
         saved.mkdir(parents=True, mode=0o700)
-        for name, original, payload in updates:
-            with (saved / name).open("xb") as handle:
+        for update in updates:
+            with (saved / update.name).open("xb") as handle:
                 os.fchmod(handle.fileno(), 0o600)
-                handle.write(original)
+                handle.write(update.original)
                 handle.flush()
                 os.fsync(handle.fileno())
-            target = directory / name
+            if update.quarantined:
+                with (saved / f"{update.name}.quarantined").open("xb") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    for _, fragment in update.quarantined:
+                        handle.write(fragment)
+                        if not fragment.endswith(b"\n"):
+                            handle.write(b"\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            target = directory / update.name
             with tempfile.NamedTemporaryFile(dir=directory, prefix=".history-migration-", delete=False) as handle:
                 path = Path(handle.name)
                 pending.append((path, target))
-                handle.write(payload)
+                handle.write(update.payload)
                 handle.flush()
                 os.fchmod(handle.fileno(), target.stat().st_mode & 0o777)
                 os.fsync(handle.fileno())
@@ -378,7 +421,18 @@ def migrate_history(directory: Path, updates: list[tuple[str, bytes, bytes]], ba
     finally:
         for path, _ in pending:
             path.unlink(missing_ok=True)
-    print(f"Migrated request fields in {', '.join(name for name, _, _ in updates)}; originals saved at {saved}")
+    for update in updates:
+        if update.quarantined:
+            line_numbers = [number for number, _ in update.quarantined]
+            count = len(line_numbers)
+            unit = "line" if count == 1 else "lines"
+            print(
+                f"slotfather install: warning: quarantined {count} NUL-corrupted {unit} "
+                f"in {update.name} (line{'s' if count != 1 else ''} {_format_line_numbers(line_numbers)}); "
+                f"saved at {saved}",
+                file=sys.stderr,
+            )
+    print(f"Migrated request fields in {', '.join(update.name for update in updates)}; originals saved at {saved}")
 
 
 def exchange(first: Path, second: Path) -> None:

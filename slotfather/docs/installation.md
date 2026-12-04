@@ -92,7 +92,11 @@ and the reserved metadata keys are removed. Existing top-level values win.
 Measurements and custom tags are preserved. Both files are checked before any
 conversion or package preparation. Originals are saved under
 `~/.local/state/slotfather-migrations/<id>/history/` before atomic file
-replacements; the installer prints that backup path. A repeated install does
+replacements; the installer prints that backup path. Lines containing NUL
+bytes (for example after a hard reboot) are quarantined to `<name>.quarantined`
+in that same backup directory and skipped (recovering a valid JSON record that
+follows a leading NUL prefix) with a warning on stderr; non-NUL malformed lines
+still refuse the installation. A repeated install does
 not rewrite already canonical history or create another history backup.
 
 ## Retired queue names
