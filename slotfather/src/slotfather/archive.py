@@ -9,12 +9,13 @@ A runner host whose slotfather predates export is pulled with cat, since its his
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 import fcntl
 import json
 from pathlib import Path
 import re
 import sys
-from typing import IO, Any, Iterable
+from typing import IO, Any
 
 from fathers_common.atomic import atomic_write
 

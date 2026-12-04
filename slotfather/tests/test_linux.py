@@ -4,18 +4,11 @@
 and `advise` under them, an older client reading a memory-mode capacity, the guard through real processes, the
 lease found in /proc/PID/environ, machine samples, and on Linux itself the real ps and /proc."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import cli as sf_cli
-from slotfather import config as sf_config
-from slotfather import client as sf_client
-from slotfather import platform as sf_platform
-from slotfather import process as sf_process
-from slotfather import settings as sf_settings
-from slotfather import usage as sf_usage
-
-
 import io
 import json
 import os
@@ -24,16 +17,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
 from test_slotfather import ROOT, TOOL, SlotCase
 
+from slotfather import cli as sf_cli
+from slotfather import client as sf_client
+from slotfather import config as sf_config
+from slotfather import platform as sf_platform
+from slotfather import process as sf_process
+from slotfather import settings as sf_settings
+from slotfather import usage as sf_usage
+
 PROC = ROOT / "tests" / "fixtures" / "proc"
 LINUX = sys.platform.startswith("linux")
 
 
-def clean_environment(**values) -> dict:
+def clean_environment(**values: str) -> dict[str, str]:
     """os.environ without SLOTFATHER_ variables, plus `values`."""
     return {**{k: v for k, v in os.environ.items() if not k.startswith("SLOTFATHER_")}, **values}
 
@@ -51,11 +53,15 @@ class ProcParsingTests(unittest.TestCase):
 
     def test_proc_stat_gives_cpu_in_clock_ticks_past_a_command_name_with_spaces(self):
         stat = "4242 (bun (worker) 2) S 4200 4242 4200 0 -1 4194560 812 0 0 0 151 49 0 0 20 0 9 0 1234567 0 0\n"
-        self.assertAlmostEqual(200 / os.sysconf("SC_CLK_TCK"), sf_platform.proc_cpu_seconds(4242, stat))
+        cpu = sf_platform.proc_cpu_seconds(4242, stat)
+        assert cpu is not None
+        self.assertAlmostEqual(200 / os.sysconf("SC_CLK_TCK"), cpu)
         self.assertIsNone(sf_platform.proc_cpu_seconds(4242, "4242 (short) S 1\n"))
 
     def test_psi_reads_avg10_of_some_and_full(self):
-        self.assertEqual({"some": 23.5, "full": 4.1}, sf_platform.psi((PROC / "stalled" / "pressure" / "memory").read_text()))
+        self.assertEqual(
+            {"some": 23.5, "full": 4.1}, sf_platform.psi((PROC / "stalled" / "pressure" / "memory").read_text())
+        )
         self.assertEqual({"some": 1.2}, sf_platform.psi("some avg10=1.20 avg60=0.40 avg300=0.12 total=8812345\n"),
                          "kernels before 5.x had no full line for some resources")
         self.assertIsNone(sf_platform.psi(""))
@@ -74,7 +80,7 @@ class ProcParsingTests(unittest.TestCase):
 
 
 class LinuxGuardTests(unittest.TestCase):
-    def short(self, case: str, **values) -> str | None:
+    def short(self, case: str, **values: str) -> str | None:
         with mock.patch.dict(os.environ, clean_environment(SLOTFATHER_PROC=str(PROC / case), **values), clear=True):
             return sf_platform.memory_short()
 
@@ -94,7 +100,9 @@ class LinuxGuardTests(unittest.TestCase):
         self.assertEqual("memory pressure: PSI full avg10 4.1% (limit 4%)",
                          self.short("stalled", SLOTFATHER_MAX_PSI_SOME="30", SLOTFATHER_MAX_PSI_FULL="4"))
         self.assertIsNone(self.short("stalled", SLOTFATHER_MAX_PSI_SOME="0"), "0 turns a limit off")
-        self.assertIn("full avg10 12%", self.short("thrashing"), "full at its limit decides, before some")
+        thrashing = self.short("thrashing")
+        assert thrashing is not None
+        self.assertIn("full avg10 12%", thrashing, "full at its limit decides, before some")
 
     def level(self, case: str, **values: str) -> tuple[str, str | None]:
         environment: dict[str, str] = {k: v for k, v in os.environ.items() if not k.startswith("SLOTFATHER_")}
@@ -125,9 +133,13 @@ class LinuxGuardTests(unittest.TestCase):
         if not LINUX:
             with mock.patch.dict(os.environ, clean_environment(), clear=True):
                 self.assertFalse(sf_platform.linux())
-                with mock.patch.object(sf_platform, "sysctl", side_effect=lambda name: {
+                def fake_sysctl(name: str) -> str | None:
+                    return {
                         "vm.swapusage": "total = 2048.00M  used = 1900.00M  free = 148.00M  (encrypted)",
-                        "kern.memorystatus_vm_pressure_level": "1"}.get(name)):
+                        "kern.memorystatus_vm_pressure_level": "1",
+                    }.get(name)
+
+                with mock.patch.object(sf_platform, "sysctl", side_effect=fake_sysctl):
                     self.assertIsNone(sf_platform.memory_short(), "normal macOS pressure permits swap growth")
 
     def test_machine_samples_carry_available_memory_and_psi(self):
@@ -154,8 +166,9 @@ class CgroupTests(unittest.TestCase):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="slotfather-cgroup-"))
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
-    def environment(self, case: str = "calm", **values) -> dict:
-        return clean_environment(**{"SLOTFATHER_PROC": str(PROC / "runner"), "SLOTFATHER_CGROUP_ROOT": str(CGROUP / case),
+    def environment(self, case: str = "calm", **values: str) -> dict[str, str]:
+        return clean_environment(**{
+            "SLOTFATHER_PROC": str(PROC / "runner"), "SLOTFATHER_CGROUP_ROOT": str(CGROUP / case),
                                     "SLOTFATHER_DIR": str(self.dir), **values})
 
     def test_the_outermost_limited_cgroup_is_the_shared_one(self):
@@ -164,17 +177,22 @@ class CgroupTests(unittest.TestCase):
             self.assertEqual(SLICE, sf_platform.limited_cgroup())
             self.assertEqual(SLICE, sf_platform.memory_cgroup())
             self.assertEqual(10.0, sf_platform.memory_gib(), "the slice's 10 GiB, under the machine's 11.7")
-        with mock.patch.dict(os.environ, self.environment(SLOTFATHER_CGROUP=SLICE + "/actions.runner.sid-kit-1.service"),
+        with mock.patch.dict(
+            os.environ, self.environment(SLOTFATHER_CGROUP=SLICE + "/actions.runner.sid-kit-1.service"),
                              clear=True):
             self.assertEqual(6.0, sf_platform.memory_gib(), "SLOTFATHER_CGROUP names the cgroup outright")
         with mock.patch.dict(os.environ, clean_environment(SLOTFATHER_PROC=str(PROC / "calm"),
                                                            SLOTFATHER_CGROUP_ROOT=str(CGROUP / "calm")), clear=True):
             self.assertIsNone(sf_platform.memory_cgroup(), "no /proc/self/cgroup: the machine")
-            self.assertEqual(11.7, round(sf_platform.memory_gib(), 1))
+            gib = sf_platform.memory_gib()
+            assert gib is not None
+            self.assertEqual(11.7, round(gib, 1))
 
     def test_capacity_follows_the_slice_and_saves_it_for_every_client(self):
         with mock.patch.dict(os.environ, self.environment(SLOTFATHER_CORES="16"), clear=True):
-            self.assertEqual(2, sf_settings.capacity_basis()["slots"], "automatic: the lower of 5 by cores and 10 GiB / 4")
+            self.assertEqual(
+                2, sf_settings.capacity_basis()["slots"], "automatic: the lower of 5 by cores and 10 GiB / 4"
+            )
             saved = sf_cli.slots_value(["memory", "5"])
         self.assertEqual({"slots": 2, "mode": "memory", "gib_per_slot": 5, "cgroup": SLICE}, saved)
         (self.dir / "capacity.json").write_text(json.dumps(saved))
@@ -212,7 +230,7 @@ class CapacityMathTests(unittest.TestCase):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="slotfather-capacity-"))
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
-    def basis(self, saved: dict | None = None, **values) -> dict:
+    def basis(self, saved: dict[str, Any] | None = None, **values: str) -> dict[str, Any]:
         (self.dir / "capacity.json").unlink(missing_ok=True)
         if saved is not None:
             (self.dir / "capacity.json").write_text(json.dumps(saved))
@@ -257,7 +275,8 @@ class CapacityMathTests(unittest.TestCase):
 
     def test_an_invalid_saved_mode_is_an_error(self):
         for saved in ({"slots": 2, "mode": "memory"}, {"slots": 2, "mode": "memory", "gib_per_slot": 0},
-                      {"slots": 2, "mode": "disk", "gib_per_slot": 4}, {"slots": 2, "mode": "lower", "gib_per_slot": True},
+                      {"slots": 2, "mode": "disk", "gib_per_slot": 4},
+                      {"slots": 2, "mode": "lower", "gib_per_slot": True},
                       {"slots": 0, "mode": "memory", "gib_per_slot": 4}):
             with self.subTest(saved=saved), self.assertRaises(sf_config.SlotError):
                 self.basis(saved, SLOTFATHER_CORES="6", SLOTFATHER_MEMORY_GIB="12")
@@ -306,7 +325,10 @@ class MemoryCapacityCommandTests(SlotCase):
 
     @unittest.skipUnless(HAS_HISTORY, "needs the git history for the previous slotfather")
     def test_an_older_client_reads_the_saved_count(self):
-        found = subprocess.run(["git", "-C", str(ROOT), "show", "0266277a04e6ea14f6e4305f552b38439cf5adc8:./slotfather"], capture_output=True)
+        found = subprocess.run(
+            ["git", "-C", str(ROOT), "show", "0266277a04e6ea14f6e4305f552b38439cf5adc8:./slotfather"],
+            capture_output=True,
+        )
         if found.returncode:
             self.skipTest("0266277 (slotfather 0af7546) is not in this checkout")
         old = self.tmp / "slotfather-old"
@@ -412,7 +434,7 @@ class ReviewCgroupTests(unittest.TestCase):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="slotfather-review-"))
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
-    def env(self, proc="runner", cgroup="calm", **values):
+    def env(self, proc: str = "runner", cgroup: str = "calm", **values: str) -> dict[str, str]:
         return clean_environment(**{"SLOTFATHER_PROC": str(PROC / proc), "SLOTFATHER_CGROUP_ROOT": str(CGROUP / cgroup),
                                     "SLOTFATHER_DIR": str(self.dir), **values})
 

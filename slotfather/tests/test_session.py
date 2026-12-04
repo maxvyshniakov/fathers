@@ -2,11 +2,11 @@
 """Measurement sessions (fathers#96): `session start` drains the queue once and holds it for a series of
 `run --session NAME` commands, until `session stop`, an idle timeout or its holder's death releases it."""
 from __future__ import annotations
-import sys as _path_sys
-from pathlib import Path as _Path
-_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "common"))
-import eventcheck  # common/eventcheck.py, the shared event validator
 
+from pathlib import Path as _Path
+import sys as _path_sys
+
+_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "common"))
 import contextlib
 import fcntl
 import io
@@ -15,10 +15,11 @@ import os
 import signal
 import subprocess
 import time
-import unittest
 from typing import Any
+import unittest
 from unittest import mock
 
+import eventcheck  # common/eventcheck.py, the shared event validator
 from test_slotfather import TOOL, WORK, SlotCase
 
 from slotfather import client as sf_client
@@ -26,9 +27,9 @@ from slotfather import config as sf_config
 from slotfather import entry as sf_entry
 from slotfather import leases as sf_leases
 from slotfather import lockwait as sf_lockwait
+from slotfather import process as sf_process
 from slotfather import session as sf_session
 from slotfather import state as sf_state
-from slotfather import process as sf_process
 
 
 class SessionTests(SlotCase):
@@ -51,10 +52,8 @@ class SessionTests(SlotCase):
     def kill_sessions(self) -> None:
         for entry in self.entries():
             if entry.get("session"):
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(entry["pid"], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def entries(self) -> list[dict[str, Any]]:
         return json.loads(self.tool("status", "--json").stdout)["entries"]
@@ -467,12 +466,14 @@ wait "$reader"'''
             self.assertTrue(sf_state.session_path(path).exists(), "concurrent grant initialized .session")
             real_release(path, count, status, usage, **kwargs)
 
-        with mock.patch.dict(os.environ, self.env, clear=True), \
-                mock.patch.object(sf_client, "wait_held", side_effect=sf_config.SlotTimeout("timed out")), \
-                mock.patch.object(sf_leases, "release", side_effect=grant_then_abort_release):
-            with self.assertRaises(sf_config.SlotTimeout):
-                sf_client.acquire(1, "aborted-session", "slotfather session aborted-session", wait=0.1,
-                                  session={"name": "aborted-session", "idle": 60.0})
+        with (
+            mock.patch.dict(os.environ, self.env, clear=True),
+            mock.patch.object(sf_client, "wait_held", side_effect=sf_config.SlotTimeout("timed out")),
+            mock.patch.object(sf_leases, "release", side_effect=grant_then_abort_release),
+            self.assertRaises(sf_config.SlotTimeout),
+        ):
+            sf_client.acquire(1, "aborted-session", "slotfather session aborted-session", wait=0.1,
+                              session={"name": "aborted-session", "idle": 60.0})
         self.assertEqual([], list((self.state / "queue").iterdir()))
 
     def test_reaping_a_lock_yielded_session_records_was_held_and_yielded_time(self) -> None:

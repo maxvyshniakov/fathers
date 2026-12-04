@@ -14,6 +14,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from test_slotfather import SlotCase
+
 from slotfather import board as sf_board
 from slotfather import config as sf_config
 from slotfather import estimates as sf_estimates
@@ -23,8 +25,6 @@ from slotfather import process as sf_process
 from slotfather import query as sf_query
 from slotfather import schedule as sf_schedule
 from slotfather import settings as sf_settings
-
-from test_slotfather import SlotCase
 
 DEFAULTS: dict[str, Any] = dict(sf_config.ORDER_DEFAULTS, group_caps={})
 M = 1_800_000_000.0
@@ -83,25 +83,21 @@ class StrictValidationTests(unittest.TestCase):
             None,
             [3],
         ):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    sf_settings.checked_order({"group_caps": {"browser": bad}})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sf_settings.checked_order({"group_caps": {"browser": bad}})
 
     def test_group_caps_rejects_non_dict_and_invalid_group_names(self) -> None:
         for bad in (["browser"], "browser=3", 3, None, True):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    sf_settings.checked_order({"group_caps": bad})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sf_settings.checked_order({"group_caps": bad})
         for bad_key in ("", "Browser", "123", "has space", "a/b"):
-            with self.subTest(bad_key=bad_key):
-                with self.assertRaises(ValueError):
-                    sf_settings.checked_order({"group_caps": {bad_key: 3}})
+            with self.subTest(bad_key=bad_key), self.assertRaises(ValueError):
+                sf_settings.checked_order({"group_caps": {bad_key: 3}})
 
     def test_memory_budget_mb_validation(self) -> None:
         for bad in (True, False, -1, -0.5, float("nan"), float("inf"), "1024", None):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    sf_settings.checked_order({"memory_budget_mb": bad})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sf_settings.checked_order({"memory_budget_mb": bad})
         self.assertEqual({"memory_budget_mb": 20480}, sf_settings.checked_order({"memory_budget_mb": 20480}))
 
     def test_defaults_are_omitted_from_order_bytes(self) -> None:
@@ -139,9 +135,12 @@ class EstimatesPerSlotRecommendationTests(unittest.TestCase):
 class AdmissionGroupCapTests(unittest.TestCase):
     def test_cap_of_3_holds_4th_browser_while_allowing_non_browser(self) -> None:
         held: list[dict[str, Any]] = [
-            {"count": 1, "label": "repo1:browser", "cmd": "npm test", "since": SINCE, "granted": SINCE, "state": "held"},
-            {"count": 1, "label": "repo2:control", "cmd": "bun test", "since": SINCE, "granted": SINCE, "state": "held"},
-            {"count": 1, "label": "repo3:story checks", "cmd": "bun test", "since": SINCE, "granted": SINCE, "state": "held"},
+            {"count": 1, "label": "repo1:browser", "cmd": "npm test", "since": SINCE, "granted": SINCE,
+             "state": "held"},
+            {"count": 1, "label": "repo2:control", "cmd": "bun test", "since": SINCE, "granted": SINCE,
+             "state": "held"},
+            {"count": 1, "label": "repo3:story checks", "cmd": "bun test", "since": SINCE, "granted": SINCE,
+             "state": "held"},
         ]
         browser_4 = {"count": 1, "label": "repo4:browser", "cmd": "npm test", "since": SINCE, "state": "waiting"}
         unit = {"count": 1, "label": "repo4:unit", "cmd": "pytest", "since": SINCE, "state": "waiting"}
@@ -175,9 +174,11 @@ class AdmissionGroupCapTests(unittest.TestCase):
 
     def test_capped_normal_waiter_does_not_make_batch_work_defer(self) -> None:
         """P2: a capped normal/interactive waiter must not starve uncapped batch work."""
-        held = [{"count": 1, "label": "one:browser", "cmd": "playwright", "since": SINCE, "granted": SINCE, "state": "held"}]
+        held = [{"count": 1, "label": "one:browser", "cmd": "playwright", "since": SINCE, "granted": SINCE,
+                 "state": "held"}]
         capped = {"count": 1, "label": "two:browser", "cmd": "playwright", "since": SINCE, "state": "waiting"}
-        batch_big = {"count": 4, "label": "batch-big", "cmd": "make", "since": SINCE, "state": "waiting", "priority": "batch"}
+        batch_big = {"count": 4, "label": "batch-big", "cmd": "make", "since": SINCE, "state": "waiting",
+                     "priority": "batch"}
         settings = {**DEFAULTS, "group_caps": {"browser": 1}}
         # Past overtake window so head reservation applies
         later = M + 1000.0
@@ -193,7 +194,8 @@ class AdmissionGroupCapTests(unittest.TestCase):
         # When held has 0 slots and cap=1, b1 is granted; if we instead have cap=1 with 1 held browser of 0 slots?
         # Use a custom group cap on a 0-free check: 4 slots, 0 held, batch_all with a capped waiter via meta.
         # Even simpler: 4 slots, 1 held browser (1 slot) -> 3 free; batch_3 (3 slots, batch) fits and starts.
-        batch_3 = {"count": 3, "label": "batch-3", "cmd": "make", "since": SINCE, "state": "waiting", "priority": "batch"}
+        batch_3 = {"count": 3, "label": "batch-3", "cmd": "make", "since": SINCE, "state": "waiting",
+                   "priority": "batch"}
         found_fit = sf_schedule.plan([capped, batch_3], held, 4, M, settings=settings)
         self.assertEqual([batch_3], found_fit.grants)
         # Keep batch_all referenced cleanly
@@ -290,14 +292,18 @@ class MacosBudgetAndGroupCapIntegrationTests(SlotCase):
                 mock.patch.object(sys, "platform", "darwin"), \
                 mock.patch.object(sf_platform, "sysctl", side_effect=fake_sysctl):
             configured_advice = sf_query.advise(label="browser-1", command="playwright")
-        self.assertEqual((8, "configured"), (configured_advice["gib_per_slot"], configured_advice["gib_per_slot_source"]))
+        self.assertEqual(
+            (8, "configured"), (configured_advice["gib_per_slot"], configured_advice["gib_per_slot_source"])
+        )
 
         # Linux branch stubbed on macOS
         (self.state / "capacity.json").write_text(json.dumps({"slots": 8}))
         with mock.patch.dict(os.environ, base_env, clear=True), \
                 mock.patch.object(sf_platform, "linux", return_value=True), \
                 mock.patch.object(sf_platform, "cgroup_limit", return_value=None), \
-                mock.patch.object(sf_platform, "meminfo", return_value={"MemTotal": 16 * (1 << 20), "MemAvailable": 12 * (1 << 20)}), \
+                mock.patch.object(
+                    sf_platform, "meminfo", return_value={"MemTotal": 16 * (1 << 20), "MemAvailable": 12 * (1 << 20)}
+                ), \
                 mock.patch.object(sf_platform, "psi", return_value=None):
             linux_advice = sf_query.advise(label="unit", command="pytest")
         self.assertEqual(16.0, linux_advice["memory_gib"])

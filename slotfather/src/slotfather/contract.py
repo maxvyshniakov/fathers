@@ -6,7 +6,7 @@ define the JSON wire shapes documented in `docs/api.md` and guarded by `tests/te
 """
 from __future__ import annotations
 
-from typing import Any, Optional, TypedDict
+from typing import Any, TypedDict
 
 from .entry import Entry
 
@@ -56,7 +56,7 @@ __all__ = [
 class PidQuery(TypedDict):
     """`status --json --pid PID`'s `query` object: the queried PID and its live `ps -o lstart=` (None if gone)."""
     pid: int
-    start: Optional[str]
+    start: str | None
 
 
 class _LegacyEntryBase(TypedDict):
@@ -64,9 +64,9 @@ class _LegacyEntryBase(TypedDict):
     lease: str
     state: str
     count: int
-    label: Optional[str]
-    pid: Optional[int]
-    pgid: Optional[int]
+    label: str | None
+    pid: int | None
+    pgid: int | None
     tree: list[int]
 
 
@@ -84,9 +84,9 @@ class _StatusEntryBase(TypedDict):
     count: Any
     label: Any
     pid: Any
-    pgid: Optional[int]
+    pgid: int | None
     start: Any
-    uid: Optional[int]
+    uid: int | None
     since: Any
     granted: Any
     cmd: Any
@@ -94,23 +94,23 @@ class _StatusEntryBase(TypedDict):
     meta: dict[str, str]
     tree: list[int]
     priority: str
-    ticket: Optional[str]
+    ticket: str | None
     yieldable: bool
     yields: int
-    yield_asked: Optional[dict[str, Any]]
-    position: Optional[int]
-    idle_since: Optional[float]
+    yield_asked: dict[str, Any] | None
+    position: int | None
+    idle_since: float | None
     effective_priority: str
     aged: bool
-    reprioritized: Optional[str]
-    est_start: Optional[str]
+    reprioritized: str | None
+    est_start: str | None
     head: bool
-    reserved: Optional[str]
-    waited: Optional[int]
+    reserved: str | None
+    waited: int | None
     long_wait: bool
-    memory_wait: Optional[str]
-    load_wait: Optional[str]
-    group_wait: Optional[str]
+    memory_wait: str | None
+    load_wait: str | None
+    group_wait: str | None
 
 
 class StatusEntry(_StatusEntryBase, total=False):
@@ -119,14 +119,14 @@ class StatusEntry(_StatusEntryBase, total=False):
     max_count: int
     lock: str
     session: dict[str, Any]
-    expected: Optional[dict[str, Any]]
+    expected: dict[str, Any] | None
     overrun: bool
     est_memory_mb: float
     est_memory_source: str
     blocked_by: list[dict[str, Any]]
     idle_slots: int
     gave_way: list[dict[str, Any]]
-    unknown: Optional[str]
+    unknown: str | None
     holds: int
     warning: str
     via: str
@@ -160,23 +160,23 @@ class DashboardRow(TypedDict):
     count: int
     queue: str
     label: str
-    pid: Optional[int]
+    pid: int | None
     cmd: str
-    since: Optional[str]
+    since: str | None
     meta: str
     context: dict[str, str]
     workdir: str
     priority: str
-    ticket: Optional[str]
+    ticket: str | None
     yieldable: bool
     yields: int
     asked: str
-    asked_at: Optional[str]
-    idle_since: Optional[str]
-    served: Optional[str]
-    reprioritized: Optional[str]
-    est_start: Optional[str]
-    granted: Optional[str]
+    asked_at: str | None
+    idle_since: str | None
+    served: str | None
+    reprioritized: str | None
+    est_start: str | None
+    granted: str | None
     passable: bool
     all: bool
     est_memory_mb: float
@@ -208,7 +208,7 @@ class DashboardUnknown(TypedDict):
     pid: Any
     state: Any
     count: Any
-    reason: Optional[str]
+    reason: str | None
     holds: int
     warning: str
 
@@ -228,15 +228,15 @@ class DashboardBlock(TypedDict):
     waiters: list[DashboardRow]
     used: int
     free: int
-    memory_block: Optional[str]
-    load_block: Optional[str]
-    memory_budget_block: Optional[str]
-    memory_budget_mb: Optional[float]
+    memory_block: str | None
+    load_block: str | None
+    memory_budget_block: str | None
+    memory_budget_mb: float | None
     memory_expected_mb: float
     admission: int
     order: str
-    start: Optional[str]
-    reserved: Optional[str]
+    start: str | None
+    reserved: str | None
     limit: float
     memory: dict[str, Any]
     history: list[list[Any]]
@@ -270,19 +270,19 @@ class _AdviseReplyBase(TypedDict):
     load15: float
     unleased_load: float
     capacity: int
-    run_estimate: Optional[float]
+    run_estimate: float | None
     capacity_mode: str
-    gib_per_slot: Optional[float]
-    gib_per_slot_source: Optional[str]
-    memory_gib: Optional[float]
-    recommended_gib_per_slot: Optional[float]
-    memory_budget_mb: Optional[float]
+    gib_per_slot: float | None
+    gib_per_slot_source: str | None
+    memory_gib: float | None
+    recommended_gib_per_slot: float | None
+    memory_budget_mb: float | None
     memory_expected_mb: float
-    memory_short: Optional[str]
+    memory_short: str | None
     memory_level: str
-    load_block: Optional[str]
-    memory_budget_block: Optional[str]
-    group_cap_block: Optional[str]
+    load_block: str | None
+    memory_budget_block: str | None
+    group_cap_block: str | None
 
 
 class AdviseReply(_AdviseReplyBase, total=False):
@@ -313,8 +313,8 @@ class Actor(TypedDict, total=False):
 
 class Peer(TypedDict, total=False):
     """Another request an event names: the waiter a yield is for, or the lock a lease yields to wait for."""
-    id: Optional[str]
-    label: Optional[str]
+    id: str | None
+    label: str | None
     priority: str
 
 
@@ -323,41 +323,41 @@ class Granted(TypedDict, total=False):
     min_count: int
     max_count: int
     priority: str
-    waited: Optional[int]
+    waited: int | None
     served: str
     resumed: bool
     meta: dict[str, str]
-    session: Optional[str]
+    session: str | None
 
 
 class Released(TypedDict, total=False):
     count: int
-    exit: Optional[int]
-    ran: Optional[float]
-    cpu: Optional[float]
-    rss_peak_mb: Optional[float]
+    exit: int | None
+    ran: float | None
+    cpu: float | None
+    rss_peak_mb: float | None
     unknown: bool
 
 
 class Left(TypedDict, total=False):
     count: int
-    gave_up_after: Optional[float]
+    gave_up_after: float | None
     reason: str
 
 
 class Reaped(TypedDict):
-    count: Optional[int]
-    ran: Optional[float]
-    waited: Optional[float]
+    count: int | None
+    ran: float | None
+    waited: float | None
     reason: str
 
 
-Reprioritized = TypedDict("Reprioritized", {"from": str, "to": str, "state": Optional[str]})  # `from`: a keyword
+Reprioritized = TypedDict("Reprioritized", {"from": str, "to": str, "state": str | None})  # `from`: a keyword
 
 
 class WaitingLong(TypedDict, total=False):
     waited: int
-    est_start: Optional[str]
+    est_start: str | None
     behind: dict[str, int]
     priority: str
     aged: bool
@@ -374,9 +374,9 @@ class Yielded(TypedDict, total=False):
 
 
 class Blocker(TypedDict):
-    id: Optional[str]
-    label: Optional[str]
-    pid: Optional[int]
+    id: str | None
+    label: str | None
+    pid: int | None
 
 
 class HeadDropped(TypedDict):
@@ -393,7 +393,7 @@ class LockEnded(TypedDict):
     lock: str
     why: str
     yielded: bool
-    waited: Optional[int]
+    waited: int | None
 
 
 class Empty(TypedDict):
@@ -427,23 +427,23 @@ class SessionEnded(TypedDict):
 
 
 class Outlier(TypedDict):
-    lease_id: Optional[str]
+    lease_id: str | None
     ran: float
     p50: float
     p90: float
-    ended: Optional[str]
+    ended: str | None
     later: list[float]
 
 
 class Trend(TypedDict, total=False):
     verdict: str
-    p50_recent: Optional[float]
-    p50_before: Optional[float]
-    ratio: Optional[float]
+    p50_recent: float | None
+    p50_before: float | None
+    ratio: float | None
     recent: int
     before: int
     plan_change: Any
-    why: Optional[str]
+    why: str | None
 
 
 class ReapSkipped(TypedDict):

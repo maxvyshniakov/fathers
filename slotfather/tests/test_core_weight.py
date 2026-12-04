@@ -6,11 +6,12 @@ a label family's measured use runs far above the cores its slots hold, `advise` 
 from __future__ import annotations
 
 import json
-import unittest
 from typing import Any
+import unittest
 
 from test_lease_facts import line
 from test_slotfather import SlotCase
+
 from slotfather import query as sf_query
 from slotfather import runtype as sf_runtype
 from slotfather import state as sf_state
@@ -107,7 +108,9 @@ class CoreWeightTests(SlotCase):
                         ("--cores", "inf"), ("-n", "2", "--cores", "3"), ("--session", "s", "--cores", "2")):
             result = self.tool("run", *options, "--", "true")
             self.assertEqual(2, result.returncode, options)
-        self.assertIn("--cores takes a positive number of cores or auto", self.tool("run", "--cores", "x", "--", "true").stderr)
+        self.assertIn(
+            "--cores takes a positive number of cores or auto", self.tool("run", "--cores", "x", "--", "true").stderr
+        )
         self.assertIn("-n or --cores, not both", self.tool("run", "-n", "2", "--cores", "3", "--", "true").stderr)
         self.assertFalse((self.state / "history.jsonl").exists(), "a refused run takes no lease")
 
@@ -122,7 +125,9 @@ class CoreWeightTests(SlotCase):
         weight = json.loads(self.tool("advise", "--label", "browser-1").stdout)["weight"]
         self.assertEqual((2, 6.0, "history", 6, True), (weight["slots"], weight["cores"], weight["source"],
                                                          weight["measured"], weight["under_ask"]))
-        self.assertEqual(weight, json.loads(self.tool("advise", "--cores", "auto", "--label", "browser-1").stdout)["weight"])
+        self.assertEqual(
+            weight, json.loads(self.tool("advise", "--cores", "auto", "--label", "browser-1").stdout)["weight"]
+        )
         declared = json.loads(self.tool("advise", "--cores", "7", "--label", "browser-1").stdout)["weight"]
         self.assertEqual((3, 7.0, "declared", True), (declared["slots"], declared["cores"], declared["source"],
                                                       declared["under_ask"]))

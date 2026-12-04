@@ -4,8 +4,10 @@ an entry without a field the scheduler needs (pid, start, count, since). Such an
 lease, so it is left alone: never granted, reaped, ranked or deleted, its slots counted neither held nor free, and
 shown as `unknown` by `status`, `status --json` and the dashboard block. No client raises on it."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import contextlib
@@ -15,22 +17,23 @@ import os
 import shutil
 import subprocess
 import tempfile
-import unittest
 from typing import Any, cast
+import unittest
 from unittest import mock
+
+from test_entry_pins import START, Queue
+from test_slotfather import ROOT
+from test_usage import load
 
 from slotfather import board as sf_board
 from slotfather import config as sf_config
 from slotfather import entry as sf_entry
 from slotfather import leases as sf_leases
-from slotfather import queue as sf_queue
 from slotfather import platform as sf_platform
 from slotfather import procs as sf_procs
 from slotfather import query as sf_query
+from slotfather import queue as sf_queue
 from slotfather import state as sf_state
-from test_entry_pins import START, Queue
-from test_slotfather import ROOT
-from test_usage import load
 
 install = cast(Any, load(str(ROOT / "install.py"), "slotfather_install_for_unknown"))
 
@@ -104,7 +107,9 @@ class UnknownEntryTests(unittest.TestCase):
                 found = {item["id"]: item for item in listing["entries"]}
                 self.assertEqual("unknown", found[strange.stem]["phase"])
                 self.assertIsNone(found[strange.stem]["position"])
-                self.assertEqual({"held", "waiting"}, {item["phase"] for name, item in found.items() if name != strange.stem})
+                self.assertEqual(
+                    {"held", "waiting"}, {item["phase"] for name, item in found.items() if name != strange.stem}
+                )
                 self.assertEqual((2 + holds, 2 - holds), (listing["held"], listing["free"]))
                 self.assertEqual(holds, found[strange.stem]["holds"])
                 block = full["dashboard"]

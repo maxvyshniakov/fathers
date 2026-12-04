@@ -14,30 +14,34 @@ seconds times slots. The machine part gives the share of sampled time the one-mi
 (more runnable threads than cores) and under them, the CPU busy share, and how often a slot's worth of cores sat
 idle. The sweeps (sweep.jsonl, `slotfather sweep`) add what was found and stopped. `asks` compares, per label
 family, the slots asked with the cores used (runtype.py); `--by family` groups by it. `--host HOST` reads the history
-imported from HOST (`slotfather history import HOST`). It only reads; it lives apart from the queue and loads the slotfather beside it.
+imported from HOST (`slotfather history import HOST`). It only reads; it lives apart from the queue and loads
+the slotfather beside it.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 import fnmatch
 import itertools
 import json
 from pathlib import Path
 import sys
 import time
-from typing import Any, Iterable, cast
+from typing import Any, cast
 
-
-from . import runtype as _runtype
 from . import config as _config
 from . import durations as _durations
 from . import entry as _entry
+from . import runtype as _runtype
 from . import settings as _settings
 from . import state as _state
 
-
 GAP = 60.0  # seconds; a longer gap between machine samples means no lease ran, and counts as this long
-USAGE = ("usage: slotfather stats [--since WHEN] [--label GLOB] [--by both|label|kind|priority|ticket|family|derived|meta.KEY] "
-         "[--host HOST] [--top N] [--json]\n       slotfather stats --trend [--project P] [--phase X] [--since WHEN] [--json]")
+USAGE = (
+    "usage: slotfather stats [--since WHEN] [--label GLOB] "
+    "[--by both|label|kind|priority|ticket|family|derived|meta.KEY] "
+    "[--host HOST] [--top N] [--json]\n"
+    "       slotfather stats --trend [--project P] [--phase X] [--since WHEN] [--json]"
+)
 
 
 class StatsError(Exception):
@@ -249,10 +253,16 @@ def machine(samples: list[dict[str, Any]], cores: int, capacity: int) -> dict[st
         "busy_mean": None if not busy_weight else round(busy_sum / busy_weight, 3),
         "slot_idle": None if not busy_weight else round(idle_slot / busy_weight, 3),
         "busy_cores_per_held_slot": round(busy_area / held_area, 2) if held_area else None,
-        "pressure_elevated": round(sum(w for w, s in zip(weights, samples, strict=True) if elevated(s)) / total_weight, 3),
-        "memory_free_pct_min": min((int(m) if m.is_integer() else m for m in memory_free if m is not None), default=None),
+        "pressure_elevated": round(
+            sum(w for w, s in zip(weights, samples, strict=True) if elevated(s)) / total_weight, 3
+        ),
+        "memory_free_pct_min": min(
+            (int(m) if m.is_integer() else m for m in memory_free if m is not None), default=None
+        ),
         "swap_free_mb_min": min((int(f) if f.is_integer() else f for f in swap_free if f is not None), default=None),
-        "memory_available_mb_min": min((int(a) if a.is_integer() else a for a in available if a is not None), default=None),
+        "memory_available_mb_min": min(
+            (int(a) if a.is_integer() else a for a in available if a is not None), default=None
+        ),
     }
 
 
@@ -307,7 +317,8 @@ def sweeps(items: list[dict[str, Any]]) -> dict[str, Any]:
     return {"runs": len(items), "live": sum(bool(i.get("live")) for i in items), "stopped": stopped,
             "failed": sum(int(i.get("failed") or 0) for i in items),
             "freed_mb": round(sum(float(i.get("freed_mb") or 0) for i in items), 1),
-            "last_at": last.get("at"), "last_found": last.get("last_found") if "last_found" in last else last.get("found"),
+            "last_at": last.get("at"),
+            "last_found": last.get("last_found") if "last_found" in last else last.get("found"),
             "last_live": last.get("live")}
 
 
@@ -346,7 +357,11 @@ def summarize(directory: Path | None = None, since: float | None = None, label: 
         groups.setdefault(key, []).append(item)
     rows: list[dict[str, Any]] = []
     for (name, what), members in groups.items():
-        row: dict[str, Any] = {"label": None, "kind": None, "meta": {meta_key: name}} if meta_key else {"label": name, "kind": what}
+        row: dict[str, Any] = (
+            {"label": None, "kind": None, "meta": {meta_key: name}}
+            if meta_key
+            else {"label": name, "kind": what}
+        )
         if field:
             row = {"label": None, "kind": None, field: name}
         rows.append({**row, **usage_of(members)})
@@ -520,7 +535,8 @@ def main(argv: list[str] | None = None) -> int:
                 since = parse_since(argv.pop(0))
             elif option == "--label" and argv:
                 label = argv.pop(0)
-            elif option == "--by" and argv and (argv[0] in ("both", "label", "kind", "priority", "ticket", "family", "derived") or (
+            elif option == "--by" and argv and (
+                argv[0] in ("both", "label", "kind", "priority", "ticket", "family", "derived") or (
                     argv[0].startswith("meta.") and argv[0][5:] not in ("class", "priority", "ticket")
                     and _config.META_KEY.fullmatch(argv[0][5:]))):
                 by = argv.pop(0)

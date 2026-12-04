@@ -4,8 +4,10 @@
 still match a current client's entry, and an entry an older client wrote in its own locale's words still matches
 its live holder."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import json
@@ -13,13 +15,14 @@ import os
 import subprocess
 import sys
 import time
-import unittest
 from typing import Any
+import unittest
+
+from test_slotfather import SlotCase
 
 from slotfather import leases as sf_leases
 from slotfather import platform as sf_platform
 from slotfather import process as sf_process
-from test_slotfather import SlotCase
 
 LOCALES = ("ru_RU.UTF-8", "de_DE.UTF-8")
 

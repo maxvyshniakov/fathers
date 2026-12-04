@@ -6,21 +6,22 @@ the queue of 2026-11-10 from 15:59 to 20:51 UTC (#5; commands cut to their kind,
 queue.log from 2026-11-07 for the estimates): whole-machine reruns and a batch, yieldable measurement that were
 the head while one-slot work waited beside idle slots."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import config as sf_config
-
-
 import json
 import pathlib
 import shutil
 import tempfile
-import unittest
 from typing import Any, cast
+import unittest
 
 from test_slotfather import ROOT
 from test_usage import load
+
+from slotfather import config as sf_config
 
 replay = cast(Any, load(str(ROOT / "tools" / "replay.py"), "slotfather_replay_under_test"))  # a script, loaded
 
@@ -83,7 +84,9 @@ class RecordedReplayTests(unittest.TestCase):
         self.assertLessEqual(classes["classes"]["batch"]["delay_max_s"], current["classes"]["batch"]["delay_max_s"])
         noisy, before = (self.whole["policies"][name] for name in ("  estimates noisy", "backfill, estimates noisy"))
         bound = replay.CLASSES["interactive"] + replay.CLASSES["batch"]  # the most a class moves a request
-        self.assertLessEqual(noisy["classes"]["batch"]["delay_max_s"], before["classes"]["batch"]["delay_max_s"] + bound)
+        self.assertLessEqual(
+            noisy["classes"]["batch"]["delay_max_s"], before["classes"]["batch"]["delay_max_s"] + bound
+        )
         incident = self.incident["policies"]
         self.assertLess(incident[CLASSES]["total_h"], 0.7 * incident[CURRENT]["total_h"])
 
@@ -97,15 +100,19 @@ class YieldTraceTests(unittest.TestCase):
     """A Straylight gate (batch, yieldable) holds five of six slots and a lane check the sixth, both for an hour; a
     pre-push check (interactive) comes ten minutes in."""
 
-    def requests(self):
+    def requests(self) -> list[dict[str, Any]]:
         checks = "/w/verify.sh --checks " + ",".join(f"c{n}" for n in range(60)) + " --jobs 4"
-        found = [{"label": "lane-1-gate", "cmd": checks, "count": 5, "arrival": 0.0, "run": 3600.0},
-                 {"label": "lane-2", "cmd": "/w/verify.sh --checks a,b", "count": 1, "arrival": 0.0, "run": 3600.0},
-                 {"label": "sid-kit-wt-1", "cmd": "node scripts/pre-push.mjs origin", "count": 1, "arrival": 600.0,
-                  "run": 60.0}]
+        found: list[dict[str, Any]] = [
+            {"label": "lane-1-gate", "cmd": checks, "count": 5, "arrival": 0.0, "run": 3600.0},
+            {"label": "lane-2", "cmd": "/w/verify.sh --checks a,b", "count": 1, "arrival": 0.0, "run": 3600.0},
+            {"label": "sid-kit-wt-1", "cmd": "node scripts/pre-push.mjs origin", "count": 1, "arrival": 600.0,
+             "run": 60.0},
+        ]
+        base = sf_config.seconds("2026-11-02T10:00:00Z")
+        assert base is not None
         for number, request in enumerate(found):
             request.update(id=number, patience=None, waited=None, source="history",
-                           arrival=sf_config.seconds("2026-11-02T10:00:00Z") + request["arrival"])
+                           arrival=base + float(request["arrival"]))
         return found
 
     def test_the_gate_yields_to_the_pre_push_check_and_resumes(self):
@@ -244,7 +251,9 @@ class TraceTests(unittest.TestCase):
         gate = found[1]
         self.assertEqual((sf_config.seconds("2026-11-02T10:05:00Z"), 1200), (gate["arrival"], gate["run"]),
                          "granted before the next known arrival: taken to arrive when granted")
-        self.assertEqual(sf_config.seconds("2026-11-02T10:10:00Z"), found[2]["arrival"], "half way between its neighbours")
+        self.assertEqual(
+            sf_config.seconds("2026-11-02T10:10:00Z"), found[2]["arrival"], "half way between its neighbours"
+        )
         # The gate's slots free at 10:25, before the waiter gave up: in the replay it runs (ASSUMED_RUN), and past
         # its window it held `last` back.
         replayed = replay.Replay(found, 6, replay.POLICIES[CURRENT]).simulate()
@@ -323,7 +332,9 @@ class TraceTests(unittest.TestCase):
         replayed = {q["label"]: r for q, r in zip(found, replay.Replay(
             found, 6, replay.POLICIES[SHIPPED], replay.seed_runs(self.dir, found[0]["arrival"])).simulate(),
             strict=True)}
-        self.assertEqual(sf_config.seconds("2026-11-02T10:15:00Z"), replayed["head"]["granted"], "it starts when y ends")
+        self.assertEqual(
+            sf_config.seconds("2026-11-02T10:15:00Z"), replayed["head"]["granted"], "it starts when y ends"
+        )
         self.assertGreaterEqual(replayed["long"]["granted"], replayed["head"]["granted"])
 
 

@@ -22,7 +22,8 @@ shell outside it, such as root's through the guest agent, counts the same capaci
 from __future__ import annotations
 
 import ast
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 import hashlib
 import io
@@ -38,8 +39,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import Any, cast
 import uuid
-from typing import Any, Callable, Iterator, cast
 
 _ROOT_DIR = Path(__file__).resolve().parent
 for _extra in (_ROOT_DIR / "src", _ROOT_DIR.parent / "common"):
@@ -69,7 +70,10 @@ USAGE = ("usage: python3 install.py [--python /path/to/python3] [--user NAME] [-
          "[--cgroup /A.slice/B.slice] [--host SSH_ALIAS] [--rollback | --prune | --uninstall]")
 STATE_LINE = b'DEFAULT_DIR = "~/.local/state/slotfather"\n'  # in slotfather; --user replaces it
 CGROUP_LINE = b"DEFAULT_CGROUP = None  "  # in slotfather; --cgroup replaces the None
-GUARD = b"Retired queue: use slotfather with ~/.local/state/slotfather. Update this checkout before running heavy work.\n"
+GUARD = (
+    b"Retired queue: use slotfather with ~/.local/state/slotfather. "
+    b"Update this checkout before running heavy work.\n"
+)
 
 
 LOCK_WAIT = 15.0  # seconds the installer retries a queue lock that a client holds (SLOTFATHER_INSTALL_LOCK_WAIT)
@@ -245,7 +249,9 @@ def reserve_current_queue(directory: Path, locks: ExitStack, created_guards: lis
             updates.extend(queue_updates(directory, live_processes()))
             return False
         if directory.exists():
-            raise InstallError(f"new queue path is not a directory; preserve it and recover before retrying: {directory}")
+            raise InstallError(
+                f"new queue path is not a directory; preserve it and recover before retrying: {directory}"
+            )
         try:
             inode = make_guard(directory)
             created_guards.append((directory, inode))
@@ -310,7 +316,11 @@ def history_updates(directory: Path | None) -> list[tuple[str, bytes, bytes]]:
                 if raw_meta is not None and not isinstance(raw_meta, dict):
                     raise ValueError("history metadata is not a mapping")
                 meta = cast(dict[str, Any], raw_meta) if raw_meta is not None else {}
-                priority = record["priority"] if "priority" in record else meta.get("priority", meta.get("class", "normal"))
+                priority = (
+                    record["priority"]
+                    if "priority" in record
+                    else meta.get("priority", meta.get("class", "normal"))
+                )
                 if priority not in ("interactive", "normal", "batch"):
                     raise ValueError(f"unsupported priority {priority!r}")
                 updated["priority"] = priority
@@ -435,7 +445,9 @@ def install_binary(source: Path, target: Path, python: str, state: Path | None =
         payload = b"#!" + os.fsencode(python) + b"\n" + payload[len(ENV_SHEBANG):]
     if state is not None:
         if payload.count(STATE_LINE) != 1:
-            raise InstallError(f"cannot pin the state directory in {source}: its DEFAULT_DIR line is not the expected one")
+            raise InstallError(
+                f"cannot pin the state directory in {source}: its DEFAULT_DIR line is not the expected one"
+            )
         payload = payload.replace(STATE_LINE, b"DEFAULT_DIR = " + json.dumps(str(state)).encode() + b"\n")
     if cgroup is not None:
         if payload.count(CGROUP_LINE) != 1:
@@ -659,10 +671,8 @@ def in_use_releases(releases: Path) -> set[str]:
                     scan_text(raw)
                 except OSError:
                     pass
-            try:
+            with suppress(OSError):
                 scan_text(os.readlink(entry / "cwd") + "/")
-            except OSError:
-                pass
     return found
 
 
@@ -727,7 +737,8 @@ def prune(home: Path, bin_dir: Path | None = None) -> None:
         remaining = [name for name in entries if (releases / name).is_dir()]
         save_history(releases, remaining, data.get("python"))
         note = f"; spared {len(spared_live)} in-use release(s)" if spared_live else ""
-        print(f"Pruned {len(removed)} release(s) from {releases}; kept {len(keep & {p.name for p in releases.iterdir()})}{note}")
+        kept = len(keep & {p.name for p in releases.iterdir()})
+        print(f"Pruned {len(removed)} release(s) from {releases}; kept {kept}{note}")
 
 
 def _is_slotfather_command(path: Path) -> bool:
@@ -739,7 +750,9 @@ def _is_slotfather_command(path: Path) -> bool:
         if not path.is_file():
             return False
         head = path.read_bytes()[:4096]
-        return head.startswith(b"#!") and (b"slotfather" in head or b"stats fixture" in head or b"sweep fixture" in head)
+        return head.startswith(b"#!") and (
+            b"slotfather" in head or b"stats fixture" in head or b"sweep fixture" in head
+        )
     except OSError:
         return False
 
@@ -772,10 +785,8 @@ def uninstall(home: Path, bin_dir: Path | None = None) -> None:
             if not any(releases.iterdir()):
                 releases.rmdir()
                 history_path(releases).unlink(missing_ok=True)
-                try:
+                with suppress(OSError):
                     releases.parent.rmdir()
-                except OSError:
-                    pass
             else:
                 data = load_history(releases)
                 remaining = [name for name in data["releases"] if (releases / name).is_dir()]
@@ -926,7 +937,11 @@ def install(home: Path, source: Path, python: str, bin_dir: Path | None = None,
                 _write_release_wrappers(bin_dir, release, python)
                 data = load_history(releases)
                 entries: list[str] = list(data["releases"])
-                if previous_wrapper is not None and previous_wrapper.parent == releases and previous_wrapper.name not in entries:
+                if (
+                    previous_wrapper is not None
+                    and previous_wrapper.parent == releases
+                    and previous_wrapper.name not in entries
+                ):
                     entries.append(previous_wrapper.name)
                 if not entries or entries[-1] != release.name:
                     entries = [name for name in entries if name != release.name]

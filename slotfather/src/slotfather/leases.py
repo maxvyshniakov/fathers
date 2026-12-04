@@ -58,7 +58,9 @@ def ask(directory: Path, live: list[tuple[Path, dict[str, Any]]], held: list[dic
             if settings["order"] == "backfill" and _entry.is_held(entry) and asked_by_hand(_state.asked(path), live):
                 continue  # `slotfather ask-yield` asked it: it stands while the waiter it names still waits
             _state.commit(path, None, _entry.SidecarEffect(unlink_yield=True))
-            _events.record(directory, f"withdrew the yield request to {entry.get('label')} (pid {entry['pid']})", "lease.yield_withdrawn", _events.request(entry, path), {},
+            _events.record(
+                directory, f"withdrew the yield request to {entry.get('label')} (pid {entry['pid']})",
+                "lease.yield_withdrawn", _events.request(entry, path), {},
                          _events.actor(kind="tool"))
     for suffix in _state.SIDECAR_SUFFIXES:
         for place in (directory / "queue").glob("*" + suffix):
@@ -142,7 +144,9 @@ def ask_yield(pid: int, start: str, directory: Path | None = None) -> tuple[dict
         if _entry.stage_of(entry) == _entry.Stage.SESSION_ENDED:
             raise _config.SlotError(f"{entry.get('label')} (pid {pid}) session has already ended: nothing was asked")
         if int(entry.get("yields") or 0) >= _config.YIELDS_MAX:
-            raise _config.SlotError(f"{entry.get('label')} (pid {pid}) has yielded {_config.YIELDS_MAX} times, the most")
+            raise _config.SlotError(
+                f"{entry.get('label')} (pid {pid}) has yielded {_config.YIELDS_MAX} times, the most"
+            )
         settings = _settings.order_settings(directory, environment=False)
         if settings["order"] != "backfill":
             raise _config.SlotError("window order does not support yield requests: nothing was asked")
@@ -229,11 +233,16 @@ def yield_lease(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
                 asker = None
         if asker is None:  # it started, left or would still not start; the next look would withdraw the request
             _state.commit(path, None, _entry.SidecarEffect(unlink_yield=True))
-            _events.record(directory, f"withdrew the yield request to {entry.get('label')} (pid {entry.get('pid')})", "lease.yield_withdrawn", _events.request(entry, path), {}, _events.holder(entry))
+            _events.record(
+                directory, f"withdrew the yield request to {entry.get('label')} (pid {entry.get('pid')})",
+                "lease.yield_withdrawn", _events.request(entry, path), {}, _events.holder(entry),
+            )
             return None
         effect = _entry.to_yielded(entry, time.time(), behind)
         _state.commit(path, entry, effect)
-        _events.record(directory, f"yielded {entry['count']} ({path.name}) to {asker.get('label')}", "lease.yielded", _events.request(entry, path),
+        _events.record(
+            directory, f"yielded {entry['count']} ({path.name}) to {asker.get('label')}",
+            "lease.yielded", _events.request(entry, path),
                      {"count": entry["count"], "to": {"id": request.get("by"), "label": asker.get("label")},
                       "yields": entry["yields"]}, _events.holder(entry))
         with contextlib.suppress(_config.SlotError):  # held_again()'s looks grant it then
@@ -449,7 +458,8 @@ def grant(directory: Path, table: _queue.Table) -> str | None:
             details["session"] = entry["session"].get("name")
         _events.record(directory, f"granted {entry['count']} to {entry.get('label')} (pid {entry['pid']})",
                        "lease.granted", _events.request(entry, paths[id(entry)]), details, _events.holder(entry))
-    if outcome.gated:  # memory or CPU load holds a request back: no yield is asked, since the slots it frees might not start it
+    # Memory or CPU load holds a request back: no yield is asked, since the slots it frees might not start it.
+    if outcome.gated:
         return outcome.reason
     capped_ids = set(outcome.plan.group_capped)
     rest = [e for e in waiters if not any(e is g for g in starting) and id(e) not in capped_ids]

@@ -4,26 +4,27 @@ admits one 1-slot lease at a time beside running ones, `order --warning-admits 0
 little memory stops; an idle machine starts its first request. grant() on injected queues, with the
 SLOTFATHER_MEMORY_FILE seam, and Admission alone."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
+import json
+import os
+import time
+from typing import Any, cast
+import unittest
+from unittest import mock
+
+from test_linux import PROC
+from test_slotfather import SlotCase
+
 from slotfather import config as sf_config
 from slotfather import entry as sf_entry
 from slotfather import leases as sf_leases
 from slotfather import process as sf_process
 from slotfather import query as sf_query
 from slotfather import schedule as sf_schedule
-
-
-import json
-import os
-import time
-import unittest
-from typing import Any, cast
-from unittest import mock
-
-from test_linux import PROC
-from test_slotfather import SlotCase
 
 WARNING = sf_schedule.WARNING_WAIT
 DEFAULTS: dict[str, Any] = dict(sf_config.ORDER_DEFAULTS)
@@ -112,7 +113,9 @@ class GateTests(unittest.TestCase):
 
     def test_short_memory_and_a_disabled_allowance_stop_everything_beside_running_leases(self) -> None:
         short = self.outcome([w("a", 1), w("b", 2)], [h("r", 1)], 4, ("short", "s"))
-        self.assertEqual(([], [("a", "s"), ("b", "s")]), (short.started, [(e["label"], b.reason) for e, b in short.gated]))
+        self.assertEqual(
+            ([], [("a", "s"), ("b", "s")]), (short.started, [(e["label"], b.reason) for e, b in short.gated])
+        )
         off = self.outcome([w("a", 1)], [h("r", 1)], 4, ("warning", "w"), admits=0.0)
         self.assertEqual(([], [("a", "w")]), (off.started, [(e["label"], b.reason) for e, b in off.gated]))
 
@@ -177,7 +180,8 @@ class GateTests(unittest.TestCase):
         assert now is not None
         reqs = replay_mod.requests(fixture, now)
         # Tight 16 GiB RAM budget with memory_share=0.5 should defer heavy concurrent runs
-        policy = {"order": "backfill", "env": replay_mod.WINDOW, "settings": {**replay_mod.RESERVED, "memory_share": 0.5},
+        policy = {
+            "order": "backfill", "env": replay_mod.WINDOW, "settings": {**replay_mod.RESERVED, "memory_share": 0.5},
                   "step": 300, "memory_ram_mb": 16384.0}
         sim = replay_mod.Replay(reqs, 6, policy)
         results = sim.simulate()
@@ -193,10 +197,14 @@ class DashboardAdmissionTests(unittest.TestCase):
         held = [h("running", 1)]
         warn = sf_schedule.Host(memory=("warning", "level 2"))
         short = sf_schedule.Host(memory=("short", "level 4"))
-        self.assertEqual(1, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission)
+        self.assertEqual(
+            1, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission
+        )
         self.assertEqual(0, sf_schedule.Admission([], [{**held[0], sf_entry.PRESSED: True}], 4, M,
                                                   settings=DEFAULTS, host=warn).dashboard_room().admission)
-        self.assertEqual(0, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=short).dashboard_room().admission)
+        self.assertEqual(
+            0, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=short).dashboard_room().admission
+        )
         self.assertEqual(0, sf_schedule.Admission([], held, 4, M, settings={**DEFAULTS, "warning_admits": 0.0},
                                                   host=warn).dashboard_room().admission)
         self.assertEqual(3, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS).dashboard_room().admission)
@@ -207,11 +215,21 @@ class DashboardAdmissionTests(unittest.TestCase):
         ranged_1 = w("ranged-1", 1, min_count=1, max_count=2)
         ranged_2 = w("ranged-2", 2, min_count=2, max_count=3)
         batch = w("low", 1, priority="batch")
-        self.assertEqual(0, sf_schedule.Admission([one], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission)
-        self.assertEqual(0, sf_schedule.Admission([ranged_1], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission)
-        self.assertEqual(1, sf_schedule.Admission([two], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission)
-        self.assertEqual(1, sf_schedule.Admission([ranged_2], held, 6, M, settings=DEFAULTS, host=warn).dashboard_room().admission)
-        self.assertEqual(1, sf_schedule.Admission([batch], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission)
+        self.assertEqual(
+            0, sf_schedule.Admission([one], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission
+        )
+        self.assertEqual(
+            0, sf_schedule.Admission([ranged_1], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission
+        )
+        self.assertEqual(
+            1, sf_schedule.Admission([two], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission
+        )
+        self.assertEqual(
+            1, sf_schedule.Admission([ranged_2], held, 6, M, settings=DEFAULTS, host=warn).dashboard_room().admission
+        )
+        self.assertEqual(
+            1, sf_schedule.Admission([batch], held, 4, M, settings=DEFAULTS, host=warn).dashboard_room().admission
+        )
 
 
 class GrantTests(SlotCase):

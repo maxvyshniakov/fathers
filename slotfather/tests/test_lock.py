@@ -1,8 +1,10 @@
 """`slotfather lock PATH -- COMMAND` (fathers#159): a lease gives up its slots while its command waits on a lock,
 takes them back before the command runs, shows the wait in status, and an older client reads such a lease."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import contextlib
@@ -172,7 +174,9 @@ class LockTests(SlotCase):
         self.assertEqual(3, result.returncode, result.stderr)
         self.assertEqual("", result.stderr)
         self.assertFalse((self.state / "queue").exists() and any((self.state / "queue").iterdir()))
-        for argv in (["lock"], ["lock", str(self.lock)], ["lock", str(self.lock), "true"], ["lock", str(self.lock), "--"]):
+        for argv in (
+            ["lock"], ["lock", str(self.lock)], ["lock", str(self.lock), "true"], ["lock", str(self.lock), "--"]
+        ):
             with self.subTest(argv=argv):
                 self.assertEqual(2, self.tool(*argv).returncode)
 
@@ -338,9 +342,8 @@ class LockwaitUnitTests(unittest.TestCase):
                                       side_effect=sf_lockwait.Stopped(signal.SIGTERM)), \
                     mock.patch.object(sf_leases, "lock_taken") as lock_taken, \
                     mock.patch.object(sf_client, "held_again") as held_again, \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                with self.assertRaises(sf_lockwait.Stopped):
-                    sf_lockwait.wait(handle, lock_path)
+                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(sf_lockwait.Stopped):
+                sf_lockwait.wait(handle, lock_path)
             self.assertIn("other work runs under it", err.getvalue())
             lock_taken.assert_called_once_with(lease_path, "stopped", lock=str(lock_path), owner=owner)
             held_again.assert_called_once_with(lease_path)

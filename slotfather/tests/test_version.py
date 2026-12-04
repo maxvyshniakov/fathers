@@ -1,13 +1,14 @@
-"""`slotfather version` and the changelog the installer ships beside the package (capabilities name it for Godfather)."""
+"""`slotfather version` and the changelog the installer ships beside the package (capabilities name it)."""
 from __future__ import annotations
 
-import sys as _path_sys
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import importlib.util
-import unittest
 from typing import Any
+import unittest
 
 from test_slotfather import ROOT, SlotCase
 

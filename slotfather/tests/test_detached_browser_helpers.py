@@ -36,8 +36,12 @@ PW_WEBKIT_2359 = "/Users/dev/Library/Caches/ms-playwright/webkit-2359"
 PW_CHROME_1248 = "/Users/dev/Library/Caches/ms-playwright/chromium-1248"
 PW_FIREFOX_1555 = "/Users/dev/Library/Caches/ms-playwright/firefox-1555"
 
-WEBKIT_DRIVER_2370 = f"{PW_WEBKIT_2370}/Playwright.app/Contents/MacOS/Playwright --inspector-pipe --headless --no-startup-window"
-WEBKIT_DRIVER_2359 = f"{PW_WEBKIT_2359}/Playwright.app/Contents/MacOS/Playwright --inspector-pipe --headless --no-startup-window"
+WEBKIT_DRIVER_2370 = (
+    f"{PW_WEBKIT_2370}/Playwright.app/Contents/MacOS/Playwright --inspector-pipe --headless --no-startup-window"
+)
+WEBKIT_DRIVER_2359 = (
+    f"{PW_WEBKIT_2359}/Playwright.app/Contents/MacOS/Playwright --inspector-pipe --headless --no-startup-window"
+)
 WEBKIT_WEBCONTENT_2370 = (
     f"{PW_WEBKIT_2370}/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent.Development"
 )
@@ -188,7 +192,9 @@ class DetachedBrowserHelperRuleTests(unittest.TestCase):
         prof_a_priv = "/private/var/folders/ab/cdefgh/T/playwright_chromiumdev_profile-AAA"
         prof_b = "/var/folders/ab/cdefgh/T/playwright_chromiumdev_profile-BBB"
         prof_stale = "/var/folders/ab/cdefgh/T/playwright_chromiumdev_profile-OLD"
-        chrome_bin = f"{PW_CHROME_1248}/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+        chrome_bin = (
+            f"{PW_CHROME_1248}/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+        )
         helper_bin = (
             f"{PW_CHROME_1248}/chrome-mac-arm64/Google Chrome for Testing.app/Contents/Frameworks/"
             "Google Chrome for Testing Framework.framework/Versions/130.0/Helpers/"
@@ -230,7 +236,10 @@ class DetachedBrowserHelperRuleTests(unittest.TestCase):
     def test_firefox_profile_flag_and_uid_and_start_time_filtering(self) -> None:
         prof = "/var/folders/ab/cdefgh/T/playwright_firefoxdev_profile-FF1"
         ff_driver = f"{PW_FIREFOX_1555}/firefox/Nightly.app/Contents/MacOS/firefox -no-remote -headless -profile {prof}"
-        ff_helper = f"{PW_FIREFOX_1555}/firefox/Nightly.app/Contents/MacOS/plugin-container.app/Contents/MacOS/plugin-container -profile {prof}"
+        ff_helper = (
+            f"{PW_FIREFOX_1555}/firefox/Nightly.app/Contents/MacOS/"
+            f"plugin-container.app/Contents/MacOS/plugin-container -profile {prof}"
+        )
         parents = {100: 1, 101: 100, 501: 1, 502: 1, 503: 1}
         commands = {
             100: "python3 slotfather run --label ff -- test",
@@ -382,7 +391,9 @@ class UsageAndWatchAttributionTests(unittest.TestCase):
         usage = sf_usage.TreeUsage(100, SINCE, lambda _pids: set(), uid=UID, attributed=attributed)
         watch = sf_usage.Watch(usage, Path("/nonexistent"))
         with mock.patch.object(sf_process, "usage_table", return_value=table), \
-                mock.patch.object(sf_process, "commands", return_value={501: WEBKIT_WEBCONTENT_2370, 601: SYSTEM_WEBKIT_CONTENT}), \
+                mock.patch.object(
+                    sf_process, "commands", return_value={501: WEBKIT_WEBCONTENT_2370, 601: SYSTEM_WEBKIT_CONTENT}
+                ), \
                 mock.patch.object(sf_process, "helper_snapshot", return_value=ctx), \
                 mock.patch.object(sf_usage, "sample_machine", return_value=False):
             watch.look()
@@ -457,7 +468,9 @@ class MembershipStatusProcsSweepTests(unittest.TestCase):
         )
         self.assertEqual([(0, "helper")], found.leases[501])
         self.assertEqual([], found.leases[601])
-        self.assertEqual([601], found.unknown, "resolved XPC helper leaves unknown; unresolved system helper stays unknown")
+        self.assertEqual(
+            [601], found.unknown, "resolved XPC helper leaves unknown; unresolved system helper stays unknown"
+        )
 
     def test_status_procs_and_sweep_agree_on_detached_webkit_xpc_helper(self) -> None:
         me = os.getpid()
@@ -519,7 +532,9 @@ class MembershipStatusProcsSweepTests(unittest.TestCase):
         self.assertEqual([601], status_miss["lease_unknown"])
 
         by_pid_all = {p["pid"]: p for p in procs_all["processes"]}
-        self.assertEqual([("0000000001-100", "helper")], [(item["id"], item["via"]) for item in by_pid_all[501]["leases"]])
+        self.assertEqual(
+            [("0000000001-100", "helper")], [(item["id"], item["via"]) for item in by_pid_all[501]["leases"]]
+        )
         self.assertNotIn(501, procs_all["lease_unknown"])
         self.assertEqual([], by_pid_all[601]["leases"])
         self.assertIn(601, procs_all["lease_unknown"])

@@ -7,12 +7,13 @@ This module loads only when an estimate is first asked (leases.estimator()): `ru
 it never does, which keeps the admission path's imports as they were."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import contextlib
 import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Iterable, Optional, cast
+from typing import Any, cast
 
 from . import config as _config
 from . import entry as _entry
@@ -20,9 +21,8 @@ from . import runtype as _runtype
 from . import schedule as _schedule
 from . import state as _state
 
-
-Key = tuple[Optional[str], ...]  # ("label", label, kind), ("family", family, kind), ("kind", kind), ...
-Run = tuple[Optional[str], Optional[str], float]  # (label, command, seconds it ran)
+Key = tuple[str | None, ...]  # ("label", label, kind), ("family", family, kind), ("kind", kind), ...
+Run = tuple[str | None, str | None, float]  # (label, command, seconds it ran)
 
 
 class Estimates:
@@ -45,7 +45,9 @@ class Estimates:
             what = _runtype.kind(command)
             # A list of checks keeps its size within a factor of two: 140 checks are not 4.
             rough = re.sub(r" \[(\d+)\]$", lambda m: f" [~{int(m[1]).bit_length()}]", what)
-            found += [("label", label, what), ("family", _runtype.family(label), what), ("family", _runtype.family(label), rough),
+            found += [
+                ("label", label, what), ("family", _runtype.family(label), what),
+                ("family", _runtype.family(label), rough),
                       ("kind", what), ("rough", rough)]
         return found + [("label", label), ("family", _runtype.family(label))]
 
@@ -93,7 +95,7 @@ class Estimates:
 
     @classmethod
     def load(cls, saved: dict[str, Any], peaks: dict[str, Any] | None = None,
-             slot_peaks: dict[str, Any] | None = None) -> "Estimates":
+             slot_peaks: dict[str, Any] | None = None) -> Estimates:
         found = cls()
         found.runs = {tuple(cast(list[Any], json.loads(key))): [float(v) for v in cast(list[Any], runs)]
                       for key, runs in saved.items()}
@@ -176,7 +178,11 @@ def history_estimates(directory: Path) -> Estimates:
             if isinstance(peak, (int, float)) and not isinstance(peak, bool) and peak > 0:
                 run_key = item.get("run_key")
                 raw_count = item.get("count")
-                slot_count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 1 else 1
+                slot_count = (
+                    raw_count
+                    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 1
+                    else 1
+                )
                 found.add_memory(item.get("label"), item.get("cmd"), float(peak),
                                  meta=_entry.meta_of(item),
                                  run_key=run_key if isinstance(run_key, str) else None,
@@ -184,7 +190,8 @@ def history_estimates(directory: Path) -> Estimates:
     return found
 
 
-_estimates: dict[str, Estimates] = {}  # history files' (size, mtime) -> Estimates, so a waiter's repeated looks read the history once
+# History files' (size, mtime) -> Estimates, so a waiter's repeated looks read the history once.
+_estimates: dict[str, Estimates] = {}
 
 
 def cached_estimates(directory: Path) -> Estimates:

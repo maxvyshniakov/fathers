@@ -144,7 +144,8 @@ def same_start(written: str, observed: str, epoch: int | None = None) -> bool:
     2026", "金 11/13 15:50:34 2026") names the moment a process started: the one in local time of `epoch` where
     given, else `observed` read as C-locale lstart. Compared: the clock time (exactly one, to the second); the year
     and the day, each as a whole number; every other number must be the month; a C-locale month ("Nov") must be the
-    month. Not compared: a month written in another locale's words ("ноября", "Okt.", "nov.") or the weekday, and in an all-number date ("11/13") which number is the day and which the month, so a pid recycled
+    month. Not compared: a month written in another locale's words ("ноября", "Okt.", "nov.") or the weekday,
+    and in an all-number date ("11/13") which number is the day and which the month, so a pid recycled
     at the same second of the same day and year in another month (or with day and month swapped) can match; the
     time zone the writer's ps ran in must be this client's."""
     if epoch is not None:
@@ -408,7 +409,8 @@ def linux_memory(info: dict[str, int] | None = None, pressure: dict[str, float] 
     if megabytes["available"] is None and "MemFree" in info:  # kernels before 3.14 have no MemAvailable
         megabytes["available"] = (info["MemFree"] + info.get("Cached", 0) + info.get("Buffers", 0)) / 1024
     used = cgroup_value(group, "memory.current") if limit is not None else None
-    if used is not None and group is not None:  # the working set: the cgroup's page cache it can drop at once does not count
+    # The working set: the cgroup's page cache it can drop at once does not count.
+    if used is not None and group is not None:
         with contextlib.suppress(OSError, ValueError):
             for line in (cgroup_path(group) / "memory.stat").read_text().splitlines():
                 if line.startswith("inactive_file "):
@@ -546,7 +548,9 @@ def memory_snapshot(
         facts = linux_memory()
         avail = facts["available"]
         total = facts["total"]
-        free_pct = round(100 * float(avail) / float(total)) if include_free_pct and avail is not None and total else None
+        free_pct = (
+            round(100 * float(avail) / float(total)) if include_free_pct and avail is not None and total else None
+        )
         return MemorySnapshot(
             total_mb=total,
             available_mb=avail,

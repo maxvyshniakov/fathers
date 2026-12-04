@@ -2,16 +2,12 @@
 """What a lease used (#635): the accounting of a process tree from fake process tables, a real tree under
 `slotfather run`, the machine samples and the bounded history."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import config as sf_config
-from slotfather import platform as sf_platform
-from slotfather import process as sf_process
-from slotfather import state as sf_state
-from slotfather import usage as sf_usage
-
-
+from collections.abc import Callable, Iterable
 import importlib
 import importlib.machinery
 import importlib.util
@@ -25,11 +21,17 @@ import tempfile
 import threading
 import time
 import types
-from typing import Any, Callable, Iterable
+from typing import Any
 import unittest
 from unittest import mock
 
 from test_slotfather import TOOL, SlotCase
+
+from slotfather import config as sf_config
+from slotfather import platform as sf_platform
+from slotfather import process as sf_process
+from slotfather import state as sf_state
+from slotfather import usage as sf_usage
 
 BURN = "import sys, time\nt = time.process_time()\nwhile time.process_time() - t < float(sys.argv[1]): pass\n"
 DETACHED_BURN = (
@@ -73,7 +75,9 @@ class TreeUsageTests(unittest.TestCase):
     """Each table is a snapshot of ps: pid -> (ppid, start, uid, resident KB, own CPU seconds). The command is pid
     100, its holder 50; launchd is 1."""
 
-    def usage(self, marked: Callable[[list[int]], Iterable[int]] | None = None) -> tuple[sf_usage.TreeUsage, list[list[int]]]:
+    def usage(
+        self, marked: Callable[[list[int]], Iterable[int]] | None = None
+    ) -> tuple[sf_usage.TreeUsage, list[list[int]]]:
         asked: list[list[int]] = []
 
         def mark(pids: list[int]) -> set[int]:
@@ -238,11 +242,15 @@ class WatchTests(unittest.TestCase):
                 patcher.start()
                 self.addCleanup(patcher.stop)
 
+    @staticmethod
+    def ignore_machine(_directory: Any) -> None:
+        return None
+
     def test_the_environment_query_runs_outside_the_lock(self) -> None:
         held: list[bool] = []
         table = {100: row(HOLDER, 1.0), 200: row(1, 1.0, born=5)}
         self.patch("usage_table", lambda: table)
-        self.patch("sample_machine", lambda directory: None)
+        self.patch("sample_machine", self.ignore_machine)
         watch: sf_usage.Watch
 
         def check_marked(pids: list[int]) -> set[int]:
@@ -267,7 +275,7 @@ class WatchTests(unittest.TestCase):
             return {}
 
         self.patch("usage_table", stalled_table)
-        self.patch("sample_machine", lambda directory: None)
+        self.patch("sample_machine", self.ignore_machine)
         watch = self.watch()
         with mock.patch.object(sf_config, "WATCH_JOIN", 0.05):
             watch.start()
@@ -299,7 +307,7 @@ class WatchTests(unittest.TestCase):
                 looked.set()
             return {}
         self.patch("usage_table", table)
-        self.patch("sample_machine", lambda directory: None)
+        self.patch("sample_machine", self.ignore_machine)
         watch = self.watch()
         watch.start()
         self.assertTrue(looked.wait(10))

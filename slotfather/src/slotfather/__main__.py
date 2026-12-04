@@ -1,6 +1,6 @@
 """Package entry point, also usable by launchd without PYTHONPATH."""
-import sys
 from pathlib import Path
+import sys
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

@@ -3,13 +3,11 @@
 for programs such as a guard that must tell whose lease a process belongs to), the dashboard and `stats --by
 meta.KEY`; an older slotfather on the same queue."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import config as sf_config
-from slotfather import entry as sf_entry
-
-
 import json
 import os
 import subprocess
@@ -18,13 +16,15 @@ import unittest
 
 from test_slotfather import TOOL, WORK, SlotCase
 
+from slotfather import config as sf_config
+from slotfather import entry as sf_entry
 
 # Work that writes its own pid, its lease and its process group before it waits for its release file.
 TELL = 'echo "$$ $SLOTFATHER_LEASE $(ps -o pgid= -p $$)" > "$RELEASE/$1.who"; ' + WORK
 
 
 class MetaTests(SlotCase):
-    def told(self, label):
+    def told(self, label: str) -> tuple[int, str, int]:
         path = self.release_dir / f"{label}.who"
         self.wait_for(lambda: path.exists() and path.read_text().endswith("\n"), f"{label} to say who it is")
         pid, lease, pgid = path.read_text().split()
@@ -66,7 +66,9 @@ class MetaTests(SlotCase):
     def test_a_process_that_left_the_tree_is_found_by_the_lease_in_its_environment(self):
         # review P2-3: a double fork reparents the process to launchd; by the tree alone it is in no lease.
         # The orphan is python (not an Apple platform binary), whose environment ps shows.
-        orphan = (f'sh -c \'"{sys.executable}" -c "import time; time.sleep(60)" >/dev/null 2>&1 </dev/null & echo $! > "$RELEASE/orphan.pid"\'; '
+        orphan = (
+            f'sh -c \'"{sys.executable}" -c "import time; time.sleep(60)" '
+            '>/dev/null 2>&1 </dev/null & echo $! > "$RELEASE/orphan.pid"\'; '
                   + WORK)
         process = self.request("lane", 1, "sh", "-c", orphan, "work", "lane")
         self.started("lane")

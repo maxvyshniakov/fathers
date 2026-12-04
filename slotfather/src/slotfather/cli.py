@@ -11,17 +11,17 @@ preserves their complete package in an immutable release.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import math
 import os
 import sys
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 from fathers_common.cli import format_top_help
 
 from . import config as _config
-
 
 GODFATHER_MISSING = ("the dashboard is part of godfather now; install it from "
                      "https://github.com/maxvyshniakov/fathers/tree/main/godfather (python3 install.py godfather)")
@@ -67,12 +67,17 @@ def _order_options() -> tuple[OptionSpec, ...]:
         if knob in _config.DURATION_KNOBS:
             opts.append(OptionSpec((flag,), metavar="S", help="duration in seconds or e.g. 30m, 1.5h"))
         elif knob == "warning_admits":
-            opts.append(OptionSpec((flag,), metavar="1|0", help="admit one 1-slot lease (1) or none (0) under memory warning"))
+            opts.append(
+                OptionSpec((flag,), metavar="1|0", help="admit one 1-slot lease (1) or none (0) under memory warning")
+            )
         elif knob == "load_gate":
             opts.append(OptionSpec((flag,), metavar="X", help="hold grants beside running leases at X times the "
                                                               "cores of sustained unleased load (0: off)"))
         elif knob == "memory_budget_mb":
-            opts.append(OptionSpec((flag,), metavar="MB", help="explicit expected-peak memory budget in MB (0: use memory_share only)"))
+            opts.append(OptionSpec(
+                (flag,), metavar="MB",
+                help="explicit expected-peak memory budget in MB (0: use memory_share only)",
+            ))
         else:
             opts.append(OptionSpec((flag,), metavar="N", help=f"set {knob.replace('_', ' ')}"))
     opts.append(OptionSpec(("--group-cap",), metavar="GROUP=N|off", multi=True,
@@ -83,7 +88,8 @@ def _order_options() -> tuple[OptionSpec, ...]:
 COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "run",
-        "run [-n N|all | --cores C|auto] [--label L] [--meta K=V]... [--priority P] [--ticket ID] [--yieldable] [--wait S] [--session NAME] [--] COMMAND...",
+        "run [-n N|all | --cores C|auto] [--label L] [--meta K=V]... [--priority P] [--ticket ID] "
+        "[--yieldable] [--wait S] [--session NAME] [--] COMMAND...",
         "run COMMAND holding N slots (default 1)",
         options=(
             OptionSpec(("-n", "--slots"), metavar="N|all", help="number of slots to hold (or all)"),
@@ -112,7 +118,8 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "session",
-        "session start --label NAME [-n N|all] [--idle S] [--expect S] [--priority P] [--ticket ID] [--meta K=V]... [--wait S] | session stop NAME",
+        "session start --label NAME [-n N|all] [--idle S] [--expect S] [--priority P] [--ticket ID] "
+        "[--meta K=V]... [--wait S] | session stop NAME",
         "hold slots across a series of `run --session NAME` calls",
         options=(
             OptionSpec(("-l", "--label"), metavar="NAME", help="session name"),
@@ -213,12 +220,16 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "stats",
-        "stats [--since WHEN] [--label GLOB] [--by B] [--host HOST] [--top N] [--trend [--project P] [--phase X]] [--json]",
+        "stats [--since WHEN] [--label GLOB] [--by B] [--host HOST] [--top N] "
+        "[--trend [--project P] [--phase X]] [--json]",
         "request resource use, machine occupancy and run-type trends",
         options=(
             OptionSpec(("--since",), metavar="WHEN", help="start age (90m, 36h, 7d) or ISO date/time"),
             OptionSpec(("--label",), metavar="GLOB", help="filter labels by glob pattern"),
-            OptionSpec(("--by",), metavar="B", help="group by both, label, kind, priority, ticket, family, derived, or meta.KEY"),
+            OptionSpec(
+                ("--by",), metavar="B",
+                help="group by both, label, kind, priority, ticket, family, derived, or meta.KEY",
+            ),
             OptionSpec(("--host",), metavar="HOST", help="read imported history for HOST"),
             OptionSpec(("--top",), metavar="N", help="maximum number of rows to display"),
             OptionSpec(("--trend",), help="show weekly run-type p50/p90 trends"),
@@ -264,7 +275,8 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "sweep",
-        "sweep [--live [--dev-servers]] [--json] [--quiet] [--no-log] [--pid PID]... | sweep config [KEY VALUE]... | sweep --plist [--live [--dev-servers]] [--interval SECONDS]",
+        "sweep [--live [--dev-servers]] [--json] [--quiet] [--no-log] [--pid PID]... | "
+        "sweep config [KEY VALUE]... | sweep --plist [--live [--dev-servers]] [--interval SECONDS]",
         "find (and stop) processes left behind",
         options=(
             OptionSpec(("--live",), help="signal matching processes instead of dry-run"),
@@ -528,7 +540,9 @@ def yield_command(values: dict[str, Any], positionals: list[str], after_dash: li
     _state.require_own(_config.state_dir(), "yield")
     found = _queue.inherited_lease(_process.processes())
     if found is None or found[0].parent.parent != _config.state_dir():
-        raise _config.SlotError("yield runs inside a lease of this queue (SLOTFATHER_LEASE, or a holder among its ancestors)")
+        raise _config.SlotError(
+            "yield runs inside a lease of this queue (SLOTFATHER_LEASE, or a holder among its ancestors)"
+        )
     if not _client.yield_now(found[0]):
         print("slot: no yield requested", file=sys.stderr)
     return 0
@@ -971,7 +985,8 @@ def stats_command(values: dict[str, Any], positionals: list[str], after_dash: li
             raw_by.startswith("meta.") and raw_by[5:] not in ("class", "priority", "ticket")
             and bool(_config.META_KEY.fullmatch(raw_by[5:])))
         if not valid_by:
-            raise UsageError(f"--by takes both, label, kind, priority, ticket, family, derived, or meta.KEY, not {raw_by!r}",
+            raise UsageError(
+                f"--by takes both, label, kind, priority, ticket, family, derived, or meta.KEY, not {raw_by!r}",
                              "stats")
         by = raw_by
     top = 25
@@ -1077,7 +1092,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if command == "--version":
         if rest:
-            print(f"slotfather: unexpected argument {rest[0]!r} for --version\nTry 'slotfather --help'.", file=sys.stderr)
+            print(
+                f"slotfather: unexpected argument {rest[0]!r} for --version\nTry 'slotfather --help'.",
+                file=sys.stderr,
+            )
             return 2
         from .version import text
         print(text())

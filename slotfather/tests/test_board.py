@@ -2,8 +2,10 @@
 """The dashboard contracts (slotfather#26): `capabilities --json` and `status --json --full`, whose `dashboard` block
 is the dashboard's model (board.dashboard_model()) from the same look at the queue as the status beside it."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import datetime
@@ -14,13 +16,14 @@ import shutil
 import subprocess
 import tempfile
 import time
+from typing import Any, ClassVar, cast
 import unittest
-from typing import Any, cast
 from unittest import mock
+
+from test_slotfather import ROOT, SlotCase
 
 from slotfather import capabilities as sf_capabilities
 from slotfather import lane_context as sf_lane_context
-from test_slotfather import ROOT, SlotCase
 
 # Facts that move between two looks a moment apart: process samples, the clock and what is computed from it.
 MOVING_TOP = ("updated", "history", "advice", "averages", "memory", "start", "reserved")
@@ -120,7 +123,10 @@ class BoardTests(SlotCase):
         """#20: each entry's yield request and idle mark are the same in the status and in the block."""
         processes, stem = self.fixture()
         found = self.full()
-        rows = {(row["pid"], row["key"][1]): row for row in found["dashboard"]["holders"] + found["dashboard"]["waiters"]}
+        rows = {
+            (row["pid"], row["key"][1]): row
+            for row in found["dashboard"]["holders"] + found["dashboard"]["waiters"]
+        }
         self.assertEqual(3, len(found["entries"]))
         for entry in found["entries"]:
             row = rows[(entry["pid"], entry["since"])]
@@ -215,7 +221,9 @@ class MemoryFactsTests(unittest.TestCase):
     def block(self, memory: dict[str, Any], **env: str) -> dict[str, Any]:
         board = importlib.import_module("slotfather.board")
         with mock.patch.dict(os.environ, env, clear=True):
-            return cast(dict[str, Any], board.dashboard_json({"holders": [], "waiters": [], "memory": memory})["memory"])
+            return cast(
+                dict[str, Any], board.dashboard_json({"holders": [], "waiters": [], "memory": memory})["memory"]
+            )
 
     def test_psi_at_its_limit_is_low_on_linux(self) -> None:
         linux = {"swap_total": 2048.0, "swap_free": 1024.0, "level": None, "available": 8000.0, "total": 16000.0,
@@ -270,11 +278,16 @@ class AdmissionTests(SlotCase):
         moment = time.time()
         waiter = dict(count=1, label="waiting", cmd="work", since=config.now(), state="waiting")
         short = schedule.Host(memory=("short", "memory pressure"))
-        self.assertEqual(0, schedule.Admission([waiter], [], 6, moment, settings=settings, host=short).dashboard_room().admission)
-        self.assertEqual(6, schedule.Admission([], [], 6, moment, settings=settings, host=short).dashboard_room().admission)
+        self.assertEqual(
+            0, schedule.Admission([waiter], [], 6, moment, settings=settings, host=short).dashboard_room().admission
+        )
+        self.assertEqual(
+            6, schedule.Admission([], [], 6, moment, settings=settings, host=short).dashboard_room().admission
+        )
         self.assertEqual(5, schedule.Admission([waiter], [], 6, moment, settings=settings).dashboard_room().admission)
         batch = dict(waiter, priority="batch")
-        self.assertEqual(6, schedule.Admission([batch], [], 6, moment, settings=settings, host=short).dashboard_room().admission,
+        self.assertEqual(
+            6, schedule.Admission([batch], [], 6, moment, settings=settings, host=short).dashboard_room().admission,
                          "a normal probe ranked first may use the idle-host exemption")
 
 
@@ -288,7 +301,9 @@ class EventTests(unittest.TestCase):
            "2026-11-11T02:05:00Z released 1 (0000000003-103.json)\n"
            "2026-11-11T02:06:00Z reaped held lease of 2 for verify (pid 102 exited)\n"
            "2026-11-11T02:06:30Z granted 1 to live (pid 104)\n")
-    LIVE = [{"pid": 104, "since": "2026-11-11T02:05:30Z", "granted": "2026-11-11T02:06:30Z", "state": "held"}]
+    LIVE: ClassVar[list[dict[str, Any]]] = [
+        {"pid": 104, "since": "2026-11-11T02:05:30Z", "granted": "2026-11-11T02:06:30Z", "state": "held"}
+    ]
 
     def history(self) -> list[dict[str, Any]]:
         def line(label: str, pid: int, queued: str, granted: str | None, ended: str, outcome: str,
@@ -541,9 +556,8 @@ class MachineFactTests(unittest.TestCase):
     def test_a_failed_process_sample_is_not_returned_as_zero_cpu(self) -> None:
         tool = board()
         failure = subprocess.CompletedProcess(["ps"], 1, stdout="", stderr="unavailable")
-        with mock.patch.object(subprocess, "run", return_value=failure):
-            with self.assertRaises(OSError):
-                tool.process_usage()
+        with mock.patch.object(subprocess, "run", return_value=failure), self.assertRaises(OSError):
+            tool.process_usage()
 
 
 class LaneContextTests(unittest.TestCase):

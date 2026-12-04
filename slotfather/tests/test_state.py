@@ -1,11 +1,12 @@
 """State schema upgrades preserve old entries and refuse future writers."""
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 from test_slotfather import ROOT
-import sys
+
 sys.path.insert(0, str(ROOT / "src"))
 from slotfather import config, state
 
@@ -28,9 +29,8 @@ class SchemaTests(unittest.TestCase):
             root = Path(tmp)
             (root / 'schema.json').write_text('{"v":999}\n')
             before = {p.name: p.read_bytes() for p in root.iterdir()}
-            with self.assertRaisesRegex(config.SlotError, 'schema.*999'):
-                with state.locked(root):
-                    self.fail('future state must never be used')
+            with self.assertRaisesRegex(config.SlotError, 'schema.*999'), state.locked(root):
+                self.fail('future state must never be used')
             self.assertEqual(before, {p.name: p.read_bytes() for p in root.iterdir()})
 
 

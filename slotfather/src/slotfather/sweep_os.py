@@ -3,13 +3,14 @@ jobs launchd and systemd run, Docker's containers, the memory facts, and stoppin
 decides on what these return; `slotfather sweep` (sweep.py) runs them."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import contextlib
 import json
 import os
 import signal
 import subprocess
 import time
-from typing import Any, Callable, Mapping, cast
+from typing import Any, cast
 
 from fathers_common import proc as _proc
 
@@ -130,7 +131,8 @@ def containers(settings: Mapping[str, Any]) -> dict[str, Any]:
         listed = subprocess.run(["docker", "ps", "-aq", "--no-trunc"], capture_output=True, text=True,
                                 timeout=TIMEOUT)
         if listed.returncode != 0:
-            return {"available": False, "items": [], "note": (listed.stderr.strip().splitlines() or ["docker failed"])[0]}
+            note = (listed.stderr.strip().splitlines() or ["docker failed"])[0]
+            return {"available": False, "items": [], "note": note}
         ids = listed.stdout.split()
         if not ids:
             return {"available": True, "items": []}
@@ -140,7 +142,9 @@ def containers(settings: Mapping[str, Any]) -> dict[str, Any]:
         return {"available": False, "items": [], "note": "no docker command"}
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         return {"available": False, "items": [], "note": f"docker: {error}"}
-    return {"available": True, "items": restart_loops(cast(list[dict[str, Any]], data) if isinstance(data, list) else [],
+    return {
+        "available": True,
+        "items": restart_loops(cast(list[dict[str, Any]], data) if isinstance(data, list) else [],
                                                       settings)}
 
 

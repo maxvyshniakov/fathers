@@ -8,6 +8,7 @@ one family as before, while estimates still prefer the whole label.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import re
 import shlex
 import subprocess
 import tempfile
-from typing import Any, Callable, Mapping, cast
+from typing import Any, cast
 
 from . import config as _config
 

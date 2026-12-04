@@ -1,6 +1,7 @@
 """Process-tree CPU and RSS accounting plus periodic machine-occupancy sampling while a lease runs."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import fcntl
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import signal
 import threading
 import time
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 from . import config as _config
 from . import entry as _entry
@@ -31,7 +32,8 @@ class TreeUsage:
     command's own rusage at its exit, so it is not summed here; a detached process is reaped by launchd, so its CPU
     is the last sample of its own time (Linux: init and `systemd --user` adopt and reap, as launchd does; an orphan
     adopted by another child subreaper is followed only once seen in the tree). Processes born and gone
-    between two samples outside the attached tree are not seen, nor is a child that exits unwaited-for before its parent exits (launchd reaps that zombie). Resident
+    between two samples outside the attached tree are not seen, nor is a child that exits unwaited-for before its
+    parent exits (launchd reaps that zombie). Resident
     memory is the sum over the tree's processes (shared pages count once per process)."""
 
     def __init__(self, root: int, since: float, marked: Callable[[list[int]], set[int]] | None = None,
@@ -45,7 +47,8 @@ class TreeUsage:
         self.uid = os.getuid() if uid is None else uid
         self.root_start: str | None = None
         self.root_gone = False  # set once wait4 has reaped the command: its pid may then be another process
-        self.members: dict[tuple[int, str], list[Any]] = {}  # (pid, start) -> [own CPU seconds at the last sample, attached]
+        # (pid, start) -> [own CPU seconds at the last sample, attached]
+        self.members: dict[tuple[int, str], list[Any]] = {}
         self.checked: set[tuple[int, str]] = set()  # (pid, start) of adopter children already considered
         self._adopters_checked: dict[tuple[int, str], bool] = {}  # (pid, start) -> whether Linux systemd --user
         self.detached_gone = 0.0
@@ -109,8 +112,10 @@ class TreeUsage:
 
         if self.root_start is None and self.root in table and not self.root_gone:
             self.root_start = table[self.root][1]
-        attached: set[int] = set() if self.root_gone or self.root not in table or table[self.root][1] != self.root_start \
+        attached: set[int] = (
+            set() if self.root_gone or self.root not in table or table[self.root][1] != self.root_start
             else tree([self.root])
+        )
         adopted = {pid for pid in adopted if pid in table}
         detached = tree([pid for pid, _ in self.members if pid not in attached] + list(adopted)) - attached
         resident = 0
@@ -233,7 +238,7 @@ class Watch(threading.Thread):
         try:
             peak = _platform.ru_maxrss_kb(rusage.ru_maxrss)
             return self.usage.result(rusage.ru_utime + rusage.ru_stime, peak, wall)
-        except Exception:  # noqa: BLE001 - measuring must never cost the lease its release
+        except Exception:
             return None
         finally:
             self.lock.release()
@@ -273,7 +278,7 @@ def machine_facts(directory: Path) -> dict[str, Any]:
         item["capacity"] = _settings.total()
     try:  # SLOTFATHER_LOADAVG stands for the load here, as for admission
         found = _outside.sample(pairs) if _platform.loads()[0] >= _outside.LOAD_MIN else None
-    except Exception:  # noqa: BLE001 - who is busy outside the leases must never cost the sample
+    except Exception:
         found = None
     if found is not None:
         item["outside"] = found

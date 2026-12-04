@@ -7,8 +7,8 @@ candidates, and `sweep.json` byte preservation when no disk setting is changed.
 """
 from __future__ import annotations
 
-import sys as _path_sys
 from pathlib import Path as _Path
+import sys as _path_sys
 
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 

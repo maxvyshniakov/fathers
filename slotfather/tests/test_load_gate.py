@@ -3,9 +3,20 @@
 starts its first request. Admission alone, then grant(), `status`, the dashboard block, `advise` and
 `order --load-gate` on injected queues, with the SLOTFATHER_LOADAVG seam."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
+import json
+import os
+import time
+from typing import Any, cast
+import unittest
+from unittest import mock
+
+from test_slotfather import SlotCase
+
 from slotfather import board as sf_board
 from slotfather import config as sf_config
 from slotfather import leases as sf_leases
@@ -13,16 +24,6 @@ from slotfather import process as sf_process
 from slotfather import query as sf_query
 from slotfather import schedule as sf_schedule
 from slotfather import settings as sf_settings
-
-
-import json
-import os
-import time
-import unittest
-from typing import Any, cast
-from unittest import mock
-
-from test_slotfather import SlotCase
 
 DEFAULTS: dict[str, Any] = dict(sf_config.ORDER_DEFAULTS)
 M = 1_800_000_000.0
@@ -94,7 +95,9 @@ class LoadWaitTests(unittest.TestCase):
             return 0.0
 
         adm_calm = sf_schedule.Admission([], holders, 6, M, settings=DEFAULTS,
-                                         host=sf_schedule.Host(averages=flat(2.0), cores=8, unleased_cpu=fail_if_called))
+                                         host=sf_schedule.Host(
+                                             averages=flat(2.0), cores=8, unleased_cpu=fail_if_called
+                                         ))
         self.assertIsNone(adm_calm.dashboard_room().load_block)
         self.assertEqual(0, never_called)
 
@@ -141,19 +144,26 @@ class LoadWaitTests(unittest.TestCase):
         held = [{"count": 1, "label": "running", "since": SINCE, "granted": SINCE, "state": "held"}]
         hot = sf_schedule.Host(averages=flat(25.0), cores=12)
         calm = sf_schedule.Host(averages=flat(0.0), cores=12)
-        self.assertEqual(0, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission)
-        self.assertEqual(3, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=calm).dashboard_room().admission)
+        self.assertEqual(
+            0, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission
+        )
+        self.assertEqual(
+            3, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=calm).dashboard_room().admission
+        )
         self.assertEqual(4, sf_schedule.Admission([], [], 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission,
                          "an idle machine starts its first request")
         # fathers#211: load_block stays untangled from memory_block around warning_admits and idle-host waiters.
         warn_hot = sf_schedule.Host(memory=("warning", "level 2"), averages=flat(25.0), cores=12)
-        self.assertEqual(0, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=warn_hot).dashboard_room().admission,
+        self.assertEqual(
+            0, sf_schedule.Admission([], held, 4, M, settings=DEFAULTS, host=warn_hot).dashboard_room().admission,
                          "warning_admits never admits beside running leases while load_block holds")
         waiter = {"count": 1, "label": "waiting", "cmd": "work", "since": SINCE, "state": "waiting"}
-        self.assertEqual(0, sf_schedule.Admission([waiter], [], 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission,
+        self.assertEqual(
+            0, sf_schedule.Admission([waiter], [], 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission,
                          "an earlier normal waiter consumes the idle-host exemption under load_block")
         batch = dict(waiter, priority="batch")
-        self.assertEqual(4, sf_schedule.Admission([batch], [], 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission,
+        self.assertEqual(
+            4, sf_schedule.Admission([batch], [], 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission,
                          "a generic normal probe ranks ahead of a batch waiter on an idle host under load_block")
 
 

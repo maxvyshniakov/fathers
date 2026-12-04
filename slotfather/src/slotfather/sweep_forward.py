@@ -16,11 +16,12 @@ in sweep.jsonl (DEPRECATED). The release after drops that fallback. $SLOTFATHER_
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 import shutil
 import subprocess
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 from .sweep_plan import Item, Snapshot
 

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Any, Optional, cast
+from typing import Any, cast
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,7 +86,8 @@ class InstallTests(unittest.TestCase):
         for old in (self.old, self.legacy):
             self.assertTrue(old.is_file())
             probe = subprocess.run([sys.executable, "-c",
-                "from pathlib import Path; import sys; Path(sys.argv[1]).mkdir(parents=True,exist_ok=True); print('WORK STARTED')",
+                "from pathlib import Path; import sys; "
+                "Path(sys.argv[1]).mkdir(parents=True,exist_ok=True); print('WORK STARTED')",
                 str(old / "queue")], capture_output=True, text=True)
             self.assertNotEqual(0, probe.returncode)
             self.assertNotIn("WORK STARTED", probe.stdout)
@@ -107,7 +108,9 @@ class InstallTests(unittest.TestCase):
 
     def test_the_dashboard_command_is_no_longer_shipped_and_an_earlier_one_is_removed(self):
         # An earlier release installed slotfather-dashboard (#28: the dashboard is Godfather's now).
-        (self.bin / "slotfather-dashboard").write_text("#!/usr/bin/env python3\nfrom slotfather.dashboard import main\n")
+        (self.bin / "slotfather-dashboard").write_text(
+            "#!/usr/bin/env python3\nfrom slotfather.dashboard import main\n"
+        )
         result = self.run_install("--python", sys.executable)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertFalse(os.path.lexists(self.bin / "slotfather-dashboard"))
@@ -244,7 +247,9 @@ class InstallTests(unittest.TestCase):
         expected: dict[str, dict[str, object]] = {
             "0000000001-held.json": {**old["0000000001-held.json"], "meta": {"lane": "337"}},
             "0000000002-all.json": {**old["0000000002-all.json"], "meta": {"check": "tools/test-janitor.py"}},
-            "0000000003-meta-ticket.json": {**old["0000000003-meta-ticket.json"], "ticket": "62", "meta": {"lane": "62"}},
+            "0000000003-meta-ticket.json": {
+                **old["0000000003-meta-ticket.json"], "ticket": "62", "meta": {"lane": "62"},
+            },
             "0000000004-class-only.json": {**old["0000000004-class-only.json"], "meta": {}},
             "0000000005-top-ticket-wins.json": {**old["0000000005-top-ticket-wins.json"], "meta": {}},
         }
@@ -258,7 +263,9 @@ class InstallTests(unittest.TestCase):
 
         again = self.run_install()
         self.assertEqual(0, again.returncode, again.stdout + again.stderr)
-        self.assertEqual(1, len(list((self.state / "slotfather-migrations").glob("*/queue"))), "nothing left to convert")
+        self.assertEqual(
+            1, len(list((self.state / "slotfather-migrations").glob("*/queue"))), "nothing left to convert"
+        )
 
     def test_a_live_entry_without_a_request_priority_still_refuses(self):
         # Such an entry comes from a client older than the request fields: it ranks by metadata class alone, so
@@ -358,7 +365,8 @@ class InstallTests(unittest.TestCase):
         pid, start = self.live_process()
         self.queue(self.new, pid=pid, start=start)
         records = [
-            {"label": "old", "ran": 5.25, "cpu": 1.5, "peak_rss": 128, "meta": {"class": "batch", "ticket": "#42", "scenario": "keep"}},
+            {"label": "old", "ran": 5.25, "cpu": 1.5, "peak_rss": 128,
+             "meta": {"class": "batch", "ticket": "#42", "scenario": "keep"}},
             {"label": "current", "priority": "normal", "ticket": "CURRENT-99", "ran": 9,
              "meta": {"class": "interactive", "priority": "batch", "ticket": "old", "custom": "preserved"}},
         ]
@@ -374,7 +382,10 @@ class InstallTests(unittest.TestCase):
         self.assertEqual({**records[0], "priority": "batch", "ticket": "42", "meta": {"scenario": "keep"}}, rows[0])
         self.assertEqual({**records[1], "meta": {"custom": "preserved"}}, rows[1])
         archived_row = json.loads(rotated.read_text())
-        self.assertEqual({"label": "rotated", "ran": 3, "priority": "interactive", "ticket": "7", "meta": {"other": "kept"}}, archived_row)
+        self.assertEqual(
+            {"label": "rotated", "ran": 3, "priority": "interactive", "ticket": "7", "meta": {"other": "kept"}},
+            archived_row,
+        )
         backups = list((self.state / "slotfather-migrations").glob("*/history"))
         self.assertEqual(1, len(backups), result.stdout)
         self.assertEqual(original, (backups[0] / "history.jsonl").read_bytes())
@@ -445,7 +456,10 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(PAYLOAD, (self.bin / "slotfather").read_bytes())
 
     def test_manual_canonical_guards_are_recognized_with_a_live_new_queue(self):
-        guard = b"Retired queue: use slotfather with ~/.local/state/slotfather. Update this checkout before running heavy work.\n"
+        guard = (
+            b"Retired queue: use slotfather with ~/.local/state/slotfather. "
+            b"Update this checkout before running heavy work.\n"
+        )
         for old in (self.old, self.legacy):
             old.parent.mkdir(parents=True, exist_ok=True)
             old.write_bytes(guard)
@@ -585,8 +599,10 @@ class SharedQueueInstallTests(unittest.TestCase):
         def record_chown(path: Path, uid: int, gid: int) -> None:
             changed.append((Path(path), uid, gid))
 
-        module.give(self.home, user, self.system_bin, owner_of=lambda path: 4242 if "keep" in str(path) else 0,
-                    chown=record_chown)
+        def owner_of(path: Path) -> int:
+            return 4242 if "keep" in str(path) else 0
+
+        module.give(self.home, user, self.system_bin, owner_of=owner_of, chown=record_chown)
         paths = {path for path, _, _ in changed}
         self.assertIn(self.new, paths)
         self.assertIn(self.state / ".slotfather-install.lock", paths)
@@ -609,7 +625,8 @@ class SharedQueueInstallTests(unittest.TestCase):
             self.assertIn("needs root", result.stderr)
             self.assertFalse(self.new.exists())
 
-    @unittest.skipUnless(os.getuid() == 0 and os.environ.get("SLOTFATHER_TEST_USERADD") == "1" and shutil.which("useradd"),
+    @unittest.skipUnless(
+        os.getuid() == 0 and os.environ.get("SLOTFATHER_TEST_USERADD") == "1" and shutil.which("useradd"),
                          "root in a disposable container with SLOTFATHER_TEST_USERADD=1")
     def test_root_installs_for_a_runner_user_who_then_owns_the_queue(self):
         name, home = "sfrunner653", self.tmp / "runner-home"
@@ -654,7 +671,9 @@ class PackageInstallTests(unittest.TestCase):
         if not (self.source / 'src' / 'fathers_common').exists():
             (self.source / 'src' / 'fathers_common').symlink_to(ROOT.parent / 'common' / 'fathers_common')
         (package / '__init__.py').write_text('')
-        (package / 'config.py').write_text('DEFAULT_DIR = "~/.local/state/slotfather"\nDEFAULT_CGROUP = None  # installer default\n')
+        (package / 'config.py').write_text(
+            'DEFAULT_DIR = "~/.local/state/slotfather"\nDEFAULT_CGROUP = None  # installer default\n'
+        )
         (package / 'cli.py').write_text(
             'from pathlib import Path\nimport json\nfrom . import config\n'
             'def main():\n'
@@ -708,7 +727,9 @@ class PackageInstallTests(unittest.TestCase):
         remote = subprocess.run([str(remote_bin / 'slotfather')], env=self.env,
                                 capture_output=True, text=True, check=True)
         self.assertEqual(identity, json.loads(remote.stdout)['version'])
-        self.assertEqual([], list(remote_home.glob('slotfather-install.*')), 'remote transport cleans its own temporary tree')
+        self.assertEqual(
+            [], list(remote_home.glob('slotfather-install.*')), 'remote transport cleans its own temporary tree'
+        )
 
     def test_ssh_options_or_shell_syntax_are_refused_before_launching_ssh(self):
         self.package()
@@ -723,7 +744,9 @@ class PackageInstallTests(unittest.TestCase):
         import hashlib
         import time
         payload = gzip.decompress((ROOT / 'tests/fixtures/upgrade/slotfather-556f912.py.gz').read_bytes())
-        self.assertEqual('c320a2ca95e4da03fa73b5b86c836264b5a9716de0d6fbbcfacc5d8cd57be8b8', hashlib.sha256(payload).hexdigest())
+        self.assertEqual(
+            'c320a2ca95e4da03fa73b5b86c836264b5a9716de0d6fbbcfacc5d8cd57be8b8', hashlib.sha256(payload).hexdigest()
+        )
         old = self.tmp / 'old-slotfather'
         old.write_bytes(payload)
         old.chmod(0o755)
@@ -810,7 +833,7 @@ class PackageInstallTests(unittest.TestCase):
             self.assertEqual(0o755 if path.is_dir() else 0o644, path.stat().st_mode & 0o777,
                              f'{path}: service users must read code but cannot replace it')
 
-    def _install_version(self, tag: str, *, broken: Optional[str] = None) -> subprocess.CompletedProcess[str]:
+    def _install_version(self, tag: str, *, broken: str | None = None) -> subprocess.CompletedProcess[str]:
         package = self.source / 'src' / 'slotfather'
         if not package.exists():
             self.package()
@@ -850,7 +873,9 @@ class PackageInstallTests(unittest.TestCase):
     def test_failed_smoke_check_swaps_nothing(self):
         first = self._install_version('v1')
         self.assertEqual(0, first.returncode, first.stdout + first.stderr)
-        before = {name: (self.bin / name).read_bytes() for name in ('slotfather', 'slotfather-stats', 'slotfather-sweep')}
+        before = {
+            name: (self.bin / name).read_bytes() for name in ('slotfather', 'slotfather-stats', 'slotfather-sweep')
+        }
         for broken in ('version', 'capabilities'):
             with self.subTest(broken=broken):
                 failed = self._install_version(f'bad-{broken}', broken=broken)
@@ -863,7 +888,9 @@ class PackageInstallTests(unittest.TestCase):
         import importlib.util
         first = self._install_version('v1')
         self.assertEqual(0, first.returncode, first.stdout + first.stderr)
-        before = {name: (self.bin / name).read_bytes() for name in ('slotfather', 'slotfather-stats', 'slotfather-sweep')}
+        before = {
+            name: (self.bin / name).read_bytes() for name in ('slotfather', 'slotfather-stats', 'slotfather-sweep')
+        }
         spec = importlib.util.spec_from_file_location('slotfather_swap_test', self.source / 'install.py')
         assert spec and spec.loader
         module: Any = importlib.util.module_from_spec(spec)
@@ -871,8 +898,8 @@ class PackageInstallTests(unittest.TestCase):
         original_install_binary = module.install_binary
         calls = 0
 
-        def fail_on_second(source: Path, target: Path, python: str, state: Optional[Path] = None,
-                           cgroup: Optional[str] = None) -> None:
+        def fail_on_second(source: Path, target: Path, python: str, state: Path | None = None,
+                           cgroup: str | None = None) -> None:
             nonlocal calls
             calls += 1
             if calls == 2:
@@ -881,7 +908,9 @@ class PackageInstallTests(unittest.TestCase):
 
         module.install_binary = fail_on_second
         (self.source / 'src/slotfather/cli.py').write_text(
-            'import json, sys\ndef main():\n    print("slotfather 0.1.0-v2" if "--version" in sys.argv else json.dumps({"v": 1, "tag": "v2"}))\n    return 0\n')
+            'import json, sys\ndef main():\n'
+            '    print("slotfather 0.1.0-v2" if "--version" in sys.argv else json.dumps({"v": 1, "tag": "v2"}))\n'
+            '    return 0\n')
         with self.assertRaises(module.InstallError) as ctx:
             module.install(self.home, self.source / 'slotfather', sys.executable)
         self.assertIn('restored previous commands', str(ctx.exception))
@@ -891,12 +920,16 @@ class PackageInstallTests(unittest.TestCase):
     def test_rollback_restores_previous_release_and_refuses_when_none_left(self):
         self.assertEqual(0, self._install_version('v1').returncode)
         self.assertEqual(0, self._install_version('v2').returncode)
-        current = subprocess.run([str(self.bin / 'slotfather'), '--version'], env=self.env, capture_output=True, text=True, check=True)
+        current = subprocess.run(
+            [str(self.bin / 'slotfather'), '--version'], env=self.env, capture_output=True, text=True, check=True
+        )
         self.assertIn('v2', current.stdout)
         rolled = self.run_install('--rollback')
         self.assertEqual(0, rolled.returncode, rolled.stdout + rolled.stderr)
         self.assertIn('Rolled back', rolled.stdout)
-        after = subprocess.run([str(self.bin / 'slotfather'), '--version'], env=self.env, capture_output=True, text=True, check=True)
+        after = subprocess.run(
+            [str(self.bin / 'slotfather'), '--version'], env=self.env, capture_output=True, text=True, check=True
+        )
         self.assertIn('v1', after.stdout)
         again = self.run_install('--rollback')
         self.assertEqual(2, again.returncode)

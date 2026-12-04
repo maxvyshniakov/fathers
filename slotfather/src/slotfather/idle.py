@@ -8,11 +8,12 @@ short pause (network, disk, a browser) never lasts the minimum; a record the hol
 Older clients neither write nor read the record: their leases are never idle, and they read past the file."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import Any, cast
 
 from . import config as _config
 from . import state as _state

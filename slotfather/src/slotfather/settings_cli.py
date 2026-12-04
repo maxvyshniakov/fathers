@@ -5,7 +5,8 @@
   slotfather settings set KEY VALUE [--revision R] --json  save; refused (exit 3) when R no longer matches
   slotfather settings reset (KEY | --all) [--revision R] --json
 
-Every change goes through settings.configure() (settings.py holds the settings themselves), the same validation, ownership check and queue lock as `slotfather
+Every change goes through settings.configure() (settings.py holds the settings themselves), the same validation,
+ownership check and queue lock as `slotfather
 slots` and `slotfather order`, and applies at the queue's next grant. The labels, checks and previews here are
 the ones Godfather's Settings panel shows. Exit codes: 0
 done, 2 invalid (the reply says why), 3 conflict (the reply is the current settings), 4 another user's queue.
@@ -51,7 +52,8 @@ UNITS = {"safety": "×", "overrun": "×", "limit": " s", "fallback": " s", "inte
 ORDER_FIELDS = ("order", "safety", "fallback", "overrun", "limit", "interactive", "batch", "aging_batch",
                 "aging_normal", "warn_wait", "reservation_timeout", "memory_share", "memory_default_mb",
                 "idle_cpu", "idle_after", "yield_after")
-NEVER = ("limit", "aging_batch", "aging_normal", "warn_wait", "reservation_timeout", "memory_share")  # 0 is off: shown as "never"
+# 0 is off: shown as "never".
+NEVER = ("limit", "aging_batch", "aging_normal", "warn_wait", "reservation_timeout", "memory_share")
 DESCRIPTIONS = {
     "mode": "Shared by every client. Automatic: the lower of the CPU and memory budgets.",
     "amount.fixed": "Total slots for every client. Applies at the next grant; a shrink drains.",

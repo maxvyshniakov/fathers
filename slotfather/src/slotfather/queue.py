@@ -4,12 +4,13 @@ process runs under, and the estimator a look hands the scheduler. `leases` (the 
 and the sweep read the queue through it, so that `query` does not import `leases`."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import math
 import os
 from pathlib import Path
 import time
-from typing import Any, Callable, Iterator, Mapping, cast
+from typing import Any, cast
 
 from . import config as _config
 from . import entry as _entry
@@ -20,7 +21,6 @@ from . import process as _process
 from . import schedule as _schedule
 from . import settings as _settings
 from . import state as _state
-
 
 Table = dict[int, tuple[int, str]]  # the process table: pid -> (parent pid, start time)
 
@@ -41,12 +41,16 @@ def process_table(directory: Path, log: bool = True) -> Table:
     except _config.ProcessTableError as error:
         if log and own and not _skipping:
             _skipping.append(str(error))
-            _events.record(directory, f"skipped reaping: {error}", "reap.skipped", {"type": "queue", "id": "processes"}, {"reason": str(error)},
+            _events.record(
+                directory, f"skipped reaping: {error}", "reap.skipped",
+                {"type": "queue", "id": "processes"}, {"reason": str(error)},
                          _events.actor(kind="tool"), level="warn")
         raise
     if log and own and _skipping:
         reason = _skipping.pop()
-        _events.record(directory, "reaping resumed: ps answers again", "reap.resumed", {"type": "queue", "id": "processes"}, {"after": reason},
+        _events.record(
+            directory, "reaping resumed: ps answers again", "reap.resumed",
+            {"type": "queue", "id": "processes"}, {"after": reason},
                      _events.actor(kind="tool"))
     return table
 
@@ -148,7 +152,8 @@ def legacy_holders(table: Table) -> list[tuple[Path, dict[str, Any], int]]:
     for directory in _config.legacy_dirs():
         for path, entry in _state.entries(directory):
             if _entry.is_held(entry) and _platform.alive(entry, table):
-                found.append((path, entry, min(_settings.total(), math.ceil(entry["count"] * _settings.total() / _config.LEGACY_TOTAL))))
+                scaled = min(_settings.total(), math.ceil(entry["count"] * _settings.total() / _config.LEGACY_TOTAL))
+                found.append((path, entry, scaled))
     return found
 
 

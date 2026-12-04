@@ -14,12 +14,13 @@ hidepid) is unknown, never "not carrying a lease" (owner decision on fathers#38)
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import contextlib
 import datetime
 import os
 import re
 import subprocess
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence, cast
+from typing import Any, NamedTuple, cast
 
 from fathers_common import proc as _proc
 
@@ -685,7 +686,7 @@ def starts(pids: Iterable[int], timeout: float | None = None, strict: bool = Fal
         if strict:
             raise
         return {}
-    if strict and (result.returncode not in (0, 1) or result.returncode and result.stderr.strip()):
+    if strict and (result.returncode not in (0, 1) or (result.returncode and result.stderr.strip())):
         raise PsError(f"ps exited {result.returncode}: {result.stderr.strip()[:200]}", f"ps exited {result.returncode}")
     return {pid: (proc.start, proc.zombie) for pid, proc in _proc.parse(result.stdout, STARTS, "local").items()}
 

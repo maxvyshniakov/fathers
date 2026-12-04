@@ -76,7 +76,9 @@ class ApiDocContractTests(unittest.TestCase):
     def test_full_status_and_dashboard_block_keys_match_docs_api(self) -> None:
         dash = self.doc.split("**`slotfather status --json --full`**", 1)[1].split("**`slotfather settings`**", 1)[0]
         intro, bullets = dash.split("\n- every datetime", 1)
-        added_top = set(BACKTICK.findall(strip_parens(intro.split("plus three top-level fields:", 1)[1].split(".", 1)[0])))
+        added_top = set(
+            BACKTICK.findall(strip_parens(intro.split("plus three top-level fields:", 1)[1].split(".", 1)[0]))
+        )
         self.assertEqual(
             typed_dict_keys(sf_contract.StatusSnapshot) | added_top,
             typed_dict_keys(sf_contract.FullSnapshot),
@@ -137,8 +139,8 @@ class ApiDocContractTests(unittest.TestCase):
         self.assertEqual(typed_dict_keys(sf_contract.Actor), actor_tokens)
 
         documented_kinds: dict[str, set[str]] = {}
-        for line in table_part.splitlines():
-            line = line.strip()
+        for raw_line in table_part.splitlines():
+            line = raw_line.strip()
             if not line.startswith("|") or line.startswith("| ---"):
                 continue
             cells = [cell.strip() for cell in line.strip("|").split("|")]
@@ -175,7 +177,9 @@ class LiveShapeConformanceTests(unittest.TestCase):
         )
         sf_state.write(self.state / "queue/0000000001-held.json", held_entry)
         sf_state.write(self.state / "queue/0000000002-wait.json", waiter_entry)
-        sf_state.write(self.state / "queue/0000000003-future.json", {"state": "future", "pid": pid, "start": start, "count": 1})
+        sf_state.write(
+            self.state / "queue/0000000003-future.json", {"state": "future", "pid": pid, "start": start, "count": 1}
+        )
         sf_events.record(
             self.state, "granted 1 to contract-held (pid 1)", "lease.granted",
             {"type": "request", "id": "0000000001-held", "label": "contract-held", "pid": pid},
@@ -188,7 +192,10 @@ class LiveShapeConformanceTests(unittest.TestCase):
         self.assertEqual(3, len(snap["entries"]))
         for item in snap["entries"]:
             self.assertTrue(typed_dict_required(sf_contract.StatusEntry) <= set(item), set(item))
-            self.assertTrue(set(item) <= typed_dict_keys(sf_contract.StatusEntry), set(item) - typed_dict_keys(sf_contract.StatusEntry))
+            self.assertTrue(
+                set(item) <= typed_dict_keys(sf_contract.StatusEntry),
+                set(item) - typed_dict_keys(sf_contract.StatusEntry),
+            )
 
         by_pid = sf_query.status_json(self.state, pid=pid)
         self.assertTrue(typed_dict_required(sf_contract.StatusSnapshot) <= set(by_pid))

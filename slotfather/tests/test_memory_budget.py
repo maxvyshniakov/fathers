@@ -5,25 +5,26 @@ request back beside running leases whose expected peak memory and the request's 
 `advise` share the same Admission seam. Admission alone, then grant(), the dashboard block and `advise` on injected
 queues."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
+import json
+import os
+import time
+from typing import Any
+import unittest
+from unittest import mock
+
+from test_slotfather import SlotCase
+
 from slotfather import board as sf_board
 from slotfather import config as sf_config
 from slotfather import leases as sf_leases
 from slotfather import process as sf_process
 from slotfather import query as sf_query
 from slotfather import schedule as sf_schedule
-
-
-import json
-import os
-import time
-import unittest
-from typing import Any
-from unittest import mock
-
-from test_slotfather import SlotCase
 
 DEFAULTS: dict[str, Any] = dict(sf_config.ORDER_DEFAULTS)
 M = 1_800_000_000.0
@@ -45,7 +46,9 @@ class AdmissionBudgetTests(unittest.TestCase):
         **settings: float,
     ) -> sf_schedule.Admission:
         table = peaks or {}
-        mem_est: sf_schedule.Estimate | None = (lambda e: table.get(str(e.get("label", "")))) if peaks is not None else None
+        mem_est: sf_schedule.Estimate | None = (
+            (lambda e: table.get(str(e.get("label", "")))) if peaks is not None else None
+        )
         return sf_schedule.Admission(
             waiters,
             held,

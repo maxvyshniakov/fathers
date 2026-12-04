@@ -2,13 +2,11 @@
 """`slotfather settings` (slotfather#27): every flow of the Settings panel through the CLI, in an isolated queue:
 reading, a pending value's preview, an invalid value, a conflict, a read-only queue, a reset of one and of all."""
 from __future__ import annotations
-import sys as _path_sys
-from pathlib import Path as _Path
-_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import cli as sf_cli
-from slotfather import config as sf_config
-from slotfather import settings_cli as sf_settings_cli
 
+from pathlib import Path as _Path
+import sys as _path_sys
+
+_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 import contextlib
 import io
 import json
@@ -17,6 +15,10 @@ from typing import Any
 from unittest import mock
 
 from test_slotfather import SlotCase
+
+from slotfather import cli as sf_cli
+from slotfather import config as sf_config
+from slotfather import settings_cli as sf_settings_cli
 
 
 def rows(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -151,7 +153,9 @@ class SettingsCliTests(SlotCase):
         self.settings("set", "order.batch", "60")
         self.settings("set", "order.safety", "4")
         document = self.settings("reset", "order.batch")
-        self.assertEqual((1800.0, 4.0), (rows(document)["order.batch"]["value"], rows(document)["order.safety"]["value"]))
+        self.assertEqual(
+            (1800.0, 4.0), (rows(document)["order.batch"]["value"], rows(document)["order.safety"]["value"])
+        )
         self.assertEqual("fixed", document["basis"]["mode"])
         saved = json.loads((self.state / "order.json").read_text())
         self.assertNotIn("batch", saved, "a reset knob leaves order.json, as the panel's d does")

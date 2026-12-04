@@ -4,6 +4,7 @@ and ending any process left in the group after it exits (fathers#275); run() is 
 (client.acquire()) and the command under it."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import contextlib
 import math
 import os
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from . import client as _client
 from . import config as _config
@@ -41,7 +42,7 @@ def cores_count(label: str, cores: float | str) -> int:
         return 1 if width is None else _runtype.slots_for(float(cores), *width)
     try:
         found = _runtype.weight(_config.state_dir(), label)
-    except Exception:  # noqa: BLE001 - weighing must never cost the run: it asks one slot, as without --cores
+    except Exception:
         return 1
     if found["source"] == "history":
         print(f"slot: --cores auto: {found['family']} requests used a median {found['cores_p50']:.1f} cores over "

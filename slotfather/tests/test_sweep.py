@@ -4,13 +4,12 @@ the settings, the launchd agent and the stats; and through real short-lived proc
 (an orphan by a double fork, a process whose working directory was removed, one that ignores SIGTERM, and leased
 processes that must be spared). Every live sweep here is limited to the test's own pids with --pid."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import platform as sf_platform
-from slotfather import process as sf_process
-
-
+from collections.abc import Iterable
 import importlib
 import json
 import os
@@ -21,12 +20,15 @@ import subprocess
 import sys
 import textwrap
 import time
-from typing import Any, Iterable
+from typing import Any
 import unittest
 import unittest.mock
 
 from test_slotfather import TOOL, SlotCase
 from test_usage import load
+
+from slotfather import platform as sf_platform
+from slotfather import process as sf_process
 
 sweep: Any = load(TOOL + "-sweep", "slotfather_sweep_under_test")
 sweep_plan = importlib.import_module("slotfather.sweep_plan")  # the classifier and planner (fathers#38)
@@ -48,7 +50,9 @@ def snap(procs: Iterable[Any], cwds: dict[int, Any] | None = None, managed: Iter
     """A snapshot of `procs`; directories listed in `gone` (and below them) do not exist."""
     def isdir(path: str) -> bool:
         return not any(path == g or path.startswith(g.rstrip("/") + "/") for g in gone)
-    return sweep_plan.Snapshot({p.pid: p for p in procs}, cwds or {}, set(managed), moment=NOW, uid=UID, me=tuple(me), isdir=isdir)
+    return sweep_plan.Snapshot(
+        {p.pid: p for p in procs}, cwds or {}, set(managed), moment=NOW, uid=UID, me=tuple(me), isdir=isdir
+    )
 
 
 def plan(s: Any, settings: dict[str, Any] | None = None, **options: Any) -> dict[int, dict[str, Any]]:
@@ -110,7 +114,8 @@ class KindTests(unittest.TestCase):
             "  102   100  1000   1024 ?        Wed Nov  4 01:00:02 2026 \n"
             "garbage\n")
         self.assertEqual(sweep_plan.Proc(100, 1, 501, 20480, "", "Wed Nov 4 01:00:00 2026",
-                                    sf_platform.started_at("Wed Nov 4 01:00:00 2026"), "tail -f /x/a.output"), found[100])
+                                    sf_platform.started_at("Wed Nov 4 01:00:00 2026"), "tail -f /x/a.output"),
+                         found[100])
         self.assertEqual(("pts/0", "/bin/bash"), (found[101].tty, found[101].cmd))
         self.assertEqual(("", ""), (found[102].tty, found[102].cmd))
         self.assertEqual({100, 101, 102}, set(found))
@@ -132,7 +137,8 @@ class PlanTests(unittest.TestCase):
                  gone=(gone, "/opt/gone", f"{HOME}/wt\\012d="))  # what the glued words would name
         found = plan(s)
         self.assertEqual({100, 102}, set(found), "young (101), an existing parent (103), a path outside home and "
-                                                 "the temporary directories (104), globs and variables (105), macOS ps's \\012 "
+                                                 "the temporary directories (104), globs and variables (105), "
+                                                 "macOS ps's \\012 "
                                                  "between words (106) are left")
         self.assertEqual(("removed", "would-stop"), (found[100]["class"], found[100]["action"]))
         self.assertIn(f"cwd {gone} is gone", found[100]["reason"])
@@ -285,7 +291,9 @@ class SessionTests(unittest.TestCase):
         gone = f"{HOME}/sweep-fixture-wt-gone"
         procs = [proc(40, 1, self.CLAUDE), proc(100, 40, "node mcp-server.js", age=30 * 3600),
                  proc(101, 40, "node language-server.js", age=30 * 3600)]
-        cwds = {40: sweep_plan.Cwd(gone, True), 100: sweep_plan.Cwd(gone, True), 101: sweep_plan.Cwd(f"{gone}/src", True)}
+        cwds = {
+            40: sweep_plan.Cwd(gone, True), 100: sweep_plan.Cwd(gone, True), 101: sweep_plan.Cwd(f"{gone}/src", True)
+        }
         found = plan(snap(procs, cwds, gone=(gone,)), {**SETTINGS, "session_removed_age": 0}, live=True)
         self.assertEqual({100: "spared", 101: "spared"}, {pid: i["action"] for pid, i in found.items()})
         self.assertIn("the session works in the same removed directory", found[100]["reason"])
@@ -332,17 +340,26 @@ class SessionTests(unittest.TestCase):
     def test_the_state_keeps_when_a_cwd_was_first_seen_gone(self):
         gone = f"{HOME}/sweep-fixture-gone"
         procs = [proc(100, 1, "sleep 1"), proc(101, 1, "sleep 2"), proc(102, 1, "sleep 3", uid=0)]
-        s = snap(procs, {100: sweep_plan.Cwd(gone, True), 101: sweep_plan.Cwd(gone, True), 102: sweep_plan.Cwd(gone, True)})
+        s = snap(
+            procs,
+            {100: sweep_plan.Cwd(gone, True), 101: sweep_plan.Cwd(gone, True), 102: sweep_plan.Cwd(gone, True)},
+        )
         first = sweep_plan.track_gone(s, {sweep_plan.gone_key(procs[0]): NOW - 100, "999 old": NOW - 9})
         self.assertEqual({sweep_plan.gone_key(procs[0]): NOW - 100, sweep_plan.gone_key(procs[1]): NOW}, first,
                          "kept from before, new ones now, gone processes and other users' dropped")
 
     def test_a_pgrep_wait_that_matches_its_own_command_line(self):
         shell = "/bin/zsh -c source snap.sh && eval 'until ! pgrep -f {} >/dev/null; do sleep 20; done; tail x'"
-        self.assertEqual("lane check 425-parity-table-1", sweep_plan.self_matching(shell.format('"lane check 425-parity-table-1"')))
+        self.assertEqual(
+            "lane check 425-parity-table-1", sweep_plan.self_matching(shell.format('"lane check 425-parity-table-1"'))
+        )
         self.assertEqual("build-storybooks.sh", sweep_plan.self_matching(shell.format("build-storybooks.sh")))
-        self.assertEqual("verify", sweep_plan.self_matching("sh -c while pgrep -lf 'verify' > /dev/null; do sleep 1; done"))
-        self.assertIsNone(sweep_plan.self_matching(shell.format('"[l]ane check 7"')), "the bracket trick matches no itself")
+        self.assertEqual(
+            "verify", sweep_plan.self_matching("sh -c while pgrep -lf 'verify' > /dev/null; do sleep 1; done")
+        )
+        self.assertIsNone(
+            sweep_plan.self_matching(shell.format('"[l]ane check 7"')), "the bracket trick matches no itself"
+        )
         self.assertIsNone(sweep_plan.self_matching("sh -c until ! pgrep node; do sleep 1; done"), "pgrep without -f")
         self.assertIsNone(sweep_plan.self_matching("pgrep -f lane"), "no loop")
         procs = [proc(40, 1, self.CLAUDE), proc(100, 40, shell.format('"lane check 7"'), age=3600),
@@ -548,7 +565,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("free swap 1030 of 8192 MB is under 1638 MB", short["short"], "20% of 8 GB")
         self.assertEqual([(101, 2000, "lease lane-7"), (100, 900, "orphan")],
                          [(t["pid"], t["rss_mb"], t["class"]) for t in short["top"]])
-        guard = sweep_os.memory_report({"swap_total_mb": None, "swap_free_mb": None, "short": "memory pressure level 4"},
+        guard = sweep_os.memory_report(
+            {"swap_total_mb": None, "swap_free_mb": None, "short": "memory pressure level 4"},
                                     s, SETTINGS, [], {})
         self.assertEqual(3, len(guard["top"]))
 
@@ -560,7 +578,9 @@ class ReportTests(unittest.TestCase):
             with self.subTest(free=free):
                 def sysctl(name: str, free_mb: float = free) -> str | None:
                     return {
-                        "vm.swapusage": f"total = 3072.00M  used = {3072.0 - free_mb:.2f}M  free = {free_mb:.2f}M  (encrypted)",
+                        "vm.swapusage": (
+                            f"total = 3072.00M  used = {3072.0 - free_mb:.2f}M  free = {free_mb:.2f}M  (encrypted)"
+                        ),
                         "kern.memorystatus_vm_pressure_level": "1",
                     }.get(name)
 
@@ -580,7 +600,9 @@ class ReportTests(unittest.TestCase):
                 with self.subTest(level=level, free=free):
                     def sysctl(name: str, lvl: str = level, free_mb: float = free) -> str | None:
                         return {
-                            "vm.swapusage": f"total = 9000.00M  used = {9000.0 - free_mb:.2f}M  free = {free_mb:.2f}M  (encrypted)",
+                            "vm.swapusage": (
+                                f"total = 9000.00M  used = {9000.0 - free_mb:.2f}M  free = {free_mb:.2f}M  (encrypted)"
+                            ),
                             "kern.memorystatus_vm_pressure_level": lvl,
                         }.get(name)
 
@@ -624,12 +646,15 @@ class ReportTests(unittest.TestCase):
                     "kern.memorystatus_vm_pressure_level": "1",
                 }.get(name)
 
-            with unittest.mock.patch.dict(os.environ, {**environment, "SLOTFATHER_MEMORY_FILE": str(seam_file)}, clear=True), \
+            with unittest.mock.patch.dict(
+                os.environ, {**environment, "SLOTFATHER_MEMORY_FILE": str(seam_file)}, clear=True
+            ), \
                     unittest.mock.patch.object(sys, "platform", "darwin"), \
                     unittest.mock.patch.object(sf_platform, "sysctl", side_effect=seam_sysctl):
                 facts = sweep_os.memory_facts()
                 report = sweep_os.memory_report(facts, s, SETTINGS, items, {101: "lane-7"})
-                direct = sweep_os.memory_report({"swap_total_mb": 3072, "swap_free_mb": 460, "pressure": 1.0, "short": None},
+                direct = sweep_os.memory_report(
+                {"swap_total_mb": 3072, "swap_free_mb": 460, "pressure": 1.0, "short": None},
                                                 s, SETTINGS, items, {101: "lane-7"})
             self.assertIsNone(facts["pressure"])
             self.assertIn("free swap 1030 of 8192 MB is under 1638 MB", report["short"])
@@ -657,7 +682,8 @@ class ReportTests(unittest.TestCase):
 
         with unittest.mock.patch.dict(os.environ, environment, clear=True), \
                 unittest.mock.patch.object(sys, "platform", "linux"):
-            direct = sweep_os.memory_report({"swap_total_mb": 3072, "swap_free_mb": 460, "pressure": 1.0, "short": None},
+            direct = sweep_os.memory_report(
+                {"swap_total_mb": 3072, "swap_free_mb": 460, "pressure": 1.0, "short": None},
                                             s, SETTINGS, items, {101: "lane-7"})
         self.assertIn("free swap 460 of 3072 MB is under 1024 MB", direct["short"])
 
@@ -1045,7 +1071,8 @@ class SessionLiveTests(SweepCase):
                 [
                     "sh",
                     "-c",
-                    f': > "$STARTED"; read _; until ! pgrep -f "{marker}" >/dev/null; do : > "$READY"; sleep 0.05; done',
+                    ': > "$STARTED"; read _; '
+                    f'until ! pgrep -f "{marker}" >/dev/null; do : > "$READY"; sleep 0.05; done',
                 ],
                 stdin=subprocess.PIPE,
                 env={**self.env, "STARTED": str(started), "READY": str(ready)},
@@ -1140,7 +1167,7 @@ class CommandTests(SweepCase):
         result = self.sweep()
         self.assertIn("dry run: nothing was signalled", result.stdout)
         self.assertEqual(1, len((self.state / "sweep.jsonl").read_text().splitlines()))
-        self.assertLessEqual(before - self.processes_now(), set(), "no process of the test's was stopped")
+        self.assertLessEqual(before - self.processes_now(), set[int](), "no process of the test's was stopped")
         found = self.report("--no-log")
         self.assertFalse(found["live"])
         self.assertTrue(all(i["action"] in ("would-stop", "report", "spared") for i in found["items"]))

@@ -4,25 +4,27 @@ whole machine asked as batch waited 6 h 14 min while normal and interactive work
 after it was queued again at a higher class). plan() on fixed queues at an injected moment, the queue played forward
 by the replay's event simulation with estimates from a seeded history, and the CLI through real processes."""
 from __future__ import annotations
-import sys as _path_sys
-from pathlib import Path as _Path
-_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import config as sf_config
-from slotfather import durations as sf_durations
-from slotfather import entry as sf_entry
-from slotfather import schedule as sf_schedule
-from slotfather import estimates as sf_estimates
-from slotfather import settings as sf_settings
 
+from pathlib import Path as _Path
+import sys as _path_sys
+
+_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 import json
 import os
-import unittest
 from typing import Any, cast
+import unittest
 from unittest import mock
 
 from test_order import M, PlanCase, holder, runs, waiter
 from test_slotfather import ROOT, SlotCase
 from test_usage import load
+
+from slotfather import config as sf_config
+from slotfather import durations as sf_durations
+from slotfather import entry as sf_entry
+from slotfather import estimates as sf_estimates
+from slotfather import schedule as sf_schedule
+from slotfather import settings as sf_settings
 
 replay = cast(Any, load(str(ROOT / "tools" / "replay.py"), "slotfather_replay_for_aging"))
 SHIPPED = "ageing + reservations (shipped)"
@@ -118,7 +120,9 @@ class ReservationTests(PlanCase):
 
     def test_a_new_head_is_promised_the_start_the_held_leases_give(self):
         found = self.plan([waiter("gate", 6, -700)])
-        self.assertEqual(("gate", M + 3000, M + 3000), (found.head and found.head["label"], found.start, found.reserved))
+        self.assertEqual(
+            ("gate", M + 3000, M + 3000), (found.head and found.head["label"], found.start, found.reserved)
+        )
 
     def test_backfill_admits_short_work_that_ends_in_time_and_refuses_work_that_would_delay_the_head(self):
         gate = dict(waiter("gate", 6, -700), reserved=M + 3000)
@@ -370,7 +374,9 @@ class CommandTests(SlotCase):
         self.assertIn("gate (pid", moved.stdout)
         entry = self.entry("gate")
         self.assertEqual(("interactive", "batch", since), (entry["priority"], entry["reprioritized"], entry["since"]))
-        self.assertRegex((self.state / "queue.log").read_text(), r"reprioritized gate \(pid \d+\) from batch to interactive")
+        self.assertRegex(
+            (self.state / "queue.log").read_text(), r"reprioritized gate \(pid \d+\) from batch to interactive"
+        )
         status = json.loads(self.tool("status", "--json").stdout)
         mine = next(e for e in status["entries"] if e["label"] == "gate")
         self.assertEqual(("interactive", "batch", since), (mine["priority"], mine["reprioritized"], mine["since"]))
@@ -407,7 +413,8 @@ class CommandTests(SlotCase):
     def test_order_takes_the_ageing_and_warn_settings_as_durations(self):
         saved = self.tool("order", "--aging-batch", "10m", "--aging-normal", "1h", "--warn-wait", "45m")
         self.assertEqual(0, saved.returncode, saved.stderr)
-        self.assertIn("batch ages after 600 s, normal after 3600 s; warn after 2700 s waiting; a blocked head gives way after "
+        self.assertIn("batch ages after 600 s, normal after 3600 s; warn after 2700 s waiting; "
+                      "a blocked head gives way after "
                       "1800 s past its reserved start; memory pressure warning admits one "
                       "1-slot lease at a time; CPU load holds grants beside running leases at 1x the cores unleased "
                       "or 1.5x in all (saved)", saved.stdout)
@@ -423,6 +430,7 @@ class CommandTests(SlotCase):
 class EventsTests(unittest.TestCase):
     def test_events_show_a_priority_change_and_a_long_wait(self):
         import tempfile
+
         from slotfather import board
         with tempfile.TemporaryDirectory() as tmp:
             (_Path(tmp) / "queue.log").write_text(

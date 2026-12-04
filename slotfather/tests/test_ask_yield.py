@@ -2,8 +2,10 @@
 """`slotfather ask-yield PID --start START` and `reprioritize ... --start START` (slotfather#30): dashboard actions
 checked against the process the caller saw, and a yield request the holder takes at its next check."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import json
@@ -51,7 +53,8 @@ class AskYieldTests(SlotCase):
 
     def test_the_request_shows_in_status_until_the_holder_takes_it(self) -> None:
         # A holder that does not look between steps: the request stands, ❓ in the dashboard, and nothing stops it
-        gate = self.gate("--yieldable", script='echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; '
+        gate = self.gate(
+            "--yieldable", script='echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; '
                                                'done; echo "end $1" >> "$LOG"')
         self.started("gate")
         quick = self.request("quick", 1, options=("--priority", "interactive"))

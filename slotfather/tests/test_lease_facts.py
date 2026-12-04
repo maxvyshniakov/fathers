@@ -7,14 +7,15 @@ import contextlib
 import io
 import json
 import os
-import subprocess
-import unittest
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 from typing import Any
+import unittest
 from unittest import mock
 
 from test_slotfather import TOOL, SlotCase
+
 from slotfather import archive as sf_archive
 from slotfather import cli as sf_cli
 

@@ -1,6 +1,7 @@
 """Queue locking, atomic entry and sequence writes, bounded journals, and persisted state schema contracts."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
 import fcntl
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import pwd
 import stat
 import time
-from typing import Any, Callable, Iterable, Iterator, Mapping, cast
+from typing import Any, cast
 
 from fathers_common.atomic import atomic_write
 
@@ -43,8 +44,10 @@ def require_own(directory: Path, what: str) -> None:
         name = pwd.getpwuid(owner).pw_name
     except KeyError:
         name = str(owner)
-    raise _config.SlotError(f"the queue {directory} belongs to uid {owner} ({name}): {what} by uid {os.geteuid()} would leave "
-                    f"files that user cannot write; run it as that user: sudo -u {name} slotfather ...")
+    raise _config.SlotError(
+        f"the queue {directory} belongs to uid {owner} ({name}): {what} by uid {os.geteuid()} would leave "
+        f"files that user cannot write; run it as that user: sudo -u {name} slotfather ..."
+    )
 
 
 SCHEMA_VERSION = 1
@@ -70,12 +73,12 @@ def locked(directory: Path):
     through a read-only handle, a missing queue is read as it is."""
     schema_version(directory)
     if foreign_owner(directory) is not None:
-        try:
-            handle = open(directory / ".lock", "r")
-        except OSError:
-            yield
-            return
-        with handle:
+        with contextlib.ExitStack() as stack:
+            try:
+                handle = stack.enter_context(open(directory / ".lock"))
+            except OSError:
+                yield
+                return
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
         return
@@ -207,7 +210,8 @@ def record(directory: Path, entry: dict[str, Any], outcome: str | _entry.Outcome
     """Add a request that left the queue to history.jsonl: released (it ran), left (it gave up waiting), reaped
     (its holder died) or refused, with what its process tree used where the holder measured it. `capacity()` gives the
     queue's slots for the line (settings.total()), `above(ran, p90)` whether a run is past its series `expected`
-    (runtype.above()): the caller's, so that persistence imports neither. Callers hold the queue lock. Returns the line's
+    (runtype.above()): the caller's, so that persistence imports neither. Callers hold the queue lock. Returns
+    the line's
     fields (the events of events.py read them)."""
     if _entry.stage_of(entry) == _entry.Stage.UNSETTLED:
         entry = dict(entry)
@@ -226,12 +230,14 @@ def record(directory: Path, entry: dict[str, Any], outcome: str | _entry.Outcome
     queued = _config.seconds(entry.get("since"))
     granted_stamp = None if never_ran else entry.get("granted")
     granted = None if never_ran else _config.seconds(granted_stamp)
-    item: dict[str, Any] = {"v": _config.HISTORY_VERSION, "label": entry.get("label"), "cmd": entry.get("cmd"), "cwd": entry.get("cwd"),
-            "count": entry.get("count"), "pid": entry.get("pid"), "queued": entry.get("since"),
-            "granted": granted_stamp, "ended": _config.now(), "outcome": outcome_str,
-            "waited": None if queued is None else round((granted or ended) - queued),
-            "ran": None if granted is None else round(ended - granted), "status": status,
-            "priority": _entry.priority_of(entry)}
+    item: dict[str, Any] = {
+        "v": _config.HISTORY_VERSION, "label": entry.get("label"), "cmd": entry.get("cmd"), "cwd": entry.get("cwd"),
+        "count": entry.get("count"), "pid": entry.get("pid"), "queued": entry.get("since"),
+        "granted": granted_stamp, "ended": _config.now(), "outcome": outcome_str,
+        "waited": None if queued is None else round((granted or ended) - queued),
+        "ran": None if granted is None else round(ended - granted), "status": status,
+        "priority": _entry.priority_of(entry),
+    }
     for key in ("reason", "was_held"):
         if key in extra_fields:
             item[key] = extra_fields[key]
@@ -336,21 +342,20 @@ def journal(path: Path) -> Iterator[dict[str, Any]]:
 def tail_objects(path: Path, limit: int) -> list[dict[str, Any]]:
     """The last `limit` JSON objects of one file, read backwards from its end in blocks."""
     try:
-        handle = open(path, "rb")
+        with open(path, "rb") as handle:
+            end = handle.seek(0, os.SEEK_END)
+            block, data = 65536, b""
+            while True:
+                start = max(0, end - block)
+                handle.seek(start)
+                data = handle.read(end - start)
+                lines = data.splitlines()
+                found = objects(lines[1:] if start else lines)  # the first line of a block may be cut
+                if len(found) >= limit or not start:
+                    return found[-limit:]
+                block *= 4
     except FileNotFoundError:
         return []
-    with handle:
-        end = handle.seek(0, os.SEEK_END)
-        block, data = 65536, b""
-        while True:
-            start = max(0, end - block)
-            handle.seek(start)
-            data = handle.read(end - start)
-            lines = data.splitlines()
-            found = objects(lines[1:] if start else lines)  # the first line of a block may be cut
-            if len(found) >= limit or not start:
-                return found[-limit:]
-            block *= 4
 
 
 def history_items(directory: Path | None = None) -> list[dict[str, Any]]:

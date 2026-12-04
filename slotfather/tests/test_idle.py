@@ -2,8 +2,9 @@
 bar colour, the QUEUE marker, LEASE DETAILS, `status` and the yield ask."""
 from __future__ import annotations
 
-import sys as _path_sys
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import importlib
@@ -11,16 +12,16 @@ import json
 import os
 import sys
 import time
-import unittest
 from typing import Any
+import unittest
 from unittest import mock
+
+from test_order import M, holder, runs, waiter
+from test_slotfather import SlotCase
 
 from slotfather import config as sf_config
 from slotfather import idle as sf_idle
 from slotfather import schedule as sf_schedule
-
-from test_order import M, holder, runs, waiter
-from test_slotfather import SlotCase
 
 
 def tree(*cpu: float) -> dict[tuple[int, str], float]:
@@ -123,8 +124,8 @@ class ReaderTests(unittest.TestCase):
     """What every reader makes of the holder's record: idle once the low run has lasted `idle_after`."""
 
     def setUp(self) -> None:
-        import tempfile
         import shutil
+        import tempfile
         self.queue = _Path(tempfile.mkdtemp(prefix="slotfather-idle-")) / "queue"
         self.queue.mkdir()
         self.addCleanup(shutil.rmtree, self.queue.parent, ignore_errors=True)
@@ -204,7 +205,7 @@ class AskTests(unittest.TestCase):
         self.assertEqual([], self.asks([waiter("next", 1, -60)], [tired, holder("busy", 1, -60)], [tired]))
 
     def test_window_order_never_asks_an_idle_lease_to_yield(self) -> None:
-        """fathers#211: window order ignores rank pins, so idle_asks() must stay off in window order like yield_asks()."""
+        """fathers#211: window order ignores rank pins, so idle_asks() must stay off in window order."""
         lazy = dict(holder("lazy", 1, -3600), yieldable=True)
         self.settings["order"] = "window"
         self.assertEqual([], self.asks([waiter("next", 1, -60)], [lazy, holder("busy", 1, -60)], [lazy]))

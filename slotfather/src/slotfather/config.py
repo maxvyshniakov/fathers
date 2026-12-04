@@ -4,10 +4,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
 import re
-
-
+from typing import Any
 
 MIN_PYTHON = (3, 11)
 
@@ -108,7 +106,7 @@ ORDER_KNOBS = {"safety": ("BACKFILL_SAFETY", 1.0, "up"), "limit": ("BACKFILL_LIM
 
 
 DURATION_KNOBS = ("limit", "fallback", "interactive", "batch", "yield_after", "idle_after", "aging_batch",
-                  "aging_normal", "warn_wait", "reservation_timeout")  # `slotfather order` takes these as 90, 90s, 30m or 1.5h
+                  "aging_normal", "warn_wait", "reservation_timeout")  # `order` takes 90, 90s, 30m or 1.5h
 
 
 WARN_REPEAT = 900  # seconds between a long waiter's repeated "waiting ..." lines once it has waited warn_wait
@@ -145,7 +143,8 @@ CORES_OVER = 1.5
 ESTIMATE_BYTES = 1 << 20  # of the history's end (and of its rotated part) read for estimates
 
 
-UNFINISHED = ("reaped", "left", "refused")  # history outcomes whose time is no run of their kind: left out of the estimates
+# History outcomes whose time is no run of their kind: left out of the estimates.
+UNFINISHED = ("reaped", "left", "refused")
 
 
 ESTIMATES_VERSION = 4  # estimates.json: 4 adds per-slot peak memory samples; older files are rebuilt
@@ -296,7 +295,13 @@ def seconds(stamp: Any) -> float | None:
         return None
     import datetime
     try:
-        if len(stamp) == 20 and stamp[4] == stamp[7] == "-" and stamp[10] == "T" and stamp[13] == stamp[16] == ":" and stamp[-1] == "Z":
+        if (
+            len(stamp) == 20
+            and stamp[4] == stamp[7] == "-"
+            and stamp[10] == "T"
+            and stamp[13] == stamp[16] == ":"
+            and stamp[-1] == "Z"
+        ):
             return datetime.datetime.fromisoformat(stamp[:-1]).replace(tzinfo=datetime.UTC).timestamp()
         # Old clients/readers accepted unpadded months and days. Keep that fallback.
         return datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
