@@ -12,7 +12,9 @@ in the `orchestrate` and `cross-review` skills; Lanefather's own commands and fl
   checkout and every worktree.
 - Isolated worktrees: each unit of work runs in its own git worktree (Lanefather lanes live under
   `.claude/worktrees/lane-<id>` of the main checkout).
-- No `promote`: a batch reaches `main` only by the explicit push of [publishing](publishing.md).
+- Promotion to `main` happens only on an explicit push/ship request ([publishing](publishing.md));
+  [`.lanefather.toml`](../../.lanefather.toml) wires `[[promote.install]]` and `[[promote.deploy]]` so
+  `lanefather promote --ship --install [--deploy HOST]` runs `python3 install.py all` at `{sha}`.
 
 ## Report labels
 

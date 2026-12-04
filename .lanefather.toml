@@ -29,3 +29,11 @@ panel = ["carbon", "fable"]
 [lane]
 # Every non-fix lane declares its pre-lane Specifier note or explicit waiver at start.
 specifier = "required"
+
+[[promote.install]]
+name = "install"
+argv = ["python3", "install.py", "all", "--expect", "{sha}"]
+
+[[promote.deploy]]
+name = "deploy"
+argv = ["python3", "install.py", "all", "--deploy", "{host}", "--expect", "{sha}"]
