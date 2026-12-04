@@ -10,9 +10,10 @@ nothing holds it (leftovers.py, fathers#168); an unowned resource is only ever r
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 import os
 import re
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Any
 
 from fathers_common import agents as _agents
 
@@ -26,7 +27,7 @@ CODEX = _agents.CODEX
 AGENT_LOCK = re.compile(r"^claude agent\b.*\(pid (\d+)\)")
 
 
-def agent_lock_pid(lock: str) -> Optional[int]:
+def agent_lock_pid(lock: str) -> int | None:
     """The pid a Claude Code agent's worktree lock (`claude agent ... (pid N)`) names, or None."""
     found = AGENT_LOCK.search(lock)
     return int(found[1]) if found else None
@@ -47,7 +48,7 @@ def agent(proc: _procs.Proc) -> bool:
     return _agents.is_agent(proc.cmd)
 
 
-def protected(table: _procs.Table) -> Set[int]:
+def protected(table: _procs.Table) -> set[int]:
     """pid 0 and 1, this process and its ancestors."""
     me = os.getpid()
     return {0, 1, me, *table.ancestors(me)}
@@ -68,7 +69,7 @@ def below_session(pid: int, table: _procs.Table, sessions_alive: Mapping[int, bo
     return any(sessions_alive.get(ancestor) for ancestor in table.ancestors(pid))
 
 
-def signallable(found: Iterable[_procs.Proc], table: _procs.Table, uid: Optional[int] = None) -> List[_procs.Proc]:
+def signallable(found: Iterable[_procs.Proc], table: _procs.Table, uid: int | None = None) -> list[_procs.Proc]:
     """Those of `found` a reap may signal: this user's, not protected, neither unsafe nor below an unsafe one of
     them."""
     uid = os.getuid() if uid is None else uid
@@ -80,7 +81,7 @@ def signallable(found: Iterable[_procs.Proc], table: _procs.Table, uid: Optional
     return [p for p in found if p.uid == uid and p.pid not in skip and p.pid not in excluded]
 
 
-def listed_unowned(store: Store, pid: int) -> Optional[Dict[str, Any]]:
+def listed_unowned(store: Store, pid: int) -> dict[str, Any] | None:
     """The last sweep's report of this unowned pid (unowned.json), or None: what `reap --pid --force` may stop."""
     for item in as_list(as_dict(read_json(store.root / "unowned.json")).get("items")):
         if isinstance(item, dict) and as_dict(item).get("pid") == pid:
@@ -89,7 +90,7 @@ def listed_unowned(store: Store, pid: int) -> Optional[Dict[str, Any]]:
 
 
 def adopt_refusal(pid: int, table: _procs.Table, owned: Callable[[int], bool], own_parent: bool = False
-                  ) -> Optional[str]:
+                  ) -> str | None:
     """Why `adopt` may not own this running pid, or None. `owned` tells whether an entry holds it already.
     `own_parent`: `pid` may be this process's parent, the one ancestor `background` owns (the shell that runs it,
     background.py)."""
@@ -112,7 +113,7 @@ def adopt_refusal(pid: int, table: _procs.Table, owned: Callable[[int], bool], o
 
 
 def force_refusal(pid: int, table: _procs.Table, store: Store, owned: Callable[[int], bool],
-                  identity: Optional[Tuple[float, str]] = None) -> Optional[str]:
+                  identity: tuple[float, str] | None = None) -> str | None:
     """Why `reap --pid --force` may not stop this unowned pid, or None: the last sweep must have listed it, and it
     must still be that process and still unowned. `owned` tells whether an entry holds it now. With `identity`
     (`reap --pid --started --cmd`: the epoch second it started and its command, as the caller saw it) that identity
@@ -145,7 +146,7 @@ def force_refusal(pid: int, table: _procs.Table, store: Store, owned: Callable[[
     return None
 
 
-def forced_targets(pid: int, table: _procs.Table) -> List[_procs.Proc]:
+def forced_targets(pid: int, table: _procs.Table) -> list[_procs.Proc]:
     """What `reap --pid --force` stops once `force_refusal` let it: the process and its descendants that are this user's
     and not protected, leaving out unsafe ones with their subtrees."""
     proc = table.get(pid)
@@ -155,13 +156,13 @@ def forced_targets(pid: int, table: _procs.Table) -> List[_procs.Proc]:
     return [proc] + [p for p in table.descendants(pid, prune=unsafe) if p.uid == os.getuid() and p.pid not in skip]
 
 
-def reportable(proc: _procs.Proc, uid: int, skip: Set[int], owned: Set[int]) -> bool:
+def reportable(proc: _procs.Proc, uid: int, skip: set[int], owned: set[int]) -> bool:
     """Whether the sweep may report this process as unowned at all: this user's, not protected, not owned, and
     neither a terminal's process nor an agent session (its tree is checked separately)."""
     return proc.uid == uid and proc.pid not in skip and proc.pid not in owned and not unsafe(proc)
 
 
-def unowned_resource(resource: Mapping[str, Any], key: str, owned: Mapping[str, str]) -> Optional[Dict[str, Any]]:
+def unowned_resource(resource: Mapping[str, Any], key: str, owned: Mapping[str, str]) -> dict[str, Any] | None:
     """The report item for a running resource no entry owns, or None when one does. It is only ever reported: no
     command stops a resource that no entry owns."""
     if key in owned:

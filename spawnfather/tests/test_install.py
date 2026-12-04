@@ -263,7 +263,7 @@ class InstallOptionTests(Case):
         self.addCleanup(patcher.stop)
         self.assertEqual(str(self.launchctl), shutil.which("launchctl"))
 
-    def script(self, name: str, body: str, where: "Path | None" = None) -> Path:
+    def script(self, name: str, body: str, where: Path | None = None) -> Path:
         path = (where or self.fakes) / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"#!/bin/sh\n{body}\n")

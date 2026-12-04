@@ -10,10 +10,6 @@ license = "MIT"
 extend = "../tools/ruff.toml"
 target-version = "py311"
 
-[tool.ruff.lint]
-# The shared rules (../tools/ruff.toml) this package does not pass yet; drop a code once its findings are fixed.
-ignore = ["I001", "PLC3002", "RUF010", "RUF012", "RUF015", "RUF100", "SIM102", "SIM105", "UP006", "UP035", "UP037", "UP045"]
-
 [tool.pyright]
 include = ["spawnfather", "tests", "install.py", "tools"]
 pythonVersion = "3.11"

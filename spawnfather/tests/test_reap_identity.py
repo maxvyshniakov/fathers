@@ -4,7 +4,7 @@ same policy as `reap --pid --force`: the start (within EPOCH_SLACK) and the comm
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List
+from typing import Any
 
 from support import FAKE_START, Case, proc, table
 
@@ -16,10 +16,10 @@ STARTED: float = procs.started_at(FAKE_START) or 0.0  # the fake table's process
 class IdentityRuleTests(Case):
     """The rule on a fake table: nothing here signals a real process."""
 
-    def stopped(self) -> List[List[int]]:
-        calls: List[List[int]] = []
+    def stopped(self) -> list[list[int]]:
+        calls: list[list[int]] = []
 
-        def stopper(targets: List[procs.Proc], grace: float) -> Dict[str, Any]:
+        def stopper(targets: list[procs.Proc], grace: float) -> dict[str, Any]:
             calls.append([p.pid for p in targets])
             return {"result": "stopped", "signalled": [p.pid for p in targets], "left": []}
         self.stopper = stopper
@@ -65,7 +65,7 @@ class IdentityRuleTests(Case):
 
 
 class IdentityCliTests(Case):
-    def identity(self, pid: int) -> List[str]:
+    def identity(self, pid: int) -> list[str]:
         here = procs.Table.read().get(pid)
         assert here is not None and here.started is not None
         return ["--pid", str(pid), "--started", str(int(here.started)), "--cmd", here.cmd]

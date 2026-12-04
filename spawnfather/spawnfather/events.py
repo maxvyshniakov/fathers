@@ -9,9 +9,10 @@ unowned.reaped, sweep.finished, hook.failed.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any
 
 from fathers_common import events as _common_events
 
@@ -45,8 +46,8 @@ def command(value: str | Sequence[str] | None) -> str:
     return _common_events.command(value)
 
 
-def subject(entry: Mapping[str, Any]) -> Dict[str, Any]:
-    found: Dict[str, Any] = {"type": "entry", "id": str(entry.get("id"))}
+def subject(entry: Mapping[str, Any]) -> dict[str, Any]:
+    found: dict[str, Any] = {"type": "entry", "id": str(entry.get("id"))}
     if entry.get("label"):
         found["label"] = str(entry["label"])
     if isinstance(entry.get("pid"), int):
@@ -54,11 +55,11 @@ def subject(entry: Mapping[str, Any]) -> Dict[str, Any]:
     return found
 
 
-def actor_of(owner: Optional[Mapping[str, Any]], via: Optional[str] = None) -> Dict[str, Any]:
+def actor_of(owner: Mapping[str, Any] | None, via: str | None = None) -> dict[str, Any]:
     """An owner record as the actor: an agent (session, subagent, lane) or a process."""
     owner = owner or {}
     if owner.get("kind") in ("claude", "codex") and owner.get("session"):
-        found: Dict[str, Any] = {"type": "agent", "session": str(owner["session"])}
+        found: dict[str, Any] = {"type": "agent", "session": str(owner["session"])}
         if owner.get("agent"):
             found["agent"] = str(owner["agent"])
     else:
@@ -73,27 +74,27 @@ def actor_of(owner: Optional[Mapping[str, Any]], via: Optional[str] = None) -> D
     return found
 
 
-def tool(via: str) -> Dict[str, Any]:
+def tool(via: str) -> dict[str, Any]:
     return {"type": "tool", "name": SOURCE, "via": via}
 
 
-def godfather() -> Optional[str]:
+def godfather() -> str | None:
     return "godfather" if os.environ.get("GODFATHER_ACTOR") else None
 
 
-def caller(via: Optional[str] = None) -> Dict[str, Any]:
+def caller(via: str | None = None) -> dict[str, Any]:
     """Whoever runs this command, from the environment (no process table): an agent or this process's parent."""
     return actor_of(_owner.from_env(os.environ), via)
 
 
 def line(kind: str, subject_: Mapping[str, Any], actor: Mapping[str, Any], details: Mapping[str, Any],
-         level: Optional[str] = None) -> str:
+         level: str | None = None) -> str:
     built = _common_events.build_event(SOURCE, kind, subject_, actor, details, level=level)
     return _common_events.encode_event(built, compact=False).decode("utf-8")
 
 
 def write(root: Path, kind: str, subject_: Mapping[str, Any], actor: Mapping[str, Any],
-          details: Optional[Mapping[str, Any]] = None, level: Optional[str] = None,
+          details: Mapping[str, Any] | None = None, level: str | None = None,
           max_bytes: int = ROTATE) -> None:
     built = _common_events.build_event(SOURCE, kind, subject_, actor, details or {}, level=level)
     _common_events.append_event(root / "events.jsonl", built, rotate_at=max_bytes, lock_wait=LOCK_WAIT)

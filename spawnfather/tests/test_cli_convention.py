@@ -11,7 +11,6 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
-from typing import Dict
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
@@ -28,7 +27,7 @@ TOOL = cliconvention.Tool("spawnfather", (sys.executable, "-m", "spawnfather"), 
     Command("hand"), Command("extend"), Command("sweep", json=()), Command("settings", json=()), Command("hook"),
     Command("version"),
 ))
-EXPECTED: Dict[str, str] = {}  # each case passes (fathers#153 emptied the list)
+EXPECTED: dict[str, str] = {}  # each case passes (fathers#153 emptied the list)
 
 
 class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):

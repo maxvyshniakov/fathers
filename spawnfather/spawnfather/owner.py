@@ -25,20 +25,21 @@ then belongs to the session alone, and says so.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
+from typing import Any, TypeVar
 
 from . import procs as _procs
 from . import safety as _safety
 from .defaults import CLAIM_AMBIGUOUS, CLAIM_KEEP, CLAIM_WINDOW
 from .state import Store, as_dict, read_json, write_atomic
 
-
-Owner = Dict[str, Any]
+Owner = dict[str, Any]
 
 
 TOOL_NAMES = ("spawnfather", "junkfather")
@@ -62,11 +63,11 @@ def lane_owner(text: str) -> Owner:
             "lane": lane, "lane_project": project}
 
 
-def is_lane_owner(text: Optional[str]) -> bool:
+def is_lane_owner(text: str | None) -> bool:
     return bool(text) and str(text).startswith(LANE_PREFIX)
 
 
-def lane_key(owner: Mapping[str, Any]) -> Optional[str]:
+def lane_key(owner: Mapping[str, Any]) -> str | None:
     """`lane:<project>/<id>` of a lane owner, None for any other owner."""
     if owner.get("kind") != "lane" or not owner.get("lane") or not owner.get("lane_project"):
         return None
@@ -84,7 +85,7 @@ def registry_dir() -> Path:
     return Path(configured or Path.home() / ".claude" / "sessions").expanduser()
 
 
-def lane_of(env: Mapping[str, str], cwd: str) -> Optional[str]:
+def lane_of(env: Mapping[str, str], cwd: str) -> str | None:
     """LANEFATHER_LANE or SPAWNFATHER_LANE (or legacy JUNKFATHER_LANE), else the lane whose worktree holds cwd in the
     lane records ($SPAWNFATHER_LANE_RECORDS, or `lane_records` in ~/.config/mastack/hooks.json)."""
     for name in ("SPAWNFATHER_LANE", "JUNKFATHER_LANE", "LANEFATHER_LANE"):
@@ -102,20 +103,23 @@ def lane_of(env: Mapping[str, str], cwd: str) -> Optional[str]:
         names = sorted(os.listdir(os.path.expanduser(records)))
     except OSError:
         return None
-    best: Optional[Tuple[int, str]] = None
+    best: tuple[int, str] | None = None
     for name in names:
         data = as_dict(read_json(Path(os.path.expanduser(records)) / name) if name.endswith(".json") else None)
         worktree = data.get("worktree")
         if not isinstance(worktree, str) or not data.get("id"):
             continue
         tree = os.path.realpath(worktree)
-        if (root == tree or root.startswith(tree.rstrip("/") + "/")) and data.get("status") != "done":
-            if best is None or len(tree) > best[0]:
-                best = (len(tree), str(data["id"]))
+        if (
+            (root == tree or root.startswith(tree.rstrip("/") + "/"))
+            and data.get("status") != "done"
+            and (best is None or len(tree) > best[0])
+        ):
+            best = (len(tree), str(data["id"]))
     return best[1] if best else None
 
 
-def nearest(table: Optional[_procs.Table], pid: int, test: Callable[[str], bool]) -> Optional[_procs.Proc]:
+def nearest(table: _procs.Table | None, pid: int, test: Callable[[str], bool]) -> _procs.Proc | None:
     """`pid` or its nearest ancestor whose command passes `test` (safety.claude, safety.codex)."""
     if table is None:
         return None
@@ -126,7 +130,7 @@ def nearest(table: Optional[_procs.Table], pid: int, test: Callable[[str], bool]
     return None
 
 
-def detect(env: Mapping[str, str], table: Optional[_procs.Table], cwd: str, me: Optional[int] = None) -> Owner:
+def detect(env: Mapping[str, str], table: _procs.Table | None, cwd: str, me: int | None = None) -> Owner:
     me = os.getpid() if me is None else me
     owner: Owner = {"kind": "shell", "session": None, "agent": None, "agent_type": None, "pid": None,
                     "pid_start": None, "lane": lane_of(env, cwd)}
@@ -155,8 +159,8 @@ def detect(env: Mapping[str, str], table: Optional[_procs.Table], cwd: str, me: 
     return owner
 
 
-def resolve(env: Mapping[str, str], table: Optional[_procs.Table], cwd: str, store: Store,
-            words: Sequence[str] = (), lane: Optional[str] = None, agent: Optional[str] = None,
+def resolve(env: Mapping[str, str], table: _procs.Table | None, cwd: str, store: Store,
+            words: Sequence[str] = (), lane: str | None = None, agent: str | None = None,
             claims: bool = True) -> Owner:
     """The owner of what a command starts or adopts: the detected session (`detect`), the --lane and --agent
     overrides, and with `claims` (own, own-resource) the subagent from SPAWNFATHER_AGENT (or legacy JUNKFATHER_AGENT)
@@ -180,8 +184,8 @@ def resolve(env: Mapping[str, str], table: Optional[_procs.Table], cwd: str, sto
     return who
 
 
-def hand_target(to: str, env: Mapping[str, str], table: Optional[_procs.Table], cwd: str
-                ) -> Tuple[Optional[Owner], str]:
+def hand_target(to: str, env: Mapping[str, str], table: _procs.Table | None, cwd: str
+                ) -> tuple[Owner | None, str]:
     """The owner `hand --to` names, and a warning ("" when none); (None, why) when it names no owner. `self` is
     this command's session; another id is a Claude Code session with its process when the registry names it live,
     else a session to come (Codex when the registry never named it). The target has no subagent and no lane yet:
@@ -204,7 +208,7 @@ def hand_target(to: str, env: Mapping[str, str], table: Optional[_procs.Table], 
                     "orphaned if that session never shows up")
 
 
-def from_env(env: Mapping[str, str], parent: Optional[int] = None) -> Owner:
+def from_env(env: Mapping[str, str], parent: int | None = None) -> Owner:
     """Whoever runs this command, from the environment alone (no process table): an agent session by
     CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID (with CLAUDE_PID), else this process's parent. Event actors use it
     (events.caller); unlike `detect` it ignores CODEX_SESSION_ID and names a Codex caller kind "claude", which only
@@ -230,14 +234,14 @@ def describe(owner: Owner) -> str:
 
 # Liveness
 
-def registry(directory: Optional[Path] = None) -> Optional[List[Dict[str, Any]]]:
+def registry(directory: Path | None = None) -> list[dict[str, Any]] | None:
     """Claude Code's live-session records; None when the registry directory does not exist."""
     directory = directory or registry_dir()
     try:
         names = os.listdir(directory)
     except OSError:
         return None
-    found: List[Dict[str, Any]] = []
+    found: list[dict[str, Any]] = []
     for name in names:
         if name.endswith(".json"):
             data = as_dict(read_json(directory / name))
@@ -246,7 +250,7 @@ def registry(directory: Optional[Path] = None) -> Optional[List[Dict[str, Any]]]
     return found
 
 
-def registered_alive(record: Dict[str, Any], table: _procs.Table) -> bool:
+def registered_alive(record: dict[str, Any], table: _procs.Table) -> bool:
     """Whether a registry record's process still runs: its pid, started when the record says (procStart is UTC;
     startedAt, milliseconds since the epoch, is taken a moment after the process started)."""
     proc = table.get(record.get("pid"))
@@ -261,8 +265,8 @@ def registered_alive(record: Dict[str, Any], table: _procs.Table) -> bool:
     return _safety.claude(proc.cmd)
 
 
-def alive(owner: Owner, table: Optional[_procs.Table],
-          sessions: Optional[List[Dict[str, Any]]] = None) -> Optional[bool]:
+def alive(owner: Owner, table: _procs.Table | None,
+          sessions: list[dict[str, Any]] | None = None) -> bool | None:
     """True: the owner runs; False: it is gone; None: unknown (never a reason to reap). A lane owner is always
     unknown: only a reap that names it ends its entries."""
     if table is None or owner.get("kind") == "lane":
@@ -291,8 +295,8 @@ def claim_path(store: Store, session: str, tool_use: str) -> Path:
     return store.claims_dir / session / f"{tool_use}.json"
 
 
-def write_claim(store: Store, data: Mapping[str, Any], now: Optional[float] = None, background: bool = False,
-                description: Optional[str] = None) -> Optional[Path]:
+def write_claim(store: Store, data: Mapping[str, Any], now: float | None = None, background: bool = False,
+                description: str | None = None) -> Path | None:
     """The claim of a Bash call; `background`: one the hook rewrote to own itself (background.py), with the call's
     description."""
     session, tool_use = data.get("session_id"), data.get("tool_use_id")
@@ -304,7 +308,7 @@ def write_claim(store: Store, data: Mapping[str, Any], now: Optional[float] = No
     except ValueError:
         return None
     now = time.time() if now is None else now
-    claim: Dict[str, Any] = {"v": 1, "at": now, "session": session, "agent": data.get("agent_id"),
+    claim: dict[str, Any] = {"v": 1, "at": now, "session": session, "agent": data.get("agent_id"),
                              "agent_type": data.get("agent_type"), "tool_use_id": tool_use, "command": command}
     if background:
         claim.update(background=True, description=description)
@@ -331,13 +335,11 @@ def prune_claims(store: Store, now: float) -> None:
                     path.unlink()
             except OSError:
                 pass
-        try:
+        with contextlib.suppress(OSError):
             directory.rmdir()  # only when empty
-        except OSError:
-            pass
 
 
-def score(command: str, words: List[str]) -> int:
+def score(command: str, words: list[str]) -> int:
     """How many of `words` (spawnfather's own arguments) the Bash command holds, in order; -1 when it names neither
     spawnfather nor legacy junkfather."""
     positions = [command.find(name) for name in TOOL_NAMES if name in command]
@@ -352,8 +354,8 @@ def score(command: str, words: List[str]) -> int:
     return found
 
 
-def find_claim(store: Store, session: str, words: List[str], now: Optional[float] = None
-               ) -> Tuple[Optional[Dict[str, Any]], str]:
+def find_claim(store: Store, session: str, words: list[str], now: float | None = None
+               ) -> tuple[dict[str, Any] | None, str]:
     """The claim of the Bash call that ran this spawnfather, and a note: "" when it is clear, else why the entry
     belongs to the session alone. Only a claim holding every word, not yet used for these words, counts; the one
     taken is marked used for them."""
@@ -363,7 +365,7 @@ def find_claim(store: Store, session: str, words: List[str], now: Optional[float
         names = os.listdir(directory)
     except OSError:
         return None, "no claim (is the spawnfather PreToolUse hook installed?)"
-    claims: List[Dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
     for name in names:
         data = as_dict(read_json(directory / name) if name.endswith(".json") else None)
         if isinstance(data.get("command"), str) \
@@ -378,17 +380,15 @@ def find_claim(store: Store, session: str, words: List[str], now: Optional[float
     if rivals:
         return None, "ambiguous: agents of this session ran the same command together"
     newest["used"] = [*(newest.get("used") or []), list(words)]
-    try:
+    with contextlib.suppress(OSError, ValueError):
         write_atomic(claim_path(store, session, str(newest.get("tool_use_id"))), newest)
-    except (OSError, ValueError):
-        pass
     return newest, ""
 
 
 _EntryT = TypeVar("_EntryT", bound=Mapping[str, Any])
 
 
-def dead_entries(entries: Sequence[_EntryT], table: _procs.Table) -> List[_EntryT]:
+def dead_entries(entries: Sequence[_EntryT], table: _procs.Table) -> list[_EntryT]:
     """Entries whose owning session process is confirmed dead against the process table and Claude registry."""
     sessions = registry()
     return [e for e in entries if alive(e.get("owner") or {}, table, sessions) is False]

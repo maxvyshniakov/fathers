@@ -4,6 +4,7 @@ TTL or session end. A foreground call is left alone. The hook fixture runs the s
 call: in a process group of its own, running `eval '<command>' && pwd -P`."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import select
@@ -11,7 +12,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from support import ROOT, Case, as_entry, plain, proc, table
 
@@ -20,12 +21,12 @@ from spawnfather.entry import Entry
 from spawnfather.state import Store
 
 
-def call(command: str, background_: Optional[bool] = True, agent: Optional[str] = "agent-a",
-         tool_use: str = "toolu_01", **extra: Any) -> Dict[str, Any]:
-    tool_input: Dict[str, Any] = {"command": command, "description": "wait for it", "timeout": 600000, **extra}
+def call(command: str, background_: bool | None = True, agent: str | None = "agent-a",
+         tool_use: str = "toolu_01", **extra: Any) -> dict[str, Any]:
+    tool_input: dict[str, Any] = {"command": command, "description": "wait for it", "timeout": 600000, **extra}
     if background_ is not None:
         tool_input["run_in_background"] = background_
-    data: Dict[str, Any] = {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": tool_use,
+    data: dict[str, Any] = {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": tool_use,
                             "tool_name": "Bash", "tool_input": tool_input}
     if agent:
         data.update(agent_id=agent, agent_type="general-purpose")
@@ -35,8 +36,8 @@ def call(command: str, background_: Optional[bool] = True, agent: Optional[str] 
 class RewriteTests(Case):
     """What the PreToolUse hook answers, decided without running the command."""
 
-    def answer(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        said: List[Dict[str, Any]] = []
+    def answer(self, data: dict[str, Any]) -> list[dict[str, Any]]:
+        said: list[dict[str, Any]] = []
         hook.handle(data, self.store, spawn=lambda argv: self.fail(f"spawned {argv}"), emit=said.append)
         return said
 
@@ -114,17 +115,15 @@ class BackgroundTests(Case):
             supervisor = entry.get("supervisor") or {}
             if supervisor.get("pid") and procs.identities([supervisor["pid"]]).get(supervisor["pid"]) == \
                     procs.norm(supervisor.get("start") or ""):
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(supervisor["pid"], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
-    def rewritten(self, data: Dict[str, Any]) -> str:
+    def rewritten(self, data: dict[str, Any]) -> str:
         result = self.hook("PreToolUse", data.pop("session_id"), env=self.session_env, **data)
         self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
 
-    def run_as_claude(self, command: str, env: Optional[Dict[str, str]] = None) -> subprocess.Popen[Any]:
+    def run_as_claude(self, command: str, env: dict[str, str] | None = None) -> subprocess.Popen[Any]:
         """The Bash tool's shell: a process group of its own, the command evaluated, then the working directory
         recorded, so the shell outlives the command's last step as Claude Code's does."""
         shell = self.spawn("/bin/sh", "-c", 'eval "$1" < /dev/null && pwd -P > /dev/null', "sh", command,
@@ -143,12 +142,10 @@ class BackgroundTests(Case):
         began = procs.started_at(start)
         for member in procs.Table.read().group(group):
             if began is not None and member.started is not None and member.started >= began:
-                try:
+                with contextlib.suppress(OSError):
                     os.kill(member.pid, signal.SIGKILL)
-                except OSError:
-                    pass
 
-    def adopted(self) -> Dict[str, Any]:
+    def adopted(self) -> dict[str, Any]:
         self.wait_for(lambda: any(e.get("state") == "running" for e in self.store.entries()), what="the entry",
                       seen=lambda: (self.state / "hook.out").read_text() if (self.state / "hook.out").exists()
                       else "no entry")
@@ -192,7 +189,7 @@ class BackgroundTests(Case):
         explicit = self.own_detached(self.session_env, "--ttl", "1h", argv=("sleep", "601"))
         self.assertEqual("agent-a", explicit["owner"]["agent"])
 
-        def run_reaper(argv: List[str]) -> None:
+        def run_reaper(argv: list[str]) -> None:
             argv[argv.index("--reason") + 1] += " (turn ended to await the call)"
             result = subprocess.run(argv, cwd=ROOT, env=self.session_env, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, result.returncode, result.stderr)
@@ -357,14 +354,14 @@ class BackgroundTests(Case):
             self.assertIsNotNone(shell.wait(30), "the shell exits and leaves its child")
         if after_shell_exit is not None:
             def child_registered() -> bool:
-                seen: List[List[Any]] = list(self.loaded(entry["id"]).get("known_seen") or [])
+                seen: list[list[Any]] = list(self.loaded(entry["id"]).get("known_seen") or [])
                 return any(int(item[0]) != shell.pid for item in seen)
             self.wait_for(child_registered, what="the watcher to register the child before exec",
                           seen=lambda: str(self.loaded(entry["id"])))
             after_shell_exit()
 
-        def sleepers() -> List[int]:
-            seen: List[List[Any]] = list(self.loaded(entry["id"]).get("known_seen") or [])
+        def sleepers() -> list[int]:
+            seen: list[list[Any]] = list(self.loaded(entry["id"]).get("known_seen") or [])
             return [int(item[0]) for item in seen if str(item[2]) == "sleep 600"]  # not the shell naming it
         self.wait_for(sleepers, what="the watcher to record the sleep", seen=lambda: str(self.loaded(entry["id"])))
         (sleeper,) = sleepers()
@@ -381,13 +378,13 @@ class FakeEyes:
 
     precise = True
 
-    def __init__(self, *rounds: List[Tuple[str, int]]):
+    def __init__(self, *rounds: list[tuple[str, int]]):
         self.rounds = list(rounds)
 
     def add(self, pid: int) -> bool:
         return pid in procs.identities([pid])
 
-    def wait(self, timeout: float) -> List[Tuple[str, int]]:
+    def wait(self, timeout: float) -> list[tuple[str, int]]:
         return self.rounds.pop(0) if self.rounds else []
 
 
@@ -395,7 +392,7 @@ class WatcherTests(Case):
     """The watcher's decisions, with a scripted event source and real processes."""
 
     def entry(self, child: subprocess.Popen[Any], state: str = "running", seen: str = "sh -c ...", **extra: Any
-              ) -> Dict[str, Any]:
+              ) -> dict[str, Any]:
         here = procs.Table.read().get(child.pid)
         assert here is not None
         self.store.save(as_entry({"id": "jw", "state": state, "mode": "adopted", "auto": "background", "keep": "owner",
@@ -431,8 +428,8 @@ class WatcherTests(Case):
         late = proc(503, ppid=1, pgid=500, start="Mon Nov 16 10:00:09 2026", cmd="sleep 602")
         exited_at = procs.started_at("Mon Nov 16 10:00:05 2026") or 0.0
 
-        def run_case(name: str, second_table: procs.Table, events: List[Tuple[str, int]],
-                     precise: bool = True) -> Dict[str, Any]:
+        def run_case(name: str, second_table: procs.Table, events: list[tuple[str, int]],
+                     precise: bool = True) -> dict[str, Any]:
             entry_id = f"jw_{name}"
             self.store.save(as_entry({
                 "id": entry_id, "state": "running", "mode": "adopted", "auto": "background", "keep": "owner",
@@ -452,15 +449,15 @@ class WatcherTests(Case):
                 def add(self, pid: int) -> bool:
                     return True
 
-                def wait(self, timeout: float) -> List[Tuple[str, int]]:
+                def wait(self, timeout: float) -> list[tuple[str, int]]:
                     self.waits += 1
                     if self.waits == 1:
                         return list(events)
                     case.store.update(entry_id, lambda e: e.update(state="gone"))
                     return []
 
-            def fake_identities(pids: List[int], command: bool = False) -> Dict[int, Any]:
-                out: Dict[int, Any] = {}
+            def fake_identities(pids: list[int], command: bool = False) -> dict[int, Any]:
+                out: dict[int, Any] = {}
                 for p in pids:
                     found = second_table.get(p)
                     if found is not None:
@@ -493,7 +490,9 @@ class WatcherTests(Case):
         """The watcher records the exec'd leader's command after the reaper read the entry and before it marked it
         reaping: the reaper goes by the entry as marked, so the exec'd leader is stopped."""
         from unittest import mock
-        from spawnfather import entry as entry_module, reap
+
+        from spawnfather import entry as entry_module
+        from spawnfather import reap
         child = self.spawn("sleep", "600", start_new_session=True)
         made = self.entry(child)
         real = entry_module.begin_reap
@@ -513,12 +512,12 @@ class WatcherTests(Case):
         child = self.spawn("sleep", "600", start_new_session=True)
         now = [1000.0]
         entry = self.entry(child, seen="sleep 600", created=now[0], ttl=25.0, expires=now[0] + 25.0)
-        waited: List[float] = []
+        waited: list[float] = []
         reads = [0]
         store = self.store
 
         class ClockEyes(FakeEyes):
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 waited.append(timeout)
                 if len(waited) == 1:
                     now[0] += 10.0
@@ -549,11 +548,11 @@ class WatcherTests(Case):
         now = [1000.0]
         entry = self.entry(child, seen="sleep 600", created=now[0], ttl=defaults.NO_TTL,
                            expires=now[0] + defaults.NO_TTL, no_ttl=True)
-        waited: List[float] = []
+        waited: list[float] = []
         case = self
 
         class ClockEyes(FakeEyes):
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 waited.append(timeout)
                 if len(waited) == 1:
                     now[0] += timeout
@@ -576,15 +575,16 @@ class WatcherTests(Case):
 
     def test_duplicate_watcher_and_sweep_ttl_reaps_signal_once(self):
         from unittest import mock
+
         from spawnfather import resources, sweep
         child = self.spawn("sleep", "600", start_new_session=True)
         now = [1000.0]
         entry = self.entry(child, seen="sleep 600", created=now[0], ttl=10.0, expires=now[0] + 10.0)
-        swept: List[Dict[str, Any]] = []
+        swept: list[dict[str, Any]] = []
         store = self.store
 
         class ClockEyes(FakeEyes):
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 now[0] += timeout
                 with mock.patch.object(resources, "unowned", return_value=([], [])):
                     swept.append(sweep.sweep(store, cwds={}, sessions=[], now=now[0], grace=1))
@@ -601,11 +601,11 @@ class WatcherTests(Case):
         now = [1000.0]
         mono = [0.0]
         entry = self.entry(child, seen="sleep 600", created=now[0], ttl=10.0, expires=now[0] + 10.0)
-        waited: List[float] = []
+        waited: list[float] = []
         calls = [0]
 
         class ClockEyes(FakeEyes):
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 waited.append(timeout)
                 now[0] += timeout
                 mono[0] += timeout
@@ -653,7 +653,7 @@ class WatcherTests(Case):
                 self.case = case
                 self.waits = 0
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 self.waits += 1
                 if self.waits == 1:
                     return [("exit", shell.pid)]
@@ -684,7 +684,7 @@ class WatcherTests(Case):
         snapshots = [table(shell_proc), table(shell_proc, exited, reused)]
         real_identities = procs.identities
 
-        def fake_identities(pids: List[int], command: bool = False) -> Dict[int, Any]:
+        def fake_identities(pids: list[int], command: bool = False) -> dict[int, Any]:
             if pids == [999991]:
                 return {}
             if pids == [999992]:
@@ -700,7 +700,7 @@ class WatcherTests(Case):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 self.waits += 1
                 if self.waits == 2:
                     self.case.store.update("jw", lambda e: e.update(state="gone"))
@@ -742,7 +742,7 @@ class WatcherTests(Case):
             table(),                       # tick 3: daemon + chrome exit
         ]
         current_table = [snapshots[0]]
-        states_seen: List[Tuple[str, List[int]]] = []
+        states_seen: list[tuple[str, list[int]]] = []
         case = self
 
         class DaemonEyes:
@@ -754,7 +754,7 @@ class WatcherTests(Case):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 self.waits += 1
                 if self.waits > 1:
                     saved = case.loaded("jw_browser")
@@ -768,8 +768,8 @@ class WatcherTests(Case):
                 current_table[0] = snapshots.pop(0)
             return current_table[0]
 
-        def fake_identities(pids: List[int], command: bool = False) -> Dict[int, Any]:
-            out: Dict[int, Any] = {}
+        def fake_identities(pids: list[int], command: bool = False) -> dict[int, Any]:
+            out: dict[int, Any] = {}
             for p in pids:
                 found = current_table[0].get(p)
                 if found is not None:

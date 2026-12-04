@@ -8,7 +8,7 @@ import json
 import os
 import signal
 import subprocess
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 import unittest
 
 from support import Case
@@ -23,7 +23,7 @@ class Quiet(launch.Catcher):
 
 
 class SupervisorDriverTests(Case):
-    def supervised(self, *argv: str, ttl: float = 3600.0) -> Tuple[subprocess.Popen[Any], str]:
+    def supervised(self, *argv: str, ttl: float = 3600.0) -> tuple[subprocess.Popen[Any], str]:
         command = list(argv) if argv else ["sleep", "600"]
         child = self.spawn(*command, start_new_session=True)
         record = launch.new_entry(self.store, command, ttl, "owner", None, {"kind": "process"}, "attached",
@@ -35,7 +35,7 @@ class SupervisorDriverTests(Case):
     def test_a_gone_entry_whose_child_still_runs_is_revived(self) -> None:
         child, entry_id = self.supervised()
         self.store.update(entry_id, lambda e: e.update(state="gone", ended=1.0))
-        seen: List[Optional[str]] = []
+        seen: list[str | None] = []
 
         def pause(_seconds: float) -> None:
             seen.append(self.state_of(entry_id))
@@ -53,9 +53,9 @@ class SupervisorDriverTests(Case):
         child, entry_id = self.supervised()
         catcher = Quiet()
         catcher.signum = signal.SIGTERM
-        reap_calls: List[Tuple[str, str, Dict[str, Any]]] = []
+        reap_calls: list[tuple[str, str, dict[str, Any]]] = []
 
-        def fake_reaper(store: Store, ident: str, reason: str, **options: Any) -> Dict[str, Any]:
+        def fake_reaper(store: Store, ident: str, reason: str, **options: Any) -> dict[str, Any]:
             reap_calls.append((ident, reason, options))
             child.kill()
             child.wait()
@@ -79,7 +79,7 @@ class SupervisorDriverTests(Case):
         child.terminate()
         child.wait(5)
         clock = [0.0]
-        pauses: List[float] = []
+        pauses: list[float] = []
         reads = [0]
 
         def flaky_reader() -> procs.Table:

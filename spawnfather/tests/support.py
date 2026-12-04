@@ -7,6 +7,7 @@ scan the host; tests that spawn or inspect real OS processes opt in via `self.us
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import io
 import json
@@ -19,13 +20,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any, cast
 import unittest
 from unittest import mock
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent / "common"))  # eventcheck: common/eventcheck.py, the shared validator
+
+import eventcheck as eventcheck  # noqa: E402, PLC0414
 
 from spawnfather import browser, cli, procs, settings  # noqa: E402
 from spawnfather.entry import Entry  # noqa: E402
@@ -40,22 +43,22 @@ _REAL_SOCKETS = browser.sockets
 REAL_ENVIRONMENTS = procs.environments
 
 
-def proc(pid: int, ppid: int = 1, pgid: Optional[int] = None, uid: Optional[int] = None, tty: str = "",
+def proc(pid: int, ppid: int = 1, pgid: int | None = None, uid: int | None = None, tty: str = "",
          start: str = FAKE_START, cmd: str = "sleep 300", cpu: float = 0.0) -> procs.Proc:
     return procs.Proc(pid, ppid, pid if pgid is None else pgid, os.getuid() if uid is None else uid, tty, start, cmd,
                       cpu)
 
 
-def table(*items: procs.Proc, moment: Optional[float] = None) -> procs.Table:
+def table(*items: procs.Proc, moment: float | None = None) -> procs.Table:
     return procs.Table({p.pid: p for p in items}, moment=moment)
 
 
-def plain(entry: Entry) -> Dict[str, Any]:
+def plain(entry: Entry) -> dict[str, Any]:
     """An entry as a plain mapping a test can index freely (a copy)."""
     return dict(cast(Mapping[str, Any], entry))
 
 
-def got(entry: Optional[Entry]) -> Dict[str, Any]:
+def got(entry: Entry | None) -> dict[str, Any]:
     """What a transition or a load returned, as a plain mapping; {} for None (indexing it then fails the test)."""
     return plain(entry) if entry is not None else {}
 
@@ -65,7 +68,7 @@ def as_entry(data: Mapping[str, Any]) -> Entry:
     return cast(Entry, data)
 
 
-class _FakeCwds(Dict[int, str]):
+class _FakeCwds(dict[int, str]):
     """In-memory stand-in for `lsof -d cwd`: maps recorded PIDs to their cwd and any other PID to `/`."""
 
     def get(self, key: int, default: Any = "/") -> Any:  # type: ignore[override]
@@ -78,9 +81,9 @@ class FakeProc:
     def __init__(self, pid: int, remove: Callable[[], None]):
         self.pid = pid
         self._remove = remove
-        self.returncode: Optional[int] = None
+        self.returncode: int | None = None
 
-    def poll(self) -> Optional[int]:
+    def poll(self) -> int | None:
         return self.returncode
 
     def kill(self) -> None:
@@ -91,7 +94,7 @@ class FakeProc:
         self.returncode = -15
         self._remove()
 
-    def wait(self, timeout: Optional[float] = None) -> int:
+    def wait(self, timeout: float | None = None) -> int:
         if self.returncode is None:
             self.returncode = 0
         return self.returncode
@@ -127,19 +130,19 @@ class Case(unittest.TestCase):
             os.environ[name] = value
             self.addCleanup(os.environ.pop, name, None)
         self.store = Store(self.state)
-        self.children: List[subprocess.Popen[Any]] = []
+        self.children: list[subprocess.Popen[Any]] = []
         self.addCleanup(self.kill_children)
 
         self._real_procs = False
         self._real_lsof = False
         self._next_fake_pid = 500_000
         me = os.getpid()
-        self.fake_procs: Dict[int, procs.Proc] = {
+        self.fake_procs: dict[int, procs.Proc] = {
             1: proc(1, ppid=0, pgid=1, start=FAKE_START, cmd="launchd"),
             me: proc(me, ppid=1, pgid=me, start=FAKE_START, cmd="python3"),
         }
-        self.fake_cwds: Dict[int, str] = {1: "/", me: "/"}
-        self.fake_envs: Dict[int, Dict[str, List[str]]] = {}  # pid -> the session variables its environment holds
+        self.fake_cwds: dict[int, str] = {1: "/", me: "/"}
+        self.fake_envs: dict[int, dict[str, list[str]]] = {}  # pid -> the session variables its environment holds
         for patcher in (
             mock.patch.object(procs.Table, "read", side_effect=self._table_read),
             mock.patch.object(procs, "identities", side_effect=self._identities),
@@ -156,7 +159,7 @@ class Case(unittest.TestCase):
         if lsof:
             self._real_lsof = True
 
-    def fake_proc(self, pid: Optional[int] = None, *, cwd: str = "/", **fields: Any) -> procs.Proc:
+    def fake_proc(self, pid: int | None = None, *, cwd: str = "/", **fields: Any) -> procs.Proc:
         """Register a synthetic process in `self.fake_procs` (and `self.fake_cwds`) for tests that need no OS child."""
         if pid is None:
             pid = self._next_fake_pid
@@ -173,12 +176,12 @@ class Case(unittest.TestCase):
         extra = {pid: p for pid, p in self.fake_procs.items() if pid not in real.procs}
         return procs.Table({**real.procs, **extra}, moment=real.moment) if extra else real
 
-    def _identities(self, pids: List[int], command: bool = False) -> Dict[int, Any]:
+    def _identities(self, pids: list[int], command: bool = False) -> dict[int, Any]:
         if not self._real_procs:
             return {pid: (p.start, p.cmd) if command else p.start
                     for pid in pids if (p := self.fake_procs.get(pid)) is not None}
-        found: Dict[int, Any] = {}
-        real_pids: List[int] = []
+        found: dict[int, Any] = {}
+        real_pids: list[int] = []
         me = os.getpid()
         for pid in pids:
             if pid in self.fake_procs and pid not in (1, me):
@@ -190,20 +193,20 @@ class Case(unittest.TestCase):
             found.update(_REAL_IDENTITIES(real_pids, command=command))
         return found
 
-    def _working_dirs_or_none(self, uid: int) -> Optional[Dict[int, str]]:
+    def _working_dirs_or_none(self, uid: int) -> dict[int, str] | None:
         if self._real_lsof:
             return _REAL_WORKING_DIRS_OR_NONE(uid)
         return _FakeCwds(self.fake_cwds)
 
-    def _sockets(self, pids: Sequence[int]) -> Optional[Dict[int, List[str]]]:
+    def _sockets(self, pids: Sequence[int]) -> dict[int, list[str]] | None:
         if self._real_lsof:
             return _REAL_SOCKETS(pids)
         return {}
 
-    def _environments(self, cmds: Mapping[int, str]) -> Dict[int, Optional[Dict[str, List[str]]]]:
+    def _environments(self, cmds: Mapping[int, str]) -> dict[int, dict[str, list[str]] | None]:
         """A fake process's session variables from `self.fake_envs` (none by default); with real processes, the
         real read for the others."""
-        found: Dict[int, Optional[Dict[str, List[str]]]] = {
+        found: dict[int, dict[str, list[str]] | None] = {
             pid: dict(self.fake_envs.get(pid) or {}) for pid in cmds if not self._real_procs or pid in self.fake_procs}
         rest = {pid: cmd for pid, cmd in cmds.items() if pid not in found}
         if rest:
@@ -222,7 +225,7 @@ class Case(unittest.TestCase):
                         stream.close()
         if not self._real_procs:
             return
-        wanted: Dict[int, str] = {}
+        wanted: dict[int, str] = {}
         for entry in self.store.entries():
             for pid, start in entry.get("known") or []:
                 if isinstance(pid, int) and pid not in self.fake_procs:
@@ -238,8 +241,8 @@ class Case(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     os.kill(pid, 9)
 
-    def cli_in_process(self, *args: str, env: Optional[Dict[str, str]] = None,
-                       input: Optional[str] = None) -> subprocess.CompletedProcess[str]:
+    def cli_in_process(self, *args: str, env: dict[str, str] | None = None,
+                       input: str | None = None) -> subprocess.CompletedProcess[str]:
         """Run `cli.main(list(args))` in-process with isolated environment, cwd, stdio and signal handlers."""
         import warnings
         saved_env, saved_cwd, saved_stdin = dict(os.environ), os.getcwd(), sys.stdin
@@ -269,7 +272,7 @@ class Case(unittest.TestCase):
             os.chdir(saved_cwd)
         return subprocess.CompletedProcess(["spawnfather", *args], code, out_buf.getvalue(), err_buf.getvalue())
 
-    def cli(self, *args: str, env: Optional[Dict[str, str]] = None, input: Optional[str] = None,
+    def cli(self, *args: str, env: dict[str, str] | None = None, input: str | None = None,
             timeout: float = 60, in_process: bool = True) -> subprocess.CompletedProcess[str]:
         if not in_process:
             self.use_real_procs()
@@ -317,11 +320,11 @@ class Case(unittest.TestCase):
                 {"pid": pid, "sessionId": session, "procStart": utc, "startedAt": int(time.time() * 1000)}))
         return handle
 
-    def claude_env(self, session: str, claude: Any) -> Dict[str, str]:
+    def claude_env(self, session: str, claude: Any) -> dict[str, str]:
         return {**self.env, "CLAUDE_CODE_SESSION_ID": session, "CLAUDE_PID": str(claude.pid)}
 
-    def own_detached(self, env: Dict[str, str], *options: str, argv: Tuple[str, ...] = ("sleep", "600")
-                     ) -> Dict[str, Any]:
+    def own_detached(self, env: dict[str, str], *options: str, argv: tuple[str, ...] = ("sleep", "600")
+                     ) -> dict[str, Any]:
         self.use_real_procs()
         result = self.cli("own", "--detach", *options, "--", *argv, env=env)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -329,7 +332,7 @@ class Case(unittest.TestCase):
         return self.loaded(entry_id)
 
     def wait_for(self, predicate: Callable[[], object], timeout: float = 20.0, what: str = "condition",
-                 seen: Optional[Callable[[], str]] = None) -> None:
+                 seen: Callable[[], str] | None = None) -> None:
         """Poll `predicate`; on timeout fail with `seen()`, what the test observed, so a failure explains itself."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -376,7 +379,7 @@ class Case(unittest.TestCase):
     def runs_600(self, child: subprocess.Popen[Any], below: bool = False) -> int:
         """The pid of `child`, or with `below` of a process below it, once ps shows it running its `600` command
         (a shell that runs it, `sh -c ... 600`, is passed over for the command itself)."""
-        found: List[int] = []
+        found: list[int] = []
 
         def ready() -> bool:
             here = procs.Table.read()
@@ -387,21 +390,21 @@ class Case(unittest.TestCase):
         self.wait_for(ready, what="the child", seen=lambda: self.tree_of(child))
         return found[0]
 
-    def loaded(self, entry_id: str) -> Dict[str, Any]:
+    def loaded(self, entry_id: str) -> dict[str, Any]:
         """The saved entry, as a plain mapping a test can index freely; fails the test when there is none."""
         entry = self.store.load(entry_id)
         if entry is None:
             self.fail(f"no entry {entry_id}")
         return plain(entry)
 
-    def state_of(self, entry_id: str) -> Optional[str]:
+    def state_of(self, entry_id: str) -> str | None:
         entry = self.store.load(entry_id)
         return entry.get("state") if entry else None
 
     def runs(self, pid: Any) -> bool:
         return pid in procs.identities([pid])
 
-    def hook(self, event: str, session: str, env: Optional[Dict[str, str]] = None, **fields: Any
+    def hook(self, event: str, session: str, env: dict[str, str] | None = None, **fields: Any
              ) -> subprocess.CompletedProcess[str]:
         data = {"hook_event_name": event, "session_id": session, **fields}
         return self.cli("hook", env=env, input=json.dumps(data))

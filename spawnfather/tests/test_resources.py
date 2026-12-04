@@ -3,17 +3,17 @@
 orphan handling, and the report-only path for unowned resources."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
 import signal
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any
 
-from support import ROOT, Case, plain
+from support import ROOT, Case, eventcheck, plain
 
-import eventcheck
 from spawnfather import procs, resources
 
 FAKES = ROOT / "tests" / "fakes"
@@ -43,7 +43,7 @@ class ResourceCase(Case):
     def write_fake(self, **state: Any) -> None:
         self.fake.write_text(json.dumps(state))
 
-    def fake_state(self) -> Dict[str, Any]:
+    def fake_state(self) -> dict[str, Any]:
         return json.loads(self.fake.read_text())
 
     def change_fake(self, **changes: Any) -> None:
@@ -54,19 +54,17 @@ class ResourceCase(Case):
     def end_fake_apps(self) -> None:
         for proc in procs.Table.read().procs.values():
             if resources.STP_MAIN.search(proc.cmd) and str(self.tmp) in proc.cmd:  # the elsewhere app too
-                try:
+                with contextlib.suppress(OSError):
                     os.kill(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
 
-    def events(self) -> List[Dict[str, Any]]:
+    def events(self) -> list[dict[str, Any]]:
         path = self.state / "events.jsonl"
         lines = path.read_text().splitlines() if path.exists() else []
         for line in lines:
             self.assertEqual([], eventcheck.validate_line(line, strict=True), line)
         return [json.loads(line) for line in lines]
 
-    def own(self, *args: str, env: "Dict[str, str] | None" = None) -> Dict[str, Any]:
+    def own(self, *args: str, env: dict[str, str] | None = None) -> dict[str, Any]:
         result = self.cli("own", *args, env=env or self.env)
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
         entry = plain(self.store.entries()[-1])
@@ -381,7 +379,7 @@ class SafariTests(ResourceCase):
         self.wait_for(lambda: self.runs(browser.pid), what="the browser")
         self.assertFalse(resources.KINDS["safari-tp"].reports)
         snap = resources.Snapshot(procs.Table.read())
-        queried: List[str] = []
+        queried: list[str] = []
 
         def fake_listing(kind: str) -> resources.Listing:
             queried.append(kind)
@@ -448,7 +446,7 @@ class EventKindsTests(ResourceCase):
 
         # resources.stop polls every 0.5s up to max(grace, 5.0)
         now = [100.0]
-        pauses: List[float] = []
+        pauses: list[float] = []
 
         def pause(seconds: float) -> None:
             pauses.append(seconds)
@@ -462,7 +460,7 @@ class EventKindsTests(ResourceCase):
 
         # resources.stop times out at max(grace, 5.0) via injected clock
         now_timeout = [0.0]
-        pauses_timeout: List[float] = []
+        pauses_timeout: list[float] = []
 
         def pause_timeout(seconds: float) -> None:
             pauses_timeout.append(seconds)
@@ -475,14 +473,14 @@ class EventKindsTests(ResourceCase):
 
         # resources.made_by polls every 0.5s up to SETTLE (5.0s) via injected clock
         now_made = [0.0]
-        pauses_made: List[float] = []
+        pauses_made: list[float] = []
 
         def pause_made(seconds: float) -> None:
             pauses_made.append(seconds)
             now_made[0] += seconds
 
         sim_kind = resources.KINDS["simulator"]
-        listings: List[Dict[str, Dict[str, Any]]] = [{}, {}, {SIM: {"name": "iPhone 18 Pro", "runtime": "iOS-27-0"}}]
+        listings: list[dict[str, dict[str, Any]]] = [{}, {}, {SIM: {"name": "iPhone 18 Pro", "runtime": "iOS-27-0"}}]
 
         def next_listing(_table: Any) -> resources.Listing:
             return listings.pop(0) if listings else {}

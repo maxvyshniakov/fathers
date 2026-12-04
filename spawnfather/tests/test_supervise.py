@@ -2,22 +2,24 @@
 `launch.start_detached`/`record_child` without real sleeps, and `supervise.run` loop mechanics."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import io
 import os
 import subprocess
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, cast
 import unittest
 
 from support import Case, as_entry, proc, table
 
-from spawnfather import defaults, entry as entry_module, launch, procs, supervise
+from spawnfather import defaults, launch, procs, supervise
+from spawnfather import entry as entry_module
 from spawnfather.entry import Entry
 from spawnfather.state import Store
 
 
 def make_entry(expires: float = 1030.0, **extra: Any) -> Entry:
-    data: Dict[str, Any] = {
+    data: dict[str, Any] = {
         "v": 1,
         "id": "jsup",
         "state": entry_module.RUNNING,
@@ -50,7 +52,7 @@ class StreakAndWaitTests(unittest.TestCase):
         self.assertEqual(defaults.RETRY_MAX, supervise.retry_delay(50))
 
     def test_compute_wait_table(self) -> None:
-        cases: List[Tuple[str, Optional[Entry], float, float, supervise.StreakState, float, float]] = [
+        cases: list[tuple[str, Entry | None, float, float, supervise.StreakState, float, float]] = [
             ("ttl shorter than max_wait", make_entry(expires=1030.0), 1000.0, 0.0,
              supervise.StreakState(), 120.0, 30.0),
             ("ttl longer than max_wait", make_entry(expires=2000.0), 1000.0, 0.0,
@@ -110,18 +112,18 @@ class FakeChild:
         self.pid = pid
         self.stopped = False
 
-    def poll(self) -> Optional[int]:
+    def poll(self) -> int | None:
         return 0 if self.stopped else None
 
-    def wait(self, timeout: Optional[float] = None) -> int:
+    def wait(self, timeout: float | None = None) -> int:
         self.stopped = True
         return 0
 
 
 class TimerAndDetachedTests(Case):
-    def fake_timer(self, start: float = 0.0) -> Tuple[supervise.Timer, List[float]]:
+    def fake_timer(self, start: float = 0.0) -> tuple[supervise.Timer, list[float]]:
         now = [start]
-        pauses: List[float] = []
+        pauses: list[float] = []
 
         def pause(seconds: float) -> None:
             pauses.append(seconds)
@@ -221,16 +223,16 @@ class FakeDriver:
 
     def __init__(self, *, max_wait: float = defaults.WAKE, wait_first: bool = True,
                  holds: bool = False,
-                 on_wait: Optional[Callable[[float], None]] = None,
-                 on_refresh: Optional[Callable[[Store, Entry, float], Optional[str]]] = None) -> None:
+                 on_wait: Callable[[float], None] | None = None,
+                 on_refresh: Callable[[Store, Entry, float], str | None] | None = None) -> None:
         self._max_wait = max_wait
         self._wait_first = wait_first
         self._holds = holds
         self._on_wait = on_wait
         self._on_refresh = on_refresh
-        self.waits: List[float] = []
-        self.notices: List[str] = []
-        self.external_states: List[Optional[str]] = []
+        self.waits: list[float] = []
+        self.notices: list[str] = []
+        self.external_states: list[str | None] = []
 
     @property
     def max_wait(self) -> float:
@@ -240,7 +242,7 @@ class FakeDriver:
     def wait_first(self) -> bool:
         return self._wait_first
 
-    def check_interrupt(self, store: Store, entry_id: str) -> Optional[str]:
+    def check_interrupt(self, store: Store, entry_id: str) -> str | None:
         return None
 
     def holds_leader(self) -> bool:
@@ -251,17 +253,17 @@ class FakeDriver:
         if self._on_wait is not None:
             self._on_wait(timeout)
 
-    def refresh(self, store: Store, entry: Entry, seen_at: float) -> Optional[str]:
+    def refresh(self, store: Store, entry: Entry, seen_at: float) -> str | None:
         if self._on_refresh is not None:
             return self._on_refresh(store, entry, seen_at)
         return None
 
-    def finish_external(self, store: Store, entry: Optional[Entry]) -> str:
+    def finish_external(self, store: Store, entry: Entry | None) -> str:
         state = str(entry.get("state")) if entry is not None else None
         self.external_states.append(state)
         return f"external:{state}"
 
-    def finish_ttl(self, store: Store, entry_id: str, result: Dict[str, Any]) -> str:
+    def finish_ttl(self, store: Store, entry_id: str, result: dict[str, Any]) -> str:
         self.notices.append(f"{entry_id} reached its TTL: {result['result']}")
         return f"ttl:{result['result']}"
 
@@ -271,10 +273,10 @@ class FakeDriver:
 
 class SuperviseRunTests(Case):
     def clocks(self, wall_start: float = 1000.0, mono_start: float = 0.0
-               ) -> Tuple[List[float], List[float], List[float], supervise.Timer]:
+               ) -> tuple[list[float], list[float], list[float], supervise.Timer]:
         wall = [wall_start]
         mono = [mono_start]
-        pauses: List[float] = []
+        pauses: list[float] = []
 
         def pause(seconds: float) -> None:
             pauses.append(seconds)
@@ -287,9 +289,9 @@ class SuperviseRunTests(Case):
     def test_ttl_reap_uses_wall_clock_and_require_due_guard(self) -> None:
         wall, mono, _, timer = self.clocks(1000.0, 0.0)
         self.store.save(make_entry(expires=1030.0))
-        seen_guards: List[Tuple[Optional[str], Optional[str]]] = []
+        seen_guards: list[tuple[str | None, str | None]] = []
 
-        def reaper(store: Store, ident: str, reason: str, **options: Any) -> Dict[str, Any]:
+        def reaper(store: Store, ident: str, reason: str, **options: Any) -> dict[str, Any]:
             guard = options["allowed"]
             seen_guards.append((
                 entry_module.guard_why(guard, make_entry(expires=1030.0), reason),
@@ -311,13 +313,13 @@ class SuperviseRunTests(Case):
     def test_backoff_report_failure_extend_reset_and_shortened_override(self) -> None:
         wall, mono, _, timer = self.clocks(1000.0, 0.0)
         self.store.save(make_entry(expires=1010.0))
-        attempts: List[Tuple[float, bool]] = []
+        attempts: list[tuple[float, bool]] = []
 
         def on_wait(dt: float) -> None:
             wall[0] += dt
             mono[0] += dt
 
-        def reaper_with_extend(store: Store, ident: str, reason: str, **options: Any) -> Dict[str, Any]:
+        def reaper_with_extend(store: Store, ident: str, reason: str, **options: Any) -> dict[str, Any]:
             attempts.append((mono[0], bool(options["report_failure"])))
             if len(attempts) <= 3:
                 return {"id": ident, "result": "failed", "reason": "ps failed", "pids": [], "how": ""}
@@ -344,9 +346,9 @@ class SuperviseRunTests(Case):
     def test_skipped_reap_clears_streak_without_notice(self) -> None:
         wall, mono, _, timer = self.clocks(1000.0, 0.0)
         self.store.save(make_entry(expires=1010.0))
-        calls: List[bool] = []
+        calls: list[bool] = []
 
-        def reaper(store: Store, ident: str, reason: str, **options: Any) -> Dict[str, Any]:
+        def reaper(store: Store, ident: str, reason: str, **options: Any) -> dict[str, Any]:
             calls.append(bool(options["report_failure"]))
             if len(calls) == 1:
                 return {"id": ident, "result": "failed", "reason": "ps failed", "pids": [], "how": ""}
@@ -379,13 +381,13 @@ class SuperviseRunTests(Case):
             wall[0] += dt
             mono[0] += dt
 
-        def on_refresh(_store: Store, _entry: Entry, _seen_at: float) -> Optional[str]:
+        def on_refresh(_store: Store, _entry: Entry, _seen_at: float) -> str | None:
             refreshes[0] += 1
             if refreshes[0] == 1:
                 raise procs.ProcError("ps failed")
             return None
 
-        def reaper(store: Store, ident: str, reason: str, **options: Any) -> Dict[str, Any]:
+        def reaper(store: Store, ident: str, reason: str, **options: Any) -> dict[str, Any]:
             store.update(ident, lambda e: e.update(state="reaped"))
             return {"id": ident, "result": "stopped", "reason": reason, "pids": [500], "how": "leader"}
 
@@ -420,9 +422,9 @@ class SuperviseRunTests(Case):
         # Driver that holds leader revives `gone` -> `running`
         _, _, _, timer = self.clocks(1000.0, 0.0)
         self.store.save(make_entry(expires=2000.0, state=entry_module.GONE, ended=999.0))
-        saw_states: List[str] = []
+        saw_states: list[str] = []
 
-        def on_refresh(_store: Store, current: Entry, _seen_at: float) -> Optional[str]:
+        def on_refresh(_store: Store, current: Entry, _seen_at: float) -> str | None:
             saw_states.append(str(current["state"]))
             return "done"
 

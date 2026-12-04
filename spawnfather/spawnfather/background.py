@@ -29,6 +29,7 @@ agent session, nothing above spawnfather but that one shell).
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import contextlib
 import json
 import os
@@ -38,7 +39,7 @@ import select
 import shlex
 import sys
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple, cast
+from typing import Any, Protocol, cast
 
 from . import entry as _entry
 from . import owner as _owner
@@ -48,15 +49,15 @@ from . import safety as _safety
 from . import settings as _settings
 from . import supervise as _supervise
 from .defaults import CLAIM_WINDOW, HANDSHAKE, NO_TTL, POLL_EVERY, WAKE
-from .errors import NOT_FOUND, REFUSED, Refused
 from .entry import Entry
+from .errors import NOT_FOUND, REFUSED, Refused
 from .state import Store, as_dict, read_json, write_atomic
 
 VERB = "background"
 QUIET = " >/dev/null 2>&1 </dev/null"
 
 
-def wanted(data: Mapping[str, Any]) -> Optional[str]:
+def wanted(data: Mapping[str, Any]) -> str | None:
     """The command of a Bash call to own on its own, or None."""
     if data.get("hook_event_name") != "PreToolUse" or data.get("tool_name") != "Bash":
         return None
@@ -132,7 +133,7 @@ def adopting_line(tool_use: str, command: str) -> str:
     return f"{command} {VERB} {shlex.quote(tool_use)}{QUIET}"
 
 
-def rewrite(data: Mapping[str, Any], store: Store, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+def rewrite(data: Mapping[str, Any], store: Store, now: float | None = None) -> dict[str, Any] | None:
     """The hook's answer to a background Bash call (the claim written), or None to leave the call alone."""
     command = wanted(data)
     if command is None:
@@ -146,7 +147,7 @@ def rewrite(data: Mapping[str, Any], store: Store, now: Optional[float] = None) 
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}
 
 
-def take_claim(store: Store, tool_use: str, session: Optional[str], now: float) -> Dict[str, Any]:
+def take_claim(store: Store, tool_use: str, session: str | None, now: float) -> dict[str, Any]:
     """The hook's claim for this call, marked used; Refused when there is none to take."""
     found = [path for path in store.claims_dir.glob(f"*/{tool_use}.json")
              if session is None or path.parent.name == session] \
@@ -166,8 +167,8 @@ def take_claim(store: Store, tool_use: str, session: Optional[str], now: float) 
     return claim
 
 
-def adopt(store: Store, tool_use: str, env: Mapping[str, str], now: Optional[float] = None,
-          watcher: Optional[Callable[[Store, Dict[str, Any]], None]] = None) -> int:
+def adopt(store: Store, tool_use: str, env: Mapping[str, str], now: float | None = None,
+          watcher: Callable[[Store, dict[str, Any]], None] | None = None) -> int:
     """`spawnfather background TOOL_USE_ID`: own the shell that runs this spawnfather (its parent) for the call the
     claim names, and leave a watcher on it (`start_watcher`). A subagent's call keeps running through turn ends
     until the session ends or its TTL expires (own.background_ttl). A main-session call has no TTL and ends with
@@ -195,7 +196,7 @@ def adopt(store: Store, tool_use: str, env: Mapping[str, str], now: Optional[flo
 
 # The watcher
 
-def start_watcher(store: Store, entry: Dict[str, Any]) -> None:
+def start_watcher(store: Store, entry: dict[str, Any]) -> None:
     """Fork a watcher on the entry's shell and return once it watches (or after HANDSHAKE seconds). The shell is this
     spawnfather's parent and waits for it, so the watcher puts its eye on that very process before the agent's
     command runs. The watcher leaves the shell's session and closes every file the shell gave it, so it neither
@@ -227,7 +228,7 @@ def start_watcher(store: Store, entry: Dict[str, Any]) -> None:
                 os.write(ready_w, b"1")
                 os.close(ready_w)
         watch(store, str(entry["id"]), int(entry["pid"]), str(entry["start"]), ready)
-    except BaseException:  # noqa: BLE001 - a watcher that fails only stops watching
+    except BaseException:
         pass
     os._exit(0)
 
@@ -243,15 +244,15 @@ def watchable() -> bool:
 class IdentityReader(Protocol):
     """Lookup callable matching `procs.identities` (injectable by tests)."""
 
-    def __call__(self, pids: List[int], command: bool = False) -> Dict[int, Any]: ...
+    def __call__(self, pids: list[int], command: bool = False) -> dict[int, Any]: ...
 
 
-def _live_daemons(store: Store, entry: Entry, table: _procs.Table) -> List[_procs.Proc]:
+def _live_daemons(store: Store, entry: Entry, table: _procs.Table) -> list[_procs.Proc]:
     """Live detached agent-browser daemons recorded on `entry` and their signallable descendants."""
     raw = entry.get("daemons") or []
     if not raw:
         return []
-    found: Dict[int, _procs.Proc] = {}
+    found: dict[int, _procs.Proc] = {}
     for item in raw:
         with contextlib.suppress(TypeError, ValueError):
             d_pid, d_start, d_cmd = item
@@ -274,7 +275,7 @@ class BackgroundDriver:
     max_wait = WAKE
     wait_first = True
 
-    def __init__(self, entry_id: str, watched: Dict[int, Tuple[str, int]], eyes: Events,
+    def __init__(self, entry_id: str, watched: dict[int, tuple[str, int]], eyes: Events,
                  reader: Callable[[], _procs.Table] = _procs.Table.read,
                  identities: IdentityReader = _procs.identities):
         self.entry_id = entry_id
@@ -282,8 +283,8 @@ class BackgroundDriver:
         self.eyes = eyes
         self.reader = reader
         self.identities = identities
-        self._events: List[Tuple[str, int]] = []
-        self._last_table: Optional[_procs.Table] = None
+        self._events: list[tuple[str, int]] = []
+        self._last_table: _procs.Table | None = None
 
     def notice(self, message: str) -> None:
         pass  # a background watcher has stdin/stdout/stderr on /dev/null
@@ -291,14 +292,14 @@ class BackgroundDriver:
     def holds_leader(self) -> bool:
         return False
 
-    def check_interrupt(self, store: Store, entry_id: str) -> Optional[bool]:
+    def check_interrupt(self, store: Store, entry_id: str) -> bool | None:
         return None
 
     def wait(self, timeout: float) -> None:
         self._last_table = None
         self._events = self.eyes.wait(timeout)
 
-    def refresh(self, store: Store, entry: Entry, seen_at: float) -> Optional[bool]:
+    def refresh(self, store: Store, entry: Entry, seen_at: float) -> bool | None:
         table = self.reader()
         self._last_table = table
         group = int(entry.get("pgid") or 0) if entry.get("group") else 0
@@ -313,7 +314,7 @@ class BackgroundDriver:
                 if current_identity is not None and current_identity[0] == proc.start:
                     self.watched[proc.pid] = (proc.start, proc.pgid)
                     table.procs[proc.pid] = proc._replace(cmd=current_identity[1])
-        running_by_pid: Dict[int, _procs.Proc] = {p: table.procs[p] for p in self.watched if p in table.procs}
+        running_by_pid: dict[int, _procs.Proc] = {p: table.procs[p] for p in self.watched if p in table.procs}
         new_daemons = _reap.daemons_started(entry, table, list(running_by_pid.values()))
         if new_daemons:
             updated = _entry.daemons(store, self.entry_id, new_daemons)
@@ -334,23 +335,23 @@ class BackgroundDriver:
         _entry.gone(store, self.entry_id, now=seen_at)
         return True
 
-    def finish_external(self, store: Store, entry: Optional[Entry]) -> bool:
+    def finish_external(self, store: Store, entry: Entry | None) -> bool:
         if entry is not None and entry.get("state") in (_entry.REAPED, _entry.FAILED):
             table = self._last_table if self._last_table is not None else self.reader()
             _stop_left(store, entry, table, self.watched)
         return True
 
-    def finish_ttl(self, store: Store, entry_id: str, result: Dict[str, Any]) -> bool:
+    def finish_ttl(self, store: Store, entry_id: str, result: dict[str, Any]) -> bool:
         return True
 
 
 def watch(store: Store, entry_id: str, pid: int, start: str, ready: Callable[[], None] = lambda: None,
-          mode: Optional[str] = None, eyes: Optional[Events] = None,
+          mode: str | None = None, eyes: Events | None = None,
           wall: Callable[[], float] = time.time, clock: Callable[[], float] = time.monotonic,
           pause: Callable[[float], None] = time.sleep,
           reader: Callable[[], _procs.Table] = _procs.Table.read,
-          reaper: Optional[Callable[..., Dict[str, Any]]] = None,
-          identities: Optional[IdentityReader] = None) -> None:
+          reaper: Callable[..., dict[str, Any]] | None = None,
+          identities: IdentityReader | None = None) -> None:
     """Follow the shell and what it leaves until none of it runs or the entry ends.
 
     The watched processes are the shell and, as they are found, the processes of its group and their descendants:
@@ -396,10 +397,10 @@ def watch(store: Store, entry_id: str, pid: int, start: str, ready: Callable[[],
     )
 
 
-def _joining(store: Store, entry: Entry, table: _procs.Table, watched: Dict[int, Tuple[str, int]], exited_group: bool,
-             seen_at: float) -> List[_procs.Proc]:
+def _joining(store: Store, entry: Entry, table: _procs.Table, watched: dict[int, tuple[str, int]], exited_group: bool,
+             seen_at: float) -> list[_procs.Proc]:
     """The processes that join the watched ones now (see `watch`)."""
-    found: Dict[int, _procs.Proc] = {}
+    found: dict[int, _procs.Proc] = {}
     group = int(entry.get("pgid") or 0) if entry.get("group") else 0
     if group:
         witness = any(held[1] == group for held in watched.values())  # alive in this very table
@@ -419,10 +420,10 @@ def _joining(store: Store, entry: Entry, table: _procs.Table, watched: Dict[int,
             if (claimed.get(p.pid) or (0, False))[0] < _reap.DIRECT]
 
 
-def _stop_left(store: Store, entry: Entry, table: _procs.Table, watched: Dict[int, Tuple[str, int]]) -> None:
+def _stop_left(store: Store, entry: Entry, table: _procs.Table, watched: dict[int, tuple[str, int]]) -> None:
     """The entry ended while some of it runs: stop what the reap policy allows of the watched processes (pid and
     start time as watched, the command as it is now, all read again just before each signal)."""
-    left_by_pid: Dict[int, _procs.Proc] = {
+    left_by_pid: dict[int, _procs.Proc] = {
         p: table.procs[p] for p in watched if p in table.procs and table.alive(p, watched[p][0])
     }
     for proc in _live_daemons(store, entry, table):
@@ -437,8 +438,8 @@ def _stop_left(store: Store, entry: Entry, table: _procs.Table, watched: Dict[in
         _reap.stop(targets, _settings.value("reap.grace", store.root))
 
 
-def _entry_supervised(store: Store, entry_id: str, supervisor: Dict[str, Any]) -> None:
-    def change(e: Any) -> Optional[bool]:
+def _entry_supervised(store: Store, entry_id: str, supervisor: dict[str, Any]) -> None:
+    def change(e: Any) -> bool | None:
         if e.get("state") != _entry.RUNNING:
             return False
         e["supervisor"] = supervisor
@@ -456,7 +457,7 @@ class Events(Protocol):
 
     def add(self, pid: int) -> bool: ...
 
-    def wait(self, timeout: float) -> List[Tuple[str, int]]: ...
+    def wait(self, timeout: float) -> list[tuple[str, int]]: ...
 
 
 def _kq(name: str) -> int:
@@ -474,8 +475,8 @@ class Eyes:
                              "pidfd" if hasattr(os, "pidfd_open") else "poll")
         self.precise = self.mode in ("kqueue", "pidfd")
         self.queue: Any = _SELECT.kqueue() if self.mode == "kqueue" else None
-        self.fds: Dict[int, int] = {}  # pidfd -> pid
-        self.commands: Dict[int, Tuple[str, str]] = {}  # pid -> (start, command) as last looked at
+        self.fds: dict[int, int] = {}  # pidfd -> pid
+        self.commands: dict[int, tuple[str, str]] = {}  # pid -> (start, command) as last looked at
 
     def add(self, pid: int) -> bool:
         """Watch `pid` from now on; False when it no longer runs."""
@@ -495,10 +496,10 @@ class Eyes:
             return False
         return True
 
-    def wait(self, timeout: float) -> List[Tuple[str, int]]:
+    def wait(self, timeout: float) -> list[tuple[str, int]]:
         """The events that came within `timeout` seconds: ("exec" | "exit", pid); [] on a quiet wake."""
         if self.mode == "kqueue":
-            found: List[Tuple[str, int]] = []
+            found: list[tuple[str, int]] = []
             for event in self.queue.control(None, 64, timeout):
                 if event.fflags & _kq("KQ_NOTE_EXIT"):
                     found.append(("exit", int(event.ident)))
@@ -512,8 +513,8 @@ class Eyes:
             if found or time.monotonic() >= deadline:
                 return found
 
-    def _looked(self, pause: float) -> List[Tuple[str, int]]:
-        found: List[Tuple[str, int]] = []
+    def _looked(self, pause: float) -> list[tuple[str, int]]:
+        found: list[tuple[str, int]] = []
         if self.mode == "pidfd" and self.fds:
             readable, _, _ = select.select(list(self.fds), [], [], pause)
             for fd in readable:
@@ -535,7 +536,7 @@ class Eyes:
         return found
 
 
-def answer(output: Dict[str, Any]) -> None:
+def answer(output: dict[str, Any]) -> None:
     """The hook's one line of stdout."""
     sys.stdout.write(json.dumps(output) + "\n")
     sys.stdout.flush()

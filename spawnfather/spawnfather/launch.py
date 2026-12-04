@@ -15,6 +15,8 @@ ends or its TTL passes.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+import contextlib
 import os
 from pathlib import Path
 import shlex
@@ -22,7 +24,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, TextIO, Tuple, cast
+from typing import Any, TextIO, cast
 
 from . import entry as _entry
 from . import events as _events
@@ -31,9 +33,10 @@ from . import procs as _procs
 from . import reap as _reap
 from . import safety as _safety
 from . import supervise as _supervise
-from .errors import NOT_FOUND, REFUSED, Refused
 from .defaults import DETACH_WAIT, KNOWN_EVERY, POLL, SIGNAL_GRACE
-from .entry import Entry, new as new_entry
+from .entry import Entry
+from .entry import new as new_entry
+from .errors import NOT_FOUND, REFUSED, Refused
 from .release import PACKAGE_ROOT
 from .state import Store
 from .text import duration
@@ -41,7 +44,7 @@ from .text import duration
 retry_delay = _supervise.retry_delay
 
 
-def self_command(*args: str) -> List[str]:
+def self_command(*args: str) -> list[str]:
     """This spawnfather's own command line for a helper process (the supervisor, a detached reaper)."""
     code = f"import sys; sys.path.insert(0, {PACKAGE_ROOT!r}); from spawnfather.cli import main; sys.exit(main())"
     return [sys.executable, "-c", code, *args]
@@ -52,19 +55,15 @@ def end_child(child: subprocess.Popen[bytes], grace: float = SIGNAL_GRACE) -> No
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
         if child.poll() is not None:
             break
-        try:
+        with contextlib.suppress(OSError):
             os.killpg(child.pid, sig)
-        except OSError:
-            pass
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             child.wait(wait)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 def record_child(store: Store, entry_id: str, child: subprocess.Popen[bytes], supervisor: int,
-                 timer: Optional[_supervise.Timer] = None,
-                 reader: Optional[Callable[[], _procs.Table]] = None) -> Optional[Entry]:
+                 timer: _supervise.Timer | None = None,
+                 reader: Callable[[], _procs.Table] | None = None) -> Entry | None:
     """Fill in the leader's identity right after it started (Popen returns once the exec succeeded). Without a
     readable process table, or when the entry stopped starting meanwhile (a reap of its owner), the child is
     stopped and the entry fails: an entry whose identity is unknown could never be reaped safely."""
@@ -101,10 +100,10 @@ class ChildDriver:
     wait_first = False
 
     def __init__(self, entry_id: str, child: subprocess.Popen[bytes], *, quiet: bool = False,
-                 attached: bool = True, catcher: Optional["Catcher"] = None,
-                 timer: Optional[_supervise.Timer] = None,
-                 reaper: Optional[_supervise.Reaper] = None,
-                 reader: Optional[Callable[[], _procs.Table]] = None):
+                 attached: bool = True, catcher: Catcher | None = None,
+                 timer: _supervise.Timer | None = None,
+                 reaper: _supervise.Reaper | None = None,
+                 reader: Callable[[], _procs.Table] | None = None):
         self.id = entry_id
         self.child = child
         self.quiet = quiet
@@ -114,14 +113,14 @@ class ChildDriver:
         self.reaper = reaper or _reap.reap
         self.reader = reader or _procs.Table.read
         self.next_known = self.timer.clock() + KNOWN_EVERY
-        self.code: Optional[int] = None
+        self.code: int | None = None
         self._exit_handled = False
 
     def notice(self, message: str) -> None:
         if not self.quiet:
             print(f"spawnfather: {message}", file=sys.stderr, flush=True)
 
-    def _poll_child(self) -> Optional[int]:
+    def _poll_child(self) -> int | None:
         if self.code is None:
             self.code = self.child.poll()
         return self.code
@@ -129,7 +128,7 @@ class ChildDriver:
     def holds_leader(self) -> bool:
         return self._poll_child() is None
 
-    def check_interrupt(self, store: Store, entry_id: str) -> Optional[int]:
+    def check_interrupt(self, store: Store, entry_id: str) -> int | None:
         signalled = self.catcher.signum
         if signalled is None:
             return None
@@ -145,12 +144,12 @@ class ChildDriver:
     def wait(self, timeout: float) -> None:
         self.timer.pause(timeout)
 
-    def refresh_members(self, store: Store, code: Optional[int], now: Optional[float] = None
-                        ) -> Tuple[Optional[Entry], bool, int]:
+    def refresh_members(self, store: Store, code: int | None, now: float | None = None
+                        ) -> tuple[Entry | None, bool, int]:
         """Refresh `known` and `daemons`. Raises `ProcError` when the process table cannot be read."""
         table = self.reader()
 
-        def members_of(e: Entry) -> List[_procs.Proc]:
+        def members_of(e: Entry) -> list[_procs.Proc]:
             # While our child runs unwaited its pid cannot be reused: it is the leader whatever command it shows now
             # (a launcher such as /usr/bin/python3 execs another program), and known_seen records that command.
             members, _ = _reap.members(e, table, ours=code is None and self.child.poll() is None)
@@ -166,7 +165,7 @@ class ChildDriver:
                           {"exit": code})
         return updated, done, left
 
-    def refresh(self, store: Store, entry: Entry, seen_at: float) -> Optional[int]:
+    def refresh(self, store: Store, entry: Entry, seen_at: float) -> int | None:
         code = self._poll_child()
         exited_now = code is not None and not self._exit_handled
         if not exited_now and self.timer.clock() < self.next_known:
@@ -184,13 +183,13 @@ class ChildDriver:
                 return status(code)
         return None
 
-    def finish_external(self, store: Store, entry: Optional[Entry]) -> int:
+    def finish_external(self, store: Store, entry: Entry | None) -> int:
         if self._poll_child() is None:
             end_child(self.child)  # ended on the record (reaped, failed) while ours still runs
             self.code = self.child.poll()
         return status(self.code)
 
-    def finish_ttl(self, store: Store, entry_id: str, result: Dict[str, Any]) -> int:
+    def finish_ttl(self, store: Store, entry_id: str, result: dict[str, Any]) -> int:
         self.notice(f"{entry_id} reached its TTL: {result['result']}")
         if self._poll_child() is None:
             end_child(self.child)
@@ -204,10 +203,10 @@ class Supervisor:
     `reaper` and `reader`."""
 
     def __init__(self, store: Store, entry_id: str, child: subprocess.Popen[bytes], quiet: bool = False,
-                 attached: bool = True, catcher: Optional["Catcher"] = None,
+                 attached: bool = True, catcher: Catcher | None = None,
                  clock: Callable[[], float] = time.monotonic, pause: Callable[[float], None] = time.sleep,
-                 reaper: Optional[Callable[..., Dict[str, Any]]] = None, wall: Callable[[], float] = time.time,
-                 reader: Optional[Callable[[], _procs.Table]] = None):
+                 reaper: Callable[..., dict[str, Any]] | None = None, wall: Callable[[], float] = time.time,
+                 reader: Callable[[], _procs.Table] | None = None):
         self.store, self.id, self.child, self.quiet, self.attached = store, entry_id, child, quiet, attached
         self.timer = _supervise.Timer(clock=clock, wall=wall, pause=pause)
         self.reaper = reaper or _reap.reap
@@ -231,7 +230,7 @@ class Supervisor:
             self.store, self.id, self.driver, timer=self.timer, reaper=self.reaper, reader=self.reader,
         )
 
-    def refresh(self, code: Optional[int]) -> Tuple[bool, int]:
+    def refresh(self, code: int | None) -> tuple[bool, int]:
         """Refresh `known`. Returns (the entry exited: the leader is gone and nothing of it remains, how many
         processes remain)."""
         try:
@@ -245,7 +244,7 @@ class Catcher:
     """SIGTERM, SIGINT and SIGHUP noted from before the command starts, so none is lost in between."""
 
     def __init__(self) -> None:
-        self.signum: Optional[int] = None
+        self.signum: int | None = None
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, self.handle)
 
@@ -253,16 +252,16 @@ class Catcher:
         self.signum = signum
 
 
-def status(code: Optional[int]) -> int:
+def status(code: int | None) -> int:
     """A shell's exit status for a child's return code (a signal -N is 128 + N)."""
     if code is None:
         return 1
     return code if code >= 0 else 128 - code
 
 
-def own(store: Store, argv: List[str], ttl: float, keep: str, label: Optional[str], env: Mapping[str, str],
-        detach: bool = False, log: Optional[str] = None, quiet: bool = False, agent: Optional[str] = None,
-        lane: Optional[str] = None) -> int:
+def own(store: Store, argv: list[str], ttl: float, keep: str, label: str | None, env: Mapping[str, str],
+        detach: bool = False, log: str | None = None, quiet: bool = False, agent: str | None = None,
+        lane: str | None = None) -> int:
     cwd = os.getcwd()
     who = _owner.resolve(env, _procs.read_or_none(), cwd, store, ["own", *argv], lane, agent)
     entry = new_entry(store, argv, ttl, keep, label, who, "detached" if detach else "attached", cwd)
@@ -287,7 +286,7 @@ def own(store: Store, argv: List[str], ttl: float, keep: str, label: Optional[st
     return Supervisor(store, entry["id"], child, quiet, catcher=catcher).run()
 
 
-def announce(entry: Entry, pid: int, out: Optional[TextIO] = None) -> None:
+def announce(entry: Entry, pid: int, out: TextIO | None = None) -> None:
     keep = "" if entry["keep"] == "owner" else f", kept for the {entry['keep']}"
     note = f" ({entry.get('claim_note')})" if entry.get("claim_note") else ""
     log = f", log {entry['log']}" if entry.get("log") else ""
@@ -297,8 +296,8 @@ def announce(entry: Entry, pid: int, out: Optional[TextIO] = None) -> None:
 
 
 def start_detached(store: Store, entry: Entry, quiet: bool,
-                   timer: Optional[_supervise.Timer] = None,
-                   starter: Optional[Callable[[Entry, Path], None]] = None) -> int:
+                   timer: _supervise.Timer | None = None,
+                   starter: Callable[[Entry, Path], None] | None = None) -> int:
     if entry["log"] is None:
         raise ValueError(f"{entry['id']}: a detached entry needs a log")  # own --detach always gives it one
     log = Path(entry["log"])
@@ -311,7 +310,7 @@ def start_detached(store: Store, entry: Entry, quiet: bool,
                              start_new_session=True, close_fds=True, cwd=entry["cwd"])
     timer = timer or _supervise.Timer()
 
-    def check() -> Optional[int]:
+    def check() -> int | None:
         current = store.load(entry["id"])
         if current is not None and current.get("state") == _entry.FAILED:
             print(f"spawnfather: cannot start {shlex.join(entry['argv'])}: {current.get('error')}", file=sys.stderr)
@@ -354,8 +353,8 @@ def supervise(store: Store, entry_id: str) -> int:
     return code
 
 
-def adopt(store: Store, pid: int, ttl: float, keep: str, label: Optional[str], env: Mapping[str, str],
-          lane: Optional[str] = None, agent: Optional[str] = None) -> int:
+def adopt(store: Store, pid: int, ttl: float, keep: str, label: str | None, env: Mapping[str, str],
+          lane: str | None = None, agent: str | None = None) -> int:
     """`spawnfather adopt`: record a running process (and, when it leads its own group, that group) as owned."""
     try:
         table = _procs.Table.read()
@@ -371,9 +370,9 @@ def adopt(store: Store, pid: int, ttl: float, keep: str, label: Optional[str], e
     return 0
 
 
-def adopt_process(store: Store, pid: int, table: _procs.Table, ttl: float, keep: str, label: Optional[str],
-                  who: Dict[str, Any], argv: Optional[List[str]] = None, own_parent: bool = False,
-                  extra: Optional[Dict[str, Any]] = None, now: Optional[float] = None) -> Entry:
+def adopt_process(store: Store, pid: int, table: _procs.Table, ttl: float, keep: str, label: str | None,
+                  who: dict[str, Any], argv: list[str] | None = None, own_parent: bool = False,
+                  extra: dict[str, Any] | None = None, now: float | None = None) -> Entry:
     """The one adoption, for `adopt` and a background call's shell (background.py): the refusals of
     safety.adopt_refusal (`own_parent`: `pid` may be this process's parent, the one ancestor), the entry for `who`
     with the process and its descendants as known members (`argv` shown for it, default its command; `extra` fields

@@ -1,8 +1,6 @@
 """How a spawnfather command refuses (docs/cli.md), backed by `fathers_common.errors` (fathers#117)."""
 from __future__ import annotations
 
-from typing import Optional
-
 from fathers_common import errors as _common
 from fathers_common.errors import (
     FAILED,
@@ -30,10 +28,10 @@ def say(text: str) -> None:
     _common.say(TOOL, text)
 
 
-def pointer(command: Optional[str]) -> str:
+def pointer(command: str | None) -> str:
     return _common.pointer(TOOL, command)
 
 
-def refuse(error: Refused, command: Optional[str] = None) -> int:
+def refuse(error: Refused, command: str | None = None) -> int:
     """Print `error` the one way docs/cli.md asks and return its exit code."""
     return _common.refuse(TOOL, error, command)

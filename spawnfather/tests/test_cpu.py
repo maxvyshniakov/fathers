@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any
 import unittest
 
 from support import Case, proc, table
@@ -52,13 +52,13 @@ class AttributionTests(Case):
             proc(401, ppid=400, cmd="Spotify Helper", cpu=30.0), proc(500, cmd="idle", cpu=0.0),
             moment=NOW)
 
-    def lease(self, here: procs.Table, **fields: Any) -> Dict[str, Any]:
+    def lease(self, here: procs.Table, **fields: Any) -> dict[str, Any]:
         holder = here.get(200)
         assert holder is not None
         return {"id": "0000000001-200", "label": "jf-1 build", "pid": 200, "start": local_start(holder.start),
                 "tree": [200, 201], **fields}
 
-    def report(self, here: procs.Table, leases: Any) -> Dict[str, Any]:
+    def report(self, here: procs.Table, leases: Any) -> dict[str, Any]:
         rules = [cpu.entry_rule({"j000001": ("web", [here.procs[100], here.procs[101]])})]
         if leases is not None:
             rules.append(cpu.lease_rule(leases, here))
@@ -104,7 +104,7 @@ class AttributionTests(Case):
 
 
 class SlotfatherTests(Case):
-    def fake_slotfather(self, entries: List[Any], code: int = 0) -> Path:
+    def fake_slotfather(self, entries: list[Any], code: int = 0) -> Path:
         path = self.tmp / "bin" / "slotfather"
         path.parent.mkdir(exist_ok=True)
         path.write_text(f"#!{sys.executable}\nimport sys\nprint({json.dumps(json.dumps({'v': 2, 'entries': entries}))})"

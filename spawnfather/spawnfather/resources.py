@@ -28,6 +28,7 @@ unowned processes working inside, see `stop_inside`).
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import copy
 import json
 import os
@@ -37,14 +38,14 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, TextIO, Tuple, cast
+from typing import Any, TextIO, cast
 
 from . import entry as _entry
+from . import errors as _errors
 from . import events as _events
 from . import procs as _procs
 from . import reap as _reap
 from . import safety as _safety
-from . import errors as _errors
 from .defaults import CREATE_TIMEOUT, NO_TTL, RESOURCE_TIMEOUT, SETTLE, STOP_TIMEOUT
 from .entry import Entry
 from .state import Store, as_dict, as_list
@@ -67,7 +68,7 @@ def stp_main(cmd: str) -> bool:
         return re.search(re.escape(only) + r"(\s|$)", cmd) is not None
     return STP_MAIN.search(cmd) is not None
 
-Listing = Optional[Dict[str, Dict[str, Any]]]
+Listing = dict[str, dict[str, Any]] | None
 
 
 class Refused(ValueError):
@@ -77,20 +78,20 @@ class Refused(ValueError):
 class Ran:
     """One command's outcome: code None when it could not run or timed out (`error` says which)."""
 
-    def __init__(self, code: Optional[int], out: str = "", err: str = "", error: str = ""):
+    def __init__(self, code: int | None, out: str = "", err: str = "", error: str = ""):
         self.code, self.out, self.err, self.error = code, out, err, error
 
     def why(self) -> str:
         return self.error or (self.err.strip() or self.out.strip())[:300] or f"exit {self.code}"
 
 
-def tool(name: str) -> Optional[str]:
+def tool(name: str) -> str | None:
     """A command on PATH, else in the usual install places (launchd's PATH can be short)."""
     return shutil.which(name) or shutil.which(name, path=os.pathsep.join(EXTRA_PATH))
 
 
-def run(argv: List[str], timeout: float = RESOURCE_TIMEOUT, env: Optional[Mapping[str, str]] = None,
-        stdin: Optional[str] = None) -> Ran:
+def run(argv: list[str], timeout: float = RESOURCE_TIMEOUT, env: Mapping[str, str] | None = None,
+        stdin: str | None = None) -> Ran:
     """argv as given, never through a shell, with a timeout; no stdin unless `stdin` is given."""
     found = tool(argv[0]) if "/" not in argv[0] else argv[0]
     if not found:
@@ -116,22 +117,22 @@ class Kind:
     reports = True  # whether the sweep reports unowned resources of this kind
     lists = True  # whether one listing tells every resource's liveness (Snapshot.alive passes it)
 
-    def prepare(self, argv: List[str]) -> None:
+    def prepare(self, argv: list[str]) -> None:
         """Before `own --kind` runs its command: what the listings that follow need to know of it."""
 
-    def check(self, resource: Mapping[str, Any]) -> Optional[str]:
+    def check(self, resource: Mapping[str, Any]) -> str | None:
         """Why a stop would be refused now, or None: what a dry run reports."""
         return None
 
-    def listing(self, table: Optional[_procs.Table]) -> Listing:
+    def listing(self, table: _procs.Table | None) -> Listing:
         return None
 
-    def alive(self, resource: Mapping[str, Any], listed: Listing, table: Optional[_procs.Table]) -> Optional[bool]:
+    def alive(self, resource: Mapping[str, Any], listed: Listing, table: _procs.Table | None) -> bool | None:
         if listed is None:
             return None
         return str(resource.get("id")) in listed
 
-    def resolve(self, given: str, listed: Listing) -> Dict[str, Any]:
+    def resolve(self, given: str, listed: Listing) -> dict[str, Any]:
         """The resource record for an id given on the command line. Refused when there is none, with docs/cli.md's
         code: 2 (errors.Usage) for an id that cannot name one, 6 when none runs, 3 when the state refuses it, 1
         when it cannot be told."""
@@ -141,10 +142,10 @@ class Kind:
             return {"kind": self.name, "id": given, **listed[given]}
         raise _errors.Refused(f"no running {self.name} {given}", _errors.NOT_FOUND)
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         raise NotImplementedError
 
-    def named(self, argv: List[str], out: str) -> List[str]:
+    def named(self, argv: list[str], out: str) -> list[str]:
         """Ids the creating command names (its arguments, its output), most likely first."""
         return []
 
@@ -152,7 +153,7 @@ class Kind:
 class Simulator(Kind):
     name = "simulator"
 
-    def listing(self, table: Optional[_procs.Table]) -> Listing:
+    def listing(self, table: _procs.Table | None) -> Listing:
         ran = run(["xcrun", "simctl", "list", "-j", "devices"])
         if ran.code != 0:
             return None
@@ -160,7 +161,7 @@ class Simulator(Kind):
             data = json.loads(ran.out)
         except ValueError:
             return None
-        found: Dict[str, Dict[str, Any]] = {}
+        found: dict[str, dict[str, Any]] = {}
         for runtime, devices in as_dict(as_dict(data).get("devices")).items():
             for device in map(as_dict, as_list(devices)):
                 udid = device.get("udid")
@@ -168,27 +169,27 @@ class Simulator(Kind):
                     found[udid] = {"name": device.get("name"), "runtime": runtime.rsplit(".", 1)[-1]}
         return found
 
-    def resolve(self, given: str, listed: Listing) -> Dict[str, Any]:
+    def resolve(self, given: str, listed: Listing) -> dict[str, Any]:
         if not UDID.match(given):
             raise _errors.Usage(f"not a simulator UDID: {given!r} (xcrun simctl list devices shows them)",
                                 "own-resource")
         return super().resolve(given.upper(), listed)
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         return [["xcrun", "simctl", "shutdown", str(resource["id"])]]
 
-    def named(self, argv: List[str], out: str) -> List[str]:
+    def named(self, argv: list[str], out: str) -> list[str]:
         return [word.upper() for word in argv if UDID.match(word)]
 
 
 class Docker(Kind):
     name = "docker"
 
-    def listing(self, table: Optional[_procs.Table]) -> Listing:
+    def listing(self, table: _procs.Table | None) -> Listing:
         ran = run(["docker", "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"])
         if ran.code != 0:
             return None
-        found: Dict[str, Dict[str, Any]] = {}
+        found: dict[str, dict[str, Any]] = {}
         for line in ran.out.splitlines():
             parts = line.split("\t")
             if parts and CONTAINER.match(parts[0]):
@@ -196,7 +197,7 @@ class Docker(Kind):
                                    "image": parts[2] if len(parts) > 2 else None}
         return found
 
-    def resolve(self, given: str, listed: Listing) -> Dict[str, Any]:
+    def resolve(self, given: str, listed: Listing) -> dict[str, Any]:
         ran = run(["docker", "inspect", "--type", "container", "--format", "{{.Id}}\t{{.Name}}", given])
         if ran.code != 0:  # None: docker could not run; else it answered that there is no such container
             raise _errors.Refused(f"docker inspect {given}: {ran.why()}",
@@ -211,13 +212,13 @@ class Docker(Kind):
         return {"kind": self.name, "id": full, "name": name.lstrip("/") or None,
                 **({"image": listed[full].get("image")} if listed else {})}
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         steps = [["docker", "stop", "-t", str(int(max(1, grace))), str(resource["id"])]]
         if resource.get("remove"):
             steps.append(["docker", "rm", str(resource["id"])])
         return steps
 
-    def named(self, argv: List[str], out: str) -> List[str]:
+    def named(self, argv: list[str], out: str) -> list[str]:
         lines = [line.strip() for line in out.splitlines() if CONTAINER.match(line.strip())]
         return lines[-1:]
 
@@ -225,7 +226,7 @@ class Docker(Kind):
 class TailscaleServe(Kind):
     name = "tailscale-serve"
 
-    def listing(self, table: Optional[_procs.Table]) -> Listing:
+    def listing(self, table: _procs.Table | None) -> Listing:
         ran = run(["tailscale", "serve", "status", "--json"])
         if ran.code != 0:
             return None
@@ -237,13 +238,13 @@ class TailscaleServe(Kind):
             return None
         return routes(as_dict(data)) if isinstance(data, dict) else None
 
-    def resolve(self, given: str, listed: Listing) -> Dict[str, Any]:
+    def resolve(self, given: str, listed: Listing) -> dict[str, Any]:
         if not ROUTE.match(given):
             raise _errors.Usage(f"not a serve route: {given!r} (PROTO:PORT or PROTO:PORT/PATH, like https:6475)",
                                 "own-resource")
         return super().resolve(given, listed)
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         found = ROUTE.match(str(resource["id"]))
         if not found:
             raise ValueError(f"not a serve route: {resource['id']!r}")
@@ -253,13 +254,13 @@ class TailscaleServe(Kind):
             argv.append(f"--set-path={path}")
         return [argv + ["off", "--yes"]]
 
-    def named(self, argv: List[str], out: str) -> List[str]:
+    def named(self, argv: list[str], out: str) -> list[str]:
         """The route a `tailscale serve` command sets: its --PROTO=PORT (or --PROTO PORT) and --set-path, else the
         default `https:443` (`tailscale serve --bg 6475`)."""
         if "serve" not in argv:
             return []
         words = argv[argv.index("serve") + 1:]
-        options: Dict[str, str] = {}
+        options: dict[str, str] = {}
         for index, word in enumerate(words):
             name, equals, value = word.partition("=")
             if not equals and name in ("--https", "--http", "--tcp", "--tls-terminated-tcp", "--set-path") \
@@ -278,9 +279,9 @@ class TailscaleServe(Kind):
         return [route] if ROUTE.match(route) else []
 
 
-def routes(status: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+def routes(status: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """`tailscale serve status --json` as route ids: one per web handler path, one per TCP forward."""
-    found: Dict[str, Dict[str, Any]] = {}
+    found: dict[str, dict[str, Any]] = {}
     ports = as_dict(status.get("TCP"))
     web = as_dict(status.get("Web"))
     for port, value in ports.items():
@@ -312,18 +313,18 @@ class SafariTP(Kind):
     name = "safari-tp"
     reports = False  # a person's own browser as often as an agent's: not reported
 
-    def listing(self, table: Optional[_procs.Table]) -> Listing:
+    def listing(self, table: _procs.Table | None) -> Listing:
         if table is None:
             return None
         return {str(p.pid): {"pid": p.pid, "start": p.start, "name": "Safari Technology Preview"}
                 for p in table.procs.values() if p.uid == os.getuid() and stp_main(p.cmd)}
 
-    def alive(self, resource: Mapping[str, Any], listed: Listing, table: Optional[_procs.Table]) -> Optional[bool]:
+    def alive(self, resource: Mapping[str, Any], listed: Listing, table: _procs.Table | None) -> bool | None:
         if table is None:
             return None
         return table.alive(resource.get("pid"), resource.get("start"))
 
-    def resolve(self, given: str, listed: Listing) -> Dict[str, Any]:
+    def resolve(self, given: str, listed: Listing) -> dict[str, Any]:
         if listed is not None and given in (STP_BUNDLE, "safari-tp"):
             if len(listed) != 1:
                 raise _errors.Usage(f"{len(listed)} instances run; name one by its pid", "own-resource")
@@ -332,7 +333,7 @@ class SafariTP(Kind):
             raise _errors.Usage(f"safari-tp takes --id PID (of its main process) or {STP_BUNDLE}", "own-resource")
         return super().resolve(given, listed)
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         table = _table()
         listed = self.listing(table)
         if listed is None:
@@ -349,14 +350,14 @@ class Command(Kind):
     reports = False
     lists = False
 
-    def alive(self, resource: Mapping[str, Any], listed: Listing, table: Optional[_procs.Table]) -> Optional[bool]:
+    def alive(self, resource: Mapping[str, Any], listed: Listing, table: _procs.Table | None) -> bool | None:
         argv = resource.get("alive")
         if not isinstance(argv, list) or not argv:
             return None
         ran = run([str(word) for word in as_list(argv)])
         return True if ran.code == 0 else False if ran.code == 1 else None
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         return [[str(word) for word in as_list(resource.get("stop"))]]
 
 
@@ -370,12 +371,12 @@ class Worktree(Kind):
     lists = False
 
     def __init__(self) -> None:
-        self.where: Optional[str] = None
+        self.where: str | None = None
 
-    def prepare(self, argv: List[str]) -> None:
+    def prepare(self, argv: list[str]) -> None:
         self.where = _worktrees_where(argv)
 
-    def listing(self, table: Optional[_procs.Table]) -> Listing:
+    def listing(self, table: _procs.Table | None) -> Listing:
         from . import worktrees
         items = worktrees.listing(self.where or os.getcwd())
         if items is None:
@@ -385,7 +386,7 @@ class Worktree(Kind):
         return {str(i["path"]): {"repo": repo, "common": common, "branch": i.get("branch")}
                 for i in items if not i.get("main")}
 
-    def alive(self, resource: Mapping[str, Any], listed: Listing, table: Optional[_procs.Table]) -> Optional[bool]:
+    def alive(self, resource: Mapping[str, Any], listed: Listing, table: _procs.Table | None) -> bool | None:
         """Gone when its repository no longer lists it, or when the repository there is another one (a different
         common git dir): nothing of the recorded one is left to remove."""
         from . import worktrees
@@ -398,7 +399,7 @@ class Worktree(Kind):
             return False
         return os.path.isdir(path) and any(i.get("path") == path for i in items)
 
-    def resolve(self, given: str, listed: Listing) -> Dict[str, Any]:
+    def resolve(self, given: str, listed: Listing) -> dict[str, Any]:
         from . import worktrees
         path = os.path.realpath(os.path.expanduser(given))
         items = worktrees.listing(path) if os.path.isdir(path) else None
@@ -411,12 +412,12 @@ class Worktree(Kind):
         return {"kind": self.name, "id": path, "repo": repo, "common": worktrees.common_dir(repo),
                 "branch": item.get("branch")}
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         from . import worktrees
         return worktrees.plan(resource, exclude=as_list(resource.get("_exclude")),
                               evidence=worktrees.Evidence.of(resource.get("_evidence")))
 
-    def check(self, resource: Mapping[str, Any]) -> Optional[str]:
+    def check(self, resource: Mapping[str, Any]) -> str | None:
         from . import worktrees
         try:
             worktrees.plan(resource, exclude=as_list(resource.get("_exclude")),
@@ -425,7 +426,7 @@ class Worktree(Kind):
             return str(error)
         return None
 
-    def named(self, argv: List[str], out: str) -> List[str]:
+    def named(self, argv: list[str], out: str) -> list[str]:
         """The path a `git [-C DIR] worktree add [OPTIONS] PATH [COMMIT]` names, made absolute."""
         words = argv[1:] if argv and os.path.basename(argv[0]) == "git" else []
         if "worktree" not in words:
@@ -461,13 +462,13 @@ class Dir(Kind):
     reports = False
     lists = False
 
-    def alive(self, resource: Mapping[str, Any], listed: Listing, table: Optional[_procs.Table]) -> Optional[bool]:
+    def alive(self, resource: Mapping[str, Any], listed: Listing, table: _procs.Table | None) -> bool | None:
         path = str(resource.get("id"))
         if not os.path.lexists(path):
             return False
         return True if os.path.isdir(path) or os.path.islink(path) else None
 
-    def resolve(self, given: str, listed: Listing) -> Dict[str, Any]:
+    def resolve(self, given: str, listed: Listing) -> dict[str, Any]:
         from . import dirs
         absolute = os.path.abspath(os.path.expanduser(given))
         if os.path.islink(absolute):
@@ -480,12 +481,12 @@ class Dir(Kind):
             raise _errors.Refused(f"{path}: {why}", _errors.REFUSED)
         return {"kind": self.name, "id": path}
 
-    def stop(self, resource: Mapping[str, Any], grace: float) -> List[List[str]]:
+    def stop(self, resource: Mapping[str, Any], grace: float) -> list[list[str]]:
         from . import dirs
         return dirs.plan(resource, exclude=as_list(resource.get("_exclude")),
                          evidence=dirs.Evidence.of(resource.get("_evidence")))
 
-    def check(self, resource: Mapping[str, Any]) -> Optional[str]:
+    def check(self, resource: Mapping[str, Any]) -> str | None:
         try:
             self.stop(resource, 0.0)
         except Refused as error:
@@ -493,10 +494,10 @@ class Dir(Kind):
         return None
 
 
-def _worktrees_where(argv: List[str]) -> Optional[str]:
+def _worktrees_where(argv: list[str]) -> str | None:
     """The folder a `git -C DIR ...` command runs in, or None (the current one)."""
     words = argv[1:] if argv and os.path.basename(argv[0]) == "git" else []
-    where: Optional[str] = None
+    where: str | None = None
     for index, word in enumerate(words[:-1]):
         if word == "worktree":
             break
@@ -505,7 +506,7 @@ def _worktrees_where(argv: List[str]) -> Optional[str]:
     return where
 
 
-KINDS: Dict[str, Kind] = {k.name: k for k in (Simulator(), Docker(), TailscaleServe(), SafariTP(), Command(),
+KINDS: dict[str, Kind] = {k.name: k for k in (Simulator(), Docker(), TailscaleServe(), SafariTP(), Command(),
                                                Worktree(), Dir())}
 FOLDERS = ("worktree", "dir")  # the kinds a reap takes the requester's evidence for (fathers#171)
 WRAPPABLE = ("simulator", "docker", "tailscale-serve", "safari-tp", "worktree")
@@ -518,29 +519,29 @@ def key(resource: Mapping[str, Any]) -> str:
 class Snapshot:
     """Each kind listed at most once per pass (a sweep, a list)."""
 
-    def __init__(self, table: Optional[_procs.Table]):
+    def __init__(self, table: _procs.Table | None):
         self.table = table
-        self.listed: Dict[str, Listing] = {}
+        self.listed: dict[str, Listing] = {}
 
     def listing(self, kind: str) -> Listing:
         if kind not in self.listed:
             self.listed[kind] = KINDS[kind].listing(self.table) if kind in KINDS else None
         return self.listed[kind]
 
-    def bound(self, resource: Mapping[str, Any]) -> Callable[[], Optional[bool]]:
+    def bound(self, resource: Mapping[str, Any]) -> Callable[[], bool | None]:
         """`alive` for this one resource, as resources.stop takes it."""
         return lambda: self.alive(resource)
 
-    def alive(self, resource: Mapping[str, Any]) -> Optional[bool]:
+    def alive(self, resource: Mapping[str, Any]) -> bool | None:
         kind = KINDS.get(str(resource.get("kind")))
         if kind is None:
             return None
         return kind.alive(resource, self.listing(kind.name) if kind.lists else None, self.table)
 
 
-def subject(entry: Mapping[str, Any]) -> Dict[str, Any]:
+def subject(entry: Mapping[str, Any]) -> dict[str, Any]:
     resource = as_dict(entry.get("resource"))
-    found: Dict[str, Any] = {"type": "resource", "id": key(resource), "kind": str(resource.get("kind")),
+    found: dict[str, Any] = {"type": "resource", "id": key(resource), "kind": str(resource.get("kind")),
                              "entry": str(entry.get("id"))}
     label = entry.get("label") or resource.get("name")
     if label:
@@ -554,7 +555,7 @@ def describe(resource: Mapping[str, Any]) -> str:
     return f"{resource.get('kind')} {ident[:12] if resource.get('kind') == 'docker' else ident}{name}"
 
 
-def owned_keys(store: Store) -> Dict[str, str]:
+def owned_keys(store: Store) -> dict[str, str]:
     """kind:id -> entry id, for every live resource entry."""
     return {key(as_dict(e.get("resource"))): e["id"] for e in store.entries()
             if e.get("state") in _entry.LIVE and isinstance(e.get("resource"), dict)}
@@ -562,8 +563,8 @@ def owned_keys(store: Store) -> Dict[str, str]:
 
 # Owning
 
-def record(store: Store, resource: Dict[str, Any], argv: List[str], ttl: float, keep: str, label: Optional[str],
-           owner: Dict[str, Any], cwd: str, extra: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Entry], str]:
+def record(store: Store, resource: dict[str, Any], argv: list[str], ttl: float, keep: str, label: str | None,
+           owner: dict[str, Any], cwd: str, extra: dict[str, Any] | None = None) -> tuple[Entry | None, str]:
     """A running resource entry, or None and why not: one entry per resource. `extra`: keys the new entry also
     gets (`no_ttl` for a lane owner's)."""
     fresh = _entry.new(store, argv, ttl, keep, label, owner, "resource", cwd)
@@ -580,7 +581,7 @@ def record(store: Store, resource: Dict[str, Any], argv: List[str], ttl: float, 
     return entry, ""
 
 
-def announce(entry: Entry, out: Optional[TextIO] = None) -> None:
+def announce(entry: Entry, out: TextIO | None = None) -> None:
     from .owner import describe as who
     keep = "" if entry["keep"] == "owner" else f", kept for the {entry['keep']}"
     note = f" ({entry.get('claim_note')})" if entry.get("claim_note") else ""
@@ -590,15 +591,15 @@ def announce(entry: Entry, out: Optional[TextIO] = None) -> None:
           flush=True)
 
 
-def own_resource(store: Store, kind: str, given: str, ttl: float, keep: str, label: Optional[str],
-                 owner: Dict[str, Any], alive: Optional[List[str]] = None, stop: Optional[List[str]] = None,
+def own_resource(store: Store, kind: str, given: str, ttl: float, keep: str, label: str | None,
+                 owner: dict[str, Any], alive: list[str] | None = None, stop: list[str] | None = None,
                  remove: bool = False, as_json: bool = False) -> int:
     """`own-resource`: record a resource that runs now. cli.py refuses safari-tp and a command kind without --alive
     and --stop before this runs. A lane owner's resource has no TTL, and owning one the same lane holds already
     succeeds ("already"), so a requester may register again whenever it is unsure (fathers#171)."""
     found = KINDS[kind]
     if kind == "command":
-        resource: Optional[Dict[str, Any]] = {"kind": kind, "id": given, "alive": alive, "stop": stop}
+        resource: dict[str, Any] | None = {"kind": kind, "id": given, "alive": alive, "stop": stop}
         state = found.alive(resource, None, None)
         if state is not True:
             raise _errors.Refused(f"refusing {given}: its --alive command says "
@@ -634,15 +635,15 @@ def own_resource(store: Store, kind: str, given: str, ttl: float, keep: str, lab
     return 0
 
 
-def holder_of(store: Store, resource: Mapping[str, Any]) -> Optional[Entry]:
+def holder_of(store: Store, resource: Mapping[str, Any]) -> Entry | None:
     """The live entry that holds this resource, or None."""
     wanted = key(resource)
     return next((e for e in store.entries() if e.get("state") in _entry.LIVE
                  and key(as_dict(e.get("resource"))) == wanted), None)
 
 
-def own_wrapped(store: Store, kind: str, argv: List[str], ttl: float, keep: str, label: Optional[str],
-                owner: Dict[str, Any], remove: bool = False, quiet: bool = False,
+def own_wrapped(store: Store, kind: str, argv: list[str], ttl: float, keep: str, label: str | None,
+                owner: dict[str, Any], remove: bool = False, quiet: bool = False,
                 clock: Callable[[], float] = time.monotonic,
                 pause: Callable[[float], None] = time.sleep) -> int:
     """`own --kind KIND -- CMD`: run the command that makes the resource, then own what it made. Nothing it made
@@ -688,9 +689,9 @@ def own_wrapped(store: Store, kind: str, argv: List[str], ttl: float, keep: str,
     return code
 
 
-def made_by(found: Kind, before: Listing, named: List[str], started: float, table: Optional[_procs.Table],
+def made_by(found: Kind, before: Listing, named: list[str], started: float, table: _procs.Table | None,
             clock: Callable[[], float] = time.monotonic,
-            pause: Callable[[float], None] = time.sleep) -> Tuple[List[str], str]:
+            pause: Callable[[float], None] = time.sleep) -> tuple[list[str], str]:
     """What the command made, or [] and why not. What it names counts once it shows as new or changed; otherwise
     exactly one new or changed item, from one listing right after it (safari-tp: within SETTLE seconds, its main
     process started after the command did). Never everything that runs, never two unnamed items at once: another
@@ -720,7 +721,7 @@ def made_by(found: Kind, before: Listing, named: List[str], started: float, tabl
         return [], f"it made no new {found.name} that spawnfather can see"
 
 
-def _table() -> Optional[_procs.Table]:
+def _table() -> _procs.Table | None:
     try:
         return _procs.Table.read()
     except _procs.ProcError:
@@ -729,9 +730,9 @@ def _table() -> Optional[_procs.Table]:
 
 # Stopping
 
-def stop(resource: Mapping[str, Any], grace: float, alive: Callable[[], Optional[bool]],
-         pause: Callable[[float], None] = time.sleep, commands: Optional[List[List[str]]] = None,
-         clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+def stop(resource: Mapping[str, Any], grace: float, alive: Callable[[], bool | None],
+         pause: Callable[[float], None] = time.sleep, commands: list[list[str]] | None = None,
+         clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
     """Run the kind's stop commands (or `commands`, already planned and guarded), then wait up to `grace` seconds
     (at least 5) for the resource to be gone. Returns {"result": stopped|gone|failed, "steps": [...], "error"};
     failed when a step failed, timed out, or the resource still runs (or cannot be told) afterwards."""
@@ -747,7 +748,7 @@ def stop(resource: Mapping[str, Any], grace: float, alive: Callable[[], Optional
         return {"result": "failed", "steps": [], "error": str(error)}
     except (KeyError, ValueError, NotImplementedError) as error:
         return {"result": "failed", "steps": [], "error": f"no stop command: {error}"}
-    steps: List[Dict[str, Any]] = []
+    steps: list[dict[str, Any]] = []
     for index, argv in enumerate(commands):
         if not argv:
             return {"result": "failed", "steps": steps, "error": "an empty stop command"}
@@ -772,7 +773,7 @@ def stop(resource: Mapping[str, Any], grace: float, alive: Callable[[], Optional
             "error": "it still runs after its stop command" if state else "whether it still runs cannot be told"}
 
 
-def ending_owner(entry: Entry, lifecycle: Optional[_reap.Lifecycle], table: Optional[_procs.Table]) -> List[int]:
+def ending_owner(entry: Entry, lifecycle: _reap.Lifecycle | None, table: _procs.Table | None) -> list[int]:
     """The processes that do not count as using a resource while its owner's end reaps it: at a SessionEnd the
     session's process and everything below it, at a SubagentStop the session's process alone (its other work goes
     on). [] outside those lifecycle events."""
@@ -785,9 +786,9 @@ def ending_owner(entry: Entry, lifecycle: Optional[_reap.Lifecycle], table: Opti
     return [pid] if lifecycle == _reap.Lifecycle.SUBAGENT_STOP else []
 
 
-def stopped_event(store: Store, subject: Dict[str, Any], actor: Optional[Dict[str, Any]], reason: str,
+def stopped_event(store: Store, subject: dict[str, Any], actor: dict[str, Any] | None, reason: str,
                   resource: Mapping[str, Any], outcome: Mapping[str, Any], done: bool,
-                  owner: Optional[Mapping[str, Any]] = None) -> None:
+                  owner: Mapping[str, Any] | None = None) -> None:
     """resource.stopped or resource.stop_failed for one stop's outcome (an entry's reap and the sweep's removal of an
     unowned worktree). A lane owner's entry names it (`owner`); a stop an override let through names the override's
     reason and the guards it lifted (`override`), and the processes --stop-inside stopped first (`stopped`)."""
@@ -809,8 +810,8 @@ def stopped_event(store: Store, subject: Dict[str, Any], actor: Optional[Dict[st
                   ("warn" if outcome.get("warning") or (override and lifted) else None) if done else "error")
 
 
-def inside_stoppable(store: Store, path: str, table: Optional[_procs.Table], cwds: Optional[Mapping[int, str]]
-                     ) -> Optional[List[_procs.Proc]]:
+def inside_stoppable(store: Store, path: str, table: _procs.Table | None, cwds: Mapping[int, str] | None
+                     ) -> list[_procs.Proc] | None:
     """What `--stop-inside` stops before removing `path`: the processes working in it (or naming it in their
     command) that no active entry holds, that are this user's and signallable (safety.signallable: no terminal, no
     agent session, nothing above one of those), and that run below no live agent session. None when that cannot
@@ -824,7 +825,7 @@ def inside_stoppable(store: Store, path: str, table: Optional[_procs.Table], cwd
         if other.get("state") in _entry.ACTIVE and other.get("mode") != "resource":
             owned |= {p.pid for p in _reap.members(other, table)[0]}
     sessions = _sweep.agent_sessions(table)
-    found: List[_procs.Proc] = []
+    found: list[_procs.Proc] = []
     for proc in table.procs.values():
         cwd = cwds.get(proc.pid)
         named = any(word == path or word.startswith(prefix) for word in proc.cmd.split())
@@ -837,8 +838,8 @@ def inside_stoppable(store: Store, path: str, table: Optional[_procs.Table], cwd
     return _safety.signallable(found, table)
 
 
-def stop_inside(store: Store, path: str, grace: float, actor: Optional[Dict[str, Any]], reason: str
-                ) -> Dict[str, Any]:
+def stop_inside(store: Store, path: str, grace: float, actor: dict[str, Any] | None, reason: str
+                ) -> dict[str, Any]:
     """Stop what `inside_stoppable` finds in `path` (pid, start time and command checked before each signal, reap.stop),
     each with an unowned.reaped event. {"stopped": [descriptions], "error": why} (error only when a stop failed or
     the processes cannot be told)."""
@@ -846,7 +847,7 @@ def stop_inside(store: Store, path: str, grace: float, actor: Optional[Dict[str,
     found = inside_stoppable(store, path, table, _procs.working_dirs_or_none(os.getuid()))
     if found is None:
         return {"stopped": [], "error": "which processes work inside it cannot be told; nothing was stopped"}
-    stopped: List[str] = []
+    stopped: list[str] = []
     for proc in found:
         outcome = _reap.stop([proc], grace)
         done = outcome["result"] in _reap.STOPPED
@@ -862,14 +863,14 @@ def stop_inside(store: Store, path: str, grace: float, actor: Optional[Dict[str,
     return {"stopped": stopped}
 
 
-def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: Optional[Dict[str, Any]],
-                table: Optional[_procs.Table], *, lifecycle: Optional[_reap.Lifecycle] = None,
-                evidence: Optional[Mapping[str, Any]] = None, stopping: bool = False) -> _reap.Target:
+def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: dict[str, Any] | None,
+                table: _procs.Table | None, *, lifecycle: _reap.Lifecycle | None = None,
+                evidence: Mapping[str, Any] | None = None, stopping: bool = False) -> _reap.Target:
     """Target adapter for a resource entry (`reap.reap` drives dry-run, claim, teardown, end_reap and events).
     `evidence` ({bases, disposable, override}) and `stopping` (--stop-inside) apply to worktrees and dirs."""
     recorded = entry.get("resource") or {}
     entry_id = str(entry["id"])
-    resource: Dict[str, Any] = {**recorded, "_exclude": ending_owner(entry, lifecycle, table)}
+    resource: dict[str, Any] = {**recorded, "_exclude": ending_owner(entry, lifecycle, table)}
     folder = str(resource.get("kind")) in FOLDERS
     if folder and evidence is not None:
         from .worktrees import Evidence
@@ -879,20 +880,20 @@ def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: Op
     path = str(resource.get("id"))
     stops = folder and stopping
 
-    def alive() -> Optional[bool]:
+    def alive() -> bool | None:
         return Snapshot(_table()).alive(resource)
 
-    def row(result: str, why: str, **more: Any) -> Dict[str, Any]:
+    def row(result: str, why: str, **more: Any) -> dict[str, Any]:
         return {"id": entry_id, "result": result, "reason": why, "pids": [], "how": how,
                 "resource": {"kind": resource.get("kind"), "id": resource.get("id")}, **more}
 
-    def preview() -> Dict[str, Any]:
+    def preview() -> dict[str, Any]:
         state = alive()
         if state is False:
             return row("gone", reason)
         if state is None:
             return row("would-fail", f"{reason}; whether it runs cannot be told")
-        would: List[_procs.Proc] = []
+        would: list[_procs.Proc] = []
         checked = resource
         if stops:
             current = _table()
@@ -907,8 +908,8 @@ def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: Op
                    **stopping_too)
 
     def teardown(current: Entry) -> _reap.ReapOutcome:
-        first: Dict[str, Any] = {"stopped": []}
-        pre_error: Optional[str] = None
+        first: dict[str, Any] = {"stopped": []}
+        pre_error: str | None = None
         if stops and alive() is True:
             current_table = _table()
             found = inside_stoppable(store, path, current_table, _procs.working_dirs_or_none(os.getuid()))
@@ -920,7 +921,7 @@ def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: Op
             if pre_error is None:
                 first = stop_inside(store, path, grace, actor, reason)
         if pre_error is not None:
-            outcome: Dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
+            outcome: dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
         elif first.get("error"):
             outcome = {"result": "failed", "steps": [], "error": first["error"]}
         else:
@@ -952,7 +953,7 @@ def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: Op
 
 
 def reap_worktree(store: Store, given: str, reason: str, grace: float, evidence: Mapping[str, Any],
-                  stopping: bool, dry_run: bool, actor: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  stopping: bool, dry_run: bool, actor: dict[str, Any] | None = None) -> dict[str, Any]:
     """`reap --worktree PATH`: a requester's one-shot removal of a worktree no entry owns (Lanefather's gc), through
     the same guarded removal an owned one's stop uses, with the requester's evidence. The one result row; Refused
     when it is no linked worktree (6) or an entry owns it (3: reap that entry by its owner)."""
@@ -963,14 +964,14 @@ def reap_worktree(store: Store, given: str, reason: str, grace: float, evidence:
         from .owner import describe as who
         raise _errors.Refused(f"refusing {describe(found)}: entry {holder['id']} owns it for "
                               f"{who(holder.get('owner') or {})}; reap it through that owner", _errors.REFUSED)
-    resource: Dict[str, Any] = {**found, "_evidence": worktrees.Evidence.of(evidence)}
+    resource: dict[str, Any] = {**found, "_evidence": worktrees.Evidence.of(evidence)}
     path = str(found["id"])
     how = describe(found)
-    row: Dict[str, Any] = {"id": key(found), "result": "", "reason": reason, "pids": [], "how": how,
+    row: dict[str, Any] = {"id": key(found), "result": "", "reason": reason, "pids": [], "how": how,
                            "resource": {"kind": "worktree", "id": path}}
     if dry_run:
         checked = resource
-        would: List[_procs.Proc] = []
+        would: list[_procs.Proc] = []
         if stopping:
             current = _table()
             listed = inside_stoppable(store, path, current, _procs.working_dirs_or_none(os.getuid()))
@@ -983,8 +984,8 @@ def reap_worktree(store: Store, given: str, reason: str, grace: float, evidence:
         return {**row, "result": "would-fail" if refused else "would-stop",
                 "reason": f"{reason}; {refused}" if refused else reason,
                 **({"stops": [f"pid {p.pid} ({p.cmd[:80]})" for p in would]} if would else {})}
-    first: Dict[str, Any] = {"stopped": []}
-    pre_error: Optional[str] = None
+    first: dict[str, Any] = {"stopped": []}
+    pre_error: str | None = None
     if stopping:
         current = _table()
         listed = inside_stoppable(store, path, current, _procs.working_dirs_or_none(os.getuid()))
@@ -996,7 +997,7 @@ def reap_worktree(store: Store, given: str, reason: str, grace: float, evidence:
         if pre_error is None:
             first = stop_inside(store, path, grace, actor, reason)
     if pre_error is not None:
-        outcome: Dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
+        outcome: dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
     elif first.get("error"):
         outcome = {"result": "failed", "steps": [], "error": first["error"]}
     else:
@@ -1021,10 +1022,10 @@ def step_text(step: Mapping[str, Any]) -> str:
 
 # The sweep's report
 
-def unowned(snapshot: Snapshot, owned: Mapping[str, str]) -> Tuple[List[Dict[str, Any]], List[str]]:
+def unowned(snapshot: Snapshot, owned: Mapping[str, str]) -> tuple[list[dict[str, Any]], list[str]]:
     """Running resources of the reporting kinds that no entry owns, and the kinds that could not be listed."""
-    found: List[Dict[str, Any]] = []
-    unknown: List[str] = []
+    found: list[dict[str, Any]] = []
+    unknown: list[str] = []
     for kind in KINDS.values():
         if not kind.reports:
             continue

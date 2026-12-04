@@ -5,6 +5,7 @@ one test reads a real child's environment and stops it, and the Linux reader run
 system, so a macOS run checks what CI's Linux runs."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import os
 from pathlib import Path
@@ -12,8 +13,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any, ClassVar
 import unittest
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from unittest import mock
 
 from support import REAL_ENVIRONMENTS, Case, as_entry
@@ -26,25 +27,25 @@ EARLY = "Thu Nov 12 08:00:00 2026"  # the session's own process started
 LEFT = "Thu Nov 12 09:00:00 2026"  # the leftover started
 LATER = "Thu Nov 12 11:00:00 2026"  # a process that started after the leftover
 SCRATCH = "/scratch-168/"
-Leases = Tuple[Optional[List[Dict[str, Any]]], str]
+Leases = tuple[list[dict[str, Any]] | None, str]
 
 
 class Leftovers(Case):
     def setUp(self) -> None:
         super().setUp()
-        self.stopped: List[List[int]] = []
+        self.stopped: list[list[int]] = []
         os.environ["SPAWNFATHER_SCRATCH_ROOTS"] = SCRATCH
         self.addCleanup(os.environ.pop, "SPAWNFATHER_SCRATCH_ROOTS", None)
         patcher = mock.patch.object(resources, "unowned", return_value=([], []))
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def leftover(self, pid: int = 700, session: Optional[str] = "s-gone", claude_pid: Optional[str] = None,
+    def leftover(self, pid: int = 700, session: str | None = "s-gone", claude_pid: str | None = None,
                  cmd: str = "node server.js", **fields: Any) -> procs.Proc:
         """A process launchd adopted (ppid 1) in a scratchpad, whose environment names `session`."""
         fields.setdefault("start", LEFT)
         made = self.fake_proc(pid, cwd=f"{SCRATCH}s1", cmd=cmd, **fields)
-        env: Dict[str, List[str]] = {}
+        env: dict[str, list[str]] = {}
         if session:
             env["CLAUDE_CODE_SESSION_ID"] = [session]
         if claude_pid:
@@ -52,12 +53,12 @@ class Leftovers(Case):
         self.fake_envs[pid] = env
         return made
 
-    def stopper(self, targets: List[procs.Proc], grace: float) -> Dict[str, Any]:
+    def stopper(self, targets: list[procs.Proc], grace: float) -> dict[str, Any]:
         self.stopped.append(sorted(p.pid for p in targets))
         return {"result": "stopped", "signalled": [p.pid for p in targets], "left": []}
 
-    def sweep(self, sessions: Optional[Sequence[Dict[str, Any]]] = (), leases: Leases = ([], ""),
-              dry_run: bool = False) -> Dict[str, Any]:
+    def sweep(self, sessions: Sequence[dict[str, Any]] | None = (), leases: Leases = ([], ""),
+              dry_run: bool = False) -> dict[str, Any]:
         return sweep.sweep(self.store, dry_run=dry_run, table=procs.Table(dict(self.fake_procs), moment=NOW),
                            cwds=dict(self.fake_cwds), sessions=None if sessions is None else list(sessions),
                            now=NOW, grace=1, leases=lambda: leases, stopper=self.stopper)
@@ -66,12 +67,12 @@ class Leftovers(Case):
         """What the SessionEnd hook records when the session ends (HookTests), at the sweeps' clock."""
         leftovers.record_end(self.store, session, reason, now=NOW - 60)
 
-    def events(self, kind: str) -> List[Dict[str, Any]]:
+    def events(self, kind: str) -> list[dict[str, Any]]:
         path = self.state / "events.jsonl"
         lines = path.read_text().splitlines() if path.exists() else []
         return [e for e in map(json.loads, lines) if e["kind"] == kind]
 
-    def kept(self, report: Dict[str, Any], pid: int = 700) -> Dict[str, Any]:
+    def kept(self, report: dict[str, Any], pid: int = 700) -> dict[str, Any]:
         """The report item of a process the sweep kept, and nothing stopped."""
         self.assertEqual([], self.stopped)
         self.assertEqual([], report["stopped_unowned"])
@@ -150,7 +151,7 @@ class StopTests(Leftovers):
         self.leftover()
         self.ended()
 
-        def failing(targets: List[procs.Proc], grace: float) -> Dict[str, Any]:
+        def failing(targets: list[procs.Proc], grace: float) -> dict[str, Any]:
             return {"result": "failed", "signalled": [700], "left": [700]}
 
         report = sweep.sweep(self.store, table=procs.Table(dict(self.fake_procs), moment=NOW),
@@ -287,7 +288,7 @@ class HolderTests(Leftovers):
     def test_an_entry_that_adopts_it_during_the_sweep_keeps_it(self):
         self.leftover()
 
-        def adopting(cmds: Mapping[int, str]) -> Dict[int, Any]:
+        def adopting(cmds: Mapping[int, str]) -> dict[int, Any]:
             self.store.save(as_entry({"v": 1, "id": "jlate01", "state": "running", "pid": 700, "pgid": 700,
                                       "start": LEFT, "seen": "node server.js", "group": True, "known": [[700, LEFT]],
                                       "mode": "adopted", "owner": {}, "created": NOW, "expires": NOW + 3600,
@@ -330,7 +331,7 @@ class EnvironmentTests(Case):
                "CLAUDE_PID": str(ended.pid)}
         child = self.spawn(sys.executable, "-c", "import sys; sys.stdin.read()", stdin=subprocess.PIPE, env=env)
 
-        def seen() -> Optional[procs.Proc]:
+        def seen() -> procs.Proc | None:
             found = procs.Table.read().get(child.pid)
             return found if found is not None and "sys.stdin.read()" in found.cmd else None
 
@@ -355,7 +356,7 @@ class ProcEnvironTests(unittest.TestCase):
     """procs.environments' Linux branch, /proc/<pid>/cmdline and /proc/<pid>/environ, on a fake /proc."""
 
     CMD = "node server.js --port 3000"
-    ENV = {"CLAUDE_CODE_SESSION_ID": ["s-linux-168"], "CLAUDE_PID": ["4242"]}
+    ENV: ClassVar[dict[str, list[str]]] = {"CLAUDE_CODE_SESSION_ID": ["s-linux-168"], "CLAUDE_PID": ["4242"]}
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -372,7 +373,7 @@ class ProcEnvironTests(unittest.TestCase):
         (here / "environ").write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in env.items()))
         return here
 
-    def read(self, cmds: Mapping[int, str]) -> Dict[int, Optional[Dict[str, List[str]]]]:
+    def read(self, cmds: Mapping[int, str]) -> dict[int, dict[str, list[str]] | None]:
         return REAL_ENVIRONMENTS(cmds, proc_root=str(self.root))
 
     def test_the_command_the_table_read_has_its_session_read_from_environ(self) -> None:

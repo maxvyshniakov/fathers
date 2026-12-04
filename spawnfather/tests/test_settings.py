@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import plistlib
-from typing import Any, Dict, List
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -17,13 +17,13 @@ A = "Thu Nov 12 10:00:00 2026"
 
 
 class SettingsCase(Case):
-    def settings(self, *args: str, code: int = 0) -> Dict[str, Any]:
+    def settings(self, *args: str, code: int = 0) -> dict[str, Any]:
         result = self.cli("settings", *args, "--json")
         self.assertEqual(code, result.returncode, result.stdout + result.stderr)
-        found: Dict[str, Any] = json.loads(result.stdout)
+        found: dict[str, Any] = json.loads(result.stdout)
         return found
 
-    def rows(self, found: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    def rows(self, found: dict[str, Any]) -> dict[str, dict[str, Any]]:
         return {row["key"]: row for section in found["sections"] for row in section["settings"]}
 
 
@@ -222,9 +222,9 @@ class SavedValuesTests(SettingsCase):
         given = self.cli("sweep", "--plist", "--interval", "120")
         self.assertEqual(120, plistlib.loads(given.stdout.encode())["StartInterval"], "--interval still wins")
 
-    def owned_child(self, entry_id: str) -> Dict[str, Any]:
+    def owned_child(self, entry_id: str) -> dict[str, Any]:
         mine = self.fake_proc(4201, cmd="sleep 600")
-        record: Dict[str, Any] = {
+        record: dict[str, Any] = {
             "id": entry_id, "state": "running", "pid": mine.pid, "pgid": mine.pid, "start": mine.start,
             "seen": mine.cmd, "group": True, "known": [[mine.pid, mine.start]], "argv": ["sleep", "600"],
             "expires": 0, "keep": "owner", "owner": {}, "created": 1.0}
@@ -234,9 +234,9 @@ class SavedValuesTests(SettingsCase):
     def test_reap_takes_the_saved_grace(self):
         self.settings("set", "reap.grace", "2.5")
         self.owned_child("jgrace")
-        graces: List[float] = []
+        graces: list[float] = []
 
-        def stopper(targets: List[procs.Proc], grace: float) -> Dict[str, Any]:
+        def stopper(targets: list[procs.Proc], grace: float) -> dict[str, Any]:
             graces.append(grace)
             self.fake_procs.pop(4201, None)
             return {"result": "stopped", "signalled": [p.pid for p in targets], "left": []}
@@ -247,10 +247,10 @@ class SavedValuesTests(SettingsCase):
     def test_the_sweep_reaps_with_the_saved_grace(self):
         self.settings("set", "reap.grace", "3")
         self.owned_child("jswept")
-        seen: List[Any] = []
+        seen: list[Any] = []
         real = reap.reap
 
-        def recording(*args: Any, **options: Any) -> Dict[str, Any]:
+        def recording(*args: Any, **options: Any) -> dict[str, Any]:
             seen.append(options.get("grace"))
             return real(*args, **{**options, "dry_run": True})
         with mock.patch.object(reap, "reap", recording), \

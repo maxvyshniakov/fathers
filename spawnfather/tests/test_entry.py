@@ -3,9 +3,10 @@ a reap and a sweep, a supervisor reviving a `gone` entry, a resource entry throu
 state string outside entry.py."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 import re
-from typing import Any, Callable, List, Optional
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -24,7 +25,7 @@ class TransitionTests(Case):
         self.store.save(record)
         return record["id"]
 
-    def check(self, transition: Callable[..., Optional[Any]], allowed: List[str], *args: Any, **options: Any
+    def check(self, transition: Callable[..., Any | None], allowed: list[str], *args: Any, **options: Any
               ) -> None:
         """`transition` moves an entry in each `allowed` state, and refuses every other state without a write."""
         for state in entry.STATES:
@@ -223,13 +224,13 @@ class GuardAlgebraTests(unittest.TestCase):
         single = entry.require_due(50.0)
         self.assertIs(single, entry.all_of(None, single, None))
 
-        seen: List[str] = []
+        seen: list[str] = []
 
-        def first(_e: entry.Entry) -> Optional[str]:
+        def first(_e: entry.Entry) -> str | None:
             seen.append("first")
             return "first failed"
 
-        def second(_e: entry.Entry) -> Optional[str]:
+        def second(_e: entry.Entry) -> str | None:
             seen.append("second")
             return "second failed"
 
@@ -261,7 +262,7 @@ class NoStateLiteralTests(unittest.TestCase):
     STATE = re.compile(r"""state\W{1,8}["'](starting|running|reaping|exited|reaped|gone|failed)["']""")
 
     def test_no_state_string_outside_entry_py(self):
-        found: List[str] = []
+        found: list[str] = []
         for path in sorted((ROOT / "spawnfather").glob("*.py")):
             if path.name == "entry.py":
                 continue

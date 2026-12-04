@@ -8,9 +8,10 @@ factor: every decision to signal a process checks the pid, the start time and th
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any
 
 from fathers_common import proc as _proc
 
@@ -27,18 +28,18 @@ same_process = _proc.same_process
 EPOCH_SLACK = _proc.EPOCH_SLACK
 
 
-def started_at(lstart: str) -> Optional[float]:
+def started_at(lstart: str) -> float | None:
     """Epoch seconds of a UTC lstart; None when it does not parse."""
     found = _proc.parse_lstart(lstart, "utc")
     return None if found is None else float(found)
 
 
-def run(argv: List[str], ok: Tuple[int, ...] = (0,)) -> str:
+def run(argv: list[str], ok: tuple[int, ...] = (0,)) -> str:
     """The output of `argv` in the C locale and UTC; ProcError when it cannot run, times out or exits outside `ok`."""
     return _proc.run(argv, env=_proc.environment("utc"), timeout=PS_TIMEOUT, ok=ok).stdout
 
 
-def parse(text: str) -> Dict[int, Proc]:
+def parse(text: str) -> dict[int, Proc]:
     """`ps -o FIELDS` lines as Procs; a line that does not read is skipped."""
     return _proc.parse(text, FIELDS, "utc")
 
@@ -47,11 +48,11 @@ class Table(_proc.Table):
     """Every process at one moment. Tests build one from Procs."""
 
     @classmethod
-    def read(cls) -> "Table":
+    def read(cls) -> Table:
         return cls(_proc.read(FIELDS, clock="utc", timeout=PS_TIMEOUT, caller=True).procs)
 
 
-def read_or_none() -> Optional[Table]:
+def read_or_none() -> Table | None:
     """The process table, or None when it cannot be read (for callers to whom unknown is an answer)."""
     try:
         return Table.read()
@@ -59,7 +60,7 @@ def read_or_none() -> Optional[Table]:
         return None
 
 
-def identities(pids: List[int], command: bool = False) -> Dict[int, Any]:
+def identities(pids: list[int], command: bool = False) -> dict[int, Any]:
     """pid -> start time (with `command`, pid -> (start time, command)) for those of `pids` that still run and are
     not zombies. ProcError when ps cannot be asked: an unreadable answer is never "they are gone"."""
     spec = "pid=,stat=,lstart=" + (",command=" if command else "")
@@ -73,7 +74,7 @@ LINK_NAMES = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PID")  # what ties a process to 
 
 
 def environments(cmds: Mapping[int, str], names: Sequence[str] = LINK_NAMES, proc_root: str = "/proc"
-                 ) -> Dict[int, Optional[Dict[str, List[str]]]]:
+                 ) -> dict[int, dict[str, list[str]] | None]:
     """pid -> the values each of `names` has in that process's environment (a name it lacks is left out), for the
     processes of `cmds` (pid -> its command as the table read it); None for one whose environment cannot be read.
 
@@ -95,18 +96,18 @@ def environments(cmds: Mapping[int, str], names: Sequence[str] = LINK_NAMES, pro
                            env=_proc.environment("utc"), timeout=PS_TIMEOUT)
     except ProcError:
         return {pid: None for pid in cmds}
-    lines: Dict[int, str] = {}
+    lines: dict[int, str] = {}
     for line in result.stdout.splitlines():
         first, _, rest = line.strip().partition(" ")
         if first.isdigit():
             lines[int(first)] = rest.strip()
-    found: Dict[int, Optional[Dict[str, List[str]]]] = {}
+    found: dict[int, dict[str, list[str]] | None] = {}
     for pid, cmd in cmds.items():
         line = lines.get(pid)
         if line is None or not cmd or not (line == cmd or line.startswith(cmd + " ")):
             found[pid] = None
             continue
-        values: Dict[str, List[str]] = {}
+        values: dict[str, list[str]] = {}
         for word in line[len(cmd):].split(" "):
             name, equals, value = word.partition("=")
             if equals and name in names:
@@ -116,7 +117,7 @@ def environments(cmds: Mapping[int, str], names: Sequence[str] = LINK_NAMES, pro
 
 
 def _proc_environ(pid: int, cmd: str, names: Sequence[str], proc_root: str = "/proc"
-                  ) -> Optional[Dict[str, List[str]]]:
+                  ) -> dict[str, list[str]] | None:
     if not cmd:
         return None
     root = Path(proc_root, str(pid))
@@ -128,7 +129,7 @@ def _proc_environ(pid: int, cmd: str, names: Sequence[str], proc_root: str = "/p
         data = (root / "environ").read_bytes()
     except OSError:
         return None
-    values: Dict[str, List[str]] = {}
+    values: dict[str, list[str]] = {}
     for item in data.split(b"\0"):
         name, equals, value = item.decode("utf-8", "replace").partition("=")
         if equals and name in names:
@@ -136,12 +137,12 @@ def _proc_environ(pid: int, cmd: str, names: Sequence[str], proc_root: str = "/p
     return values
 
 
-def working_dirs(uid: int) -> Dict[int, str]:
+def working_dirs(uid: int) -> dict[int, str]:
     """This user's processes' working directories (one lsof call); {} when lsof cannot be asked."""
     return working_dirs_or_none(uid) or {}
 
 
-def working_dirs_or_none(uid: int) -> Optional[Dict[int, str]]:
+def working_dirs_or_none(uid: int) -> dict[int, str] | None:
     """This user's processes' working directories (one lsof call); None when lsof cannot be asked or lists none."""
     listed = _proc.working_dirs({}, uid, timeout=PS_TIMEOUT, use_proc=False)
     if not listed.complete:
