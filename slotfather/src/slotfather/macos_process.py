@@ -8,6 +8,7 @@ module also works on Linux.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 import errno
 import os
@@ -15,7 +16,7 @@ import stat
 import struct
 import subprocess
 import sys
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 
 class NativeProcess(NamedTuple):
@@ -37,7 +38,7 @@ class BsdInfo(ctypes.Structure):
     e_tdev: int
     pbi_start_tvsec: int
     pbi_start_tvusec: int
-    _fields_ = [
+    _fields_ = (
         ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
         ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
         ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
@@ -49,14 +50,14 @@ class BsdInfo(ctypes.Structure):
         ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
         ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
         ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
-    ]
+    )
 
 
 class ShortInfo(ctypes.Structure):
     pbsi_pid: int
     pbsi_ppid: int
     pbsi_status: int
-    _fields_ = [
+    _fields_ = (
         ("pbsi_pid", ctypes.c_uint32), ("pbsi_ppid", ctypes.c_uint32),
         ("pbsi_pgid", ctypes.c_uint32), ("pbsi_status", ctypes.c_uint32),
         ("pbsi_comm", ctypes.c_char * 16), ("pbsi_flags", ctypes.c_uint32),
@@ -64,7 +65,7 @@ class ShortInfo(ctypes.Structure):
         ("pbsi_ruid", ctypes.c_uint32), ("pbsi_rgid", ctypes.c_uint32),
         ("pbsi_svuid", ctypes.c_uint32), ("pbsi_svgid", ctypes.c_uint32),
         ("pbsi_rfu", ctypes.c_uint32),
-    ]
+    )
 
 
 def short_info(libproc: ctypes.CDLL, pid: int) -> ShortInfo:
@@ -147,7 +148,7 @@ def argument_processes(
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise OSError(errno.ETIMEDOUT, "ps did not read protected process identities in time") from error
-    if answer.returncode not in (0, 1) or answer.returncode and answer.stderr.strip():
+    if answer.returncode not in (0, 1) or (answer.returncode and answer.stderr.strip()):
         raise OSError(errno.EACCES, "ps could not read protected process identities")
     result: dict[int, str] = {}
     for line in answer.stdout.splitlines():
@@ -207,8 +208,12 @@ def snapshot(
         command = arguments.get(number)
         prior = result[number]
         checked = pid_info(libproc, number)
-        if command is None or checked.pbi_status == 5 or (checked.pbi_ppid, checked.pbi_uid) != (prior.ppid, prior.uid) or \
-                identities[number] != (checked.pbi_start_tvsec, checked.pbi_start_tvusec):
+        if (
+            command is None
+            or checked.pbi_status == 5
+            or (checked.pbi_ppid, checked.pbi_uid) != (prior.ppid, prior.uid)
+            or identities[number] != (checked.pbi_start_tvsec, checked.pbi_start_tvusec)
+        ):
             raise OSError(errno.EAGAIN, "process identity changed while reading arguments")
         result[number] = prior._replace(cmd=command)
     return result
@@ -265,15 +270,18 @@ def basic_snapshot(required: set[int]) -> dict[int, tuple[int, str]]:
 
 class RusageInfoV2(ctypes.Structure):
     """sys/resource.h rusage_info_v2: times in mach absolute units; the child_ fields count reaped children."""
-    _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
-        "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups", "ri_interrupt_wkups", "ri_pageins", "ri_wired_size",
-        "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime", "ri_proc_exit_abstime",
-        "ri_child_user_time", "ri_child_system_time", "ri_child_pkg_idle_wkups", "ri_child_interrupt_wkups",
-        "ri_child_pageins", "ri_child_elapsed_abstime", "ri_diskio_bytesread", "ri_diskio_byteswritten")]
+    _fields_ = (("ri_uuid", ctypes.c_uint8 * 16), *(
+        (name, ctypes.c_uint64) for name in (
+            "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups", "ri_interrupt_wkups", "ri_pageins", "ri_wired_size",
+            "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime", "ri_proc_exit_abstime",
+            "ri_child_user_time", "ri_child_system_time", "ri_child_pkg_idle_wkups", "ri_child_interrupt_wkups",
+            "ri_child_pageins", "ri_child_elapsed_abstime", "ri_diskio_bytesread", "ri_diskio_byteswritten",
+        )
+    ))
 
 
 class TimebaseInfo(ctypes.Structure):
-    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+    _fields_ = (("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32))
 
 
 _rusage: tuple[ctypes.CDLL, float] | None = None

@@ -18,6 +18,7 @@ Part B (scratchpads, package caches and low disk):
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import datetime
 import fnmatch
@@ -27,7 +28,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Mapping, Sequence, cast
+from typing import Any, cast
 
 from . import config as _config
 from .sweep_plan import Item, Snapshot, docker_time

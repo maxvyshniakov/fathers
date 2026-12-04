@@ -1,11 +1,12 @@
 """Slotfather query responsibilities."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 import contextlib
 import math
-import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, NamedTuple, cast
+import time
+from typing import Any, NamedTuple, cast
 
 from . import config as _config
 from . import entry as _entry
@@ -60,7 +61,9 @@ class Look(NamedTuple):
 
     def phase_of(self, entry: dict[str, Any]) -> _entry.Phase:
         """The entry's phase (entry.phase()), with its yield request and idle mark from this look."""
-        at = next((n for n, ((_, raw), item) in enumerate(zip(self.found, self.live, strict=True)) if entry is item or entry is raw),
+        at = next(
+            (n for n, ((_, raw), item) in enumerate(zip(self.found, self.live, strict=True))
+             if entry is item or entry is raw),
                   None)
         idle = None if at is None else self.live[at].get("idle_since")
         return _entry.phase(entry, bool(self.asked_of(entry)), idle)
@@ -139,7 +142,9 @@ def looking(directory: Path | None = None, processes: Callable[[], Table] | None
                    _queue.estimator(directory))
 
 
-def locked_snapshot(directory: Path | None = None) -> tuple[list[dict[str, Any]], list[tuple[Path, dict[str, Any], int]],
+def locked_snapshot(
+    directory: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[Path, dict[str, Any], int]],
                                                            dict[int, tuple[int, str]], dict[str, Any]]:
     """look() as (live entries, the slots held without a known entry: earlier queues' holders and live unknown
     entries (queue.reserved()), process table, capacity basis)."""
@@ -147,7 +152,9 @@ def locked_snapshot(directory: Path | None = None) -> tuple[list[dict[str, Any]]
     return found.live, [*found.legacy, *found.reserved], found.table, found.basis
 
 
-def idle_facts(directory: Path, live: list[tuple[Path, dict[str, Any]]]) -> dict[int, tuple[float | None, float | None]]:
+def idle_facts(
+    directory: Path, live: list[tuple[Path, dict[str, Any]]]
+) -> dict[int, tuple[float | None, float | None]]:
     """id(entry) -> (idle_since, recent_cpu_pct) for each held lease from one read of its .idle record (#12,
     fathers#20), by the queue's saved settings."""
     settings = _settings.order_settings(directory, environment=False)
@@ -501,7 +508,8 @@ def status_json(
     legacy: list[dict[str, Any]] = []
     for path, entry, count in earlier:
         legacy.append({"id": path.stem, "lease": str(path), "state": "held", "count": count,
-                       "label": entry.get("label"), "pid": entry.get("pid"), "pgid": _platform.process_group(entry.get("pid")),
+                       "label": entry.get("label"), "pid": entry.get("pid"),
+                       "pgid": _platform.process_group(entry.get("pid")),
                        "tree": _lineage.descendants(table, entry.get("pid"))})
     held = held_slots([entry for _, entry in live], [*earlier, *kept], slots)
     # Entries this client does not know, after the others: left alone; a live one's slots count as held (`holds`).
@@ -540,7 +548,8 @@ def status_json(
 
 
 def available(directory: Path | None = None, label: str = "", command: str = "") -> int:
-    """How many slots a new request fits by queue order, before memory checks: the free ones less what waiters take first, or none while a
+    """How many slots a new request fits by queue order, before memory checks: the free ones less what waiters
+    take first, or none while a
     waiter past the overtaking window holds back everyone behind it, unless (backfill) the request is expected to
     end before that waiter can start. Without `command` its run counts as unknown (the fallback)."""
     return look(directory).admission().room(label, command, gated=False)
@@ -574,7 +583,8 @@ def advise(maximum: int | None = None, exclusive: bool = False, cores_now: int |
     whether a request waits, a request for `command` under `label` when given (else one of unknown run), with
     "run_estimate", the run the history expects of it (None: unknown, counted as the fallback)."""
     found_look = look()
-    live, legacy, table, basis = found_look.live, [*found_look.legacy, *found_look.reserved], found_look.table, found_look.basis
+    live, table, basis = found_look.live, found_look.table, found_look.basis
+    legacy = [*found_look.legacy, *found_look.reserved]
     mine = _queue.inherited_lease(table)
     holders = [e for e in live if _entry.is_held(e) and not (mine and e["pid"] == mine[1]["pid"])]
     other = sum(count for path, _, count in legacy if not (mine and path == mine[0]))

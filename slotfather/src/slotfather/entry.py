@@ -6,12 +6,13 @@ Every function here is pure apart from the dict it is given: callers read and wr
 read (docs/architecture.md, "State on disk"); a field added here must be one they read past."""
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 import hashlib
 import math
 import time
-from typing import Any, Iterable, Mapping, NamedTuple, TypedDict, cast
+from typing import Any, NamedTuple, TypedDict, cast
 
 from . import config as _config
 
@@ -157,7 +158,8 @@ def split(entries: Iterable[Record]) -> tuple[list[Record], list[Record]]:
 
 def valid_identity(entry: object) -> bool:
     """Whether a raw entry names its holder as process queries need it: known by the same rule as the scheduler's
-    (unknown(), without the arrival: a positive pid and count, a known state) with a start that is not empty (procs.lease_entries(); install.py keeps its own copy
+    (unknown(), without the arrival: a positive pid and count, a known state) with a start that is not empty
+    (procs.lease_entries(); install.py keeps its own copy
     of the identity part)."""
     if not isinstance(entry, dict):
         return False

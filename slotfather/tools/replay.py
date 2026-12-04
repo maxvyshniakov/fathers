@@ -13,7 +13,8 @@ and a look every POLL seconds while anyone waits, as waiters do. The memory poli
 `backfill` call the queue's own plan(), and yields its yield_asks(); the other orders are written here and were
 not shipped. A request keeps the priority it recorded (history lines and queue entries since classes) and a live
 waiter its `yieldable` and `until`; for older lines classify() gives a class from the label and command, and
-yieldable() says whose client would yield (Straylight and Sid-Kit gates); an asked holder yields at the end of its step, a
+yieldable() says whose client would yield (Straylight and Sid-Kit gates); an asked holder yields at the end of its
+step, a
 uniform time up to the policy's `step` seconds, and queues again with the rest of its run. It prints the
 current order's replay against the recorded waits, then per order the waits of the requests that arrived from
 --since (default the first request in the history) to --until, and the slot-hours idle meanwhile while someone
@@ -22,20 +23,14 @@ batch request for the whole machine lets waiting normal and interactive work go 
 count apart (`whole`), beside the headline. Reads only; run it from a checkout.
 """
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import config as sf_config
-from slotfather import entry as sf_entry
-from slotfather import estimates as sf_estimates
-from slotfather import runtype as sf_runtype
-from slotfather import schedule as sf_schedule
-from slotfather import settings as sf_settings
-from slotfather import state as sf_state
-
-
 import argparse
 import bisect
+from collections.abc import Callable
 import heapq
 import json
 import math
@@ -45,9 +40,15 @@ import random
 import re
 import sys
 import time
-from typing import Any, Callable, cast
+from typing import Any, cast
 
-
+from slotfather import config as sf_config
+from slotfather import entry as sf_entry
+from slotfather import estimates as sf_estimates
+from slotfather import runtype as sf_runtype
+from slotfather import schedule as sf_schedule
+from slotfather import settings as sf_settings
+from slotfather import state as sf_state
 
 POLL = 10  # seconds between looks while anyone waits (SLOTFATHER_POLL_MAX)
 ASSUMED_RUN = 600  # seconds a request that never ran and is like nothing else runs once the replay grants it
@@ -139,7 +140,10 @@ def requests(directory: Path, moment: float) -> list[dict[str, Any]]:
     arrivals: dict[int, float] = {}
     unknown: list[dict[str, Any]] = []
     for left in log_requests(directory / "queue.log"):
-        known = [r for ended, r in by_pid.get(left["pid"], ()) if ended is not None and abs(ended - float(left["ended"])) <= 2]
+        known = [
+            r for ended, r in by_pid.get(left["pid"], ())
+            if ended is not None and abs(ended - float(left["ended"])) <= 2
+        ]
         if known:
             if left["seq"] is not None:
                 arrivals[int(left["seq"])] = float(known[0]["arrival"])
@@ -278,16 +282,24 @@ def yieldable(request: dict[str, Any], cls: str, slots: int) -> bool:
 
 # Orders written only here (rejected)
 
-def short_first(limit: float, bonus: float) -> Callable[[list[dict[str, Any]], Callable[[dict[str, Any]], float | None]], tuple[list[dict[str, Any]], float]]:
+def short_first(
+    limit: float, bonus: float,
+) -> Callable[
+    [list[dict[str, Any]], Callable[[dict[str, Any]], float | None]], tuple[list[dict[str, Any]], float]
+]:
     """A short class by estimate: a waiter expected to run under `limit` seconds queues as if it came `bonus` seconds
     earlier, so long work that has waited longer than the bonus is still ahead of it (ageing). Returns the waiters
     in that order (for the window order, which serves them as given) and the bonus; under the backfill order the
     short ones go to plan() as interactive, `bonus` seconds ahead."""
-    def order(waiters: list[dict[str, Any]], estimate: Callable[[dict[str, Any]], float | None]) -> tuple[list[dict[str, Any]], float]:
+    def order(
+        waiters: list[dict[str, Any]], estimate: Callable[[dict[str, Any]], float | None]
+    ) -> tuple[list[dict[str, Any]], float]:
         def short(entry: dict[str, Any]) -> bool:
             run = estimate(entry)
             return run is not None and run <= limit
-        ordered = sorted(waiters, key=lambda e: ((sf_config.seconds(e["since"]) or 0) - (bonus if short(e) else 0), e["id"]))
+        ordered = sorted(
+            waiters, key=lambda e: ((sf_config.seconds(e["since"]) or 0) - (bonus if short(e) else 0), e["id"])
+        )
         return [dict(e, priority="interactive" if short(e) else "normal") for e in ordered], bonus
     return order
 
@@ -374,7 +386,9 @@ class Replay:
             by_id = {e["id"]: e for e in waiting}
             return [by_id[e["id"]] for e in found]
         ram_mb: object = self.policy.get("memory_ram_mb")
-        ram_limit = float(ram_mb) if isinstance(ram_mb, (int, float)) and not isinstance(ram_mb, bool) and ram_mb > 0 else None
+        ram_limit = (
+            float(ram_mb) if isinstance(ram_mb, (int, float)) and not isinstance(ram_mb, bool) and ram_mb > 0 else None
+        )
         host = sf_schedule.Host(ram_mb=ram_limit) if ram_limit is not None else sf_schedule.Host()
         mem_est: sf_schedule.Estimate | None = (
             (lambda e: self.estimates.peak_mb(e.get("label"), e.get("cmd"))) if ram_limit is not None else None
@@ -453,7 +467,8 @@ class Replay:
                 give_up = request.get("give_up")
                 # as the queue writes a new request (entry.new_request()), with its client's wait (run --wait)
                 waiting[number] = sf_entry.new_request(
-                    number + 1, "", min(int(request["count"]), self.slots), "", "", "", stamp(float(request["arrival"])),
+                    number + 1, "", min(int(request["count"]), self.slots), "", "", "",
+                    stamp(float(request["arrival"])),
                     "normal", f"replay-{number}", yieldable=client_yields(request, cls, self.slots),
                     until=stamp(float(give_up)) if give_up is not None and self.policy.get("until", True) else None)
                 # its recorded label, command (None where none was recorded) and class, in their places
@@ -516,9 +531,12 @@ class Replay:
                     order += 1
                 settings = self.settings()
                 if settings["yield_after"] and waiting:
-                    ordered = sorted(waiting.values(), key=lambda e: (sf_config.seconds(e["since"]) or 0.0, int(e["id"])))
+                    ordered = sorted(
+                        waiting.values(), key=lambda e: (sf_config.seconds(e["since"]) or 0.0, int(e["id"]))
+                    )
                     holders = list(held.values())
-                    wanted = sf_schedule.yield_asks(ordered, holders, self.slots, moment, self.estimate, settings=settings,
+                    wanted = sf_schedule.yield_asks(
+                        ordered, holders, self.slots, moment, self.estimate, settings=settings,
                                            asked=[held[n] for n in asked], window=sf_config.overtake_window())
                     chosen = {int(h["id"]): int(w["id"]) for h, w in wanted}
                     for num in [n for n in asked if n not in chosen]:
@@ -577,7 +595,8 @@ def measure(requests: list[dict[str, Any]], results: list[dict[str, Any]], start
             continue
         waits.append(wait)
         classes[str(result["class"])]["waits"].append(wait)
-        classes[str(result["class"])]["delays"].append(wait + float(result["yielded"]))  # every second it was not running
+        # Every second it was not running.
+        classes[str(result["class"])]["delays"].append(wait + float(result["yielded"]))
         yielded += float(result["yielded"]) * int(request["count"])
         yields += float(result["yields"])
         if int(request["count"]) >= 3:
@@ -667,7 +686,11 @@ def validate(requests: list[dict[str, Any]], results: list[dict[str, Any]], star
     errors: list[float] = []
     recorded = replayed = 0.0
     for request, result in zip(requests, results, strict=True):
-        if request["source"] != "history" or not start <= float(request["arrival"]) <= until or request["waited"] is None:
+        if (
+            request["source"] != "history"
+            or not start <= float(request["arrival"]) <= until
+            or request["waited"] is None
+        ):
             continue
         end = result["granted"] if result["granted"] is not None else result["left"]
         wait = float(end if end is not None else request["arrival"]) - float(request["arrival"])
@@ -680,7 +703,8 @@ def validate(requests: list[dict[str, Any]], results: list[dict[str, Any]], star
 
 
 def family_patience(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Gives every request a client wait as its family's (sf_runtype.family() of its label) longest recorded give-up, where
+    """Gives every request a client wait as its family's (sf_runtype.family() of its label) longest recorded give-up,
+    where
     any request of that family gave up and the history has no `until` for it: lines before the history recorded
     `until` do not say which requests had a wait, and taking only those that gave up as having one hides what a
     head that gives up costs when it would not have. A request that waited longer than that in fact had no such
@@ -779,7 +803,8 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["SLOTFATHER_DIR"] = str(directory)
     slots = int(options.slots or sf_settings.total())
     summary = compare(directory, moment, slots, since=sf_config.seconds(options.since) if options.since else None,
-                      until=sf_config.seconds(options.until) if options.until else None, families=bool(options.families))
+                      until=sf_config.seconds(options.until) if options.until else None,
+                      families=bool(options.families))
     print(json.dumps(summary, indent=1) if options.json else report(summary))
     return 0
 

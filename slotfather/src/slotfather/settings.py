@@ -11,13 +11,14 @@ validated, tightened by a client's environment and saved in one place.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import contextlib
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
-from typing import Any, Callable, Mapping, cast
+from typing import Any, cast
 
 from . import config as _config
 from . import events as _events
@@ -112,7 +113,8 @@ def capacity_text(found: Mapping[str, Any]) -> str:
     return f"{slots} slots (saved: the lower of {cpu} and {found['memory_slots'] or '?'} by memory, {per})"
 
 
-NO_CGROUP = ("slotfather: note: no cgroup with a memory limit here or in SLOTFATHER_CGROUP: the count follows MemTotal, "
+NO_CGROUP = (
+    "slotfather: note: no cgroup with a memory limit here or in SLOTFATHER_CGROUP: the count follows MemTotal, "
              "which a VM's balloon moves and which differs from what clients inside a limited cgroup see; name the "
              "cgroup the leases share (SLOTFATHER_CGROUP=/a.slice/b.slice, or install.py --cgroup)")
 
@@ -139,7 +141,9 @@ def capacity_change(argv: list[str], note: Callable[[str], None] | None = None) 
                 note(NO_CGROUP)
             by_memory = memory_slots(_platform.memory_gib(group or ""), per_slot)
             if by_memory is None:
-                raise _config.SlotError("the machine's memory is unknown here; save a count instead (slotfather slots N)")
+                raise _config.SlotError(
+                    "the machine's memory is unknown here; save a count instead (slotfather slots N)"
+                )
             cpu = max(1, _config.cores() // _config.CORES_PER_SLOT)
             found: dict[str, Any] = {"slots": by_memory if argv[0] == "memory" else min(cpu, by_memory),
                                      "mode": argv[0], "gib_per_slot": per_slot}
@@ -507,7 +511,8 @@ def configure(changes: Mapping[str, Mapping[str, Any] | None], *,
         for name in changed:
             with contextlib.suppress(OSError):
                 after.update(configuration_bytes(directory, (name,)))
-        for name in [name for name in changed if name in unreadable or after.get(name) != before.get(name)]:  # a no-op save is no event
+        # A no-op save is no event.
+        for name in [name for name in changed if name in unreadable or after.get(name) != before.get(name)]:
             if name == "capacity.json":
                 with contextlib.suppress(_config.SlotError, OSError):
                     basis = capacity_basis()

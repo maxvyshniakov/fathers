@@ -7,8 +7,8 @@ from typing import Any
 import unittest
 
 from test_slotfather import SlotCase
-from slotfather import stats
 
+from slotfather import stats
 
 V1: dict[str, Any] = {
     "label": "old", "cmd": "make build", "cwd": "/w", "count": 1, "pid": 1, "queued": "2026-11-02T10:00:00Z",

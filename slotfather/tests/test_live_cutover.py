@@ -7,6 +7,8 @@ runs that real code and the checkout's code in their own processes on the same q
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 import gzip
 import hashlib
 import importlib.util
@@ -21,8 +23,8 @@ import sys
 import tarfile
 import tempfile
 import time
+from typing import Any
 import unittest
-from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests/fixtures/upgrade/slotfather-fd422b00.tar.gz"
@@ -140,10 +142,8 @@ class CutoverCase(unittest.TestCase):
         (self.release_dir / "sleeper").touch()
         for process in self.processes:
             if process.poll() is None:
-                try:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(process.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
             process.communicate(timeout=10)
 
     def sleeper(self) -> tuple[int, str]:
@@ -270,7 +270,10 @@ class RealClientsTests(CutoverCase):
     """Real old-client processes hold and wait across the install, and an old client queues after it."""
 
     def old_client(self, env: dict[str, str], *args: str) -> subprocess.Popen[str]:
-        code = f"import sys; sys.path.insert(0, {str(self.old_root)!r}); from slotfather.cli import main; sys.exit(main())"
+        code = (
+            f"import sys; sys.path.insert(0, {str(self.old_root)!r}); "
+            "from slotfather.cli import main; sys.exit(main())"
+        )
         process = subprocess.Popen([sys.executable, "-c", code, *args], env=env, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
         self.processes.append(process)

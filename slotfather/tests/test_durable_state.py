@@ -3,8 +3,10 @@
 rename, the sequence file is written whole and a torn one never sends a request ahead of the queue, an empty
 entry file is left alone and reported, and queue.log rotates at its size limit without losing a line."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import datetime
@@ -13,14 +15,15 @@ import os
 import shutil
 import stat
 import tempfile
-import unittest
 from typing import Any
+import unittest
 from unittest import mock
+
+from test_slotfather import SlotCase
 
 from slotfather import board as sf_board
 from slotfather import leases as sf_leases
 from slotfather import state as sf_state
-from test_slotfather import SlotCase
 
 
 class WriteTests(unittest.TestCase):
@@ -57,7 +60,7 @@ class WriteTests(unittest.TestCase):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 self.file: Any = real_open(*args, **kwargs)
 
-            def __enter__(self) -> "FullDisk":
+            def __enter__(self) -> FullDisk:
                 return self
 
             def __exit__(self, *_: Any) -> None:
@@ -71,27 +74,30 @@ class WriteTests(unittest.TestCase):
             def __getattr__(self, name: str) -> Any:
                 return getattr(self.file, name)
         with mock.patch.object(sf_state.os, "write", side_effect=short), \
-                mock.patch.object(sf_state, "open", FullDisk, create=True):
-            with self.assertRaises(OSError):
-                sf_state.write(path, {"pid": 2, "label": "x" * 100})
+                mock.patch.object(sf_state, "open", FullDisk, create=True), self.assertRaises(OSError):
+            sf_state.write(path, {"pid": 2, "label": "x" * 100})
         self.assertEqual({"pid": 1}, json.loads(path.read_text()))
         self.assertEqual([path], list(self.dir.iterdir()), "the .pending file of a failed write is removed")
 
     def test_a_failed_sync_leaves_the_entry_and_no_pending_file(self) -> None:
         path = self.dir / "entry.json"
         path.write_text('{"pid": 1}\n')
-        with mock.patch.object(sf_state.os, "fsync", side_effect=OSError(5, "I/O error")):
-            with self.assertRaises(OSError):
-                sf_state.write(path, {"pid": 2})
+        with (
+            mock.patch.object(sf_state.os, "fsync", side_effect=OSError(5, "I/O error")),
+            self.assertRaises(OSError),
+        ):
+            sf_state.write(path, {"pid": 2})
         self.assertEqual({"pid": 1}, json.loads(path.read_text()))
         self.assertEqual([path], list(self.dir.iterdir()))
 
     def test_a_sequence_whose_write_fails_keeps_its_value(self) -> None:
         (self.dir / "queue").mkdir()
         (self.dir / "sequence").write_text("41")
-        with mock.patch.object(sf_state.os, "fsync", side_effect=OSError(5, "I/O error")):
-            with self.assertRaises(OSError):
-                sf_leases.next_sequence(self.dir)
+        with (
+            mock.patch.object(sf_state.os, "fsync", side_effect=OSError(5, "I/O error")),
+            self.assertRaises(OSError),
+        ):
+            sf_leases.next_sequence(self.dir)
         self.assertEqual("41", (self.dir / "sequence").read_text(), "the counter is replaced whole or not at all")
         self.assertEqual(42, sf_leases.next_sequence(self.dir))
         self.assertEqual("42\n", (self.dir / "sequence").read_text())

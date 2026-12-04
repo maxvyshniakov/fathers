@@ -3,6 +3,7 @@ held_again() that waits for a yielded lease to be granted again, and yield_now()
 which reads config.poll_settings() once. The queue transactions live in `leases` and the command runner in `runner`."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 
 from . import config as _config
 from . import entry as _entry
@@ -20,7 +21,6 @@ from . import process as _process
 from . import queue as _queue
 from . import settings as _settings
 from . import state as _state
-
 
 T = TypeVar("T")
 
@@ -78,9 +78,8 @@ def wait_held(path: Path, again: bool = False, deadline: float | None = None,
 
     def refresh() -> str | None:
         nonlocal reason
-        with _state.locked(directory):
-            with contextlib.suppress(_config.SlotError if again else _config.ProcessTableError):
-                reason = _leases.grant(directory, _queue.process_table(directory))
+        with _state.locked(directory), contextlib.suppress(_config.SlotError if again else _config.ProcessTableError):
+            reason = _leases.grant(directory, _queue.process_table(directory))
         return reason
 
     def ready() -> dict[str, Any] | None:
@@ -219,9 +218,8 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
     same session name refuses it."""
     if count != "all" and (type(count) is not int or count < 1):
         raise _config.SlotError("count must be a positive integer or all")
-    if max_count is not None:
-        if count == "all" or type(max_count) is not int or max_count < int(count):
-            raise _config.SlotError("max_count must be an integer at least count")
+    if max_count is not None and (count == "all" or type(max_count) is not int or max_count < int(count)):
+        raise _config.SlotError("max_count must be an integer at least count")
     meta = _entry.checked_meta(meta)
     if priority is not None and priority not in _config.PRIORITIES:
         raise _config.SlotError(f"priority is one of {', '.join(_config.PRIORITIES)}")

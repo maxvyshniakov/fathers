@@ -393,7 +393,9 @@ def run_inside(name: str, argv: list[str], label: str | None = None, meta: dict[
                 run["meta"] = meta  # --meta cache=..., per run
             if git:
                 run["git"] = git  # the tree this run checked
-            _events.record(directory, None, "session.run_ended", _events.request(entry, path), {"session": name, "run": run})
+            _events.record(
+                directory, None, "session.run_ended", _events.request(entry, path), {"session": name, "run": run}
+            )
             if current is not None:
                 _leases.session_run_ended(directory, current)
     return status

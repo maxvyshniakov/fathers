@@ -4,31 +4,35 @@ grant, yield, resume, reprioritize and release sequences leave the same entries 
 through the transitions the replay applies (tools/replay.py), and leave an entry this client does not know as it
 was (fathers#19)."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
+from collections.abc import Callable
 import contextlib
 import io
 import json
 import random
 import shutil
 import tempfile
+from typing import Any, cast
 import unittest
-from typing import Any, Callable, cast
 from unittest import mock
 
+from test_entry_pins import T0, Queue, stamp, unknown
+from test_slotfather import ROOT
+from test_usage import load
+
+from slotfather import client as sf_client
 from slotfather import config as sf_config
 from slotfather import entry as sf_entry
 from slotfather import leases as sf_leases
-from slotfather import client as sf_client
 from slotfather import queue as sf_queue
 from slotfather import schedule as sf_schedule
 from slotfather import settings as sf_settings
 from slotfather import state as sf_state
-from test_entry_pins import T0, Queue, stamp, unknown
-from test_slotfather import ROOT
-from test_usage import load
 
 replay = cast(Any, load(str(ROOT / "tools" / "replay.py"), "slotfather_replay_for_entry"))
 install = cast(Any, load(str(ROOT / "install.py"), "slotfather_install_for_entry"))
@@ -100,11 +104,13 @@ class PhaseTests(unittest.TestCase):
             sf_state.write(path, data)
             real_release(path, count, status, usage, **kwargs)
 
-        with queue.running(), \
-                mock.patch.object(sf_client, "wait_held", side_effect=sf_config.SlotTimeout("timed out")), \
-                mock.patch.object(sf_leases, "release", side_effect=inject_grant_then_release):
-            with self.assertRaises(sf_config.SlotTimeout):
-                sf_client.acquire(1, "race-job", "echo hi", wait=0.1, out=io.StringIO())
+        with (
+            queue.running(),
+            mock.patch.object(sf_client, "wait_held", side_effect=sf_config.SlotTimeout("timed out")),
+            mock.patch.object(sf_leases, "release", side_effect=inject_grant_then_release),
+            self.assertRaises(sf_config.SlotTimeout),
+        ):
+            sf_client.acquire(1, "race-job", "echo hi", wait=0.1, out=io.StringIO())
 
         lines = [json.loads(line) for line in (queue.directory / "history.jsonl").read_text().splitlines() if line]
         self.assertEqual(1, len(lines))

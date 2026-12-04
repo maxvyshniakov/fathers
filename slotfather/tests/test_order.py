@@ -2,32 +2,34 @@
 """Queue order (#643): which waiters start now. plan() on fixed queues, the run-time estimates it reads from the
 history, the order through real processes, and an older slotfather sharing the queue."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import config as sf_config
-from slotfather import entry as sf_entry
-from slotfather import schedule as sf_schedule
-from slotfather import estimates as sf_estimates
-from slotfather import runtype as sf_runtype
-from slotfather import settings as sf_settings
-
-
+from collections.abc import Callable
 import json
 import os
 import pathlib
 import subprocess
 import tempfile
 import time
+from typing import Any
 import unittest
 from unittest import mock
-from typing import Any, Callable, Optional
 
-from test_slotfather import ROOT, TOOL, SlotCase, WORK
+from test_slotfather import ROOT, TOOL, WORK, SlotCase
 
+from slotfather import config as sf_config
+from slotfather import entry as sf_entry
+from slotfather import estimates as sf_estimates
+from slotfather import runtype as sf_runtype
+from slotfather import schedule as sf_schedule
+from slotfather import settings as sf_settings
 
 M = 1_800_000_000.0  # the moment plan() decides at
-SETTINGS = {"SLOTFATHER_OVERTAKE_WINDOW": "600", "SLOTFATHER_MEMORY_GIB": "64"}  # every other knob at its default unless a test sets it
+# Every other knob at its default unless a test sets it.
+SETTINGS = {"SLOTFATHER_OVERTAKE_WINDOW": "600", "SLOTFATHER_MEMORY_GIB": "64"}
 
 
 def stamp(offset: float) -> str:
@@ -44,7 +46,7 @@ def holder(label: str, count: int, granted: float) -> dict[str, Any]:
             "state": "held"}
 
 
-def runs(**estimates: float) -> Callable[[dict[str, Any]], Optional[float]]:
+def runs(**estimates: float) -> Callable[[dict[str, Any]], float | None]:
     """estimate(entry) from label -> seconds; other labels are unknown."""
     def estimate(entry: dict[str, Any]) -> float | None:
         return estimates.get(entry["label"])
@@ -64,7 +66,8 @@ class PlanCase(unittest.TestCase):
             os.environ.pop(key)
         self.settings: dict[str, Any] = dict(sf_config.ORDER_DEFAULTS)  # what `slotfather order` saves
 
-    def started(self, waiters: list[dict[str, Any]], held: list[dict[str, Any]], order: str | None = None, slots: int = 6,
+    def started(
+        self, waiters: list[dict[str, Any]], held: list[dict[str, Any]], order: str | None = None, slots: int = 6,
                 **estimates: float) -> list[str]:
         found = sf_schedule.plan(waiters, held, slots, M, order, runs(**estimates), settings=self.settings)
         return [e["label"] for e in found.grants]
@@ -227,7 +230,8 @@ class BackfillTests(PlanCase):
         self.assertEqual(["a", "b"], self.started(queue, self.held))
 
     def test_slots_held_in_an_earlier_queue_have_no_known_end_and_nothing_passes(self):
-        found = sf_schedule.plan([waiter("gate", 6, -700), waiter("short", 1, -10)], [], 6, M, None, runs(short=1), other=2,
+        found = sf_schedule.plan(
+            [waiter("gate", 6, -700), waiter("short", 1, -10)], [], 6, M, None, runs(short=1), other=2,
                         settings=self.settings)
         self.assertEqual([], found.grants)
         # fathers#211: a 0-second estimate must not pass either when found.known is False (nor via blocked-head p90).
@@ -249,7 +253,8 @@ class BackfillTests(PlanCase):
         self.assertEqual(5, sf_schedule.Admission([waiter("gate", 6, -100)], self.held, 6, M, settings=self.settings,
                                                   estimate=runs(one=3600)).room())
         self.assertEqual(5, sf_schedule.Admission(waiters, self.held, 6, M, settings=self.settings,
-                                                  estimate=runs(one=3600, mine=60)).room(label="mine", command="make mine"))
+                                                  estimate=runs(one=3600, mine=60)).room(
+                                                      label="mine", command="make mine"))
         self.settings["fallback"] = 60
         self.assertEqual(5, sf_schedule.Admission(waiters, self.held, 6, M, settings=self.settings,
                                                   estimate=runs(one=3600)).room())
@@ -325,7 +330,9 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual({**sf_config.ORDER_DEFAULTS, "saved": False}, sf_settings.order_settings())
 
     def test_saved_settings_are_every_clients(self):
-        sf_settings.configure({"order.json": {"order": "backfill", "safety": 4, "limit": 1800, "fallback": 7200, "overrun": 0.25}})
+        sf_settings.configure(
+            {"order.json": {"order": "backfill", "safety": 4, "limit": 1800, "fallback": 7200, "overrun": 0.25}}
+        )
         self.assertEqual({**sf_config.ORDER_DEFAULTS, "order": "backfill", "safety": 4, "limit": 1800, "fallback": 7200,
                           "overrun": 0.25, "saved": True}, sf_settings.order_settings())
 
@@ -430,9 +437,12 @@ class EstimateTests(unittest.TestCase):
                                                 json.dumps({**line, "ran": 2800, "outcome": "reaped"}) + "\n")
             self.assertEqual(600, sf_estimates.cached_estimates(path).of("a", "make a"))
             saved = json.loads((path / "estimates.json").read_text())
-            old = {"stamp": saved["stamp"], "runs": sf_estimates.Estimates([("a", "make a", 600), ("a", "make a", 2800)]).save()}
+            old = {
+                "stamp": saved["stamp"],
+                "runs": sf_estimates.Estimates([("a", "make a", 600), ("a", "make a", 2800)]).save(),
+            }
             (path / "estimates.json").write_text(json.dumps(old))
-            sf_estimates._estimates.clear()  # another process
+            sf_estimates._estimates.clear()  # pyright: ignore[reportPrivateUsage]  # another process
             self.assertEqual(600, sf_estimates.cached_estimates(path).of("a", "make a"))
             self.assertEqual(sf_config.ESTIMATES_VERSION, json.loads((path / "estimates.json").read_text()).get("v"))
 
@@ -443,8 +453,10 @@ class EstimateTests(unittest.TestCase):
             (path / "history.jsonl").write_text(json.dumps(line) + "\n")
             self.assertEqual(600, sf_estimates.cached_estimates(path).of("a", "make a"))
             self.assertTrue((path / "estimates.json").is_file())
-            sf_estimates._estimates.clear()  # another process
-            with mock.patch.object(sf_estimates, "history_estimates", side_effect=AssertionError("read the history again")):
+            sf_estimates._estimates.clear()  # pyright: ignore[reportPrivateUsage]  # another process
+            with mock.patch.object(
+                sf_estimates, "history_estimates", side_effect=AssertionError("read the history again")
+            ):
                 self.assertEqual(600, sf_estimates.cached_estimates(path).of("a", "make a"))
             with open(path / "history.jsonl", "a") as handle:
                 handle.write(json.dumps({**line, "ran": 60}) + "\n")
@@ -468,7 +480,7 @@ class OrderTests(SlotCase):
     """The order through real processes: a gate waits for every slot behind `one`, which the history says runs an
     hour; `short` has run in a second before."""
 
-    def seed(self, **ran):
+    def seed(self: SlotCase, **ran: int | float) -> None:
         self.state.mkdir(parents=True, exist_ok=True)
         lines = [{"label": label, "cmd": " ".join(("sh", "-c", WORK, "work", label)), "count": 1,
                   "queued": "2026-11-02T10:00:00Z", "granted": "2026-11-02T10:00:00Z",
@@ -512,7 +524,8 @@ class OrderTests(SlotCase):
         gate = self.request("gate", "all", options=("--wait", "600"))
         self.wait_for(lambda: "waiting: 4 slot(s) gate" in self.status(), "the gate to queue")
         entries = [json.loads(path.read_text()) for path in (self.state / "queue").glob("*.json")]
-        until = [sf_config.seconds(e.get("until")) for e in entries if e["label"] == "gate"][0]
+        until = next(sf_config.seconds(e.get("until")) for e in entries if e["label"] == "gate")
+        assert until is not None
         self.assertAlmostEqual(time.time() + 600, until, delta=5)
         short = self.request("short", 1)  # 3 x 1200 s would not end before one, but gate gives up first
         self.started("short")
@@ -585,7 +598,8 @@ class OrderTests(SlotCase):
 
 @unittest.skipUnless(HAS_HISTORY, "needs the git history for the previous slotfather")
 class MixedVersionTests(SlotCase):
-    """An older slotfather (9fe4069, before the move bfa114b: the window order) on the same queue: its entries and outputs stay as they were,
+    """An older slotfather (9fe4069, before the move bfa114b: the window order) on the same queue: its entries and
+    outputs stay as they were,
     and a waiter it queued starts as soon as a new client looks at the queue."""
 
     OLD = "9fe40692f977b3f6c098bf90067fbf49e9470250"
@@ -599,7 +613,7 @@ class MixedVersionTests(SlotCase):
         self.old.write_bytes(found.stdout)
         self.old.chmod(0o755)
 
-    def old_request(self, label, count):
+    def old_request(self, label: str, count: int | str) -> subprocess.Popen[str]:
         argv = [str(self.old), "run", "-n", str(count), "--label", label, "--", "sh", "-c", WORK, "work", label]
         process = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    start_new_session=True)

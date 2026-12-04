@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """events.jsonl in Godfather's event schema (slotfather#29): real commands in a temporary queue, every line valid in
-the shared validator's (common/eventcheck.py) strict mode, one event for each queue.log line, and queue.log as it always was."""
+the shared validator's (common/eventcheck.py) strict mode, one event for each queue.log line, and queue.log
+as it always was."""
 from __future__ import annotations
-import sys as _path_sys
-from pathlib import Path as _Path
-_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import events as sf_events
 
+from pathlib import Path as _Path
+import sys as _path_sys
+
+_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 import ast
 import json
 import os
@@ -15,6 +16,8 @@ import stat
 from typing import Any
 import unittest
 from unittest import mock
+
+from slotfather import events as sf_events
 
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "common"))
 import eventcheck  # common/eventcheck.py, the shared event validator
@@ -28,10 +31,12 @@ MIRROR = (("granted ", ("lease.granted",)), ("released ", ("lease.released", "re
           ("withdrew ", ("lease.yield_withdrawn",)), ("yielded ", ("lease.yielded",)),
           ("sweep ", ("process.swept",)), ("skipped reaping: ", ("reap.skipped",)),
           ("reaping resumed", ("reap.resumed",)))
-QUEUE_LOG = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (granted \d+ to .* \(pid \d+\)|released \d+ \(\d+-\d+\.json\)|"
+QUEUE_LOG = re.compile(
+    r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (granted \d+ to .* \(pid \d+\)|released \d+ \(\d+-\d+\.json\)|"
                        r"reaped (held|waiting) lease of \d+ for .* \(pid \d+ exited\)|reprioritized .* \(pid \d+\) "
                        r"from \w+ to \w+|waiting long: .*|asked .* \(pid \d+\) to yield \d+ for .*|withdrew the yield "
-                       r"request to .* \(pid \d+\)|yielded \d+ \(\d+-\d+\.json\) to .*|skipped reaping: .*|reaping resumed: .*)$")
+                       r"request to .* \(pid \d+\)|yielded \d+ \(\d+-\d+\.json\) to .*|"
+                       r"skipped reaping: .*|reaping resumed: .*)$")
 
 
 class EventLogTests(SlotCase):
@@ -53,7 +58,9 @@ class EventLogTests(SlotCase):
         logged = (self.state / "queue.log").read_text().splitlines()
         for line in logged:
             self.assertRegex(line, QUEUE_LOG)
-        wanted = [next(kinds for prefix, kinds in MIRROR if line.split(" ", 1)[1].startswith(prefix)) for line in logged]
+        wanted = [
+            next(kinds for prefix, kinds in MIRROR if line.split(" ", 1)[1].startswith(prefix)) for line in logged
+        ]
         mirrored = [event["kind"] for event in events if event["kind"] not in ("capacity.changed", "order.changed")]
         self.assertEqual(len(wanted), len(mirrored), (logged, mirrored))
         for kinds, kind in zip(wanted, mirrored, strict=True):
@@ -74,7 +81,9 @@ class EventLogTests(SlotCase):
         self.started("quick")
         late = self.request("late", 4)
         self.wait_for(lambda: "waiting: 4 slot(s) late" in self.status(), "late to queue")
-        self.assertEqual(0, self.tool("reprioritize", "late", "interactive", GODFATHER_ACTOR="godfather/0.1.0").returncode)
+        self.assertEqual(
+            0, self.tool("reprioritize", "late", "interactive", GODFATHER_ACTOR="godfather/0.1.0").returncode
+        )
         self.release("quick")
         self.started("late")  # interactive now: it goes before the gate, which resumes after it
         self.release("late")
@@ -85,7 +94,8 @@ class EventLogTests(SlotCase):
         # A lease whose holder died, reaped by the next look
         pid, start = self.holder()
         (self.state / "queue" / f"{90:010d}-{pid}.json").write_text(json.dumps(
-            {"pid": pid, "start": start + "x", "count": 1, "label": "ghost", "cmd": "fake", "since": "2026-11-12T00:00:00Z",
+            {"pid": pid, "start": start + "x", "count": 1, "label": "ghost", "cmd": "fake",
+             "since": "2026-11-12T00:00:00Z",
              "state": "held", "granted": "2026-11-12T00:00:10Z"}))
         (self.state / "queue" / f"{91:010d}-{pid}.json").write_text(json.dumps(
             {"pid": pid, "start": start + "x", "count": 1, "label": "shade", "cmd": "fake",
@@ -235,4 +245,6 @@ class WriterTests(unittest.TestCase):
                         kinds.add(value.value)
         self.assertTrue(kinds, "found the writer's calls")
         self.assertEqual(set(), kinds - set(sf_events.KINDS))
-        self.assertTrue(all(shape.__annotations__ for shape in sf_events.KINDS.values() if shape is not sf_events.Empty))
+        self.assertTrue(
+            all(shape.__annotations__ for shape in sf_events.KINDS.values() if shape is not sf_events.Empty)
+        )

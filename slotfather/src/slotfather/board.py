@@ -6,6 +6,7 @@ scheduler facts and plain data only: no terminal, theme or layout code lives her
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 import contextlib
 import datetime
 import json
@@ -14,7 +15,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Iterable, cast
+from typing import Any, cast
 
 from . import config as _config
 from . import entry as _entry
@@ -485,10 +486,15 @@ def dashboard_model(
                 if isinstance(entry.get("idle_since"), (int, float)) else None,
                 "served": foreseen.get("priority") or
                 (entry.get("aged") if entry.get("aged") in _config.PRIORITIES else None),
-                "reprioritized": entry.get("reprioritized") if entry.get("reprioritized") in _config.PRIORITIES else None,
+                "reprioritized": (
+                    entry.get("reprioritized") if entry.get("reprioritized") in _config.PRIORITIES else None
+                ),
                 "est_start": datetime.datetime.fromtimestamp(foreseen["est_start"], datetime.UTC)
                 if foreseen.get("est_start") is not None else None,
-                "granted": parse_utc(entry.get("granted")), "passable": kind == "waiting" and _schedule.overtakable(entry, time.time(), _config.overtake_window()),
+                "granted": parse_utc(entry.get("granted")),
+                "passable": kind == "waiting" and _schedule.overtakable(
+                    entry, time.time(), _config.overtake_window()
+                ),
                 "all": bool(entry.get("all")),
                 "est_memory_mb": est_mb, "est_memory_source": est_src,
                 "lock": dashboard_text(_entry.lock_of(entry) or ""),  # fathers#159: waiting for this lock
@@ -564,7 +570,9 @@ def dashboard_json(model: dict[str, Any]) -> dict[str, Any]:
     """The `dashboard` block of `status --json --full` (docs/api.md): the model as plain JSON data with its own
     `v`, the rows without their presentation fields, and the policy facts the screen reads from Slotfather's
     config: the overtaking window and whether memory, swap and PSI are low."""
-    block = cast(dict[str, Any], plain({key: value for key, value in model.items() if key not in ("holders", "waiters")}))
+    block = cast(
+        dict[str, Any], plain({key: value for key, value in model.items() if key not in ("holders", "waiters")})
+    )
     for name in ("holders", "waiters"):
         block[name] = [plain({key: value for key, value in row.items() if key not in PRESENTATION})
                        for row in cast(list[dict[str, Any]], model[name])]

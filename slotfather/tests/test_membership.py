@@ -10,18 +10,17 @@ import struct
 import subprocess
 import sys
 import tempfile
-import unittest
 from typing import Any
+import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from slotfather import macos_process
+from slotfather import macos_process, sweep_plan
 from slotfather import process as sf_process
 from slotfather import procs as sf_procs
 from slotfather import query as sf_query
 from slotfather import sweep as sf_sweep
-from slotfather import sweep_plan
 
 BORN = "Wed Nov  4 10:00:00 2026"
 UID = os.geteuid()
@@ -158,7 +157,9 @@ class RuleTests(unittest.TestCase):
         leases = [sf_process.Lease("/q/a.json", 10)]
         found = sf_process.lease_membership(parents, leases, [201, 202, 203], markers, detached_only=True)
         self.assertEqual({201: [(0, "env")], 202: [(0, "env")], 203: []}, found.leases)
-        self.assertEqual([203], found.unknown, "descendant of leased daemon is resolved; unrelated hidden stays unknown")
+        self.assertEqual(
+            [203], found.unknown, "descendant of leased daemon is resolved; unrelated hidden stays unknown"
+        )
 
 
 def procargs(executable: bytes, arguments: list[bytes], environment: list[bytes], pad: int = 0) -> bytes:

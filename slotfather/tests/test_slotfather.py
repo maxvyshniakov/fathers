@@ -5,13 +5,13 @@ Fake work records its start in a log and holds its lease until the test creates 
 in which requests start is observable without timing guesses. Each test has its own state directory.
 """
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import cli, client, config, estimates, leases, query, queue, runtype, state
-from slotfather import platform as sf_platform
-
-
+from collections.abc import Callable
+import contextlib
 import io
 import json
 import os
@@ -23,10 +23,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
+import unittest
 from unittest.mock import patch
+
+from slotfather import cli, client, config, estimates, leases, query, queue, runtype, state
+from slotfather import platform as sf_platform
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOL = str(ROOT / "slotfather")
@@ -46,7 +49,8 @@ class SlotCase(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("SLOTFATHER", "STRAYLIGHT_SLOT"))
                     and k not in ("COLORFGBG", "CLAUDE_CODE_SESSION_ID", "LANEFATHER_LANE")}
-        self.env.update(SLOTFATHER_DIR=str(self.state), SLOTFATHER_LEGACY_DIRS="", SLOTFATHER_POLL="0.05", SLOTFATHER_POLL_MAX="0.5",
+        self.env.update(SLOTFATHER_DIR=str(self.state), SLOTFATHER_LEGACY_DIRS="",
+                        SLOTFATHER_POLL="0.05", SLOTFATHER_POLL_MAX="0.5",
                         SLOTFATHER_OVERTAKE_WINDOW="0", SLOTFATHER_AUTO_TAGS="0",
                         SLOTFATHER_CORES="12", SLOTFATHER_MEMORY_GIB="64", SLOTFATHER_MEMORY_FILE=str(self.memory),
                         # the host's own load must not hold grants (fathers#184): tests that want it set it
@@ -65,10 +69,9 @@ class SlotCase(unittest.TestCase):
     def stop_all(self):
         # Each request runs in its own session: this also stops fake work a killed holder left behind.
         for process in self.processes:
-            try:
+            # macOS: a group whose leader exited unreaped raises PermissionError
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):  # macOS: a group whose leader exited unreaped
-                pass
             process.wait()
             if process.stdout:
                 process.stdout.close()
@@ -198,7 +201,8 @@ class SlotCase(unittest.TestCase):
                                text=True).stdout.strip()
         return process.pid, start
 
-    def queue_entry(self, directory, pid, start, count, label, state="held", sequence=1):
+    def queue_entry(self, directory: pathlib.Path, pid: int, start: str, count: int, label: str,
+                    state: str = "held", sequence: int = 1) -> None:
         (directory / "queue").mkdir(parents=True, exist_ok=True)
         (directory / "queue" / f"{sequence:010d}-{pid}.json").write_text(json.dumps(
             {"pid": pid, "start": start, "count": count, "label": label, "cmd": "fake", "since": "-", "state": state}))
@@ -296,7 +300,7 @@ class CapacityTests(SlotCase):
     def test_a_grown_capacity_grants_waiters_at_once_while_work_runs(self):
         holder = self.request("holder", 4)
         self.started("holder")
-        # Pause the waiter outside the queue lock after its first blocked look, so only the capacity change can grant it.
+        # Pause the waiter outside the queue lock after its first blocked look, so only capacity changes grant it.
         waiter, resume = self.paused_waiter("waiter", 2)
         self.assertIn("waiting: 2 slot(s) waiter", self.status())
         try:
@@ -406,7 +410,7 @@ class NestingTests(SlotCase):
 class OvertakeTests(SlotCase):
     """A waiter that does not fit lets later requests that fit start first until it has waited the window."""
 
-    def queue_gate_behind_one(self, window):
+    def queue_gate_behind_one(self, window: str) -> tuple[subprocess.Popen[str], subprocess.Popen[str]]:
         self.env["SLOTFATHER_OVERTAKE_WINDOW"] = window
         one = self.request("one", 1)
         self.started("one")
@@ -498,7 +502,9 @@ class HistoryTests(SlotCase):
         listing = self.tool("history").stdout
         self.assertRegex(listing, r"left: 1 slot\(s\) late waited \d+s cmd=sh")
         # A command that ends within 5 ms records a wall of 0.00 s and shows its CPU seconds instead of cores.
-        self.assertRegex(listing, r"released: 1 slot\(s\) fails waited \d+s ran \d+s exit 3 used (?:[\d.]+ cores|\d+ s CPU), \d+ MB "
+        self.assertRegex(
+            listing,
+            r"released: 1 slot\(s\) fails waited \d+s ran \d+s exit 3 used (?:[\d.]+ cores|\d+ s CPU), \d+ MB "
                                   r"cmd=sh -c exit 3")
         self.assertEqual(1, len(self.tool("history", "1").stdout.splitlines()))
 
@@ -567,11 +573,13 @@ class StaleLeaseTests(SlotCase):
             now += 1.0  # the display takes longer than the entire wait budget
             return []
 
-        with (patch.dict(os.environ, self.env, clear=True),
-              patch.object(client, "time", SimpleNamespace(monotonic=lambda: now)),
-              patch.object(query, "status_lines", side_effect=show_queue)):
-            with self.assertRaisesRegex(config.SlotTimeout, r"no 1 slot\(s\) within 0\.3 s: 0 of 4 slots free"):
-                client.acquire(1, "impatient", wait=0.3, out=output)
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(client, "time", SimpleNamespace(monotonic=lambda: now)),
+            patch.object(query, "status_lines", side_effect=show_queue),
+            self.assertRaisesRegex(config.SlotTimeout, r"no 1 slot\(s\) within 0\.3 s: 0 of 4 slots free"),
+        ):
+            client.acquire(1, "impatient", wait=0.3, out=output)
         self.assertIn("impatient waits", output.getvalue())
         self.assertNotIn("impatient", self.status())
         self.release("holder")
@@ -712,7 +720,9 @@ class MemoryGuardTests(SlotCase):
 
     def test_a_host_with_swap_turned_off_has_no_swap_floor(self):
         self.assertIsNone(sf_platform.swap_free_mb("total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"))
-        self.assertEqual(148.0, sf_platform.swap_free_mb("total = 2048.00M  used = 1900.00M  free = 148.00M  (encrypted)"))
+        self.assertEqual(
+            148.0, sf_platform.swap_free_mb("total = 2048.00M  used = 1900.00M  free = 148.00M  (encrypted)")
+        )
         self.assertEqual(1536.0, sf_platform.swap_free_mb("total = 2.00G  used = 512.00M  free = 1.50G  (encrypted)"))
         self.assertIsNone(sf_platform.swap_free_mb(""))
 
@@ -778,7 +788,8 @@ class LegacyQueueTests(SlotCase):
         # An old client holds every slot in its queue under its own pid, then runs a new request.
         script = (f'mkdir -p "{self.legacy}/queue"; '
                   f'echo "{{\\"pid\\": $$, \\"start\\": \\"\\", \\"count\\": 4, \\"label\\": \\"old\\", '
-                  f'\\"cmd\\": \\"x\\", \\"since\\": \\"-\\", \\"state\\": \\"held\\"}}" > "{self.legacy}/queue/0000000001-$$.json"; '
+                  '\\"cmd\\": \\"x\\", \\"since\\": \\"-\\", \\"state\\": \\"held\\"}" '
+                  f'> "{self.legacy}/queue/0000000001-$$.json"; '
                   f'"{TOOL}" run -n all -- "{TOOL}" status > "{status}"')
         result = subprocess.run(["sh", "-c", script], env=self.env, capture_output=True, text=True, timeout=20)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)

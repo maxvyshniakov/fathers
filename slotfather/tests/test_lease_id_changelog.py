@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """A unique lease id in status, history and events (fathers#101), and `changelog --json` (fathers#103)."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "common"))
-import eventcheck  # noqa: E402
-from slotfather import changelog  # noqa: E402
-
 import json
-import unittest
 from typing import Any
+import unittest
 
+import eventcheck
 from test_slotfather import ROOT, SlotCase
+
+from slotfather import changelog
 
 
 class LeaseIdTests(SlotCase):

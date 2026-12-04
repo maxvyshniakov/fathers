@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Expected durations per run type, outliers and trends (fathers#106)."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "common"))
-import eventcheck  # noqa: E402
-from slotfather import runtype  # noqa: E402
-
 import json
-import unittest
 from typing import Any
+import unittest
 
+import eventcheck
 from test_slotfather import SlotCase
+
+from slotfather import runtype
 
 
 def run(ran: float, n: int, plan: str | None = "p1", checks: int | None = 10, phase: str | None = "check",
@@ -36,7 +38,9 @@ class KeyTests(unittest.TestCase):
     def test_keys_by_run_type_with_fallbacks(self):
         self.assertEqual(["fathers · check · plan p1", "fathers · check", "lane-106-x · verify.sh", "lane-106-x"],
                          runtype.keys(run(1, 0)))
-        self.assertEqual(["fathers · check", "lane-106-x · verify.sh", "lane-106-x"], runtype.keys(run(1, 0, plan=None)))
+        self.assertEqual(
+            ["fathers · check", "lane-106-x · verify.sh", "lane-106-x"], runtype.keys(run(1, 0, plan=None))
+        )
         self.assertEqual(["lane-106-x · verify.sh", "lane-106-x"], runtype.keys(run(1, 0, phase=None)))
 
     def test_outside_a_repository_the_run_type_does_not_depend_on_the_command(self):

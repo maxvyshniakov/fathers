@@ -10,8 +10,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import unittest
 from typing import Any
+import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -24,7 +24,10 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 class DurationTests(unittest.TestCase):
     def test_each_grammar_accepts_what_its_surface_accepts(self) -> None:
-        clock = {"90": 90.0, "90s": 90.0, "30m": 1800.0, "1.5h": 5400.0, "1h30m": 5400.0, "1h 30m 5s": 5405.0, "1h30": 3630.0}
+        clock = {
+            "90": 90.0, "90s": 90.0, "30m": 1800.0, "1.5h": 5400.0,
+            "1h30m": 5400.0, "1h 30m 5s": 5405.0, "1h30": 3630.0,
+        }
         span = {"90": 90.0, "90s": 90.0, "30m": 1800.0, "2h": 7200.0, "1d": 86400.0, "1.5h": 5400.0, " 7d ": 604800.0}
         since = {"90m": 1000.0 - 5400, "36h": 1000.0 - 129600, "7d": 1000.0 - 604800, "10s": 990.0}
         self.assertEqual(clock, {text: sf_durations.clock(text) for text in clock})
@@ -100,7 +103,8 @@ class SavedBytesTests(unittest.TestCase):
                          self.saved("order.json"))
         sf_settings.configure({"sweep.json": {"orphan_age": 10800.0, "classes": ["removed", "orphan"]}})
         self.assertEqual(
-            '{"classes": ["removed", "orphan"], "removed_age": 600.0, "orphan_age": 10800.0, "dev_server_age": 28800.0, '
+            '{"classes": ["removed", "orphan"], "removed_age": 600.0, '
+            '"orphan_age": 10800.0, "dev_server_age": 28800.0, '
             '"session_removed_age": 21600.0, "grace": 10.0, "container_minutes": 30.0, "container_restarts": 3.0, '
             '"swap_free_mb": 1024.0, "swap_free_pct": 20.0, "memory_top": 8.0}\n', self.saved("sweep.json"))
         kinds = [json.loads(line)["kind"] for line in (self.dir / "events.jsonl").read_text().splitlines()]
@@ -111,7 +115,9 @@ class SavedBytesTests(unittest.TestCase):
                                          json.loads(self.saved("sweep.json"))["orphan_age"]),
                          "a broken file is replaced by the defaults and the change")
         sf_settings.configure({"order.json": None, "sweep.json": None, "capacity.json": None})
-        self.assertEqual([], sorted(p.name for p in self.dir.iterdir() if p.suffix == ".json" and p.name != "schema.json"))
+        self.assertEqual(
+            [], sorted(p.name for p in self.dir.iterdir() if p.suffix == ".json" and p.name != "schema.json")
+        )
 
     def test_an_unreadable_sweep_file_stops_no_other_change_and_is_replaced(self) -> None:
         if os.geteuid() == 0:

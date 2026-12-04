@@ -3,28 +3,32 @@
 or leaves out its caller raises, every look that would reap skips its pass and says so in queue.log and the event
 log, and the next good table reaps as before."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
+from collections.abc import Callable
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+from typing import Any
 import unittest
-from typing import Any, Callable
 from unittest import mock
+
+from test_slotfather import SlotCase
 
 from slotfather import board as sf_board
 from slotfather import config as sf_config
 from slotfather import leases as sf_leases
-from slotfather import queue as sf_queue
 from slotfather import platform as sf_platform
 from slotfather import process as sf_process
 from slotfather import query as sf_query
+from slotfather import queue as sf_queue
 from slotfather import sweep as sf_sweep
-from test_slotfather import SlotCase
 
 REAL_RUN: Callable[..., Any] = subprocess.run
 
@@ -85,9 +89,12 @@ class ProcessTableTests(unittest.TestCase):
 
     def test_processes_raises_for_each_failure(self) -> None:
         for name, run in FAILURES.items():
-            with self.subTest(name), mock.patch.object(sf_platform.subprocess, "run", side_effect=run):
-                with self.assertRaises(sf_config.ProcessTableError):
-                    sf_process.processes()
+            with (
+                self.subTest(name),
+                mock.patch.object(sf_platform.subprocess, "run", side_effect=run),
+                self.assertRaises(sf_config.ProcessTableError),
+            ):
+                sf_process.processes()
 
     def test_a_ps_that_hangs_is_given_up_after_the_timeout(self) -> None:
         bins = self.dir / "bin"
@@ -95,10 +102,12 @@ class ProcessTableTests(unittest.TestCase):
         done = self.dir / "ps-done"
         (bins / "ps").write_text(f'#!/bin/sh\nsleep 10\necho done > "{done}"\n')
         (bins / "ps").chmod(0o755)
-        with mock.patch.dict(os.environ, {"PATH": f"{bins}{os.pathsep}{os.environ.get('PATH', '')}"}), \
-                mock.patch.object(sf_config, "PS_TIMEOUT", 0.1):
-            with self.assertRaisesRegex(sf_config.ProcessTableError, r"timed out after 0\.1 seconds"):
-                sf_process.processes()
+        with (
+            mock.patch.dict(os.environ, {"PATH": f"{bins}{os.pathsep}{os.environ.get('PATH', '')}"}),
+            mock.patch.object(sf_config, "PS_TIMEOUT", 0.1),
+            self.assertRaisesRegex(sf_config.ProcessTableError, r"timed out after 0\.1 seconds"),
+        ):
+            sf_process.processes()
         self.assertFalse(done.exists(), "ps was terminated on timeout before completing its sleep")
 
     def test_no_look_reaps_on_a_bad_table_and_the_next_good_table_reaps(self) -> None:
@@ -138,9 +147,11 @@ class ProcessTableTests(unittest.TestCase):
     def test_the_skip_and_resume_events_validate(self) -> None:
         _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "common"))
         import eventcheck
-        with mock.patch.object(sf_platform.subprocess, "run", side_effect=answer(0, "")):
-            with self.assertRaises(sf_config.SlotError):
-                sf_queue.process_table(self.dir)
+        with (
+            mock.patch.object(sf_platform.subprocess, "run", side_effect=answer(0, "")),
+            self.assertRaises(sf_config.SlotError),
+        ):
+            sf_queue.process_table(self.dir)
         sf_queue.process_table(self.dir)
         self.assertEqual(["reap.skipped", "reap.resumed"], self.kinds())
         self.assertEqual([], eventcheck.validate_file(str(self.dir / "events.jsonl"), strict=True))
@@ -151,9 +162,12 @@ class BoardSampleTests(unittest.TestCase):
         for name, run in {"a ps that times out": timeout,
                           "a table without the caller": answer(0, "    1     0  0.0  1000 launchd\n"),
                           "an empty table": answer(0, "")}.items():
-            with self.subTest(name), mock.patch.object(sf_process.subprocess, "run", side_effect=run):
-                with self.assertRaises(OSError):
-                    sf_board.process_usage()
+            with (
+                self.subTest(name),
+                mock.patch.object(sf_process.subprocess, "run", side_effect=run),
+                self.assertRaises(OSError),
+            ):
+                sf_board.process_usage()
         own, _ = sf_board.process_usage()
         self.assertIn(os.getpid(), own)
 

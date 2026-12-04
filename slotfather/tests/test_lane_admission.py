@@ -9,13 +9,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 from unittest.mock import patch
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from slotfather import cli, lane_admission as sf_lane_admission  # noqa: E402
+from slotfather import cli  # noqa: E402
+from slotfather import lane_admission as sf_lane_admission  # noqa: E402
 
 
 def physical_pages(name: str) -> int:

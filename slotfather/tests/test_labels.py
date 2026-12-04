@@ -2,19 +2,23 @@
 """Default labels (fathers#100) over command shapes taken from the Mac's history.jsonl: the project, the part of the
 command that names the work and the lane metadata; generic labels get the derived parts; good labels stay."""
 from __future__ import annotations
-import sys as _path_sys
-from pathlib import Path as _Path
-_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import labels  # noqa: E402
-from slotfather import runtype  # noqa: E402
 
+from pathlib import Path as _Path
+import sys as _path_sys
+
+_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 import json
 import os
 import subprocess
-import unittest
 from typing import Any
+import unittest
 
 from test_slotfather import TOOL, SlotCase
+
+from slotfather import (
+    labels,
+    runtype,
+)
 
 HOME = "/Users/someone"
 REPOS = {f"{HOME}/straylight": "straylight", f"{HOME}/data-grid": "data-grid", f"{HOME}/fathers": "fathers",
@@ -65,7 +69,8 @@ TABLE: list[tuple[str, list[str], dict[str, str], str | None, str]] = [
      "straylight · lane voice-04-speech-runtime · swift-test.sh voice-speech"),
     (f"{HOME}/straylight", ["env", "TAG=reference-red", "node", f"{HOME}/.local/state/grid-fade/pixels.mjs"], {},
      None, "straylight · pixels"),
-    (f"{HOME}/data-grid", ["bash", "-c", f"cd {HOME}/.codex/lab && env -u SID_KIT_SOURCE bun install --frozen-lockfile"],
+    (f"{HOME}/data-grid",
+     ["bash", "-c", f"cd {HOME}/.codex/lab && env -u SID_KIT_SOURCE bun install --frozen-lockfile"],
      {}, None, "data-grid · bun install"),
     (f"{HOME}/straylight/core", ["cargo", "test", "--no-run", "--target-dir", f"{SCRATCH}/target"], {}, None,
      "straylight/core · cargo test"),

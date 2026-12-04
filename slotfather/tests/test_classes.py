@@ -4,28 +4,28 @@
 through its own client (`slotfather yield` between steps). plan() and yield_asks() on fixed queues, the settings,
 the whole protocol through real processes, and the previous version on the same queue."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import config as sf_config
-from slotfather import entry as sf_entry
-from slotfather import client as sf_client
-from slotfather import schedule as sf_schedule
-from slotfather import settings as sf_settings
-from slotfather import state as sf_state
-from slotfather import stats as sf_stats
-
-
 import json
 import os
 import pathlib
+from typing import Any
 import unittest
 from unittest import mock
-from typing import Any
 
 from test_order import M, PlanCase, holder, runs, stamp, waiter
 from test_slotfather import TOOL, WORK, SlotCase
 
+from slotfather import client as sf_client
+from slotfather import config as sf_config
+from slotfather import entry as sf_entry
+from slotfather import schedule as sf_schedule
+from slotfather import settings as sf_settings
+from slotfather import state as sf_state
+from slotfather import stats as sf_stats
 
 # A client that keeps the protocol: between steps (every 50 ms) it looks for its yield request and yields.
 YIELDER = ('echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do if [ -e "$SLOTFATHER_YIELD" ]; then '
@@ -71,14 +71,18 @@ class RankTests(PlanCase):
 
     def test_a_yielded_lease_queues_behind_the_waiter_it_yielded_to(self):
         test = classed(waiter("test", 1, -10), "interactive")
-        back = classed(waiter("gate", 1, -3000), "batch", rank=sf_schedule.rank_time(test, self.settings) + sf_config.YIELD_BEHIND)
+        back = classed(
+            waiter("gate", 1, -3000), "batch", rank=sf_schedule.rank_time(test, self.settings) + sf_config.YIELD_BEHIND
+        )
         self.assertEqual(["test"], self.started([back, test], self.held))
 
     def test_a_pinned_rank_wins_alone_so_later_arrivals_queue_behind_the_yielded_lease(self):
         # review P2-1: a batch lease granted at once and asked soon after would otherwise rank at since + 1800,
         # behind every normal request of the next half hour, while its job sits half done.
         test = classed(waiter("test", 1, -150), "interactive")
-        back = classed(waiter("gate", 1, -200), "batch", rank=sf_schedule.rank_time(test, self.settings) + sf_config.YIELD_BEHIND)
+        back = classed(
+            waiter("gate", 1, -200), "batch", rank=sf_schedule.rank_time(test, self.settings) + sf_config.YIELD_BEHIND
+        )
         later = waiter("later", 1, -10)
         self.assertEqual(["gate"], self.started([back, later], self.held))
         self.assertLess(sf_schedule.rank_time(back, self.settings), sf_schedule.rank_time(later, self.settings))
@@ -210,7 +214,9 @@ class YieldAskTests(PlanCase):
         self.test = classed(waiter("test", 1, -300), "interactive")
         self.estimates = runs(gate=3600, other=3600)
 
-    def asks(self, waiters: list[dict[str, Any]], held: list[dict[str, Any]], **estimates: float) -> list[tuple[str, str]]:
+    def asks(
+        self, waiters: list[dict[str, Any]], held: list[dict[str, Any]], **estimates: float
+    ) -> list[tuple[str, str]]:
         found = sf_schedule.yield_asks(waiters, held, 6, M, runs(**{"gate": 3600, "other": 3600, **estimates}),
                               settings=self.settings)
         return [(h["label"], w["label"]) for h, w in found]
@@ -263,7 +269,9 @@ class YieldAskTests(PlanCase):
 
     def test_a_holder_already_asked_is_asked_again_before_another(self):
         a, b = (classed(holder(n, 3, -600), "batch", yieldable=True) for n in ("a", "b"))
-        found = sf_schedule.yield_asks([self.test], [a, b], 6, M, runs(a=1800, b=7200), settings=self.settings, asked=[a])
+        found = sf_schedule.yield_asks(
+            [self.test], [a, b], 6, M, runs(a=1800, b=7200), settings=self.settings, asked=[a]
+        )
         self.assertEqual(["a"], [h["label"] for h, _ in found])
 
 
@@ -296,7 +304,9 @@ class SettingsTests(unittest.TestCase):
 
     def test_the_saved_settings_alone_are_every_clients_view_for_asking(self):
         with mock.patch.dict(os.environ, {"SLOTFATHER_YIELD_AFTER": "0", "SLOTFATHER_QUEUE": "window"}):
-            self.assertEqual((0, "window"), (sf_settings.order_settings()["yield_after"], sf_settings.order_settings()["order"]))
+            self.assertEqual(
+                (0, "window"), (sf_settings.order_settings()["yield_after"], sf_settings.order_settings()["order"])
+            )
             saved = sf_settings.order_settings(environment=False)
         self.assertEqual((120, "backfill"), (saved["yield_after"], saved["order"]))
 
@@ -316,7 +326,7 @@ class ProtocolTests(SlotCase):
         self.env["TOOL"] = TOOL
         self.assertEqual(0, self.tool("order", "--yield-after", "1").returncode)
 
-    def gate(self, *options, script=YIELDER):
+    def gate(self, *options: str, script: str = YIELDER):
         return self.request("gate", 4, "sh", "-c", script, "work", "gate", options=("--priority", "batch", *options))
 
     def test_a_yieldable_holder_yields_between_steps_and_resumes_after_the_interactive_request(self):
@@ -427,7 +437,8 @@ class ProtocolTests(SlotCase):
         asker.write_text(json.dumps({"pid": asker_pid, "start": asker_start, "count": 4, "label": "quick",
                                      "cmd": "fake", "since": "2026-11-03T00:10:00Z", "state": "waiting",
                                      "priority": "interactive"}))
-        sf_state.write(sf_state.marker(gate), {"by": asker.stem, "label": "quick", "priority": "interactive", "count": 4,
+        sf_state.write(
+            sf_state.marker(gate), {"by": asker.stem, "label": "quick", "priority": "interactive", "count": 4,
                                    "at": "2026-11-03T00:12:00Z"})
         with mock.patch.dict(os.environ, {"SLOTFATHER_DIR": str(self.state), "SLOTFATHER_LEGACY_DIRS": "",
                                           "SLOTFATHER_CORES": "12", "SLOTFATHER_MEMORY_GIB": "64",

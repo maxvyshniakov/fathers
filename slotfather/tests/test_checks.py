@@ -1,14 +1,14 @@
 """The quality gate rejects new debt and permits only smaller saved baselines."""
 import importlib.util
-from pathlib import Path
-from types import ModuleType
-import unittest
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from types import ModuleType
+import unittest
 
 CHECK = Path(__file__).resolve().parents[1] / "tools/check.py"
 
@@ -62,7 +62,8 @@ class BaselineTests(unittest.TestCase):
             subprocess.run([*git, "commit", "-qm", "restore baseline"], check=True)
             bins = root / "bin"
             bins.mkdir()
-            reports: dict[str, object] = {"ruff": [{"filename": str(root / "runtime.py"), "code": "F401", "message": "unused"}],
+            reports: dict[str, object] = {
+                "ruff": [{"filename": str(root / "runtime.py"), "code": "F401", "message": "unused"}],
                        "pyright": {"generalDiagnostics": []}}
             for name, report in reports.items():
                 executable = bins / name

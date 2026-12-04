@@ -2,20 +2,23 @@
 """Slot range requests (`slotfather run -n MIN-MAX`, fathers#128): waits as MIN, granted up to MAX of what is free,
 exported as SLOTFATHER_SLOTS, recorded on entry/snapshot/lease.granted, and advertised in capabilities."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 import json
 import subprocess
-import unittest
 from typing import Any
+import unittest
+
+from test_slotfather import TOOL, WORK, SlotCase
 
 from slotfather import cli as sf_cli
 from slotfather import config as sf_config
 from slotfather import entry as sf_entry
 from slotfather import schedule as sf_schedule
-from test_slotfather import TOOL, WORK, SlotCase
 
 T0 = 1_800_000_000.0
 STAMP = "2027-01-15T08:00:00Z"
@@ -99,9 +102,8 @@ class SchedulerRangeTests(unittest.TestCase):
         self.assertEqual((2, None), sf_cli.parse_slots("2-2"))
         self.assertEqual((1, 4), sf_cli.parse_slots("1-4"))
         for bad in ("0", "0-4", "4-2", "1-2-3", "a-b", "-1", "2-"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(sf_cli.UsageError):
-                    sf_cli.parse_slots(bad)
+            with self.subTest(bad=bad), self.assertRaises(sf_cli.UsageError):
+                sf_cli.parse_slots(bad)
 
 
 class CliRangeTests(SlotCase):
@@ -148,9 +150,15 @@ class CliRangeTests(SlotCase):
         # Verify lease.granted events recorded the granted counts
         events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines() if line]
         granted = {e["subject"]["label"]: e["details"] for e in events if e["kind"] == "lease.granted"}
-        self.assertEqual((4, 1, 4), (granted["at-max"]["count"], granted["at-max"]["min_count"], granted["at-max"]["max_count"]))
-        self.assertEqual((2, 1, 4), (granted["between"]["count"], granted["between"]["min_count"], granted["between"]["max_count"]))
-        self.assertEqual((1, 1, 4), (granted["at-min"]["count"], granted["at-min"]["min_count"], granted["at-min"]["max_count"]))
+        self.assertEqual(
+            (4, 1, 4), (granted["at-max"]["count"], granted["at-max"]["min_count"], granted["at-max"]["max_count"])
+        )
+        self.assertEqual(
+            (2, 1, 4), (granted["between"]["count"], granted["between"]["min_count"], granted["between"]["max_count"])
+        )
+        self.assertEqual(
+            (1, 1, 4), (granted["at-min"]["count"], granted["at-min"]["min_count"], granted["at-min"]["max_count"])
+        )
 
     def test_capabilities_advertises_slot_range_and_bad_range_exits_2(self) -> None:
         caps = json.loads(self.tool("capabilities", "--json").stdout)

@@ -2,23 +2,25 @@
 """Who uses the machine outside leases (fathers#239): the families a machine sample stores, from fixture process
 tables (no real ps), and how machine_facts() takes them without ever failing the sample."""
 from __future__ import annotations
-import sys as _path_sys
-from pathlib import Path as _Path
-_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from slotfather import outside as sf_outside
-from slotfather import platform as sf_platform
-from slotfather import process as sf_process
-from slotfather import usage as sf_usage
 
+from pathlib import Path as _Path
+import sys as _path_sys
+
+_path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
+from collections.abc import Sequence
 import json
 import os
 import shutil
 import tempfile
-from typing import Any, Sequence
+from typing import Any
 import unittest
 from unittest import mock
 
 from fathers_common.proc import Proc
+from slotfather import outside as sf_outside
+from slotfather import platform as sf_platform
+from slotfather import process as sf_process
+from slotfather import usage as sf_usage
 
 UID = os.geteuid()
 SINCE = 1_800_000_000.0
@@ -76,7 +78,8 @@ class FamilyTests(unittest.TestCase):
             "postgres: dev app 127.0.0.1(5432) idle": "postgres",
             WEBCONTENT: "Playwright",
             "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/"
-            "Google Chrome Helper (GPU).app/Contents/MacOS/Google Chrome Helper (GPU) --type=gpu-process": "Google Chrome",
+            "Google Chrome Helper (GPU).app/Contents/MacOS/Google Chrome Helper (GPU) "
+            "--type=gpu-process": "Google Chrome",
             "tool --token=secret /Applications/Foo.app/Contents/MacOS/Foo": "tool",
             "tool --token=secret Foo.app/Contents/MacOS/Foo": "tool",
             "[kworker/u16:2-events]": "[kworker]",

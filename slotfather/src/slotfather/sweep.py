@@ -36,6 +36,7 @@ to sweep.jsonl beside the queue (`slotfather stats` counts them); stops are also
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import fcntl
 import json
@@ -44,11 +45,11 @@ from pathlib import Path
 import plistlib
 import sys
 import time
-from typing import Any, Mapping, cast
+from typing import Any, cast
 
 from . import config as _config
-from . import events as _events
 from . import durations as _durations
+from . import events as _events
 from . import lineage as _lineage
 from . import platform as _platform
 from . import process as _process
@@ -56,10 +57,10 @@ from . import query as _query
 from . import settings as _settings
 from . import state as _state
 from . import sweep_disk, sweep_forward, sweep_os, sweep_plan
+from .config import SWEEP_CLASSES as CLASSES
+from .config import SWEEP_DISK_CLASSES as DISK_CLASSES
 from .sweep_os import SweepError, stop
-from .config import SWEEP_CLASSES as CLASSES, SWEEP_DISK_CLASSES as DISK_CLASSES
 from .sweep_plan import Carriers
-
 
 VERSION = 1
 DEFAULTS = _settings.SWEEP_DEFAULTS  # sweep.json's settings and their defaults (settings.py, fathers#34)
@@ -134,8 +135,8 @@ def config_command(argv: list[str], directory: Path) -> int:
         if len(argv) % 2:
             raise SweepError("config takes KEY VALUE pairs, or reset")
         changes: dict[str, Any] = {}
-        for key, value in zip(argv[::2], argv[1::2], strict=True):
-            key = key.replace("-", "_")
+        for raw_key, value in zip(argv[::2], argv[1::2], strict=True):
+            key = raw_key.replace("-", "_")
             if key not in DEFAULTS:
                 raise SweepError(f"unknown setting {key}; settings: {', '.join(DEFAULTS)}")
             try:
@@ -219,7 +220,11 @@ def sweep(directory: Path, live: bool = False, dev_servers: bool = False, only: 
     enabled = set(found_settings["classes"])
     docker: dict[str, Any] = sweep_os.containers(found_settings) if "container" in enabled and only is None else \
         {"available": None, "items": []}
-    memory = sweep_os.memory_report(sweep_os.memory_facts(), snap, found_settings, items, protected) if "memory" in enabled else {}
+    memory = (
+        sweep_os.memory_report(sweep_os.memory_facts(), snap, found_settings, items, protected)
+        if "memory" in enabled
+        else {}
+    )
     disk = sweep_disk.sweep_disk(snap, found_settings, live=live, only=only)
     waits = sweep_plan.self_matching_waits(snap, only)
     counts = {c: sum(i["class"] == c for i in items) for c in PROCESS_CLASSES}
@@ -244,7 +249,10 @@ def sweep(directory: Path, live: bool = False, dev_servers: bool = False, only: 
     if logged and _state.foreign_owner(directory) is None:
         with contextlib.suppress(OSError):
             directory.mkdir(parents=True, exist_ok=True)
-            _state.write(directory / "sweep-state.json", {"v": VERSION, "gone_since": sweep_plan.track_gone(snap, before)})
+            _state.write(
+                directory / "sweep-state.json",
+                {"v": VERSION, "gone_since": sweep_plan.track_gone(snap, before)},
+            )
             _state.append_bounded(directory / "sweep.jsonl", json.dumps(report, sort_keys=True) + "\n", LOG_MAX)
     return report
 
@@ -289,8 +297,11 @@ def text(report: dict[str, Any], quiet: bool = False) -> str:
         if item.get("under_session"):
             sessions.setdefault(item.get("session"), []).append(item)
     for session, group in sessions.items():
-        lines.append(f"  under live session pid {session}: {len(group)} child(ren) reported only "
-                     f"(stopped only once a sweep has seen their cwd gone {_config.duration(report['settings']['session_removed_age'])})")
+        session_age = _config.duration(report["settings"]["session_removed_age"])
+        lines.append(
+            f"  under live session pid {session}: {len(group)} child(ren) reported only "
+            f"(stopped only once a sweep has seen their cwd gone {session_age})"
+        )
         for item in group:
             gone = f" cwd gone {_config.duration(item['gone_for'])}" if item.get("cwd_gone") else ""
             lines.append(f"    {item['class']:<10} pid {item['pid']:<6} {_config.duration(item['age']):>7}{gone}  "
@@ -406,22 +417,18 @@ def main(argv: list[str] | None = None) -> int:
         if live:
             _state.require_own(directory, "a live sweep")
         lock_path = directory / "sweep.lock"
-        handle = None
-        if _state.foreign_owner(directory) is None:
-            directory.mkdir(parents=True, exist_ok=True)
-            handle = open(lock_path, "a")
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print("slotfather sweep: another sweep is running", file=sys.stderr)
-                return 0
-        try:
+        with contextlib.ExitStack() as stack:
+            if _state.foreign_owner(directory) is None:
+                directory.mkdir(parents=True, exist_ok=True)
+                handle = stack.enter_context(open(lock_path, "a"))
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print("slotfather sweep: another sweep is running", file=sys.stderr)
+                    return 0
             if live and not logged:
                 raise SweepError("a live sweep is always logged")
             report = sweep(directory, live, dev, only, logged)
-        finally:
-            if handle is not None:
-                handle.close()
     except (SweepError, _config.SlotError) as error:
         print(f"slotfather sweep: {error}\n{USAGE}", file=sys.stderr)
         return 2

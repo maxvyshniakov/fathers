@@ -90,7 +90,9 @@ class DocsAccuracyTests(unittest.TestCase):
         actual = {path.stem for path in SRC.glob("*.py") if not path.name.startswith("__")}
         tested = imported_modules()
         missing = sorted(actual - tested)
-        self.assertEqual([], missing, f"module-test-presence: modules not directly imported by tests/test_*.py: {missing}")
+        self.assertEqual(
+            [], missing, f"module-test-presence: modules not directly imported by tests/test_*.py: {missing}"
+        )
 
     def test_executable_counts_match_installer_commands(self) -> None:
         spec = importlib.util.spec_from_file_location("slotfather_installer_docs_check", ROOT / "install.py")

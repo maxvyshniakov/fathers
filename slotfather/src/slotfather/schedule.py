@@ -6,17 +6,17 @@ caller leaves the settings or the window out, the built-in defaults (config.ORDE
 apply, never a file or the environment."""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 import math
 import time
-from typing import Any, Callable, NamedTuple, Optional, cast
+from typing import Any, NamedTuple, cast
 
 from . import config as _config
 from . import entry as _entry
 
-
 Entry = _entry.Record  # a queue entry, waiting or held, as the queue files hold it
-Estimate = Callable[[Entry], Optional[float]]  # an entry's expected run in seconds; None when unknown
-MemoryState = tuple[str, Optional[str]]  # ("normal", None), ("warning", why) or ("short", why)
+Estimate = Callable[[Entry], float | None]  # an entry's expected run in seconds; None when unknown
+MemoryState = tuple[str, str | None]  # ("normal", None), ("warning", why) or ("short", why)
 LoadAverages = tuple[float, float, float]  # (1m, 5m, 15m) load averages
 DEFAULTS: dict[str, Any] = _config.ORDER_DEFAULTS  # the order settings where a caller gives none (read-only)
 WINDOW: float = float(_config.OVERTAKE_WINDOW)  # the overtaking window where a caller gives none
@@ -126,7 +126,10 @@ def behind_head(waiters: list[Entry], settings: dict[str, Any], moment: float | 
     at = next(n for n, e in enumerate(waiters) if e is head)
     if arrived is None:
         return waiters
-    later = [e for e in waiters[:at] if _entry.pinned(e) is None and (_config.seconds(e.get("since")) or math.inf) > arrived]
+    later = [
+        e for e in waiters[:at]
+        if _entry.pinned(e) is None and (_config.seconds(e.get("since")) or math.inf) > arrived
+    ]
     if not later:
         return waiters
     ahead = [e for e in waiters[:at] if not any(e is moved for moved in later)]
@@ -142,7 +145,8 @@ class Plan:
 
     def __init__(self) -> None:
         self.grants: list[Entry] = []
-        self.granted_counts: dict[int, int] = {}  # id(entry) -> granted slots (for -n MIN-MAX range requests, fathers#128)
+        # id(entry) -> granted slots (for -n MIN-MAX range requests, fathers#128)
+        self.granted_counts: dict[int, int] = {}
         self.reason: str | None = None
         self.head: Entry | None = None
         self.start: float | None = None
@@ -392,7 +396,11 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
         # whole machine does not take it either, since that would shut the waiting work out for its whole run.
         # Waiters held by a per-group cap cannot start either, so they do not make uncapped batch work defer.
         capped_excluded = (
-            {id(w) for w in waiters if id(w) in found.group_capped or _group_cap_wait(w, active_groups, group_caps) is not None}
+            {
+                id(w)
+                for w in waiters
+                if id(w) in found.group_capped or _group_cap_wait(w, active_groups, group_caps) is not None
+            }
             if group_caps else None
         )
         defers = order == "backfill" and deferring(entry, settings, moment) and \
@@ -466,7 +474,8 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
                 extra = promise()
             else:
                 found.reserved = _entry.reservation(entry)
-            found.reason = (f"{free} of {slots} slots free; {entry.get('label')} is next, and a later request that fits "
+            found.reason = (
+                f"{free} of {slots} slots free; {entry.get('label')} is next, and a later request that fits "
                             f"starts first only if it ends before {entry.get('label')} can start")
             continue
         until = time.strftime("%H:%M:%S", time.localtime((queued or moment) + window))
@@ -727,7 +736,7 @@ class GrantOutcome(NamedTuple):
     started: list[StartedGrant]
     gated: list[tuple[Entry, GateBlock]]
     reason: str | None
-    capped: list[tuple[Entry, GateBlock]] = []  # type: ignore[assignment]
+    capped: Sequence[tuple[Entry, GateBlock]] = ()
 
 
 class DashboardRoom(NamedTuple):
@@ -1365,7 +1374,8 @@ class Admission:
             checked = []
         blocks = {id(entry): block for entry, _count, block in checked if block is not None}
         warn = float(self._settings.get("warn_wait") or 0)
-        idle = max(0, self._slots - self._used - sum(_holds(e, self._slots, found.granted_counts) for e in found.grants))
+        granted_slots = sum(_holds(e, self._slots, found.granted_counts) for e in found.grants)
+        idle = max(0, self._slots - self._used - granted_slots)
         stalled = bool(found.blocked) and found.reserved is not None and self._moment >= found.reserved
         dropped = {id(entry): blockers for entry, blockers in found.dropped}
 
@@ -1494,7 +1504,7 @@ class Admission:
         return 0
 
     def dashboard_room(self) -> DashboardRoom:
-        """Gated admission count, resource blocks, expected-peak budget totals, and head projection for the dashboard."""
+        """Gated admission count, resource blocks, expected-peak budget totals, and head projection."""
         start: float | None = None
         reserved: float | None = None
         if self._settings["order"] == "backfill" and self._waiters:

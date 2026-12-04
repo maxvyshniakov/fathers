@@ -1,17 +1,20 @@
 """A head blocked by leases with no end estimate (fathers#160): requests that fit the idle slots start by their p90,
 a head whose reserved start passed `reservation_timeout` ago gives way naming the leases, and `status` says so."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
+from collections.abc import Callable
 import contextlib
 import io
 import json
 import shutil
 import tempfile
 import time
-from typing import Any, Callable, Optional
+from typing import Any
 import unittest
 
 from test_entry_pins import T0, Queue, normal
@@ -38,7 +41,7 @@ def holder(label: str, count: int, granted: float) -> dict[str, Any]:
             "state": "held", "pid": abs(hash(label)) % 90000 + 1000}
 
 
-def runs(**estimates: float) -> Callable[[dict[str, Any]], Optional[float]]:
+def runs(**estimates: float) -> Callable[[dict[str, Any]], float | None]:
     def estimate(entry: dict[str, Any]) -> float | None:
         return estimates.get(entry["label"])
     return estimate
@@ -61,7 +64,9 @@ class PlanTests(unittest.TestCase):
         measure = waiter("measure", 8, -5400, reserved=M - 600)  # its promise passed 10 minutes ago
         install = waiter("install", 1, -60)
         found = self.plan([measure, install], {"install": 60})
-        self.assertEqual((["install"], "measure"), ([e["label"] for e in found.grants], found.head and found.head["label"]))
+        self.assertEqual(
+            (["install"], "measure"), ([e["label"] for e in found.grants], found.head and found.head["label"])
+        )
         self.assertEqual(["lane-a", "lane-b", "lane-c"], sorted(e["label"] for e in found.blocked))
         self.assertEqual(M - 600, found.reserved, "the promise stays as it was")
 
@@ -96,7 +101,9 @@ class PlanTests(unittest.TestCase):
                          [(e["label"], sorted(b["label"] for b in blockers)) for e, blockers in found.dropped])
         self.assertIn("measure gave way: its reserved start passed 31m40s ago while leases with no end estimate "
                       "hold its slots (lane-a, lane-b, lane-c)", found.reason or "")
-        self.assertEqual([], sf_schedule.reservations([late, unknown, install], found), "it keeps its promise and place")
+        self.assertEqual(
+            [], sf_schedule.reservations([late, unknown, install], found), "it keeps its promise and place"
+        )
         kept = self.plan([late, unknown], {}, reservation_timeout=0.0)
         self.assertEqual(("measure", []), (kept.head and kept.head["label"], kept.dropped), "0: never")
         self.assertIsNone(self.plan([late], {}, reservation_timeout=2000.0).dropped or None, "not yet")
@@ -107,7 +114,8 @@ class PlanTests(unittest.TestCase):
         late = waiter("measure", 8, -9000, reserved=M - 1900, head_dropped=M - 600)
         stream = [waiter(f"new-{n}", 1, -50 + n) for n in range(5)]
         found = self.plan([late, *stream], {})
-        self.assertEqual(([], ["measure"]), ([e["label"] for e in found.grants], [e["label"] for e, _ in found.dropped]),
+        self.assertEqual(
+            ([], ["measure"]), ([e["label"] for e in found.grants], [e["label"] for e, _ in found.dropped]),
                          "the lanes that blocked it still run: it gives way, and none of the stream starts")
         self.held = [holder("lane-a", 1, -7200), holder("since", 1, -300)]  # `since` was granted after it gave way
         still = self.plan([late, *stream], {})
@@ -220,7 +228,8 @@ class GrantTests(unittest.TestCase):
             reason = self.grant() or ""
             self.assertIn("measure gave way", reason)
             self.assertIn("(lane-a, lane-b)", reason)
-            self.assertEqual(("held", "waiting"), (self.states()["install"]["state"], self.states()["unknown"]["state"]),
+            self.assertEqual(
+                ("held", "waiting"), (self.states()["install"]["state"], self.states()["unknown"]["state"]),
                              "a request with history takes an idle slot; one with none waits behind it")
             entry = json.loads(measure.read_text())
             self.assertEqual((T0, T0 - 1900), (entry["head_dropped"], entry["reserved"]))

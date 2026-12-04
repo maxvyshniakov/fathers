@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, ClassVar
 import unittest
 from unittest import mock
 
@@ -43,7 +43,7 @@ class PurityTests(unittest.TestCase):
                 imported |= {alias.name for alias in node.names}
             elif isinstance(node, ast.ImportFrom):
                 imported |= {alias.name for alias in node.names} if node.level else {node.module or ""}
-        self.assertEqual({"__future__", "math", "time", "typing", "config", "entry"}, imported)
+        self.assertEqual({"__future__", "collections.abc", "math", "time", "typing", "config", "entry"}, imported)
         calls = {ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
         readers = {"time.time", "time.monotonic", "_config.now", "_config.overtake_window", "_config.setting",
                    "_config.state_dir", "open", "os.environ.get"}
@@ -54,7 +54,8 @@ class PurityTests(unittest.TestCase):
         held = [holder("one", 1, -60)]
 
         def run(**settings: Any) -> tuple[list[str], str | None, float | None]:
-            found = sf_schedule.plan([dict(e) for e in queue], held, 6, M, None, lambda e: 3600.0 if e["label"] == "one" else 1.0,
+            found = sf_schedule.plan(
+                [dict(e) for e in queue], held, 6, M, None, lambda e: 3600.0 if e["label"] == "one" else 1.0,
                                      **settings)
             return [e["label"] for e in found.grants], found.reason, found.reserved
 
@@ -100,7 +101,7 @@ def yield_loop(ends: list[tuple[float, int]], free: int, count: int, moment: flo
 
 
 class FreeAtTests(unittest.TestCase):
-    CASES: list[tuple[str, list[tuple[float, int]], int, int]] = [
+    CASES: ClassVar[list[tuple[str, list[tuple[float, int]], int, int]]] = [
         ("fits now", [(M + 100, 2)], 3, 2),
         ("one end", [(M + 100, 2), (M + 50, 1)], 1, 3),
         ("several ends", [(M + 300, 1), (M + 100, 2), (M + 200, 3)], 0, 6),
@@ -140,7 +141,9 @@ class AdmissionLazinessTests(unittest.TestCase):
         ).plan_grants()
         self.assertEqual(1, len(outcome.started))
         self.assertIs(one, outcome.started[0].entry)
-        self.assertEqual((1, "normal", False), (outcome.started[0].count, outcome.started[0].served, outcome.started[0].pressed))
+        self.assertEqual(
+            (1, "normal", False), (outcome.started[0].count, outcome.started[0].served, outcome.started[0].pressed)
+        )
         self.assertEqual([], outcome.gated)
         self.assertIsNone(outcome.reason)
 
@@ -149,7 +152,9 @@ class AdmissionLazinessTests(unittest.TestCase):
             raise AssertionError("should not be called when there are no grants")
 
         host = sf_schedule.Host(memory=boom, ram_mb=boom, averages=boom, cores=boom)
-        empty = sf_schedule.Admission([], [], 4, M, host=host, estimate=boom, p90=boom, memory_estimate=boom).plan_grants()
+        empty = sf_schedule.Admission(
+            [], [], 4, M, host=host, estimate=boom, p90=boom, memory_estimate=boom
+        ).plan_grants()
         self.assertEqual(([], [], None), (empty.started, empty.gated, empty.reason))
 
         full = sf_schedule.Admission(

@@ -33,10 +33,13 @@ class StatusInspectionTests(unittest.TestCase):
             def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
                 output = f"200 worker SLOTFATHER_LEASE={marker}\n" if "-wwE" in argv else table
                 return subprocess.CompletedProcess(argv, 0, output, "")
-            with mock.patch.dict(os.environ, {"SLOTFATHER_DIR": str(root), "SLOTFATHER_LEGACY_DIRS": "",
-                                              "SLOTFATHER_CORES": "12", "SLOTFATHER_MEMORY_GIB": "64"}), \
-                    mock.patch("sys.platform", "darwin"), mock.patch("ctypes.CDLL", side_effect=OSError("native fixture boundary")), \
-                    mock.patch("subprocess.run", side_effect=run) as calls:
+            with (
+                mock.patch.dict(os.environ, {"SLOTFATHER_DIR": str(root), "SLOTFATHER_LEGACY_DIRS": "",
+                                             "SLOTFATHER_CORES": "12", "SLOTFATHER_MEMORY_GIB": "64"}),
+                mock.patch("sys.platform", "darwin"),
+                mock.patch("ctypes.CDLL", side_effect=OSError("native fixture boundary")),
+                mock.patch("subprocess.run", side_effect=run) as calls,
+            ):
                 found = query.status_json(pid=200)
             self.assertEqual(["0000000052-52"], [item["id"] for item in found["entries"]])
             self.assertEqual("env", found["entries"][0]["via"])

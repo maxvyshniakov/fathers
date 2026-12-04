@@ -84,7 +84,8 @@ class ProcsTests(unittest.TestCase):
                          f"54 1 {uid + 1} ?? S Wed Nov  4 10:00:03 2026 node other.js",
                          f"9999 51 {uid} ?? S Wed Nov  4 10:00:04 2026 slotfather procs")
         cwds = subprocess.CompletedProcess([], 0,
-            "p51\nn/work/lane\np52\nn/work/lane/tests\np53\nn/work/lane-other\np54\nn/work/lane\np9999\nn/work/lane\n", "")
+            "p51\nn/work/lane\np52\nn/work/lane/tests\np53\nn/work/lane-other\n"
+            "p54\nn/work/lane\np9999\nn/work/lane\n", "")
         with mock.patch("sys.platform", "darwin"), mock.patch("os.getpid", return_value=9999), \
                 mock.patch("subprocess.run", side_effect=[output, cwds]):
             found = self.procs.query(cwd="/work/lane")

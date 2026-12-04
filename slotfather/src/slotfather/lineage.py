@@ -2,8 +2,9 @@
 session rule. No command runs here; process.py reads the tables."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import re
-from typing import Callable, Iterable, Mapping, Sequence, cast
+from typing import cast
 
 from fathers_common import agents as _agents
 

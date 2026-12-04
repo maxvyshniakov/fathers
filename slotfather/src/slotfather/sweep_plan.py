@@ -6,13 +6,14 @@ whether a directory is there (dir_state(), the default `isdir`, replaceable per 
 belongs to (project_root()) and where temporary directories are (roots())."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 import datetime
 import os
 import re
 import stat
 import sys
 import time
-from typing import Any, Callable, Iterable, Mapping, NamedTuple
+from typing import Any, NamedTuple
 
 from . import lineage as _lineage
 from .lineage import program
@@ -46,7 +47,9 @@ ORPHAN_KINDS = (
     ("playwright", re.compile(r"playwright")),
     ("chromium", re.compile(r"(?i)(chrom(e|ium)[^/]*|headless_shell)(\s.*)?\s--(headless|remote-debugging-p\w+)")),
     ("puppeteer", re.compile(r"puppeteer")),
-    ("cargo-test", re.compile(r"(^|[\s/])cargo\s+(test|nextest)(\s|$)|/target/(debug|release)/deps/[\w-]+-[0-9a-f]{16}(\s|$)")),
+    ("cargo-test", re.compile(
+        r"(^|[\s/])cargo\s+(test|nextest)(\s|$)|/target/(debug|release)/deps/[\w-]+-[0-9a-f]{16}(\s|$)"
+    )),
     ("rustc", re.compile(r"(^|/)rustc(\s|$)")),
     ("swift-test", re.compile(r"(^|[\s/])swift[\s-](test|build)(\s|$)|swiftpm-testing-helper|(^|/)xctest(\s|$)")),
     ("pytest", re.compile(r"(^|[\s/])pytest(\s|$)|\s-m\s+(pytest|unittest)(\s|$)")),
@@ -94,7 +97,7 @@ def orphan_kind(cmd: str) -> str | None:
         for n, word in enumerate(script):
             if word == "--test":
                 return "runner"
-            if base in SHELLS and ("/" not in word and "." not in word or n):
+            if base in SHELLS and (("/" not in word and "." not in word) or n):
                 continue  # a shell's `test` or `[` is no test runner; its script (./verify.sh) is
             stem = os.path.basename(word).split(".")[0]
             if RUNNER_WORD.match(stem) or re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", word):
@@ -351,13 +354,19 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
                         item.update(spare=f"a session works in its checkout {project_root(cwd.path)}")
         if item is None and "dev-server" in enabled and age >= settings["dev_server_age"]:
             kind = dev_server_kind(proc.cmd)
-            if kind and not any(dev_server_kind(snap.procs[a].cmd) for a in snap.ancestors(pid)
-                                if snap.procs[a].uid == snap.uid):
-                if reaches_session(snap, pid) is None:
-                    session_dirs = session_roots(snap) if session_dirs is None else session_dirs
-                    if cwd is None or cwd.removed or project_root(cwd.path) not in session_dirs:
-                        item = {"class": "dev-server", "kind": kind,
-                                "reason": "no live session above it or in its checkout"}
+            if (
+                kind
+                and not any(
+                    dev_server_kind(snap.procs[a].cmd)
+                    for a in snap.ancestors(pid)
+                    if snap.procs[a].uid == snap.uid
+                )
+                and reaches_session(snap, pid) is None
+            ):
+                session_dirs = session_roots(snap) if session_dirs is None else session_dirs
+                if cwd is None or cwd.removed or project_root(cwd.path) not in session_dirs:
+                    item = {"class": "dev-server", "kind": kind,
+                            "reason": "no live session above it or in its checkout"}
         if item is None:
             continue
         item.setdefault("kind", orphan_kind(proc.cmd) or dev_server_kind(proc.cmd) or
@@ -527,7 +536,9 @@ def docker_time(text: object) -> float | None:
         return None
 
 
-def restart_loops(inspected: list[dict[str, Any]], settings: Mapping[str, Any], moment: float | None = None) -> list[Item]:
+def restart_loops(
+    inspected: list[dict[str, Any]], settings: Mapping[str, Any], moment: float | None = None
+) -> list[Item]:
     """Containers that keep restarting: a restart policy, at least container_restarts restarts, created at least
     container_minutes ago, and restarting now or started again within that time."""
     moment = time.time() if moment is None else moment

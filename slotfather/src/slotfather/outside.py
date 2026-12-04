@@ -11,12 +11,13 @@ one core): on macOS a decaying average of the last seconds, on Linux the average
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import os
 from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence, cast
+from typing import Any, cast
 
 from fathers_common import agents as _agents
 from fathers_common.proc import Proc
@@ -176,7 +177,7 @@ def measure(procs: Mapping[int, Proc], leases: Sequence[_process.Lease], *,
         return None
     try:
         by_pid, by_group = spawn_owners(spawned() if spawned is not None else [])
-    except Exception:  # noqa: BLE001 - an owner is a nicety; the families still count
+    except Exception:
         by_pid, by_group = {}, {}
     groups: dict[tuple[str, str | None], list[float]] = {}
     for pid in out:

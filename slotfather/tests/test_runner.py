@@ -2,8 +2,8 @@
 """Process-group execution, signal forwarding, and post-exit teardown (fathers#275)."""
 from __future__ import annotations
 
-import sys as _path_sys
 from pathlib import Path as _Path
+import sys as _path_sys
 
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parent))
@@ -25,9 +25,10 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from test_slotfather import TOOL, SlotCase
+
 from slotfather import process as sf_process
 from slotfather import runner as sf_runner
-from test_slotfather import TOOL, SlotCase
 
 # Helper scripts run by child/grandchild processes in integration tests.
 _WRITE_PID_ATOMIC = (
@@ -105,9 +106,8 @@ class GroupStartsTests(unittest.TestCase):
     def test_group_starts_rejects_ps_table_omitting_caller(self) -> None:
         fresh = lstart_at(1_800_000_001.0)
         fake_result = subprocess.CompletedProcess(["ps"], 0, stdout=f"100 42 501 S {fresh}\n", stderr="")
-        with mock.patch.object(sf_process, "run", return_value=fake_result):
-            with self.assertRaises(sf_process.PsError):
-                sf_process.group_starts(42, uid=501)
+        with mock.patch.object(sf_process, "run", return_value=fake_result), self.assertRaises(sf_process.PsError):
+            sf_process.group_starts(42, uid=501)
 
     def test_group_starts_keeps_zombie_cross_uid_and_old_leader_for_recycle_detection(self) -> None:
         base = 1_800_000_000.0
@@ -126,9 +126,11 @@ class GroupStartsTests(unittest.TestCase):
                 self.assertIn(100, found)
 
     def test_group_starts_propagates_ps_error(self) -> None:
-        with mock.patch.object(sf_process, "table", side_effect=sf_process.PsError("ps failed", "ps failed")):
-            with self.assertRaises(sf_process.PsError):
-                sf_process.group_starts(42)
+        with (
+            mock.patch.object(sf_process, "table", side_effect=sf_process.PsError("ps failed", "ps failed")),
+            self.assertRaises(sf_process.PsError),
+        ):
+            sf_process.group_starts(42)
 
 
 class StopGroupTests(unittest.TestCase):
@@ -660,7 +662,9 @@ class RunnerProcessGroupIntegrationTests(SlotCase):
                 os._exit(127)
         status = None
         try:
-            self.wait_for(lambda: grandchild_file.exists() and child_file.exists(), "PTY command and grandchild to start")
+            self.wait_for(
+                lambda: grandchild_file.exists() and child_file.exists(), "PTY command and grandchild to start"
+            )
             grandchild_pid = self.track_pid(grandchild_file)
             child_pid = self.track_pid(child_file)
             self.assertTrue(pid_alive(grandchild_pid))

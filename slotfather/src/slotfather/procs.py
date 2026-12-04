@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import config, platform, state
+from . import entry as _entry
 from . import lineage as _lineage
 from . import process as _process
-from . import entry as _entry
 
 
 class ProcsError(config.SlotError):
@@ -43,9 +43,11 @@ def session(process: Process) -> bool:
 
 
 def lease_entries(directory: Path | None = None,
-                  unknown: list[tuple[Path, dict[str, Any], bool]] | None = None) -> list[tuple[Path, dict[str, Any], bool]]:
+                  unknown: list[tuple[Path, dict[str, Any], bool]] | None = None,
+                  ) -> list[tuple[Path, dict[str, Any], bool]]:
     """Validate raw queue entries once before observing the process identities they require. An entry this client
-    does not know (entry.unknown(), without the arrival) whose holder can be checked goes to `unknown`, where given, for the caller to
+    does not know (entry.unknown(), without the arrival) whose holder can be checked goes to `unknown`,
+    where given, for the caller to
     check against the process table (fathers#19 review); any other invalid entry raises."""
     directory = directory or config.state_dir()
     sources = [(directory, False), *[(path, True) for path in config.legacy_dirs()]]
@@ -81,7 +83,9 @@ def lease_entries(directory: Path | None = None,
     return found
 
 
-def read_leases(processes: dict[int, Process], entries: list[tuple[Path, dict[str, Any], bool]]) -> list[dict[str, Any]]:
+def read_leases(
+    processes: dict[int, Process], entries: list[tuple[Path, dict[str, Any], bool]]
+) -> list[dict[str, Any]]:
     """Join live identities without changing stale entries on disk."""
     leases: list[dict[str, Any]] = []
     for path, entry, old in entries:

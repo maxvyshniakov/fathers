@@ -14,10 +14,11 @@ reap.resumed.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import os
 from pathlib import Path
-from typing import Any, Literal, Mapping, overload
+from typing import Any, Literal, overload
 
 from fathers_common import events as _common_events
 
@@ -37,9 +38,9 @@ from .contract import (
     OrderChanged,
     Outlier,
     Peer,
+    Reaped,
     ReapResumed,
     ReapSkipped,
-    Reaped,
     Released,
     Reprioritized,
     SessionEnded,
@@ -192,7 +193,8 @@ def record(directory: Path, log: str | None, kind: Literal["request.left"], subj
 
 
 @overload
-def record(directory: Path, log: str | None, kind: Literal["lease.reaped", "request.reaped"], subject: Mapping[str, Any],
+def record(directory: Path, log: str | None, kind: Literal["lease.reaped", "request.reaped"],
+           subject: Mapping[str, Any],
            details: Reaped, who: Mapping[str, Any] | None = None, level: str | None = None) -> None: ...
 
 
@@ -247,7 +249,8 @@ def record(directory: Path, log: str | None, kind: Literal["process.swept"], sub
 
 
 @overload
-def record(directory: Path, log: str | None, kind: Literal["session.run_started", "session.run_ended"], subject: Mapping[str, Any],
+def record(directory: Path, log: str | None, kind: Literal["session.run_started", "session.run_ended"],
+           subject: Mapping[str, Any],
            details: SessionRun, who: Mapping[str, Any] | None = None, level: str | None = None) -> None: ...
 
 

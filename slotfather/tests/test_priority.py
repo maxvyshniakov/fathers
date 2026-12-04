@@ -1,8 +1,8 @@
 """Priority and ticket are request fields; retired metadata aliases are rejected."""
 from __future__ import annotations
 
-import json
 import importlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,10 +25,12 @@ class PriorityTests(unittest.TestCase):
                 env.update(SLOTFATHER_DIR=tmp, SLOTFATHER_LEGACY_DIRS='', SLOTFATHER_CORES='8')
                 child = ('import json,os,subprocess; '
                          'entry=json.load(open(os.environ["SLOTFATHER_LEASE"])); '
-                         'status=json.loads(subprocess.check_output(' + repr([str(ROOT / 'slotfather'), 'status', '--json']) + ')); '
+                         'status=json.loads(subprocess.check_output('
+                         + repr([str(ROOT / 'slotfather'), 'status', '--json']) + ')); '
                          'print(json.dumps({"entry":entry,"status":status["entries"][0]}))')
                 run = subprocess.run([str(ROOT / 'slotfather'), 'run', *options, '--ticket', '42',
-                                      '--', sys.executable, '-c', child], env=env, text=True, capture_output=True, timeout=10)
+                                      '--', sys.executable, '-c', child],
+                                     env=env, text=True, capture_output=True, timeout=10)
                 self.assertEqual(0, run.returncode, run.stderr)
                 data = json.loads(run.stdout)
                 self.assertEqual(expected, data['entry']['priority'])

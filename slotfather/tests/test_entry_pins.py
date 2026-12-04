@@ -8,10 +8,13 @@ with tests/fixtures/entry-pins.json. The replay fixtures pin the order's outcome
 
 SLOTFATHER_PIN_WRITE=1 rewrites the fixture; only do that for a change that is meant to alter what is written."""
 from __future__ import annotations
-import sys as _path_sys
+
 from pathlib import Path as _Path
+import sys as _path_sys
+
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
+from collections.abc import Callable, Iterator
 import contextlib
 import io
 import json
@@ -20,18 +23,18 @@ import re
 import shutil
 import tempfile
 import time
+from typing import Any, cast
 import unittest
-from typing import Any, Callable, Iterator, cast
 from unittest import mock
 
+from slotfather import client as sf_client
 from slotfather import config as sf_config
 from slotfather import events as sf_events
 from slotfather import leases as sf_leases
-from slotfather import client as sf_client
-from slotfather import queue as sf_queue
 from slotfather import platform as sf_platform
 from slotfather import process as sf_process
 from slotfather import query as sf_query
+from slotfather import queue as sf_queue
 from slotfather import settings as sf_settings
 from slotfather import state as sf_state
 
