@@ -771,6 +771,98 @@ class StatsMetricsTests(ScratchCase):
             self.assertEqual(beta_only["review"]["reviewed_lanes"], 1)
             self.assertEqual([r["reviewer"] for r in beta_only["reviewers"]], ["opus"])
 
+    def test_stats_includes_p0_and_enforces_unified_review_exemptions(self) -> None:
+        import argparse
+        import contextlib
+        import datetime
+        import io
+        import os
+        from unittest import mock
+
+        from lanefather import config, history, state
+
+        base = datetime.datetime.now(datetime.UTC).replace(microsecond=0) - datetime.timedelta(hours=1)
+        state_dir = self.tmp / "p0-exempt-state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        store = state.Store(config.DEFAULT, directory=state_dir)
+
+        # 1. Reviewed lane with a P0 finding.
+        (state_dir / "p0lane.json").write_text(json.dumps({
+            "id": "p0lane",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 0),
+            "landed": {"at": self._iso(base, 60), "merge": "aaaa0001"},
+            "promoted": {"at": self._iso(base, 120), "sha": "bbbb0001"},
+        }), encoding="utf-8")
+        (state_dir / "p0lane.review.json").write_text(json.dumps({
+            "version": 1,
+            "label": "p0lane",
+            "lane_created": self._iso(base, 0),
+            "status": "finished",
+            "reviewer": "carbon",
+            "model": "gemini-4-carbon",
+            "finished": self._iso(base, 90),
+            "findings": [
+                {"n": 1, "severity": "P0", "title": "data loss", "mark": {"kind": "fixed", "merge": "cccc0001"}},
+                {"n": 2, "severity": "P2", "title": "minor", "mark": None},
+            ],
+        }), encoding="utf-8")
+
+        # 2. Bogus fix lane (kind == "fix" without valid fix_parents) -> NOT exempt.
+        (state_dir / "bogusfix.json").write_text(json.dumps({
+            "id": "bogusfix",
+            "kind": "fix",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 10),
+            "landed": {"at": self._iso(base, 70), "merge": "aaaa0002"},
+            "promoted": {"at": self._iso(base, 130), "sha": "bbbb0001"},
+        }), encoding="utf-8")
+
+        # 3. Incomplete evidence lane (missing gate) -> NOT exempt.
+        (state_dir / "badev.json").write_text(json.dumps({
+            "id": "badev",
+            "review_class": "evidence",
+            "review_evidence": {"decision": "2026-11-24: ok"},
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 20),
+            "landed": {"at": self._iso(base, 80), "merge": "aaaa0003", "review_class": "evidence"},
+            "promoted": {"at": self._iso(base, 140), "sha": "bbbb0001"},
+        }), encoding="utf-8")
+
+        # 4. Valid evidence lane (decision + gate) -> exempt.
+        (state_dir / "goodev.json").write_text(json.dumps({
+            "id": "goodev",
+            "review_class": "evidence",
+            "review_evidence": {"decision": "2026-11-24: ok", "gate": "lib-check"},
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 30),
+            "landed": {"at": self._iso(base, 90), "merge": "aaaa0004", "review_class": "evidence"},
+            "promoted": {"at": self._iso(base, 150), "sha": "bbbb0001"},
+        }), encoding="utf-8")
+
+        with (
+            mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(self.tmp / "none-events.jsonl")}),
+            mock.patch("lanefather.slots.command", return_value=None),
+        ):
+            report = history.stats(store, days=7)
+            self.assertEqual(report["review"]["p0"], 1)
+            self.assertEqual(report["review"]["p1"], 0)
+            self.assertEqual(report["review"]["p2"], 1)
+            self.assertEqual(report["review"]["p3"], 0)
+            # p0lane (reviewed), bogusfix (bypassed), badev (bypassed); goodev is exempt.
+            self.assertEqual(report["review"]["promoted_lanes"], 3)
+            self.assertEqual(report["review"]["promoted_without_finished_review"], 2)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                history.command(argparse.Namespace(days=7, lane=None, json=False), store)
+            text = buf.getvalue()
+            self.assertIn("p0 1, p1 0, p2 1, p3 0", text)
+
 
 if __name__ == "__main__":
     unittest.main()

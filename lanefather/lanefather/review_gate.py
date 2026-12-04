@@ -138,36 +138,6 @@ def _lane_effective_class(record: Record) -> str | None:
     return review_class.declared_class(record)
 
 
-def _exempt_class_info(record: Record) -> tuple[str, str] | None:
-    """Return `(review_class, reason)` for a valid `none` or `evidence` lane (excluding fix lanes), else None."""
-    if state.fix_parents(record):
-        return None
-    raw_landed: Any = record.get("landed")
-    landed_info = cast(dict[str, Any], raw_landed) if isinstance(raw_landed, dict) else {}
-    raw_cls = landed_info.get("review_class")
-    cls = raw_cls if isinstance(raw_cls, str) and raw_cls in review_class.CLASS_RANK else None
-    declared = review_class.declared_class(record)
-    if cls is None:
-        cls = declared
-    if cls is None and landed_info.get("docs_only"):
-        cls = "none"
-    if cls not in ("none", "evidence"):
-        return None
-    if cls == "evidence" and (declared != "evidence" or review_class.evidence_problem(record) is not None):
-        return None
-    raw_why = landed_info.get("review_class_reason")
-    reason = raw_why.strip() if isinstance(raw_why, str) and raw_why.strip() else ""
-    if not reason:
-        if cls == "evidence":
-            reason = review_class.evidence_summary(record)
-        elif landed_info.get("docs_only"):
-            reason = "documentation only (*.md and docs/** outside steering files)"
-        else:
-            raw_r = record.get("review_reason")
-            reason = raw_r.strip() if isinstance(raw_r, str) and raw_r.strip() else "no review required"
-    return cls, reason
-
-
 def _collect_audit_alerts(store: state.Store, common: str) -> list[dict[str, Any]]:
     """Collect unmarked P0/P1 audit findings across all landed lanes of `common` (fathers#252)."""
     alerts: list[dict[str, Any]] = []
@@ -248,20 +218,21 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
         raw_prev = landed_info.get("previous")
         prev_sha = raw_prev if isinstance(raw_prev, str) else ""
         eff_cls = _lane_effective_class(record)
-        exempt_info = _exempt_class_info(record)
-        if exempt_info is not None:
-            cls, reason = exempt_info
+        ex = review_class.exemption(record, store)
+        if ex is not None and ex.kind != "fix":
             report["exempt_lanes"].append({
                 "lane": lane_id,
                 "ticket": record["ticket"],
-                "review_class": cls,
-                "reason": reason,
+                "review_class": ex.review_class,
+                "reason": ex.reason,
                 "merge": merge,
             })
         rev = review_record.ReviewRecord.load(store, lane_id, record=record)
         verdict = rev.verdict
         _, words = rev.summary(prog=store.prog)
-        if isinstance(verdict, review_record.Exempt):
+        if isinstance(verdict, review_record.Exempt) or (
+            isinstance(verdict, review_record.Absent) and ex is not None
+        ):
             continue
         if isinstance(
             verdict,

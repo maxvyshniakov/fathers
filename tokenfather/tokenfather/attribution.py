@@ -5,12 +5,11 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import re
 from typing import Any
 
-from .schema import RequestRecord, as_dict, as_list
+from fathers_common.reviews import candidate_lane_ids_from_review_label, parse_review_checkout_name
 
-CHECKOUT_DIR_RE = re.compile(r"^(.+)-checkout-\d+$")
+from .schema import RequestRecord, as_dict, as_list
 
 
 @dataclass(frozen=True)
@@ -29,33 +28,6 @@ def _project_from_common_dir(common_dir: str) -> str:
         return ""
     p = Path(common_dir)
     return p.parent.name if p.name == ".git" else p.name
-
-
-def _normalize_review_label(label: str) -> list[str]:
-    """Return candidate lane IDs from a review checkout or review.json label.
-
-    Strips `-delta` suffixes and leading `_audit.` prefixes while preserving the raw label first.
-    """
-    candidates: list[str] = []
-
-    def _add(val: str) -> None:
-        cleaned = val.strip()
-        if cleaned and cleaned not in candidates:
-            candidates.append(cleaned)
-
-    _add(label)
-    cur = label
-    if cur.endswith("-delta"):
-        cur = cur[: -len("-delta")]
-        _add(cur)
-    if cur.startswith("_audit."):
-        _add(cur[len("_audit.") :])
-    if label.startswith("_audit."):
-        stripped = label[len("_audit.") :]
-        _add(stripped)
-        if stripped.endswith("-delta"):
-            _add(stripped[: -len("-delta")])
-    return candidates
 
 
 def _collect_review_entries(data: dict[str, Any], sessions: list[str], checkouts: list[str]) -> None:
@@ -100,7 +72,7 @@ def _load_review_sidecars(
             target_key = lane_ref.strip()
         else:
             stem = path.name[: -len(".review.json")]
-            candidates = _normalize_review_label(stem)
+            candidates = candidate_lane_ids_from_review_label(stem)
             target_key = next((c for c in candidates if c in known_lane_ids), candidates[0] if candidates else "")
         if target_key:
             bucket = by_lane.setdefault(target_key, ([], []))
@@ -276,11 +248,11 @@ class LaneIndex:
         """Map a detached `<label>-checkout-<pid>` review checkout path back to its owning lane."""
         parts = Path(raw_path).parts
         for part in reversed(parts):
-            m = CHECKOUT_DIR_RE.match(part)
-            if not m:
+            parsed = parse_review_checkout_name(part)
+            if parsed is None:
                 continue
-            label = m.group(1)
-            for candidate_id in _normalize_review_label(label):
+            label, _pid = parsed
+            for candidate_id in candidate_lane_ids_from_review_label(label):
                 matches = self._by_bare_id.get(candidate_id)
                 if not matches:
                     continue

@@ -565,6 +565,41 @@ double = ["lib/core/**"]
         # Audit label cannot collide with valid lane ids.
         self.assertEqual(review_class.audit_label("flaglane"), "_audit.flaglane")
 
+    def test_unified_exemption_and_is_class_exempt(self) -> None:
+        self.assertTrue(review_class.is_class_exempt("none"))
+        self.assertTrue(review_class.is_class_exempt("evidence"))
+        self.assertFalse(review_class.is_class_exempt("none", ["problem"]))
+        self.assertFalse(review_class.is_class_exempt("full"))
+        self.assertFalse(review_class.is_class_exempt("double"))
+
+        # Unlanded `--review none` lane is not exempted by `exemption()` so direct `review <id>` still runs.
+        unlanded = {"id": "u1", "review_class": "none", "common_dir": str(self.repo / ".git")}
+        self.assertIsNone(review_class.exemption(unlanded))
+
+        # Landed `none` lane is exempt; `kind == "fix"` without valid fix_parents is not.
+        landed_none = {
+            "id": "l1",
+            "review_class": "none",
+            "common_dir": str(self.repo / ".git"),
+            "landed": {"review_class": "none", "review_class_reason": "docs"},
+        }
+        ex = review_class.exemption(landed_none)
+        self.assertIsNotNone(ex)
+        assert ex is not None
+        self.assertEqual((ex.kind, ex.review_class), ("none", "none"))
+
+        bogus_fix = {"id": "f1", "kind": "fix", "common_dir": str(self.repo / ".git")}
+        self.assertIsNone(review_class.exemption(bogus_fix))
+
+        bad_ev = {
+            "id": "e1",
+            "review_class": "evidence",
+            "review_evidence": {"decision": "2026-11-24: ok"},
+            "common_dir": str(self.repo / ".git"),
+            "landed": {"review_class": "evidence"},
+        }
+        self.assertIsNone(review_class.exemption(bad_ev))
+
 
 if __name__ == "__main__":
     unittest.main()

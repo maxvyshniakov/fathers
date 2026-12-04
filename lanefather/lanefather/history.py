@@ -23,7 +23,18 @@ import statistics
 from typing import Any, TypeGuard, cast
 from xml.etree import ElementTree
 
-from . import events, gitops, lifecycle, receipts, review_gate, review_record, slots, specifier, state
+from . import (
+    events,
+    gitops,
+    lifecycle,
+    receipts,
+    review_class,
+    review_gate,
+    review_record,
+    slots,
+    specifier,
+    state,
+)
 from .errors import LaneError
 from .journal import now, parse_time
 
@@ -907,19 +918,6 @@ def _override_stats(
     }
 
 
-def _is_exempt_from_lane_review(record: state.Record) -> bool:
-    if _fix_parents_strict(record) or record.get("kind") == "fix":
-        return True
-    landed_info = _as_dict(record.get("landed")) or {}
-    if landed_info.get("docs_only") is True:
-        return True
-    eff_cls = landed_info.get("review_class")
-    if isinstance(eff_cls, str) and eff_cls in ("none", "evidence"):
-        return True
-    declared = record.get("review_class")
-    return eff_cls is None and isinstance(declared, str) and declared in ("none", "evidence")
-
-
 def _count_unreadable_findings(findings: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> int:
     return sum(1 for item in findings if item.get("title") == review_record.UNREADABLE_FINDING_TITLE)
 
@@ -989,10 +987,10 @@ def _review_stats(
     records_by_id = {lid: rec for rec in window_records if (lid := _as_str(rec.get("id"))) is not None}
     for lane_id in sorted(promoted_lanes):
         record = records_by_id.get(lane_id)
-        if record is None or _is_exempt_from_lane_review(record):
+        if record is None:
             continue
         rev = review_record.ReviewRecord.load(store, lane_id, record=record)
-        if isinstance(rev.verdict, review_record.Exempt):
+        if isinstance(rev.verdict, review_record.Exempt) or review_class.exemption(record, store) is not None:
             continue
         eligible_promoted += 1
         has_valid_review = (
@@ -1027,6 +1025,7 @@ def _review_stats(
     review_block = {
         "reviewed_lanes": reviewed_lanes,
         "findings": total_findings,
+        "p0": totals["p0"],
         "p1": totals["p1"],
         "p2": totals["p2"],
         "p3": totals["p3"],
@@ -1312,19 +1311,24 @@ def command(args: Any, store: state.Store) -> int:
     gate = rev["gate"]
     if rev["reviewed_lanes"]:
         per_lane = f"{rev['findings_per_lane']:.2f}" if rev["findings_per_lane"] is not None else "-"
-        print(f"  {rev['reviewed_lanes']} reviewed lanes, {rev['findings']} findings ({per_lane}/lane; "
-              f"p1 {rev['p1']}, p2 {rev['p2']}, p3 {rev['p3']}): {_fmt_share(rev['fixed_share'])} fixed, "
-              f"{_fmt_share(rev['rejected_share'])} rejected, {_fmt_share(rev['unmarked_share'])} unmarked; "
-              f"gate: {gate['held']} held, {gate['overridden']} overridden")
+        print(
+            f"  {rev['reviewed_lanes']} reviewed lanes, {rev['findings']} findings ({per_lane}/lane; "
+            f"p0 {rev['p0']}, p1 {rev['p1']}, p2 {rev['p2']}, p3 {rev['p3']}): {_fmt_share(rev['fixed_share'])} fixed, "
+            f"{_fmt_share(rev['rejected_share'])} rejected, {_fmt_share(rev['unmarked_share'])} unmarked; "
+            f"gate: {gate['held']} held, {gate['overridden']} overridden"
+        )
     else:
         print(f"  no finished lane reviews; gate: {gate['held']} held, {gate['overridden']} overridden")
 
     if report["reviewers"]:
         print("Reviewers:")
     for row in report["reviewers"]:
-        print(f"  {row['reviewer']} ({', '.join(row['models'])}): {row['reviews']} reviews, {row['findings']} findings "
-              f"(p1 {row['p1']}, p2 {row['p2']}, p3 {row['p3']}), {row['fixed']} fixed, {row['rejected']} rejected, "
-              f"{row['unmarked']} unmarked" + (f", {row['failed']} failed" if row["failed"] else ""))
+        print(
+            f"  {row['reviewer']} ({', '.join(row['models'])}): {row['reviews']} reviews, {row['findings']} findings "
+            f"(p0 {row['p0']}, p1 {row['p1']}, p2 {row['p2']}, p3 {row['p3']}), "
+            f"{row['fixed']} fixed, {row['rejected']} rejected, "
+            f"{row['unmarked']} unmarked" + (f", {row['failed']} failed" if row["failed"] else "")
+        )
 
     spec = report["specifier"]
     print(

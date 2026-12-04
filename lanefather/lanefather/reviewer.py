@@ -224,15 +224,22 @@ class Conditions:
     """Whether a model may review now, the one evaluation of the single reviewer and every panel member: its CLI,
     then (unless forced) role's skip reason and `not_family` against a known implementer family."""
 
-    def __init__(self, project: Config, family: str | None, role: Role | None):
+    def __init__(
+        self,
+        project: Config,
+        family: str | None,
+        role: Role | None,
+        active_families: tuple[str, ...] | None = None,
+    ):
         self.project, self.family, self.role = project, family, role
+        self.active_families = active_families
         self.claude = _claude_cli(project)
         self.antigravity = _antigravity_cli(project)
 
     def reason(self, model: Model, forced: bool = False, panel: bool = False) -> str | None:
         """Why the model may not review now, or None. A panel member (`panel`) is never kept off for its family
-        (owner decision 2026-11-16, fathers#151: the panel compares reviewers on the same diff): only its CLI counts,
-        so role's skip reasons, which include family, are not read for it."""
+        (owner decision 2026-11-16, fathers#151: the panel compares reviewers on the same diff): only its CLI and
+        `active_families` count, so role's skip reasons, which include family, are not read for it."""
         if model.cli == "claude" and not self.claude:
             return f"no claude CLI on PATH ({self.project.env_names('CLAUDE')})"
         if model.cli == "antigravity" and not self.antigravity and not model.review_argv:
@@ -243,6 +250,8 @@ class Conditions:
             return f"{model.alias} runs on {model.cli}, which Lanefather cannot start"
         if forced:
             return None
+        if self.active_families is not None and (not model.family or model.family not in self.active_families):
+            return f"family {model.family or 'unknown'} is not in active_families"
         if not panel and self.role is not None and model.alias in self.role.skipped:
             return self.role.skipped[model.alias]
         if not panel and model.not_family and self.family and model.family == self.family:
@@ -286,7 +295,7 @@ class Reviewer:
 
     def __init__(self, project: Config):
         self.project = project
-        self.models, self.choices = _models(project)
+        self.models, self.choices, self.active_families = _models(project)
 
     @property
     def effort(self) -> str:
@@ -301,7 +310,7 @@ class Reviewer:
         try:
             forced = bool(request.reviewers)
             role = None if forced else _role(self.project, request.family, evidence)
-            conditions = Conditions(self.project, request.family, role)
+            conditions = Conditions(self.project, request.family, role, self.active_families)
             models = dict(self.models)
             if role is not None:
                 models[role.chosen.alias] = role.chosen
@@ -786,17 +795,28 @@ def _cli_review_template(data: dict[str, Any], cli: str) -> tuple[str, ...]:
     return ()
 
 
-def _models(project: Config) -> tuple[dict[str, Model], list[Model]]:
-    """The models file: every model by alias (with the effort and limit of its first review choice), and the review
-    role's choices in their order, a priority list (fathers#155); the two-family defaults, Carbon then Fable (with
-    Known models registered for explicit `--reviewer`), when no file is found or it has no readable review role."""
+def _models(project: Config) -> tuple[dict[str, Model], list[Model], tuple[str, ...] | None]:
+    """The models file: every model by alias (with the effort and limit of its first review choice), the review
+    role's choices in their order, a priority list (fathers#155), and optional `active_families`; the two-family
+    defaults, Carbon then Fable (with Known models registered for explicit `--reviewer`), when no file is found or
+    it has no readable review role."""
     default_models: dict[str, Model] = {m.alias: m for m in KNOWN_MODELS}
     default_choices: list[Model] = list(DEFAULTS)
     path = _models_path(project)
     if path is None:
-        return default_models, default_choices
+        return default_models, default_choices, None
     try:
         data = tomllib.loads(path.read_text())
+        raw_active = data.get("active_families")
+        active_families: tuple[str, ...] | None = None
+        if raw_active is not None:
+            if (
+                not isinstance(raw_active, list)
+                or not raw_active
+                or not all(isinstance(item, str) and item.strip() for item in raw_active)  # pyright: ignore[reportUnknownVariableType]
+            ):
+                raise ValueError("active_families must be a non-empty list of strings")
+            active_families = tuple(str(item).strip() for item in cast(list[Any], raw_active))
         table: dict[str, Any] = data["models"]
         found: dict[str, Model] = dict(default_models)
         for alias, model in table.items():
@@ -820,10 +840,10 @@ def _models(project: Config) -> tuple[dict[str, Model], list[Model]]:
             raise ValueError("the review role lists no choices")
         for model in reversed(choices):
             found[model.alias] = model
-        return found, choices
+        return found, choices, active_families
     except (OSError, KeyError, TypeError, ValueError, tomllib.TOMLDecodeError) as error:
         print(f"lane: warning: {path}: no review role ({error}); reviewing with the defaults", file=sys.stderr)
-        return default_models, default_choices
+        return default_models, default_choices, None
 
 
 def _role_command(project: Config) -> tuple[str, Path] | None:
@@ -1125,7 +1145,7 @@ parse_findings = _parse_findings
 
 def resolve_reviewer(spec: str, project: Config) -> Model | None:
     """Resolve a reviewer alias or model spec against the project's models table."""
-    models, choices = _models(project)
+    models, choices, _ = _models(project)
     return _resolve_reviewer(spec, models, choices)
 
 

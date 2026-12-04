@@ -11,6 +11,12 @@
       "name": "a Google implementer gets the Anthropic reviewer",
       "family": "google",
       "expect": "fable"
+    },
+    {
+      "name": "an inactive family is skipped even when listed first",
+      "table": "schema = 1\nactive_families = [\"anthropic\"]\n[models.carbon]\nid = \"gemini-4-carbon\"\nfamily = \"google\"\ncli = \"antigravity\"\n[models.fable]\nid = \"claude-fable-5-2\"\nfamily = \"anthropic\"\ncli = \"claude\"\n[roles.review]\nchoices = [\n  { model = \"carbon\", effort = \"medium\", when = { not_family = true } },\n  { model = \"fable\", effort = \"high\", note = \"same family as the implementer: fresh context only\" },\n]\n",
+      "family": "anthropic",
+      "expect": "fable"
     }
   ]
 }

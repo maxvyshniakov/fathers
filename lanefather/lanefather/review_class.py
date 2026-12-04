@@ -12,20 +12,23 @@ Project rules live under `[review.classes]` in `.lanefather.toml`. When no rules
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import fnmatch
 import hashlib
 import subprocess
 from typing import Any, cast
 
-from . import claims, config, scope
+from fathers_common import reviews as _common_reviews
+
+from . import claims, config, review_record, scope, state
 from .errors import LaneError
 from .state import Record
 
 REVIEW_CLASSES: tuple[str, ...] = ("none", "evidence", "full", "double")
 CLASS_RANK: dict[str, int] = {name: rank for rank, name in enumerate(REVIEW_CLASSES)}
 AUDIT_SEVERITIES: tuple[str, ...] = ("P0", "P1")
+audit_label = _common_reviews.audit_label
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,15 @@ class ClassRequirement:
     reason: str
     steering_touched: bool = False
     size_exceeded: bool = False
+
+
+@dataclass(frozen=True)
+class Exemption:
+    """Why a lane is exempt from independent review."""
+    kind: str  # "fix" | "none" | "evidence" | "docs_only"
+    review_class: str  # "none" | "evidence"
+    reason: str
+    message: str
 
 
 def blocks_gate(severity: Any, review_blocks: Sequence[str]) -> bool:
@@ -415,6 +427,92 @@ def should_audit(lane_id: str, merge_sha: str, audit_every: int) -> bool:
     return int.from_bytes(digest[:8], "big") % audit_every == 0
 
 
-def audit_label(lane_id: str) -> str:
-    """Receipt label for a post-hoc audit review; cannot collide with any valid lane id."""
-    return f"_audit.{lane_id}"
+def valid_fix_parents(record: Record, store: state.Store) -> Iterator[str]:
+    """Yield fix parents on `record` whose review receipts still validate as fix parents."""
+    for parent in state.fix_parents(record):
+        try:
+            review_record.ReviewRecord.fix_parent(
+                store, parent, record["common_dir"], "review exemption refused"
+            )
+        except LaneError:
+            continue
+        yield parent
+
+
+def is_class_exempt(effective_cls: str | None, class_problems: Sequence[str] = ()) -> bool:
+    """Whether an effective review class exempts the lane from independent review with no class problems."""
+    return effective_cls in ("none", "evidence") and not class_problems
+
+
+def exemption(
+    record: Record,
+    store: state.Store | None = None,
+    *,
+    receipt: dict[str, Any] | None = None,
+) -> Exemption | None:
+    """Return why `record` is exempt from independent lane review, or None if a review is required."""
+    parents = state.fix_parents(record)
+    if store is not None and parents != list(valid_fix_parents(record, store)):
+        parents = []
+    if len(parents) == 1:
+        return Exemption(
+            kind="fix",
+            review_class="none",
+            reason="fix lane",
+            message=f"the fix round of {parents[0]}'s review, which nobody reviews again",
+        )
+    if parents:
+        joined = ", ".join(parents[:-1]) + f" and {parents[-1]}"
+        return Exemption(
+            kind="fix",
+            review_class="none",
+            reason="fix lane",
+            message=f"the fix round of the reviews of {joined}, which nobody reviews again",
+        )
+    raw_landed: Any = record.get("landed")
+    is_landed = isinstance(raw_landed, dict)
+    landed_info = cast(dict[str, Any], raw_landed) if is_landed else {}
+    raw_cls = landed_info.get("review_class")
+    eff_cls = raw_cls if isinstance(raw_cls, str) and raw_cls in CLASS_RANK else None
+    declared = declared_class(record)
+    if eff_cls is None and is_landed:
+        eff_cls = declared
+    if eff_cls in ("full", "double") or declared in ("full", "double"):
+        return None
+    raw_why = landed_info.get("review_class_reason")
+    eff_why = raw_why.strip() if isinstance(raw_why, str) and raw_why.strip() else ""
+    has_rules = store is not None and store.project.review_classes.has_rules()
+    if eff_cls == "none":
+        if landed_info.get("docs_only") and declared is None and not has_rules:
+            return Exemption(
+                kind="docs_only",
+                review_class="none",
+                reason=eff_why or "documentation only (*.md and docs/** outside steering files)",
+                message="documentation only: it changes only *.md and docs/** outside the steering files",
+            )
+        raw_r = record.get("review_reason")
+        fallback_reason = raw_r.strip() if isinstance(raw_r, str) and raw_r.strip() else "no review required"
+        return Exemption(
+            kind="none",
+            review_class="none",
+            reason=eff_why or fallback_reason,
+            message=f"review class none: {eff_why}" if eff_why else "review class none",
+        )
+    if eff_cls == "evidence":
+        if declared != "evidence" or evidence_problem(record, receipt=receipt) is not None:
+            return None
+        detail = eff_why or evidence_summary(record)
+        return Exemption(
+            kind="evidence",
+            review_class="evidence",
+            reason=detail,
+            message=f"review class evidence: {detail}",
+        )
+    if not has_rules and landed_info.get("docs_only"):
+        return Exemption(
+            kind="docs_only",
+            review_class="none",
+            reason="documentation only (*.md and docs/** outside steering files)",
+            message="documentation only: it changes only *.md and docs/** outside the steering files",
+        )
+    return None

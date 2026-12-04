@@ -19,6 +19,7 @@ import subprocess
 from typing import Any, cast
 
 from fathers_common import proc
+from fathers_common.reviews import review_checkout_name
 
 from . import gitops, journal, lifecycle, state
 from .errors import LaneError
@@ -1564,7 +1565,7 @@ class ReviewRecord:
     ) -> ReviewRecord:
         started_at = started or journal.now()
         resolved_start = process_start(pid) if pid_start is None else pid_start
-        resolved_checkout = checkout or str(store.reviews_dir / f"{label}-checkout-{pid}")
+        resolved_checkout = checkout or str(store.reviews_dir / review_checkout_name(label, pid))
         raw_created = fields.get("lane_created")
         lane_created = raw_created if isinstance(raw_created, str) and raw_created else None
 
@@ -1912,7 +1913,7 @@ class ReviewRecord:
     ) -> ReviewRecord:
         started_at = started or journal.now()
         resolved_start = process_start(pid) if pid_start is None else pid_start
-        resolved_checkout = checkout or str(store.reviews_dir / f"{label}-delta-checkout-{pid}")
+        resolved_checkout = checkout or str(store.reviews_dir / review_checkout_name(label, pid, delta=True))
         lane_created = state.lane_created_of(record)
 
         def _build(existing: Receipt | None) -> Receipt:

@@ -112,26 +112,30 @@ The command prints the task worktree and branch. Work there, commit the change, 
 
 ```sh
 lanefather check example-change
+lanefather review example-change
 lanefather land example-change --into /path/to/repository/.claude/worktrees/integrate
 ```
 
-Landing merges the verified task, starts its independent review and verifies the merged tree. Resolve or
-explicitly disposition findings before promoting the integration SHA. Use `lanefather done ID` for cleanup that
-was retained. Ticket-linked tasks also follow the configured issue/report requirements.
+Non-exempt lanes require a finished pre-land review (with any blocking findings fixed or explicitly dispositioned)
+before `land` will merge them. Landing merges the verified, reviewed task and verifies the merged tree. Use
+`lanefather done ID` for cleanup that was retained. Ticket-linked tasks also follow the configured issue/report
+requirements.
 
 ### AI review and external effects
 
-By default, landing starts an authenticated AI reviewer in the background; source diffs and context can be sent
-to that provider and can consume its paid usage or quota. `promote --ship` also starts an overall review; findings
-can create a GitHub issue. [Configure the reviewer](docs/reference.md#reviewer-configuration) before using those commands.
+`lanefather review` runs an authenticated AI reviewer; source diffs and context can be sent to that provider and can
+consume its paid usage or quota. `promote --ship` also starts an overall review (findings can create a GitHub issue),
+and `land`/`promote` can start background reviews on forced lands (`--force-reason`), stale delta commits, or post-hoc
+audit samples. [Configure the reviewer](docs/reference.md#reviewer-configuration) before using those commands.
 
 A project can set a review panel (`[review] panel = ["carbon", "fable"]`) to have several reviewers read the same diff at
 once and compare them (`review ID --compare`); a panel member of the implementer's own model family still reviews,
 marked with a note, while a single reviewer is chosen from another family when the models file asks for it.
 
-Set `LANEFATHER_REVIEW_START=manual` to defer automatic starts and receive the review command instead. Required
-review still has to finish before promotion. Documentation-only changes outside steering files have the explicit
-review exemption documented in the source.
+Set `LANEFATHER_REVIEW_START=manual` to defer automatic background review starts (forced lands, stale delta reviews,
+post-hoc audit samples, and `promote --ship` overall reviews) and receive the review command instead. Required
+review still has to finish before promotion. Documentation-only changes outside steering files (and lanes explicitly
+exempted by `[review.classes]` or `--fix-of`) do not require an independent review.
 
 ## Inspect before changing anything
 

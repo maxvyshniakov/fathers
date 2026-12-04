@@ -116,10 +116,14 @@ class PanelTests(ReviewCase):
         marked = self.lane("review", "a", "--mark", "2", "rejected:by design")
         self.assertIn("1 of 4 review findings unmarked (#4)", marked)
         compare = self.lane("review", "a", "--compare")
-        self.assertIn("carbon  gemini-4-carbon medium: 2 findings (p1 1, p2 1, p3 0), fixed 0, rejected 2, unmarked 0",
-                      compare)
-        self.assertIn("fable   claude-fable-5-2 high: 2 findings (p1 0, p2 1, p3 1), fixed 0, rejected 1, unmarked 1",
-                      compare)
+        self.assertIn(
+            "carbon  gemini-4-carbon medium: 2 findings (p0 0, p1 1, p2 1, p3 0), fixed 0, rejected 2, unmarked 0",
+            compare,
+        )
+        self.assertIn(
+            "fable   claude-fable-5-2 high: 2 findings (p0 0, p1 0, p2 1, p3 1), fixed 0, rejected 1, unmarked 1",
+            compare,
+        )
         self.assertIn("#3 P2 lib/api.txt:2 baz has no test  [rejected: covered]", compare)
         self.assertIn("#4 P3 lib/api.txt:1 foo is unsorted  [unmarked]", compare)
         stats = json.loads(self.lane("stats", "--json"))
@@ -403,18 +407,45 @@ class RoleTests(ReviewCase):
 
     def shared_cases(self, real: pathlib.Path | None) -> None:
         cases = json.loads((FIXTURES / "review-role-cases.json").read_text())
-        if real:
-            self.with_role(cases["table"], real=real)
-        else:
-            self.table(cases["table"])
         for index, case in enumerate(cases["cases"]):
             with self.subTest(case=case["name"]):
+                table_text = case.get("table", cases["table"])
+                if real:
+                    self.with_role(table_text, real=real)
+                else:
+                    self.table(table_text)
                 lane_id = f"case{index}"
                 agent = {"anthropic": "claude-code", "google": "antigravity"}[case["family"]]
                 self.landed(lane_id, f"lib/{lane_id}.txt", "baz\n", agent=agent)
                 self.lane("review", lane_id)
                 self.assertEqual(self.review(lane_id)["reviewer"], case["expect"])
                 self.assertEqual(self.codex_calls(), [])
+
+    def test_panel_skips_member_outside_active_families(self):
+        self.review_text.write_text(NO_FINDINGS)
+        self.panel()
+        self.table(
+            'schema = 1\n'
+            'active_families = ["anthropic"]\n'
+            '[models.carbon]\n'
+            'id = "gemini-4-carbon"\n'
+            'family = "google"\n'
+            'cli = "antigravity"\n'
+            '[models.fable]\n'
+            'id = "claude-fable-5-2"\n'
+            'family = "anthropic"\n'
+            'cli = "claude"\n'
+            '[roles.review]\n'
+            'choices = [\n'
+            '  { model = "fable", effort = "high" },\n'
+            ']\n'
+        )
+        self.landed()
+        self.lane("review", "a")
+        receipt = self.review("a")
+        self.assertEqual(receipt["status"], "finished")
+        self.assertEqual(self.members("a"), [("carbon", "skipped"), ("fable", "finished")])
+        self.assertIn("active_families", receipt["panel"][0]["reason"])
 
     def test_the_shared_role_cases_choose_the_same_reviewer_without_role(self):
         self.shared_cases(None)
