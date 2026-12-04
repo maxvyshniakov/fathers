@@ -20,7 +20,7 @@ from fathers_common.changelog import RELEASE, UNRELEASED, entries as _changelog_
 from . import sources as _sources
 from . import version as _version
 
-TOOLS = ("godfather", "slotfather", "lanefather", "spawnfather")  # the versions row's order, and a date's ties
+TOOLS = ("godfather", "slotfather", "lanefather", "spawnfather", "tokenfather")  # the versions row's order, and a date's ties
 TOOL_ALIASES: dict[str, frozenset[str]] = {"spawnfather": frozenset({"spawnfather", "junkfather"})}
 TIMEOUT = 2.0  # seconds for each call
 CONTRACT = 1

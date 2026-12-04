@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal, Mapping, NamedTuple, Optional, Sequence, cast
 
 from . import settings_schema as _schema
@@ -225,13 +226,14 @@ class Panel:
 
 class Context(NamedTuple):
     """What a transition reads but does not own: this dashboard's own settings, the model drawn (held and waiting
-    slots, the capacity the queue read), the refresh error, and the screen's size."""
+    slots, the capacity the queue read), the refresh error, the screen's size, and discovered tools."""
     interval: float = DEFAULT_INTERVAL
     theme: str = _theme.DEFAULT_MODE
     model: Optional[Mapping[str, Any]] = None
     problem: Optional[str] = None
     width: int = 0
     height: int = 0
+    tools: Mapping[str, Any] = MappingProxyType({})
 
 
 @dataclass(frozen=True)

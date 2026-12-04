@@ -18,8 +18,9 @@ of their own. `/` edits a text filter in the bottom border; it filters within th
 from __future__ import annotations
 
 import datetime
-from typing import Any, Optional, cast
+from typing import Any, Mapping, Optional, cast
 
+from ..adapters import tokenfather as _tokenfather
 from ..layout import Rect
 from ..tui import Canvas
 from ..text import clock, span, text_width
@@ -38,15 +39,23 @@ SOURCE_STYLES = {
     "lane": "source-lane",
     "spwn": "source-spawn",
     "junk": "source-spawn",
+    "tokn": "source-token",
 }  # theme tokens by tag
 TOO_OLD = "slotfather too old for events"  # its capabilities name no event log
 TOO_NEW = "slotfather's events need a newer godfather"  # they name one of no schema version this one reads
-TITLES = {"slotfather": "SLOTS LOG", "lanefather": "LANES LOG", "spawnfather": "SPAWNS LOG", ALL: "FULL LOG"}
+TITLES = {
+    "slotfather": "SLOTS LOG",
+    "lanefather": "LANES LOG",
+    "spawnfather": "SPAWNS LOG",
+    "tokenfather": "TOKENS LOG",
+    ALL: "FULL LOG",
+}
 TYPES = {
     "slotfather": "slot",
     "lanefather": "lane",
     "spawnfather": "spawn",
     "junkfather": "spawn",
+    "tokenfather": "tokn",
 }  # FULL LOG's type: the tool in a word
 # The switch's arrows (fathers#165): heavy angle ornaments, a size up from ◂ ▸ and one cell wide wherever the
 # width tables agree (East Asian width neutral, no emoji form); ◀ ▶ are ambiguous-width and have an emoji form (▶️)
@@ -58,11 +67,17 @@ def source_style(tag: str) -> str:
     return SOURCE_STYLES.get(tag, "dim")
 
 
-def filter_note(model: Model, found: Filter) -> list[Part]:
-    """The top border's note after the title: why there are no events, `raw`, the text filter (`"710"`)."""
+def filter_note(model: Model, found: Filter, tokens: Optional[Mapping[str, Any]] = None) -> list[Part]:
+    """The top border's note after the title: why there are no events, today's Tokenfather rollup on TOKENS LOG,
+    `raw`, and the text filter (`"710"`)."""
     parts: list[Part] = []
     if model.get("events_note"):
         parts.append((str(model["events_note"]), "warn"))
+    if view_of(model, found) == "tokenfather":
+        summary = _tokenfather.today_summary(tokens)
+        if summary:
+            parts += [(" · ", "dim")] if parts else []
+            parts.append((summary, "dim"))
     words = (["every event"] if found.raw else []) + ([f'"{found.text}"'] if found.text else [])
     if words:
         parts += [(" · ", "dim")] if parts else []
@@ -207,6 +222,10 @@ def columns(view: str, width: int, rows: list[dict[str, Any]], values: list[dict
         return [time, ("event", "event", widest(parts("event"), 5, EVENT_MAX), False, 0),
                 ("label", "label", 0, False, 0), ("detail", "detail", widest(parts("detail"), DETAIL_MIN, DETAIL_MAX),
                                                   False, 0), *pid]
+    if view == "tokenfather":
+        return [time, ("event", "event", widest(parts("event"), 5, EVENT_MAX), False, 0),
+                ("label", "subject", 0, False, 0),
+                ("detail", "detail", widest(parts("detail"), DETAIL_MIN, DETAIL_MAX), False, 0)]
     return [time, ("type", "type", widest(parts("type"), 4, TYPE_MAX), False, 0),
             ("description", "description", 0, False, 0)]
 
@@ -247,7 +266,8 @@ def row_values(view: str, row: dict[str, Any], marks: _common.Marks, moment: Opt
 
 
 def draw_events(canvas: Canvas, rect: Rect, model: Model, moment: Optional[datetime.datetime] = None,
-                found: Optional[Filter] = None, selected: Optional[int] = None) -> None:
+                found: Optional[Filter] = None, selected: Optional[int] = None,
+                tokens: Optional[Mapping[str, Any]] = None) -> None:
     """EVENTS: the log the title names, newest first, in its columns. Scrolled down, what arrived since is counted
     in its bottom border (Home goes back to it); the text field, while it is open, takes that place. `selected` is
     the row its cursor is on while DETAILS shows it (fathers#152), marked as QUEUE's selected row is."""
@@ -263,7 +283,7 @@ def draw_events(canvas: Canvas, rect: Rect, model: Model, moment: Optional[datet
     title = switch_title(model, view, rect.width, "accent" if panel.focused else "frame", canvas.glow)
     table.header(panel, "")
     after = draw_title(panel, table, title, len(views(model)) > 1)
-    note = filter_note(model, found)
+    note = filter_note(model, found, tokens)
     if note:
         border_note(panel, table, note, after)
     skipped = skipped_note(model)

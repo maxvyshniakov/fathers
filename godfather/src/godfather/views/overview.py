@@ -154,13 +154,13 @@ def draw_panels(canvas: Canvas, model: Model, selected: int, cwd: Optional[str],
         if name == "requests":
             _queue.draw_requests(canvas, rect, model, selected, moment)
         elif name == "events":
-            _events.draw_events(canvas, rect, model, moment, events_filter, event)
+            _events.draw_events(canvas, rect, model, moment, events_filter, event, readable(tools, "tokenfather"))
         elif name == "details" and event is not None:
             rows = newest_first(model, events_filter or Filter())
             _details.draw_event_detail(canvas, rect, rows[event] if 0 <= event < len(rows) else None, moment)
         elif name == "details":
             _details.draw_detail(canvas, rect, model, selected, cwd, moment, failure, readable(tools, "lanefather"),
-                                 readable(tools, "spawnfather"))
+                                 readable(tools, "spawnfather"), readable(tools, "tokenfather"))
         elif name == "machine":
             _machine.draw_machine(canvas, rect, model)
     if model.get("stale_since"):  # the last good picture, dimmed, until a snapshot arrives again
@@ -195,7 +195,7 @@ def draw_page(canvas: Canvas, page: str, tools: dict[str, Any], row: Optional[in
         def extra(lane: Mapping[str, Any]) -> list[Any]:  # its spawns (fathers#86, fathers#170)
             return _pages.process_links(_spawnfather.of_lane(lane, spawns), elapsed) if spawns is not None else []
 
-        _pages.draw_lanes(canvas, tools["lanefather"], row, model, moment, extra)
+        _pages.draw_lanes(canvas, tools["lanefather"], row, model, moment, extra, readable(tools, "tokenfather"))
     elif page == "spawns" and "spawnfather" in tools:
         _pages.draw_spawns(canvas, tools["spawnfather"], row, model, readable(tools, "lanefather"), moment)
 

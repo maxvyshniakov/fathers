@@ -9,6 +9,7 @@ from typing import Any, Mapping, Optional, cast
 
 from ..adapters import lanefather as _lanefather
 from ..adapters import spawnfather as _spawnfather
+from ..adapters import tokenfather as _tokenfather
 from ..layout import Rect
 from ..tui import SPINNER, Canvas, safe_link
 from ..text import clip, clock, clusters, cluster_width, dashboard_text, megabytes, minutes, short, span, text_width, tilde
@@ -167,8 +168,10 @@ def expected_facts(item: Item) -> list[Fact]:
     return [("expected", [(text, "warn" if item.get("overrun") else "text")])]
 
 
-def lane_facts(context: dict[str, str], lane: dict[str, Any], value_width: int) -> list[Fact]:
-    """The lane a request runs for, from Lanefather: its project, stage, branches, receipt, review and claims."""
+def lane_facts(context: dict[str, str], lane: dict[str, Any], value_width: int,
+               tokens: Optional[Mapping[str, Any]] = None) -> list[Fact]:
+    """The lane a request runs for, from Lanefather: its project, stage, branches, receipt, review, claims and
+    Tokenfather usage when matched."""
     facts: list[Fact] = [("", []), ("lane", [(dashboard_text(context["lane"]), "bold")])]
     if lane.get("error") or not lane:
         facts.append(("details", [("unavailable" + (f" · {lane['error']}" if lane.get("error") else ""), "dim")]))
@@ -192,6 +195,11 @@ def lane_facts(context: dict[str, str], lane: dict[str, Any], value_width: int) 
         text = ", ".join(dashboard_text(value) for value in lane.get(name, [])) or "—"
         for index, line in enumerate(textwrap.wrap(text, value_width)):
             facts.append((name if index == 0 else "", [(line, "dim")]))
+    token_row = _tokenfather.for_lane(lane, tokens)
+    if token_row is not None and token_row["requests"] > 0:
+        token_text = dashboard_text(_tokenfather.lane_tokens_text(token_row))
+        for index, line in enumerate(textwrap.wrap(token_text, value_width, break_on_hyphens=False)):
+            facts.append(("tokens" if index == 0 else "", [(line, "text")]))
     return facts
 
 
@@ -217,7 +225,8 @@ def lock_path_lines(path: str, width: int) -> list[str]:
 
 def draw_detail(canvas: Canvas, rect: Rect, model: Model, selected: int, cwd: Optional[str],
                 moment: datetime.datetime, failure: Optional[str] = None,
-                lanes: Optional[dict[str, Any]] = None, procs: Optional[dict[str, Any]] = None) -> None:
+                lanes: Optional[dict[str, Any]] = None, procs: Optional[dict[str, Any]] = None,
+                tokens: Optional[Mapping[str, Any]] = None) -> None:
     """The selected request's details. `lanes` is Lanefather's status snapshot, decoded: the lane the request joins
     to there (fathers#85) gives its lane facts and makes the `lane` row a link to the Lanes page; `procs` is
     Spawnfather's, whose entries the request owns are `spawns` rows, links to the Spawns page (fathers#86)."""
@@ -276,7 +285,7 @@ def draw_detail(canvas: Canvas, rect: Rect, model: Model, selected: int, cwd: Op
         facts.append(("cwd", [(where, "dim")]))
     lane_row = -1
     if context.get("lane"):
-        found = lane_facts(context, lane, value_width)
+        found = lane_facts(context, lane, value_width, tokens)
         if joined is not None:  # `710-speech-paste-phase · Straylight`, a link to the Lanes page
             lane_row = len(facts) + 1
             found[1] = ("lane", [(dashboard_text(f"{joined['id']} · {joined['project']}"), "accent")])
@@ -354,6 +363,7 @@ TOOLS = {
     "lanefather": "Lanefather",
     "spawnfather": "Spawnfather",
     "junkfather": "Spawnfather",
+    "tokenfather": "Tokenfather",
 }
 SUBJECT_SHOWN = ("project", "ticket", "lease_id", "state_dir")  # the subject's fields worth a row of their own
 

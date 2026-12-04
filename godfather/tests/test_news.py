@@ -89,8 +89,8 @@ class TimelineTests(Fixtures):
         (self.root / "spawnfather" / "replies.json").write_text(json.dumps({"changelog --json": changelog(
             "spawnfather", "0.1.0", [("0.1.0", "2026-11-12", "Added", "j1")])}))
         found = news.load(OWN, stale=True)
-        self.assertEqual(["godfather", "slotfather", "lanefather", "spawnfather"], [r.tool for r in found.installed])
-        self.assertEqual(["stale", "ok", "absent", "ok"], [r.state for r in found.installed])
+        self.assertEqual(["godfather", "slotfather", "lanefather", "spawnfather", "tokenfather"], [r.tool for r in found.installed])
+        self.assertEqual(["stale", "ok", "absent", "ok", "absent"], [r.state for r in found.installed])
         self.assertEqual([("godfather", "", "Not out yet (fathers#17)."),
                           ("godfather", "0.1.0", "godfather opens the dashboard."), ("slotfather", "0.2.0", "s2"),
                           ("spawnfather", "0.1.0", "j1"), ("slotfather", "0.1.0", "s1")],

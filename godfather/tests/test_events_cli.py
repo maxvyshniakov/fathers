@@ -81,7 +81,7 @@ class EventsCommandTests(unittest.TestCase):
         self.assertEqual(["lease.granted", "lane.checked", "lease.released"], [item["kind"] for item in found])
         unknown = self.run_events("--source", "nothing")
         self.assertEqual(2, unknown.returncode)
-        self.assertIn("--source takes slotfather, lanefather, spawnfather", unknown.stderr)
+        self.assertIn("--source takes slotfather, lanefather, spawnfather, tokenfather", unknown.stderr)
 
     def test_source_equals_filters_to_named_source(self) -> None:
         equals = self.run_events("--source=slotfather")
@@ -118,6 +118,17 @@ class EventsCommandTests(unittest.TestCase):
         self.assertEqual(0, result.returncode)
         self.assertEqual(["slot", "slot"], [line.split()[2] for line in result.stdout.splitlines()])
         self.assertEqual("godfather: lanefather 0.9.0: no event log; update lanefather\n", result.stderr)
+
+    def test_tokenfather_source_filter(self) -> None:
+        self.tool("tokenfather", capabilities("tokenfather", "tokn"))
+        self.log("tokenfather", event("tokenfather", "usage.collected", 25, "2026-11-12",
+                                      requests=8, files_updated=2, by_provider={"codex": 8}))
+        result = self.run_events("--source", "tokenfather")
+        self.assertEqual(0, result.returncode, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(1, len(lines))
+        self.assertIn("tokn  usage.collected", lines[0])
+        self.assertIn("8 reqs · 2 files · codex", lines[0])
 
     def test_follow_prints_what_arrives_through_a_rotation(self) -> None:
         process = subprocess.Popen([sys.executable, "-m", "godfather", "events", "--follow", "--source", "slotfather"],

@@ -66,8 +66,8 @@ full pages one key away.
 ### Discovery
 
 5. At start, and again when a tool's resolved executable changes (checked every 10 s) or every 60 s, Godfather runs
-   `<tool> capabilities --json` for `slotfather`, `lanefather` and `spawnfather` (falling back to `junkfather` when
-   `spawnfather` is not yet on `PATH`, fathers#170) with a 2 s timeout.
+   `<tool> capabilities --json` for `slotfather`, `lanefather`, `spawnfather` (falling back to `junkfather` when
+   `spawnfather` is not yet on `PATH`, fathers#170) and `tokenfather` (fathers#269) with a 2 s timeout.
 6. A tool that is not on `PATH` is absent: its panels, summaries, pages, Settings section, event source and actions
    are hidden, with no error.
 7. A tool that is present but whose capabilities fail, time out, lack a `dashboard` block or name only contract
@@ -79,8 +79,8 @@ full pages one key away.
 
 9. Each source has one background worker that runs its snapshot command, one call at a time, newest result wins.
    Slotfather is polled at Refresh every (default 1 s, as today) **(chosen here: the main screen's CPU bars and
-   timers need today's cadence; the 5–10 s rule applies to the other tools)**; Lanefather and Spawnfather every
-   5 s (their capabilities may ask for up to 10 s). An event from a source triggers that source's next poll at once,
+   timers need today's cadence; the 5–10 s rule applies to the other tools)**; Lanefather, Spawnfather and
+   Tokenfather every 5–10 s (Tokenfather asks for 10 s). An event from a source triggers that source's next poll at once,
    debounced by 250 ms.
 10. A snapshot call that fails, times out (5 s) or returns an unknown version leaves the last good snapshot on
     screen, dimmed, with `stale since 04:25` in the panel's border; the error is in Settings' STATUS. The screen
@@ -113,19 +113,21 @@ full pages one key away.
     footer's key hints lead with `1 2 3 pages` (only the keys of present tools), with the active page's digit
     underlined; pressing or clicking a digit switches directly to that page.
 14. DETAILS for a selected request keeps today's rows and lane context, and adds:
-    - `lane` with the lane id and project, a link to the Lanes page with that lane selected;
+    - `lane` with the lane id and project, a link to the Lanes page with that lane selected (and a `tokens` row when
+      Tokenfather matches `(project, lane_id)` with `requests > 0`, fathers#269);
     - `spawns`: one row per Spawnfather entry that belongs to the lease (below), with label, state and TTL left,
       each a link to the Spawns page with that entry selected; `none owned` when there are none.
 15. EVENTS becomes one feed of every source (slice 3): columns time, source, event, slots, detail, label and pid.
     The one feed and its `f` source filter were built (fathers#84) and then replaced by one log at a time
     (fathers#152, below); the source tag lives on as the ALL log's type.
-    - The source is a four-cell tag from the tool's capabilities (`slot`, `lane`, `spwn`) in a colour of its own.
+    - The source is a four-cell tag from the tool's capabilities (`slot`, `lane`, `spwn`, `tokn`) in a colour of its own.
     - `slots` is filled only for Slotfather events, as today (`▪` taken, `▫` handed back or never held).
     - The detail comes from the event itself; Godfather no longer joins `history.jsonl`.
     - `f` cycles the source filter (all, then each present source); `/` edits a text filter matched against kind,
       subject, label and detail; Esc in the field clears it. The active filter shows in EVENTS' top border.
     - From fathers#152 (owner, 2026-11-16) EVENTS shows one log at a time and its title is the switch: `SLOTS LOG`,
-      `LANES LOG`, `SPAWNS LOG` for each present tool, then `FULL LOG` (never the default) where there are several;
+      `LANES LOG`, `SPAWNS LOG`, `TOKENS LOG` (with today's rollup in its top border when `today.requests > 0`,
+      fathers#269) for each present tool, then `FULL LOG` (never the default) where there are several;
       ← → while EVENTS has the focus, `f`, or a click on the title cycle it, `❮ SLOTS LOG ❯` where there is room.
       Each log has its own columns (SLOTS: time, slots, label, waited, outcome, pid; LANES: time, event, lane,
       result, ticket; SPAWNS: time, event, label, detail, pid; ALL: time, type such as `slot run` in the tool's colour,
@@ -313,6 +315,7 @@ Every module under `src/godfather/`, as built (`tests/test_spec.py` holds this t
 | `adapters.slotfather` | Slotfather's contract versions and its snapshot decoded into the model. |
 | `adapters.lanefather` | Lanefather's machine-wide snapshot, its border summary and the lane joins. |
 | `adapters.spawnfather` | Spawnfather's snapshot, its border summary and the entry joins. |
+| `adapters.tokenfather` | Tokenfather's status snapshot (`today`, `lanes`), `(project, lane_id)` join and formatting (fathers#269). |
 | `adapters.settings` | Any tool's `settings` CLI: read, check, set and reset. |
 | `adapters.decoding` | One field of a tool's JSON read as its documented type, for every adapter. |
 | `views.common` | Marks, holder colours, bars and cells several panels draw alike. |
@@ -362,7 +365,7 @@ One UTF-8 JSON object per line, at most 16 KiB with its newline.
 | `v` | yes | `1`. |
 | `time` | yes | When it happened, RFC 3339 UTC with milliseconds: `2026-11-12T02:24:16.204Z`. |
 | `host` | yes | The machine's short host name, lowercase (`socket.gethostname()` up to the first dot). |
-| `source` | yes | The tool's name: `slotfather`, `lanefather`, `spawnfather` (`[a-z][a-z0-9-]{0,31}`; legacy `junkfather` lines in Spawnfather's log are read as `spawnfather`). |
+| `source` | yes | The tool's name: `slotfather`, `lanefather`, `spawnfather`, `tokenfather` (`[a-z][a-z0-9-]{0,31}`; legacy `junkfather` lines in Spawnfather's log are read as `spawnfather`). |
 | `kind` | yes | `noun.verb`, lowercase, dotted, at most 64 characters, from the tool's documented list. |
 | `subject` | yes | What it is about: an object with `type` and `id` (strings), optionally `label`, `project`, `pid` and other scalars. |
 | `actor` | yes | Who caused it: an object with `type` (`agent`, `process`, `user` or `tool`), optionally `session`, `agent`, `pid`, `lane`, `name`, `via`. |
@@ -434,6 +437,7 @@ First kinds per tool (each tool documents and owns its list):
   `override` (every `--force-reason`, level warn).
 - Spawnfather: `entry.owned`, `entry.adopted`, `entry.exited`, `entry.extended`, `entry.handed`, `entry.reaped`,
   `sweep.finished`, `unowned.reported`, `hook.failed`.
+- Tokenfather: `usage.collected`, `usage.daily`.
 
 **Validator.** `eventcheck.validate(obj, strict=False) -> list[str]` returns the problems, empty when valid;
 `python3 eventcheck.py [--strict] FILE...` checks logs and exits 1 on any problem. The tools' tests import this one
@@ -504,6 +508,11 @@ A project that cannot be read gives an `error` entry, never a failed snapshot.
 
 **Spawnfather**: `spawnfather status --json` is `list --json` (running entries) plus the unowned processes and
 resources from the last sweep (pid, start, command, directory, root, age) and the sweep's last time and result.
+
+**Tokenfather**: `tokenfather status --json` (`v == 1`) returns `today` (daily request count, weighted units,
+input/output tokens, cache read percentage, cache misses) and `lanes` (per-`(project, lane_id)` request count,
+weighted units, output tokens and cache misses), polled every 10 s and joined read-only onto Overview `DETAILS`,
+`LANE DETAILS` and `TOKENS LOG`'s border without adding a fourth page.
 
 ### Settings contract
 

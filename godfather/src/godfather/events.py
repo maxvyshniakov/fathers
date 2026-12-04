@@ -323,7 +323,13 @@ class Feed:
 
 # What a tool's capabilities say of its event log (SPEC, Capabilities contract)
 
-DEFAULT_TAGS = {"slotfather": "slot", "lanefather": "lane", "spawnfather": "spwn", "junkfather": "spwn"}
+DEFAULT_TAGS = {
+    "slotfather": "slot",
+    "lanefather": "lane",
+    "spawnfather": "spwn",
+    "junkfather": "spwn",
+    "tokenfather": "tokn",
+}
 
 
 def dashboard_block(capabilities: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -606,12 +612,57 @@ def spawnfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
     return None
 
 
+def tokenfather_shown(kind: str, details: dict[str, Any]) -> Optional[Shown]:
+    """Tokenfather's kinds (`usage.collected`, `usage.daily`) from their structured fields (never `details.message`)."""
+    from .text import short
+
+    def whole_pos(name: str) -> Optional[int]:
+        value = details.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+    if kind == "usage.collected":
+        reqs = whole_pos("requests")
+        files = whole_pos("files_updated")
+        by_provider = details.get("by_provider")
+        providers = (
+            ", ".join(sorted(str(name) for name in cast(dict[str, Any], by_provider)))
+            if isinstance(by_provider, dict) and by_provider
+            else ""
+        )
+        return Shown(
+            "collected",
+            ((_words(
+                f"{reqs} reqs" if reqs is not None else "",
+                f"{files} file{'s' if files != 1 else ''}" if files is not None else "",
+                providers,
+            ), "dim"),),
+        )
+    if kind == "usage.daily":
+        reqs = whole_pos("requests")
+        wu: Any = details.get("weighted_units")
+        cache: Any = details.get("cache_read_pct")
+        misses = whole_pos("cache_misses")
+        wu_text = f"{short(float(wu))}u" if isinstance(wu, (int, float)) and not isinstance(wu, bool) else ""
+        cache_text = f"cache {short(float(cache))}%" if isinstance(cache, (int, float)) and not isinstance(cache, bool) else ""
+        return Shown(
+            "daily",
+            ((_words(
+                f"{reqs} reqs" if reqs is not None else "",
+                wu_text,
+                cache_text,
+                f"{misses} cache {'miss' if misses == 1 else 'misses'}" if misses is not None else "",
+            ), "dim"),),
+        )
+    return None
+
+
 junkfather_shown = spawnfather_shown
 FORMATTERS = {
     "slotfather": slotfather_shown,
     "lanefather": lanefather_shown,
     "spawnfather": spawnfather_shown,
     "junkfather": spawnfather_shown,
+    "tokenfather": tokenfather_shown,
 }
 
 
@@ -782,7 +833,7 @@ def runs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 # What EVENTS shows (fathers#84, fathers#152): data the reducer filters and counts by, kept here so it reads no view
 
-VIEWS = ("slotfather", "lanefather", "spawnfather")
+VIEWS = ("slotfather", "lanefather", "spawnfather", "tokenfather")
 ALL = "all"
 Model = Mapping[str, Any]  # the overview's model (model.Dashboard), or a strip's events and sources alone
 
