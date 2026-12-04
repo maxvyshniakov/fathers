@@ -58,6 +58,7 @@ SHIPPING_PATHS: dict[str, tuple[str, ...]] = {
         "slotfather/slotfather-sweep",
         "slotfather/src",
         "slotfather/CHANGELOG.md",
+        "slotfather/PROVENANCE.json",
         "common/fathers_common",
     ),
     "lanefather": (
