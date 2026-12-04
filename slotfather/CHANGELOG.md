@@ -238,6 +238,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `slotfather/install.py` now quarantines and skips NUL-corrupted lines in `history.jsonl` and `history.jsonl.1`
+  (such as zeroed blocks left by hard reboots) under `~/.local/state/slotfather-migrations/<id>/history/` with a
+  warning on stderr instead of aborting upgrades, recovering any valid JSON record appended after a leading NUL
+  prefix while still refusing non-NUL malformed history (fathers#274).
 - `slotfather run` (and `slotfather lock` / `run --session`) now starts each command in its own process group, forwards `SIGINT`, `SIGTERM`, and `SIGHUP` to the whole group, and after the direct child exits sends `SIGTERM` followed by `SIGKILL` after `SLOTFATHER_GROUP_GRACE` (default 2 s) to any verified survivors still in that group before releasing the lease, preventing orphaned grandchildren while keeping interactive Ctrl-C and `TreeUsage` accounting intact (fathers#275).
 - Detached browser daemons adopted by Linux `systemd --user` (such as `agent-browser` spawning headless Chromium
   workers whose own `/proc/PID/environ` is cleared) are now attributed to their owning lease across `stats`

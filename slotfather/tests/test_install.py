@@ -425,6 +425,140 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.home / ".local/lib").exists())
         self.assertFalse((self.bin / "slotfather").exists())
 
+    def test_history_nul_corrupted_lines_are_quarantined_and_valid_records_preserved(self):
+        self.queue(self.new)
+        history = self.new / "history.jsonl"
+        original = (
+            b'{"label":"before","ran":2,"meta":{"class":"batch","ticket":"#12"}}\n'
+            b"\x00\x00\x00\n"
+            b'{"v":2,"la\x00\x00\n'
+            b"\x00\xff\xfe\n"
+            b'\x00\x00{"label":"recovered","ran":4,"meta":{"priority":"interactive"}}\n'
+            b"\x00\x00\x00"
+        )
+        history.write_bytes(original)
+        result = self.run_install()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        rows = [json.loads(line) for line in history.read_text().splitlines()]
+        self.assertEqual(
+            [
+                {"label": "before", "ran": 2, "meta": {}, "priority": "batch", "ticket": "12"},
+                {"label": "recovered", "ran": 4, "meta": {}, "priority": "interactive"},
+            ],
+            rows,
+        )
+        backups = list((self.state / "slotfather-migrations").glob("*/history"))
+        self.assertEqual(1, len(backups), result.stdout)
+        self.assertEqual(original, (backups[0] / "history.jsonl").read_bytes())
+        self.assertEqual(0o600, (backups[0] / "history.jsonl").stat().st_mode & 0o777)
+        quarantined = backups[0] / "history.jsonl.quarantined"
+        self.assertTrue(quarantined.is_file())
+        self.assertEqual(0o600, quarantined.stat().st_mode & 0o777)
+        self.assertEqual(
+            b"\x00\x00\x00\n"
+            b'{"v":2,"la\x00\x00\n'
+            b"\x00\xff\xfe\n"
+            b"\x00\x00\n"
+            b"\x00\x00\x00\n",
+            quarantined.read_bytes(),
+        )
+        self.assertIn("history.jsonl", result.stderr)
+        self.assertIn("5 NUL-corrupted lines", result.stderr)
+        self.assertIn("2, 3, 4, 5, 6", result.stderr)
+        self.assertIn(str(backups[0]), result.stderr)
+        before = self.contents(self.new)
+        repeat = self.run_install()
+        self.assertEqual(0, repeat.returncode, repeat.stdout + repeat.stderr)
+        self.assertEqual(before, self.contents(self.new))
+        self.assertEqual(backups, list((self.state / "slotfather-migrations").glob("*/history")))
+        self.assertEqual("", repeat.stderr)
+
+    def test_history_leading_nul_before_valid_json_at_eof_ensures_newline(self):
+        self.queue(self.new)
+        history = self.new / "history.jsonl"
+        original = b'\x00\x00{"label":"eof","priority":"normal","ran":1}'
+        history.write_bytes(original)
+        result = self.run_install()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(b'{"label":"eof","priority":"normal","ran":1}\n', history.read_bytes())
+        backups = list((self.state / "slotfather-migrations").glob("*/history"))
+        self.assertEqual(1, len(backups))
+        self.assertEqual(b"\x00\x00\n", (backups[0] / "history.jsonl.quarantined").read_bytes())
+        before = self.contents(self.new)
+        repeat = self.run_install()
+        self.assertEqual(0, repeat.returncode, repeat.stdout + repeat.stderr)
+        self.assertEqual(before, self.contents(self.new))
+        self.assertEqual(backups, list((self.state / "slotfather-migrations").glob("*/history")))
+
+    def test_history_all_nul_file_is_rewritten_empty_and_idempotent(self):
+        self.queue(self.new)
+        history = self.new / "history.jsonl"
+        original = b"\x00\x00\x00\n\x00\x00"
+        history.write_bytes(original)
+        result = self.run_install()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(b"", history.read_bytes())
+        backups = list((self.state / "slotfather-migrations").glob("*/history"))
+        self.assertEqual(1, len(backups))
+        self.assertEqual(original, (backups[0] / "history.jsonl").read_bytes())
+        self.assertEqual(b"\x00\x00\x00\n\x00\x00\n", (backups[0] / "history.jsonl.quarantined").read_bytes())
+        self.assertIn("2 NUL-corrupted lines", result.stderr)
+        repeat = self.run_install()
+        self.assertEqual(0, repeat.returncode, repeat.stdout + repeat.stderr)
+        self.assertEqual(b"", history.read_bytes())
+        self.assertEqual(backups, list((self.state / "slotfather-migrations").glob("*/history")))
+        self.assertEqual("", repeat.stderr)
+
+    def test_history_canonical_json_followed_by_nuls_in_rotated_file(self):
+        self.queue(self.new)
+        current = self.new / "history.jsonl"
+        rotated = self.new / "history.jsonl.1"
+        canonical = b'{"label":"ok","priority":"normal","ran":1}\n'
+        rotated_original = canonical + b"\x00\x00\x00\n"
+        current.write_bytes(canonical)
+        rotated.write_bytes(rotated_original)
+        result = self.run_install()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(canonical, current.read_bytes())
+        self.assertEqual(canonical, rotated.read_bytes())
+        backups = list((self.state / "slotfather-migrations").glob("*/history"))
+        self.assertEqual(1, len(backups))
+        self.assertFalse((backups[0] / "history.jsonl").exists())
+        self.assertFalse((backups[0] / "history.jsonl.quarantined").exists())
+        self.assertEqual(rotated_original, (backups[0] / "history.jsonl.1").read_bytes())
+        self.assertEqual(b"\x00\x00\x00\n", (backups[0] / "history.jsonl.1.quarantined").read_bytes())
+        self.assertIn("history.jsonl.1", result.stderr)
+        self.assertIn("1 NUL-corrupted line", result.stderr)
+        repeat = self.run_install()
+        self.assertEqual(0, repeat.returncode, repeat.stdout + repeat.stderr)
+        self.assertEqual(canonical, rotated.read_bytes())
+        self.assertEqual(backups, list((self.state / "slotfather-migrations").glob("*/history")))
+        self.assertEqual("", repeat.stderr)
+
+    def test_history_nul_line_does_not_mask_non_nul_corruption(self):
+        self.queue(self.new)
+        (self.new / "history.jsonl").write_bytes(b"\x00\x00\nnot-json\n")
+        before = self.contents(self.new)
+        result = self.run_install()
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("history.jsonl", result.stderr)
+        self.assertNotIn("quarantined", result.stderr)
+        self.assertEqual(before, self.contents(self.new))
+        self.assertFalse((self.state / "slotfather-migrations").exists())
+        self.assertFalse((self.bin / "slotfather").exists())
+
+    def test_history_non_nul_invalid_utf8_still_refuses(self):
+        self.queue(self.new)
+        (self.new / "history.jsonl").write_bytes(b"\xff\xfe\n")
+        before = self.contents(self.new)
+        result = self.run_install()
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("history.jsonl", result.stderr)
+        self.assertNotIn("quarantined", result.stderr)
+        self.assertEqual(before, self.contents(self.new))
+        self.assertFalse((self.state / "slotfather-migrations").exists())
+        self.assertFalse((self.bin / "slotfather").exists())
+
     def test_repeated_install_keeps_guards_and_existing_state(self):
         first = self.run_install()
         self.assertEqual(0, first.returncode, first.stdout + first.stderr)
