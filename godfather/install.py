@@ -28,6 +28,7 @@ from fathers_common.installer import (  # noqa: E402
     files_digest,
     git_source_identity,
     install_lock,
+    resolve_common_tree,
     resolve_interpreter,
     stage_release,
     write_launcher,
@@ -95,8 +96,7 @@ def install_package(home: Path, root: Path, bin_dir: Path | None = None) -> Path
 
     def populate(pending: Path) -> None:
         copy_python_tree(root / "src/godfather", pending / "godfather")
-        if (root / "src/fathers_common").is_dir():
-            copy_python_tree(root / "src/fathers_common", pending / "fathers_common")
+        copy_python_tree(resolve_common_tree(root), pending / "fathers_common")
         shutil.copyfile(eventcheck_source(root), pending / "eventcheck.py")
         (pending / "godfather" / "version.json").write_text(json.dumps(identity, sort_keys=True) + "\n")
         for name in ("CHANGELOG.md", "LICENSE"):

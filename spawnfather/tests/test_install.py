@@ -512,6 +512,88 @@ class InstallOptionTests(Case):
             self.assertEqual(0, module.main(["--bin", "bin", "--share", "share"]))
         self.assertEqual((self.tmp / "share", self.tmp / "bin"), install.call_args.args[:2])
 
+    def test_smoke_check_failure_cleans_new_release_and_preserves_prior_activation(self) -> None:
+        module = self.install_module
+        bin_dir = self.tmp / "smoke-bin"
+        share_dir = self.tmp / "smoke-share"
+        first = module.install(share_dir, bin_dir, sys.executable, built="111111111111")
+        self.assertFalse(any(p.is_symlink() for p in first.rglob("*")), "staged release must have 0 symlinks")
+        before_spawn = (bin_dir / "spawnfather").read_bytes()
+        before_junk = (bin_dir / "junkfather").read_bytes()
+        before_current = (share_dir / "current").resolve()
+
+        with (
+            mock.patch.object(module, "smoke_check", side_effect=module.InstallError("smoke check failed")),
+            self.assertRaisesRegex(module.InstallError, "smoke check failed"),
+        ):
+            module.install(share_dir, bin_dir, sys.executable, built="222222222222")
+
+        self.assertEqual(before_current, (share_dir / "current").resolve())
+        self.assertEqual(before_spawn, (bin_dir / "spawnfather").read_bytes())
+        self.assertEqual(before_junk, (bin_dir / "junkfather").read_bytes())
+        self.assertEqual([first.name], [p.name for p in (share_dir / "releases").iterdir()])
+
+    def test_second_wrapper_failure_rolls_back_current_symlink_and_first_wrapper(self) -> None:
+        module = self.install_module
+        bin_dir = self.tmp / "rollback-bin"
+        share_dir = self.tmp / "rollback-share"
+        first = module.install(share_dir, bin_dir, sys.executable, built="aaaaaaaaaaaa")
+        before_spawn = (bin_dir / "spawnfather").read_bytes()
+        before_junk = (bin_dir / "junkfather").read_bytes()
+        before_current = (share_dir / "current").resolve()
+
+        original_write = module.write_launcher
+        calls = 0
+
+        def fail_on_second(target: Path, payload: str | bytes, mode: int = 0o755) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("disk full on junkfather shim")
+            original_write(target, payload, mode=mode)
+
+        with (
+            mock.patch.object(module, "write_launcher", side_effect=fail_on_second),
+            self.assertRaisesRegex(module.InstallError, "restored previous commands"),
+        ):
+            module.install(share_dir, bin_dir, sys.executable, built="bbbbbbbbbbbb")
+
+        self.assertEqual(before_current, (share_dir / "current").resolve())
+        self.assertEqual(first.resolve(), (share_dir / "current").resolve())
+        self.assertEqual(before_spawn, (bin_dir / "spawnfather").read_bytes())
+        self.assertEqual(before_junk, (bin_dir / "junkfather").read_bytes())
+        self.assertEqual([], list((share_dir / "releases").glob(".pending-*")))
+
+    def test_installed_spawnfather_answers_version_and_capabilities_after_source_copy_deleted(self) -> None:
+        temp_repo = self.tmp / "temp-repo"
+        temp_spawn = temp_repo / "spawnfather"
+        temp_common = temp_repo / "common"
+        shutil.copytree(ROOT / "spawnfather", temp_spawn / "spawnfather",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copyfile(ROOT / "install.py", temp_spawn / "install.py")
+        shutil.copyfile(ROOT / "CHANGELOG.md", temp_spawn / "CHANGELOG.md")
+        shutil.copytree(ROOT.parent / "common" / "fathers_common", temp_common / "fathers_common",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+        bin_dir = self.tmp / "isolated-bin"
+        share_dir = self.tmp / "isolated-share"
+        with mock.patch.object(self.install_module, "SOURCE", temp_spawn):
+            release = self.install_module.install(share_dir, bin_dir, sys.executable, built="deadbeef1234")
+        self.assertFalse(any(p.is_symlink() for p in release.rglob("*")))
+        shutil.rmtree(temp_repo)
+
+        ver = subprocess.run([str(bin_dir / "spawnfather"), "--version"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(0, ver.returncode, ver.stderr)
+        self.assertIn("deadbeef1234", ver.stdout)
+        caps = subprocess.run(
+            [str(bin_dir / "spawnfather"), "capabilities", "--json"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(0, caps.returncode, caps.stderr)
+        self.assertIsInstance(json.loads(caps.stdout), dict)
+
 
 if __name__ == "__main__":
     unittest.main()

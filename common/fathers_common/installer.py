@@ -6,7 +6,8 @@ with byte-for-byte verification, atomic `current` symlink switching, and multi-c
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import ast
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
 from contextlib import contextmanager
 import errno
@@ -15,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -288,9 +290,177 @@ def git_source_identity(
     }
 
 
+_PENDING_DIR = re.compile(r"^\.pending-(\d+)(?:-.*)?$")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_package_version(path: Path, attr: str = "__version__") -> str:
+    """Read a non-empty string version literal assigned to `attr` in Python source file `path`."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError) as error:
+        raise InstallError(f"cannot read {attr} from {path}: {error}") from None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == attr:
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and node.value.value:
+                        return node.value.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == attr:
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and node.value.value:
+                return node.value.value
+    raise InstallError(f"{path} names no {attr}")
+
+
+def resolve_common_tree(source_dir: Path) -> Path:
+    """Locate `fathers_common` across `src/fathers_common`, `fathers_common`, and `../common/fathers_common`."""
+    candidates = (
+        source_dir / "src" / "fathers_common",
+        source_dir / "fathers_common",
+        source_dir.parent / "common" / "fathers_common",
+    )
+    for candidate in candidates:
+        if candidate.is_symlink() or candidate.exists():
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError as error:
+                raise InstallError(f"broken fathers_common path at {candidate}: {error}") from None
+            if not resolved.is_dir():
+                raise InstallError(f"fathers_common path is not a directory: {candidate}")
+            return resolved
+    raise InstallError(f"cannot locate fathers_common from {source_dir}")
+
+
 def copy_python_tree(source: Path, destination: Path) -> None:
     """Copy a Python package or directory into a staged release, dereferencing symlinks and skipping bytecode."""
-    shutil.copytree(source, destination, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    try:
+        resolved = source.resolve(strict=True)
+    except OSError as error:
+        raise InstallError(f"cannot resolve Python source tree {source}: {error}") from None
+    if not resolved.is_dir():
+        raise InstallError(f"Python source tree is not a directory: {source}")
+    try:
+        shutil.copytree(resolved, destination, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    except (shutil.Error, OSError) as error:
+        raise InstallError(f"failed to copy Python source tree {source}: {error}") from None
+    for item in destination.rglob("*"):
+        if item.is_symlink():
+            raise InstallError(f"staged release contains unexpected symlink: {item}")
+
+
+def clean_stale_pending(releases_dir: Path) -> list[Path]:
+    """Remove stale `.pending-<pid>-*` entries in `releases_dir` whose owning process is no longer alive."""
+    if not releases_dir.is_dir():
+        return []
+    cleaned: list[Path] = []
+    for entry in list(releases_dir.iterdir()):
+        match = _PENDING_DIR.fullmatch(entry.name)
+        if not match:
+            continue
+        pid = int(match[1])
+        if pid == os.getpid() or _pid_alive(pid):
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink(missing_ok=True)
+        cleaned.append(entry)
+    return cleaned
+
+
+def smoke_check_release(
+    release: Path,
+    python: str,
+    checks: Sequence[tuple[Sequence[str], bool]],
+    *,
+    entry_module: str | None = None,
+    env_overrides: Mapping[str, str] | Callable[[Path], Mapping[str, str]] | None = None,
+    strip_prefixes: Sequence[str] = (),
+    timeout: float = 20.0,
+) -> None:
+    """Run smoke checks against a staged `release` using `python` in an isolated scratch directory."""
+    with tempfile.TemporaryDirectory(prefix="fathers-smoke-") as tmp_dir:
+        scratch = Path(tmp_dir)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not any(key.startswith(prefix) for prefix in strip_prefixes)
+        }
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if entry_module is None:
+            env["PYTHONPATH"] = str(release)
+        if env_overrides is not None:
+            overrides = env_overrides(scratch) if callable(env_overrides) else env_overrides
+            env.update(overrides)
+        bootstrap = (
+            f"import sys; sys.dont_write_bytecode = True; "
+            f"sys.path.insert(0, {str(release)!r}); "
+            f"from {entry_module} import main; sys.exit(main())"
+            if entry_module is not None
+            else None
+        )
+        for args, expect_json in checks:
+            label = " ".join(args)
+            cmd = [python, "-c", bootstrap, *args] if bootstrap is not None else [python, *args]
+            try:
+                result = subprocess.run(cmd, cwd=scratch, env=env, capture_output=True, text=True, timeout=timeout)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise InstallError(f"smoke check failed for {release.name} ({label}): {error}") from None
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip().splitlines()
+                reason = detail[0] if detail else f"exit {result.returncode}"
+                raise InstallError(f"smoke check failed for {release.name} ({label}): {reason}")
+            if not result.stdout.strip():
+                raise InstallError(f"smoke check failed for {release.name} ({label}): empty output")
+            if expect_json:
+                try:
+                    parsed: object = json.loads(result.stdout)
+                except ValueError as error:
+                    raise InstallError(f"smoke check failed for {release.name} ({label}): invalid JSON: {error}") from None
+                if not isinstance(parsed, dict):
+                    raise InstallError(f"smoke check failed for {release.name} ({label}): expected a JSON object")
+
+
+def prune_old_releases(
+    releases_dir: Path,
+    keep: int,
+    *,
+    protected: Iterable[Path | str] = (),
+) -> list[Path]:
+    """Remove older release directories beyond `keep` newest (by mtime), never deleting `protected` releases."""
+    if not releases_dir.is_dir():
+        return []
+    protected_paths: set[Path] = set()
+    protected_names: set[str] = set()
+    for item in protected:
+        if isinstance(item, Path):
+            protected_paths.add(item.resolve())
+            protected_names.add(item.name)
+        else:
+            protected_names.add(item)
+    candidates = sorted(
+        (p for p in releases_dir.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed: list[Path] = []
+    for old in candidates[max(0, keep):]:
+        if old.name in protected_names or old.resolve() in protected_paths:
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+        removed.append(old)
+    return removed
 
 
 def release_bytes(directory: Path) -> dict[str, bytes]:
@@ -309,13 +479,16 @@ def stage_release(
     *,
     verify_existing: Callable[[Path, Path], None] | None = None,
     world_readable: bool = False,
+    smoke_check: Callable[[Path], None] | None = None,
 ) -> Path:
     """Build a complete immutable release in a private directory and publish or verify `releases_dir / release_name`."""
     releases_dir.mkdir(parents=True, exist_ok=True)
+    clean_stale_pending(releases_dir)
     if world_readable:
         releases_dir.parent.chmod(0o755)
         releases_dir.chmod(0o755)
     release = releases_dir / release_name
+    existed = release.exists()
     pending = Path(tempfile.mkdtemp(prefix=f".pending-{os.getpid()}-", dir=releases_dir))
     try:
         populate(pending)
@@ -324,6 +497,7 @@ def stage_release(
                 item.chmod(0o755 if item.is_dir() else 0o644)
             pending.chmod(0o755)
         if release.exists():
+            existed = True
             if verify_existing is not None:
                 verify_existing(release, pending)
             elif release_bytes(release) != release_bytes(pending):
@@ -331,6 +505,13 @@ def stage_release(
         else:
             os.replace(pending, release)
             sync_directory(releases_dir)
+        if smoke_check is not None:
+            try:
+                smoke_check(release)
+            except BaseException:
+                if not existed:
+                    shutil.rmtree(release, ignore_errors=True)
+                raise
         return release
     finally:
         if pending.exists():
@@ -365,20 +546,51 @@ def _restore_command(path: Path, snapshot: tuple[str, bytes | str | None, int]) 
         atomic_write(path, data, mode=mode)
 
 
-def swap_commands(bin_dir: Path, writers: Sequence[tuple[str, Callable[[Path], None]]]) -> None:
-    """Atomically replace a set of command wrappers in `bin_dir`, restoring the previous set if any fails."""
+def swap_commands(
+    bin_dir: Path,
+    writers: Sequence[tuple[str, Callable[[Path], None]]],
+    *,
+    symlinks: Sequence[tuple[Path, Path, Path | None]] = (),
+) -> None:
+    """Atomically switch `symlinks` and replace `writers` in `bin_dir`, restoring all prior state on failure."""
     bin_dir.mkdir(parents=True, exist_ok=True)
-    snapshots = [(name, _snapshot_command(bin_dir / name)) for name, _ in writers]
-    swapped: list[tuple[str, tuple[str, bytes | str | None, int]]] = []
-    for (name, write_fn), (_, snap) in zip(writers, snapshots):
+    for link_path, _, _ in symlinks:
+        if link_path.is_dir() and not link_path.is_symlink():
+            raise InstallError(f"refusing to replace directory with symlink: {link_path}")
+    for name, _ in writers:
         target = bin_dir / name
+        if target.is_dir() and not target.is_symlink():
+            raise InstallError(f"refusing to replace directory with command wrapper: {target}")
+
+    symlink_snapshots = [(link_path, _snapshot_command(link_path)) for link_path, _, _ in symlinks]
+    writer_snapshots = [(bin_dir / name, _snapshot_command(bin_dir / name)) for name, _ in writers]
+    changed: list[tuple[Path, tuple[str, bytes | str | None, int]]] = []
+
+    def _rollback(failed_target: Path, failed_snap: tuple[str, bytes | str | None, int]) -> None:
+        with contextlib.suppress(OSError):
+            _restore_command(failed_target, failed_snap)
+        for prev_path, prev_snap in reversed(changed):
+            with contextlib.suppress(OSError):
+                _restore_command(prev_path, prev_snap)
+
+    for (link_path, target, relative_to), (_, snap) in zip(symlinks, symlink_snapshots):
+        try:
+            switch_symlink(link_path, target, relative_to=relative_to)
+            changed.append((link_path, snap))
+        except (InstallError, OSError) as error:
+            _rollback(link_path, snap)
+            raise InstallError(f"symlink swap failed for {link_path.name}; restored previous state: {error}") from None
+        except BaseException:
+            _rollback(link_path, snap)
+            raise
+
+    for (name, write_fn), (target, snap) in zip(writers, writer_snapshots):
         try:
             write_fn(target)
-            swapped.append((name, snap))
+            changed.append((target, snap))
         except (InstallError, OSError) as error:
-            for prev_name, prev_snap in reversed(swapped):
-                with contextlib.suppress(OSError):
-                    _restore_command(bin_dir / prev_name, prev_snap)
-            with contextlib.suppress(OSError):
-                _restore_command(target, snap)
+            _rollback(target, snap)
             raise InstallError(f"wrapper swap failed for {name}; restored previous commands: {error}") from None
+        except BaseException:
+            _rollback(target, snap)
+            raise

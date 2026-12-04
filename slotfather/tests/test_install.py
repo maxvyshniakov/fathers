@@ -434,6 +434,8 @@ class InstallTests(unittest.TestCase):
             b'{"v":2,"la\x00\x00\n'
             b"\x00\xff\xfe\n"
             b'\x00\x00{"label":"recovered","ran":4,"meta":{"priority":"interactive"}}\n'
+            b'{"label":"trailing","ran":5,"priority":"normal"}\x00\n'
+            b'{"label":"emb\x00edded","ran":6,"priority":"normal"}\n'
             b"\x00\x00\x00"
         )
         history.write_bytes(original)
@@ -459,12 +461,14 @@ class InstallTests(unittest.TestCase):
             b'{"v":2,"la\x00\x00\n'
             b"\x00\xff\xfe\n"
             b"\x00\x00\n"
+            b'{"label":"trailing","ran":5,"priority":"normal"}\x00\n'
+            b'{"label":"emb\x00edded","ran":6,"priority":"normal"}\n'
             b"\x00\x00\x00\n",
             quarantined.read_bytes(),
         )
         self.assertIn("history.jsonl", result.stderr)
-        self.assertIn("5 NUL-corrupted lines", result.stderr)
-        self.assertIn("2, 3, 4, 5, 6", result.stderr)
+        self.assertIn("7 NUL-corrupted lines", result.stderr)
+        self.assertIn("2, 3, 4, 5, 6, 7, 8", result.stderr)
         self.assertIn(str(backups[0]), result.stderr)
         before = self.contents(self.new)
         repeat = self.run_install()
@@ -1007,6 +1011,10 @@ class PackageInstallTests(unittest.TestCase):
     def test_failed_smoke_check_swaps_nothing(self):
         first = self._install_version('v1')
         self.assertEqual(0, first.returncode, first.stdout + first.stderr)
+        releases_root = self.home / '.local/lib/slotfather/releases'
+        current_link = self.home / '.local/lib/slotfather/current'
+        initial_releases = {p.name for p in releases_root.iterdir()}
+        initial_current = current_link.resolve()
         before = {
             name: (self.bin / name).read_bytes() for name in ('slotfather', 'slotfather-stats', 'slotfather-sweep')
         }
@@ -1017,11 +1025,19 @@ class PackageInstallTests(unittest.TestCase):
                 self.assertIn('smoke check failed', failed.stderr)
                 after = {name: (self.bin / name).read_bytes() for name in before}
                 self.assertEqual(before, after, 'existing wrappers must stay untouched when smoke fails')
+                self.assertEqual(initial_current, current_link.resolve(), 'current symlink must stay on v1')
+                self.assertEqual(
+                    initial_releases,
+                    {p.name for p in releases_root.iterdir()},
+                    'broken staged release and .pending dirs must be cleaned up',
+                )
 
     def test_wrapper_swap_failure_restores_previous_set(self):
         import importlib.util
         first = self._install_version('v1')
         self.assertEqual(0, first.returncode, first.stdout + first.stderr)
+        current_link = self.home / '.local/lib/slotfather/current'
+        initial_current = current_link.resolve()
         before = {
             name: (self.bin / name).read_bytes() for name in ('slotfather', 'slotfather-stats', 'slotfather-sweep')
         }
@@ -1029,18 +1045,17 @@ class PackageInstallTests(unittest.TestCase):
         assert spec and spec.loader
         module: Any = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        original_install_binary = module.install_binary
+        original_write_launcher = module.write_launcher
         calls = 0
 
-        def fail_on_second(source: Path, target: Path, python: str, state: Path | None = None,
-                           cgroup: str | None = None) -> None:
+        def fail_on_second(target: Path, payload: str | bytes, mode: int = 0o755) -> None:
             nonlocal calls
             calls += 1
             if calls == 2:
                 raise OSError('disk full on second wrapper')
-            original_install_binary(source, target, python, state, cgroup)
+            original_write_launcher(target, payload, mode=mode)
 
-        module.install_binary = fail_on_second
+        module.write_launcher = fail_on_second
         (self.source / 'src/slotfather/cli.py').write_text(
             'import json, sys\ndef main():\n'
             '    print("slotfather 0.1.0-v2" if "--version" in sys.argv else json.dumps({"v": 1, "tag": "v2"}))\n'
@@ -1050,6 +1065,45 @@ class PackageInstallTests(unittest.TestCase):
         self.assertIn('restored previous commands', str(ctx.exception))
         after = {name: (self.bin / name).read_bytes() for name in before}
         self.assertEqual(before, after, 'first swapped wrapper must be rolled back on second failure')
+        self.assertEqual(initial_current, current_link.resolve(), 'current symlink must be rolled back on failure')
+        self.assertEqual([], list((self.home / '.local/lib/slotfather/releases').glob('.pending-*')))
+
+    def test_prefix_option_stages_provenance_zero_symlinks_and_survives_source_removal(self):
+        self.package()
+        provenance = json.dumps({"v": 1, "origin": "test-prefix"}) + "\n"
+        (self.source / "PROVENANCE.json").write_text(provenance, encoding="utf-8")
+        bad = self.run_install("--prefix", "relative/prefix")
+        self.assertEqual(2, bad.returncode)
+        self.assertIn("--prefix takes an absolute directory", bad.stderr)
+
+        prefix = self.tmp / "custom-prefix"
+        result = self.run_install("--python", sys.executable, "--prefix", str(prefix))
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        current = prefix / "lib/slotfather/current"
+        self.assertTrue(current.is_symlink())
+        release = current.resolve()
+        self.assertEqual((prefix / "lib/slotfather/releases").resolve(), release.parent)
+        self.assertFalse(any(p.is_symlink() for p in release.rglob("*")), "staged release must contain 0 symlinks")
+        self.assertEqual(provenance, (release / "slotfather" / "PROVENANCE.json").read_text(encoding="utf-8"))
+        shutil.rmtree(self.source)
+
+        version_out = subprocess.run(
+            [str(prefix / "bin/slotfather"), "--version"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(0, version_out.returncode, version_out.stderr)
+        caps_out = subprocess.run(
+            [str(prefix / "bin/slotfather"), "capabilities", "--json"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(0, caps_out.returncode, caps_out.stderr)
+        self.assertIsInstance(json.loads(caps_out.stdout), dict)
 
     def test_rollback_restores_previous_release_and_refuses_when_none_left(self):
         self.assertEqual(0, self._install_version('v1').returncode)

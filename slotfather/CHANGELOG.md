@@ -6,6 +6,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `install.py` adds `--prefix DIR` (installing commands under `<prefix>/bin` and releases under
+  `<prefix>/lib/slotfather/releases`), maintains an atomically switched `current` symlink alongside the installed
+  wrappers with full rollback on swap or smoke-check failure, and stages `PROVENANCE.json` when present (fathers#268).
+
 - Explicit expected-peak memory budget and per-group concurrency caps (fathers#251): `slotfather order --memory-budget-mb MB` (and `SLOTFATHER_MEMORY_BUDGET_MB`) caps concurrent expected peak RSS alongside `memory_share`, and `advise` now derives `gib_per_slot` (`gib_per_slot_source`: `"derived"` vs `"configured"`) and `memory_gib` in `fixed` capacity mode on macOS (previously `null`), alongside `recommended_gib_per_slot` (from per-slot history peak RSS), `memory_budget_mb`, `memory_expected_mb`, and `group_cap_block`. `slotfather order --group-cap GROUP=N|off` (and `SLOTFATHER_GROUP_CAPS`) caps concurrent leases per group (matching explicit `group`/`suite`/`kind` metadata, `browser`/`control`/`story checks`/`playwright` labels, and `playwright`/`story-checks` commands as `browser`), holding excess waiters with `group-wait=` in `status` and `group_wait` / `group_caps` in `status --json` while non-matching work and yield requests proceed.
 
 - Machine samples record who uses the machine outside leases: a sample taken while processes no lease owns use at
