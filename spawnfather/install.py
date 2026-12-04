@@ -29,6 +29,7 @@ and leaves `old -> new` as a symbolic link so live old helpers share the migrate
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Mapping
 import json
 import os
@@ -50,11 +51,11 @@ if str(SOURCE.parent / "common") not in sys.path:
 from fathers_common.atomic import atomic_write  # noqa: E402
 from fathers_common.installer import (  # noqa: E402
     InstallError,
+    clean_stale_pending,
     committed_head,
     copy_python_tree,
     install_lock,
     prune_old_releases,
-    read_package_version,
     resolve_common_tree,
     resolve_interpreter,
     smoke_check_release,
@@ -145,7 +146,32 @@ def commit() -> str:
 
 
 def version() -> str:
-    return read_package_version(SOURCE / "spawnfather" / "__init__.py")
+    init_py = SOURCE / "spawnfather" / "__init__.py"
+    try:
+        tree = ast.parse(init_py.read_text(encoding="utf-8"), filename=str(init_py))
+    except (OSError, SyntaxError, UnicodeError) as error:
+        raise InstallError(f"cannot read __version__ from {init_py}: {error}") from None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "__version__"
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                    and node.value.value
+                ):
+                    return node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__version__"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and node.value.value
+        ):
+            return node.value.value
+    raise InstallError(f"{init_py} names no __version__")
 
 
 def write_atomic(path: Path, text: str, mode: int) -> None:
@@ -407,6 +433,7 @@ def install(share: Path, bin_dir: Path, python: str, *, built: str | None = None
             ],
             symlinks=[(share / "current", release, share)],
         )
+        clean_stale_pending(share / "releases")
         prune_old_releases(share / "releases", KEEP_RELEASES, protected={release})
     return release
 

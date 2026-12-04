@@ -522,22 +522,33 @@ def install_binary(source: Path, target: Path, python: str, state: Path | None =
     atomic_write(target, payload, mode=0o755)
 
 
+def _source_entries(root: Path) -> list[tuple[str, Path]]:
+    """Logical archive/digest paths paired with on-disk files for the portable runtime payload."""
+    entries: list[tuple[str, Path]] = [("install.py", root / "install.py"), *((name, root / name) for name in COMMANDS)]
+    package = root / "src" / "slotfather"
+    if package.is_dir():
+        for path in sorted(p for p in package.rglob("*.py") if "__pycache__" not in p.parts):
+            entries.append((path.relative_to(root).as_posix(), path))
+    common_resolved = resolve_common_tree(root)
+    common_source = root / "src" / "fathers_common"
+    if not (common_source.is_dir() and common_source.resolve() == common_resolved):
+        common_source = common_resolved
+    for path in sorted(p for p in common_source.rglob("*.py") if "__pycache__" not in p.parts):
+        entries.append((f"src/fathers_common/{path.relative_to(common_source).as_posix()}", path))
+    if (root / "CHANGELOG.md").is_file():  # shipped with the package: capabilities --json names it for Godfather
+        entries.append(("CHANGELOG.md", root / "CHANGELOG.md"))
+    if (root / "PROVENANCE.json").is_file():
+        entries.append(("PROVENANCE.json", root / "PROVENANCE.json"))
+    return entries
+
+
 def source_files(root: Path) -> list[Path]:
     """The portable runtime payload, excluding bytecode, git data and unrelated checkout files."""
-    files = [root / "install.py", *(root / name for name in COMMANDS)]
-    for sub in ("slotfather", "fathers_common"):
-        package = root / "src" / sub
-        if package.is_dir():
-            files.extend(sorted(p for p in package.rglob("*.py") if "__pycache__" not in p.parts))
-    if (root / "CHANGELOG.md").is_file():  # shipped with the package: capabilities --json names it for Godfather
-        files.append(root / "CHANGELOG.md")
-    if (root / "PROVENANCE.json").is_file():
-        files.append(root / "PROVENANCE.json")
-    return files
+    return [path for _, path in _source_entries(root)]
 
 
 def source_digest(root: Path) -> str:
-    return files_digest(root, source_files(root))
+    return files_digest(root, _source_entries(root))
 
 
 def source_identity(root: Path) -> dict[str, Any]:
@@ -548,7 +559,9 @@ def source_identity(root: Path) -> dict[str, Any]:
     common_source = root.parent / "common" / "fathers_common"
     if common_source.exists():
         status_paths.append(str(common_source))
-    return git_source_identity(root, source_files(root), status_paths, supplied_file=root / ".slotfather-source.json")
+    return git_source_identity(
+        root, _source_entries(root), status_paths, supplied_file=root / ".slotfather-source.json"
+    )
 
 
 def releases_dir(home: Path, bin_dir: Path | None = None, prefix: Path | None = None) -> Path:
@@ -793,6 +806,14 @@ def prune(home: Path, bin_dir: Path | None = None, *, prefix: Path | None = None
             ref = wrapper_release(bin_dir / name)
             if ref is not None and ref.parent == releases:
                 keep.add(ref.name)
+        current_link = releases.parent / "current"
+        if current_link.is_symlink() or current_link.exists():
+            try:
+                current_target = current_link.resolve(strict=True)
+            except OSError:
+                current_target = None
+            if current_target is not None and current_target.is_dir() and current_target.parent == releases.resolve():
+                keep.add(current_target.name)
         live = in_use_releases(releases)
         keep.update(live)
         spared_live = [
@@ -839,6 +860,9 @@ def uninstall(home: Path, bin_dir: Path | None = None, *, prefix: Path | None = 
                 removed_cmds.append(name)
         removed_releases = 0
         spared_live: list[str] = []
+        current_link = releases.parent / "current"
+        if current_link.is_symlink() or current_link.is_file():
+            current_link.unlink(missing_ok=True)
         if releases.is_dir():
             clean_stale_pending(releases)
             live = in_use_releases(releases)
@@ -853,7 +877,6 @@ def uninstall(home: Path, bin_dir: Path | None = None, *, prefix: Path | None = 
             if not any(releases.iterdir()):
                 releases.rmdir()
                 history_path(releases).unlink(missing_ok=True)
-                (releases.parent / "current").unlink(missing_ok=True)
                 with suppress(OSError):
                     releases.parent.rmdir()
             else:
@@ -874,8 +897,8 @@ def install_remote(root: Path, host: str, argv: list[str]) -> None:
     identity = source_identity(root)
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as archive:
-        for path in source_files(root):
-            archive.add(path, arcname=str(path.relative_to(root)), recursive=False)
+        for arcname, path in _source_entries(root):
+            archive.add(path, arcname=arcname, recursive=False)
         payload = (json.dumps(identity, sort_keys=True) + "\n").encode()
         info = tarfile.TarInfo(".slotfather-source.json")
         info.size = len(payload)

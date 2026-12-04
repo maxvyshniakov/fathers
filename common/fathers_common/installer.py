@@ -6,7 +6,6 @@ with byte-for-byte verification, atomic `current` symlink switching, and multi-c
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
 from contextlib import contextmanager
@@ -225,17 +224,21 @@ def committed_head(
     return head.stdout.strip()
 
 
-def files_digest(root: Path, files: Sequence[Path]) -> str:
+def files_digest(root: Path, files: Sequence[Path | tuple[str, Path]]) -> str:
     """Length-prefixed SHA-256 over `(relative_path, file_bytes)` for `files` under `root`."""
     digest = hashlib.sha256()
-    for path in files:
+    for item in files:
+        if isinstance(item, tuple):
+            rel, path = item
+        else:
+            path = item
+            rel = (
+                path.relative_to(root).as_posix()
+                if path.is_relative_to(root)
+                else Path(os.path.relpath(path, root)).as_posix()
+            )
         if not path.is_file():
             raise InstallError(f"source file missing: {path}")
-        rel = (
-            path.relative_to(root).as_posix()
-            if path.is_relative_to(root)
-            else Path(os.path.relpath(path, root)).as_posix()
-        )
         name = rel.encode("utf-8")
         payload = path.read_bytes()
         digest.update(len(name).to_bytes(8, "big") + name)
@@ -245,7 +248,7 @@ def files_digest(root: Path, files: Sequence[Path]) -> str:
 
 def git_source_identity(
     root: Path,
-    files: Sequence[Path],
+    files: Sequence[Path | tuple[str, Path]],
     status_paths: Sequence[str | Path],
     *,
     supplied_file: Path | None = None,
@@ -305,24 +308,6 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def read_package_version(path: Path, attr: str = "__version__") -> str:
-    """Read a non-empty string version literal assigned to `attr` in Python source file `path`."""
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError) as error:
-        raise InstallError(f"cannot read {attr} from {path}: {error}") from None
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == attr:
-                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and node.value.value:
-                        return node.value.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == attr:
-            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and node.value.value:
-                return node.value.value
-    raise InstallError(f"{path} names no {attr}")
-
-
 def resolve_common_tree(source_dir: Path) -> Path:
     """Locate `fathers_common` across `src/fathers_common`, `fathers_common`, and `../common/fathers_common`."""
     candidates = (
@@ -374,8 +359,10 @@ def clean_stale_pending(releases_dir: Path) -> list[Path]:
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry, ignore_errors=True)
         else:
-            entry.unlink(missing_ok=True)
-        cleaned.append(entry)
+            with contextlib.suppress(OSError):
+                entry.unlink(missing_ok=True)
+        if not os.path.lexists(entry):
+            cleaned.append(entry)
     return cleaned
 
 
@@ -400,6 +387,8 @@ def smoke_check_release(
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if entry_module is None:
             env["PYTHONPATH"] = str(release)
+        else:
+            env.pop("PYTHONPATH", None)
         if env_overrides is not None:
             overrides = env_overrides(scratch) if callable(env_overrides) else env_overrides
             env.update(overrides)
@@ -459,7 +448,8 @@ def prune_old_releases(
         if old.name in protected_names or old.resolve() in protected_paths:
             continue
         shutil.rmtree(old, ignore_errors=True)
-        removed.append(old)
+        if not os.path.lexists(old):
+            removed.append(old)
     return removed
 
 
@@ -553,7 +543,6 @@ def swap_commands(
     symlinks: Sequence[tuple[Path, Path, Path | None]] = (),
 ) -> None:
     """Atomically switch `symlinks` and replace `writers` in `bin_dir`, restoring all prior state on failure."""
-    bin_dir.mkdir(parents=True, exist_ok=True)
     for link_path, _, _ in symlinks:
         if link_path.is_dir() and not link_path.is_symlink():
             raise InstallError(f"refusing to replace directory with symlink: {link_path}")
@@ -561,6 +550,7 @@ def swap_commands(
         target = bin_dir / name
         if target.is_dir() and not target.is_symlink():
             raise InstallError(f"refusing to replace directory with command wrapper: {target}")
+    bin_dir.mkdir(parents=True, exist_ok=True)
 
     symlink_snapshots = [(link_path, _snapshot_command(link_path)) for link_path, _, _ in symlinks]
     writer_snapshots = [(bin_dir / name, _snapshot_command(bin_dir / name)) for name, _ in writers]

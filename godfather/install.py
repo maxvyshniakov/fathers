@@ -61,19 +61,33 @@ def eventcheck_source(root: Path) -> Path:
     return root.parent / "common" / "eventcheck.py"
 
 
+def _source_entries(root: Path) -> list[tuple[str, Path]]:
+    """Logical digest paths paired with on-disk files for the runtime payload."""
+    entries: list[tuple[str, Path]] = [
+        (name, root / name) for name in SOURCES if (root / name).is_file() or name == "install.py"
+    ]
+    eventcheck = eventcheck_source(root)
+    entries.append((Path(os.path.relpath(eventcheck, root)).as_posix(), eventcheck))
+    package = root / "src" / "godfather"
+    if package.is_dir():
+        for path in sorted(p for p in package.rglob("*.py") if "__pycache__" not in p.parts):
+            entries.append((path.relative_to(root).as_posix(), path))
+    common_resolved = resolve_common_tree(root)
+    common_source = root / "src" / "fathers_common"
+    if not (common_source.is_dir() and common_source.resolve() == common_resolved):
+        common_source = common_resolved
+    for path in sorted(p for p in common_source.rglob("*.py") if "__pycache__" not in p.parts):
+        entries.append((f"src/fathers_common/{path.relative_to(common_source).as_posix()}", path))
+    return entries
+
+
 def source_files(root: Path) -> list[Path]:
     """The runtime payload: the package's modules, `fathers_common`, `eventcheck.py`, and what ships beside them."""
-    files = [root / name for name in SOURCES if (root / name).is_file() or name == "install.py"]
-    files.append(eventcheck_source(root))
-    for sub in ("godfather", "fathers_common"):
-        package = root / "src" / sub
-        if package.is_dir():
-            files.extend(sorted(path for path in package.rglob("*.py") if "__pycache__" not in path.parts))
-    return files
+    return [path for _, path in _source_entries(root)]
 
 
 def source_digest(root: Path) -> str:
-    return files_digest(root, source_files(root))
+    return files_digest(root, _source_entries(root))
 
 
 def source_identity(root: Path) -> dict[str, Any]:
@@ -82,7 +96,7 @@ def source_identity(root: Path) -> dict[str, Any]:
     for common_path in (root.parent / "common" / "fathers_common", eventcheck_source(root)):
         if common_path.exists():
             status_paths.append(str(common_path))
-    return git_source_identity(root, source_files(root), status_paths)
+    return git_source_identity(root, _source_entries(root), status_paths)
 
 
 def install_package(home: Path, root: Path, bin_dir: Path | None = None) -> Path:

@@ -334,6 +334,57 @@ class InstallerTests(unittest.TestCase):
             )
         self.assertEqual("v1-a\n", (bin_dir / "cmd-a").read_text(encoding="utf-8"))
 
+        # Directory refusal does not create a previously absent bin_dir.
+        absent_bin = self.tmp / "never-created-bin"
+        with self.assertRaisesRegex(installer.InstallError, "refusing to replace directory"):
+            installer.swap_commands(
+                absent_bin,
+                [("cmd-a", lambda target: installer.write_launcher(target, "v2-a\n"))],
+                symlinks=[(dir_link, r2, share)],
+            )
+        self.assertFalse(absent_bin.exists())
+
+        # First-install rollback unlinks previously absent current symlink and command wrapper.
+        fresh_bin = self.tmp / "fresh-bin"
+        fresh_current = share / "fresh-current"
+        with self.assertRaisesRegex(installer.InstallError, "restored previous commands"):
+            installer.swap_commands(
+                fresh_bin,
+                [
+                    ("cmd-a", lambda target: installer.write_launcher(target, "v1-a\n")),
+                    ("cmd-b", fail_second),
+                ],
+                symlinks=[(fresh_current, r2, share)],
+            )
+        self.assertFalse(os.path.lexists(fresh_current))
+        self.assertFalse(os.path.lexists(fresh_bin / "cmd-a"))
+        self.assertFalse(os.path.lexists(fresh_bin / "cmd-b"))
+
+        # Rollback restores across regular-file vs symlink state transitions.
+        mixed_bin = self.tmp / "mixed-bin"
+        mixed_bin.mkdir()
+        link_was_file = share / "current-was-file"
+        link_was_file.write_bytes(b"legacy-file\n")
+        link_was_file.chmod(0o640)
+        wrapper_target = self.tmp / "orig-target"
+        wrapper_target.write_text("orig\n", encoding="utf-8")
+        cmd_was_symlink = mixed_bin / "cmd-a"
+        cmd_was_symlink.symlink_to(wrapper_target)
+        with self.assertRaisesRegex(installer.InstallError, "restored previous commands"):
+            installer.swap_commands(
+                mixed_bin,
+                [
+                    ("cmd-a", lambda target: installer.write_launcher(target, "new-file\n")),
+                    ("cmd-b", fail_second),
+                ],
+                symlinks=[(link_was_file, r2, share)],
+            )
+        self.assertFalse(link_was_file.is_symlink())
+        self.assertEqual(b"legacy-file\n", link_was_file.read_bytes())
+        self.assertEqual(0o640, link_was_file.stat().st_mode & 0o777)
+        self.assertTrue(cmd_was_symlink.is_symlink())
+        self.assertEqual(str(wrapper_target), os.readlink(cmd_was_symlink))
+
     def test_resolve_common_tree_and_hardened_copy_python_tree(self) -> None:
         real_common = self.tmp / "repo" / "common" / "fathers_common"
         real_common.mkdir(parents=True)
@@ -435,7 +486,27 @@ class InstallerTests(unittest.TestCase):
                 ),
             )
         self.assertTrue(staged.is_dir())
-        self.assertEqual("1.2.3", installer.read_package_version(staged / "demo" / "__init__.py"))
+
+        # Ambient PYTHONPATH is stripped when entry_module is set so missing vendored deps cannot pass.
+        leak_dir = self.tmp / "ambient-pypath"
+        leak_dir.mkdir()
+        (leak_dir / "external_leak_mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+        broken_rel = releases / "broken-pypath"
+        (broken_rel / "demo").mkdir(parents=True)
+        (broken_rel / "demo" / "__init__.py").write_text("", encoding="utf-8")
+        (broken_rel / "demo" / "cli.py").write_text(
+            "import external_leak_mod\ndef main():\n    print(external_leak_mod.VALUE)\n    return 0\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(leak_dir)}, clear=False):
+            with self.assertRaisesRegex(installer.InstallError, "smoke check failed"):
+                installer.smoke_check_release(
+                    broken_rel,
+                    sys.executable,
+                    ((["--version"], False),),
+                    entry_module="demo.cli",
+                )
+        shutil.rmtree(broken_rel)
 
         # Pre-existing release stays intact if a subsequent smoke_check fails.
         with self.assertRaisesRegex(installer.InstallError, "smoke boom"):
@@ -446,12 +517,6 @@ class InstallerTests(unittest.TestCase):
                 smoke_check=lambda _rel: (_ for _ in ()).throw(installer.InstallError("smoke boom")),
             )
         self.assertTrue(staged.is_dir())
-
-        # read_package_version errors on missing attr.
-        no_ver = self.tmp / "empty.py"
-        no_ver.write_text("X = 1\n", encoding="utf-8")
-        with self.assertRaisesRegex(installer.InstallError, "names no __version__"):
-            installer.read_package_version(no_ver)
 
         # prune_old_releases keeps newest `keep` plus `protected`.
         r_old = releases / "r-old"
@@ -467,6 +532,23 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(r_new.is_dir())
         self.assertTrue(r_old.is_dir())
         self.assertFalse(r_mid.exists())
+
+        # Failed rmtree does not report still-existing directories as removed/cleaned.
+        stuck_pending = releases / ".pending-99999998-stuck"
+        stuck_pending.mkdir()
+        stuck_old = releases / "r-stuck"
+        stuck_old.mkdir()
+        os.utime(stuck_old, (500, 500))
+        def _noop_rmtree(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        with mock.patch.object(installer.shutil, "rmtree", _noop_rmtree):
+            self.assertEqual([], installer.clean_stale_pending(releases))
+            self.assertEqual([], installer.prune_old_releases(releases, 1, protected={r_old}))
+        self.assertTrue(stuck_pending.is_dir())
+        self.assertTrue(stuck_old.is_dir())
+        stuck_pending.rmdir()
+        stuck_old.rmdir()
 
     def test_install_lock_times_out_when_held(self) -> None:
         lock_file = self.tmp / "install.lock"

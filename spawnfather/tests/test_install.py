@@ -29,7 +29,17 @@ class InstallTests(Case):
 
     def test_the_command_runs_the_current_release_and_names_its_commit(self) -> None:
         dirty = subprocess.run(
-            ["git", "status", "--porcelain", "--", "spawnfather", "install.py", "../common/fathers_common"],
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                "spawnfather",
+                "install.py",
+                "CHANGELOG.md",
+                "../common/fathers_common",
+            ],
             cwd=ROOT, capture_output=True, text=True,
         ).stdout.strip()
         result = self.install()
@@ -52,6 +62,39 @@ class InstallTests(Case):
         self.assertFalse(list(current.rglob("__pycache__")))
         self.assertEqual(0, self.install().returncode, "a second install of the same commit")
         self.assertEqual(1, len(os.listdir(self.tmp / "share" / "releases")))
+
+    def test_dirty_changelog_is_refused_before_staging(self) -> None:
+        repo = self.tmp / "dirty-repo"
+        pkg = repo / "spawnfather"
+        pkg.mkdir(parents=True)
+        shutil.copytree(ROOT.parent / "common" / "fathers_common", repo / "common" / "fathers_common")
+        shutil.copytree(
+            ROOT / "spawnfather",
+            pkg / "spawnfather",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        shutil.copy2(ROOT / "install.py", pkg / "install.py")
+        shutil.copy2(ROOT / "CHANGELOG.md", pkg / "CHANGELOG.md")
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, env=git_env, check=True)
+
+        with (pkg / "CHANGELOG.md").open("a", encoding="utf-8") as handle:
+            handle.write("\n<!-- dirty -->\n")
+
+        bin_dir = self.tmp / "dirty-bin"
+        share_dir = self.tmp / "dirty-share"
+        result = subprocess.run(
+            [sys.executable, str(pkg / "install.py"), "--bin", str(bin_dir), "--share", str(share_dir)],
+            capture_output=True, text=True, env={**self.env, "HOME": str(self.tmp / "home")},
+        )
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("uncommitted", result.stderr)
+        self.assertFalse(bin_dir.exists())
+        self.assertFalse((share_dir / "releases").exists())
 
     def test_stage_install_creates_spawnfather_and_legacy_junkfather_forwarding_shim(self) -> None:
         import install as install_mod

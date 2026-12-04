@@ -1152,3 +1152,65 @@ class PackageInstallTests(unittest.TestCase):
             self.assertFalse((self.bin / name).exists())
         self.assertFalse((self.home / '.local/lib/slotfather').exists())
         self.assertEqual('{"slots":5}\n', (self.new / 'capacity.json').read_text(), 'queue state must stay')
+
+    def test_uninstall_unlinks_current_when_live_release_is_spared(self):
+        self.assertEqual(0, self._install_version('v1').returncode)
+        releases = self.home / '.local/lib/slotfather/releases'
+        r1 = next(releases.iterdir())
+        holder = subprocess.Popen([sys.executable, '-c', f'import time; _ = {str(r1)!r}; time.sleep(60)'])
+        self.addCleanup(lambda: (holder.terminate(), holder.wait()))
+        self.assertEqual(0, self._install_version('v2').returncode)
+        r2 = next(p for p in releases.iterdir() if p != r1)
+        current = self.home / '.local/lib/slotfather/current'
+        self.assertEqual(r2.resolve(), current.resolve())
+
+        result = self.run_install('--uninstall')
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertTrue(r1.is_dir(), 'in-use release must be spared')
+        self.assertFalse(r2.exists(), 'unused current release must be removed')
+        self.assertFalse(os.path.lexists(current), 'current symlink must not remain dangling after uninstall')
+
+    def test_prune_keeps_current_target_without_history_and_with_custom_bin(self):
+        package = self.package()
+        prefix = self.tmp / 'custom-prefix'
+        custom_bin = self.tmp / 'elsewhere-bin'
+        first = self.run_install('--python', sys.executable, '--prefix', str(prefix), '--bin', str(custom_bin))
+        self.assertEqual(0, first.returncode, first.stdout + first.stderr)
+        releases = prefix / 'lib/slotfather/releases'
+        r1 = next(releases.iterdir())
+        (package / 'marker.py').write_text('TAG = "v2"\n', encoding='utf-8')
+        second = self.run_install('--python', sys.executable, '--prefix', str(prefix), '--bin', str(custom_bin))
+        self.assertEqual(0, second.returncode, second.stdout + second.stderr)
+        r2 = next(p for p in releases.iterdir() if p != r1)
+        # Drop history.json and run --prune with --prefix only (default prefix/bin has no wrappers).
+        (prefix / 'lib/slotfather/history.json').unlink()
+        pruned = self.run_install('--prefix', str(prefix), '--prune')
+        self.assertEqual(0, pruned.returncode, pruned.stdout + pruned.stderr)
+        self.assertTrue(r2.is_dir(), 'current symlink target must be protected from --prune')
+        self.assertEqual(r2.resolve(), (prefix / 'lib/slotfather/current').resolve())
+        self.assertFalse(r1.exists(), 'unreferenced older release should be pruned')
+
+    def test_sibling_common_changes_update_source_digest_without_src_symlink(self):
+        self.package()
+        # Replace src/fathers_common symlink and sibling ../common symlink with an isolated copy.
+        (self.source / 'src' / 'fathers_common').unlink()
+        sibling_root = self.source.parent / 'common'
+        if sibling_root.is_symlink():
+            sibling_root.unlink()
+        elif sibling_root.exists():
+            shutil.rmtree(sibling_root)
+        sibling_common = sibling_root / 'fathers_common'
+        shutil.copytree(ROOT.parent / 'common' / 'fathers_common', sibling_common)
+        self.addCleanup(lambda: shutil.rmtree(self.source.parent / 'common', ignore_errors=True))
+
+        first = self.run_install('--python', sys.executable)
+        self.assertEqual(0, first.returncode, first.stdout + first.stderr)
+        releases = self.home / '.local/lib/slotfather/releases'
+        r1 = (self.home / '.local/lib/slotfather/current').resolve()
+
+        (sibling_common / 'marker.py').write_text('MARKER = 1\n', encoding='utf-8')
+        second = self.run_install('--python', sys.executable)
+        self.assertEqual(0, second.returncode, second.stdout + second.stderr)
+        r2 = (self.home / '.local/lib/slotfather/current').resolve()
+        self.assertNotEqual(r1.name, r2.name, 'editing ../common/fathers_common must change source_sha256/release_name')
+        self.assertEqual({r1.name, r2.name}, {p.name for p in releases.iterdir() if p.is_dir()})
