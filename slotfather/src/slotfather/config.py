@@ -49,6 +49,27 @@ MAX_PSI_SOME = 10.0
 MAX_PSI_FULL = 5.0
 
 
+MIN_FREE_MEM_PCT = 25.0  # macOS kern.memorystatus_level warning floor (%); clear deadband is +FREE_MEM_HYSTERESIS_PCT
+
+
+SHORT_FREE_MEM_PCT = 15.0  # macOS kern.memorystatus_level short floor (%)
+
+
+FREE_MEM_HYSTERESIS_PCT = 5.0  # hysteresis deadband above free-memory percentage floors (%)
+
+
+WARN_SWAP_USED_PCT = 50.0  # macOS swap_used / RAM warning threshold (%); clear deadband is -SWAP_HYSTERESIS_PCT
+
+
+SHORT_SWAP_USED_PCT = 65.0  # macOS swap_used / RAM short threshold (%)
+
+
+SWAP_HYSTERESIS_PCT = 10.0  # hysteresis deadband below swap-used percentage thresholds (%)
+
+
+MEMORY_HOLD_STALE_SECONDS = 300.0  # expiry for persisted memory_hold.json hysteresis latch
+
+
 POLICIES = ("normal", "background", "bypass")
 
 

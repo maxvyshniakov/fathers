@@ -107,6 +107,30 @@ class OC4ConfigReviewerAndSlotsTests(unittest.TestCase):
         self.assertEqual(verify.rerun_jobs(6, minimum=1), 4)
         self.assertEqual(verify.rerun_jobs(6, minimum=5), 5)
 
+    def test_ranged_jobs_respects_slotfather_memory_pressure_caps(self) -> None:
+        # Warning caps effective_max to max(effective_min, min(effective_max, 2)).
+        with (
+            mock.patch.object(
+                host.slots, "advise", return_value={"jobs": 2, "slots": 6, "memory_level": "warning"}
+            ),
+            mock.patch.object(host.slots, "supports_range", return_value=True),
+        ):
+            warn_check = host.check_jobs({"cores": 12})
+            self.assertEqual((warn_check["min_jobs"], warn_check["jobs"], warn_check["slot_range"]), (1, 2, True))
+            warn_gate = host.gate_jobs({"cores": 12})
+            self.assertEqual((warn_gate["min_jobs"], warn_gate["jobs"], warn_gate["slot_range"]), (2, 2, True))
+        # Short caps effective_max to effective_min (1 for check, 2 for gate).
+        with (
+            mock.patch.object(
+                host.slots, "advise", return_value={"jobs": 1, "slots": 6, "memory_level": "short"}
+            ),
+            mock.patch.object(host.slots, "supports_range", return_value=True),
+        ):
+            short_check = host.check_jobs({"cores": 12})
+            self.assertEqual((short_check["min_jobs"], short_check["jobs"], short_check["slot_range"]), (1, 1, True))
+            short_gate = host.gate_jobs({"cores": 12})
+            self.assertEqual((short_gate["min_jobs"], short_gate["jobs"], short_gate["slot_range"]), (2, 2, True))
+
 
 class OC4PreLandReviewAndPromotePruneTests(LaneCase):
     def _clean_report(self, name: str = "clean.md") -> pathlib.Path:

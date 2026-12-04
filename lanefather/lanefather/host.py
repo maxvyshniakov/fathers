@@ -250,15 +250,20 @@ def ranged_jobs(info: dict[str, Any], maximum: int, minimum: int = 1,
     decision = jobs_decision(info, maximum)
     raw_total = decision.get("slots") if type(decision.get("slots")) is int else decision.get("total")
     total_slots = raw_total if type(raw_total) is int and raw_total > 0 else None
+    memory_level = decision.get("memory_level")
     if slots.supports_range() and "fallback" not in decision:
         effective_max = min(maximum, total_slots) if total_slots is not None else maximum
         effective_min = min(minimum, effective_max)
+        if memory_level == "short":
+            effective_max = effective_min
+        elif memory_level == "warning":
+            effective_max = max(effective_min, min(effective_max, 2))
         extra: dict[str, Any] = {"min_jobs": effective_min, "slot_range": True}
         if minimum > 1:
             extra["min_slots"] = effective_min
             if min_for:
                 extra["min_slots_for"] = list(min_for)
-        if decision["jobs"] < effective_max:
+        if decision["jobs"] != effective_max:
             return dict(decision, advised_jobs=decision["jobs"], jobs=effective_max, **extra)
         return dict(decision, **extra)
     if minimum > 1:

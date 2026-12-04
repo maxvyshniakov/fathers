@@ -46,6 +46,23 @@ class StatusInspectionTests(unittest.TestCase):
             self.assertEqual(1, sum("-wwE" in call.args[0] for call in calls.call_args_list),
                              "status must inspect a PID's environment once, regardless of queue size")
 
+    def test_macos_memory_and_advise_spawn_zero_sysctl_subprocesses(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("macOS ctypes sysctlbyname check")
+        platform = importlib.import_module("slotfather.platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("SLOTFATHER_")}
+            env.update(SLOTFATHER_DIR=tmp, SLOTFATHER_LEGACY_DIRS="")
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")) as calls,
+            ):
+                level, _ = platform.memory_level(directory=Path(tmp))
+                snap = platform.memory_snapshot(include_free_pct=True, include_pressure=False)
+            self.assertIn(level, ("normal", "warning", "short"))
+            self.assertIsNotNone(snap.free_pct)
+            self.assertEqual(0, calls.call_count)
+
 
 if __name__ == "__main__":
     unittest.main()

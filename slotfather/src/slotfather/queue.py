@@ -247,13 +247,19 @@ def unleased_cpu_reader(held: list[_schedule.Entry]) -> Callable[[], float | Non
 
 def live_host(
     *,
+    directory: Path | None = None,
     averages: tuple[float, float, float] | None = None,
     cores: int | None = None,
     unleased_cpu: float | None | Callable[[], float | None] = None,
 ) -> _schedule.Host:
     """Host resource readers wired lazily to platform/config, with optional pre-sampled overrides."""
+    memory_reader = (
+        (lambda: _platform.memory_level(directory=directory))
+        if directory is not None
+        else _platform.memory_level
+    )
     return _schedule.Host(
-        memory=_platform.memory_level,
+        memory=memory_reader,
         ram_mb=_ram_mb,
         averages=_platform.load_averages if averages is None else averages,
         cores=_config.cores if cores is None else cores,
@@ -286,7 +292,7 @@ def admission(
         if shared_settings is None
         else shared_settings,
         window=_config.overtake_window(),
-        host=live_host(unleased_cpu=unleased_cpu_reader(held)) if host is None else host,
+        host=live_host(directory=directory, unleased_cpu=unleased_cpu_reader(held)) if host is None else host,
         estimate=estimator(directory) if estimate is None else estimate,
         p90=estimator(directory, p90=True),
         memory_estimate=memory_estimator(directory),
