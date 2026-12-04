@@ -45,6 +45,7 @@ from . import version as _version
 from .adapters import lanefather as _lanefather
 from .adapters import slotfather as _slotfather
 from .adapters import spawnfather as _spawnfather
+from .adapters import tokenfather as _tokenfather
 from .adapters.settings import Conflict, ReadOnly, SettingsClient, SettingsError
 from .adapters.slotfather import Unsupported
 from .model import Dashboard, PsRow, Request, TreeRow
@@ -83,7 +84,7 @@ EVENTS_USAGE = format_top_help(
     "Stream or dump unified events across installed fathers tools.",
     (),
     (
-        ("--source NAME", "filter by tool (slotfather, lanefather, spawnfather, ...)"),
+        ("--source NAME", "tool: slotfather, lanefather, spawnfather, tokenfather"),
         ("--follow", "keep streaming new events"),
         ("--json", "print one JSON event per line"),
         ("-h, --help", "show this help and exit"),
@@ -152,8 +153,13 @@ ALL_ADAPTERS: dict[str, Any] = {
     "slotfather": _slotfather,
     "lanefather": _lanefather,
     "spawnfather": _spawnfather,
+    "tokenfather": _tokenfather,
 }
-TOOL_ADAPTERS: dict[str, Any] = {"lanefather": _lanefather, "spawnfather": _spawnfather}  # the other tools, by name
+TOOL_ADAPTERS: dict[str, Any] = {
+    "lanefather": _lanefather,
+    "spawnfather": _spawnfather,
+    "tokenfather": _tokenfather,
+}  # the other tools, by name
 
 
 class Screen:
@@ -378,6 +384,8 @@ class Screen:
         contract this Godfather reads says why in its section, an absent one has none."""
         found: list[_settings_model.Section] = []
         for name in _sources.TOOLS:
+            if name not in _settings_model.ORDER:
+                continue
             client = self.clients.get(name)
             if client is None:
                 continue

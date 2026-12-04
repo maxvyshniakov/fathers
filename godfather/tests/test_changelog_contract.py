@@ -24,13 +24,13 @@ from helpers import ROOT
 
 REPOSITORY = ROOT.parent
 FIXTURES = ROOT / "tests" / "fixtures" / "changelog"
-TOOLS = ("slotfather", "lanefather", "spawnfather")
+TOOLS = ("slotfather", "lanefather", "spawnfather", "tokenfather")
 
 
 def _load_parsers() -> dict[str, Callable[[str | None, str | None, str | None], dict[str, Any]]]:
     """Import each sibling package's changelog report entrypoint directly on any supported Python (3.11+)."""
     for extra in (REPOSITORY / "slotfather" / "src", REPOSITORY / "lanefather", REPOSITORY / "spawnfather",
-                  REPOSITORY / "common"):
+                  REPOSITORY / "tokenfather", REPOSITORY / "common"):
         path_str = str(extra)
         if path_str not in sys.path:
             sys.path.insert(0, path_str)
@@ -38,6 +38,7 @@ def _load_parsers() -> dict[str, Callable[[str | None, str | None, str | None], 
     spf_changelog: Any = importlib.import_module("spawnfather.changelog")
     lf_changelog: Any = importlib.import_module("lanefather.changelog")
     sf_changelog: Any = importlib.import_module("slotfather.changelog")
+    tf_changelog: Any = importlib.import_module("tokenfather.changelog")
 
     return {
         "slotfather": lambda since, path, commit: cast(dict[str, Any],
@@ -47,6 +48,8 @@ def _load_parsers() -> dict[str, Callable[[str | None, str | None, str | None], 
                                                                            commit=commit)),
         "spawnfather": lambda since, path, commit: cast(dict[str, Any],
                                                         spf_changelog.contract(since=since, path=path, commit=commit)),
+        "tokenfather": lambda since, path, commit: cast(dict[str, Any],
+                                                        tf_changelog.contract(since=since, path=path, commit=commit)),
     }
 
 
@@ -175,6 +178,19 @@ class ChangelogContractTests(unittest.TestCase):
                 "lanefather", lf_rel / "lanefather" / "CHANGELOG.md",
                 [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(lf_rel)!r}); "
                                        "from lanefather.cli import main; sys.exit(main(sys.argv[1:]))"],
+            ))
+
+            tf_rel = tmp / "tf-release"
+            shutil.copytree(REPOSITORY / "tokenfather" / "tokenfather", tf_rel / "tokenfather",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(REPOSITORY / "common" / "fathers_common", tf_rel / "fathers_common",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            (tf_rel / "CHANGELOG.md").write_bytes(changelog_bytes)
+            (tf_rel / "tokenfather" / "COMMIT").write_text(commit + "\n", encoding="utf-8")
+            invocations.append((
+                "tokenfather", tf_rel / "CHANGELOG.md",
+                [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(tf_rel)!r}); "
+                                       "from tokenfather.cli import main; sys.exit(main(sys.argv[1:]))"],
             ))
 
             for tool, expected_source, prefix in invocations:

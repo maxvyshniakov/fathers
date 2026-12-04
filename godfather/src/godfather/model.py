@@ -308,3 +308,30 @@ class Processes(TypedDict):
     unowned_resources: List[UnownedResource]
     sweep: Sweep
     errors: List[str]
+
+
+# Tokenfather: `tokenfather status --json` (tokenfather/report.py build_status)
+
+class TokenToday(TypedDict):
+    day: str
+    requests: int
+    weighted_units: float
+    input_tokens: int
+    output_tokens: int
+    cache_read_pct: float
+    cache_misses: int
+
+
+class TokenLane(TypedDict):
+    project: str
+    lane_id: str
+    requests: int
+    weighted_units: float
+    output_tokens: int
+    cache_misses: int
+
+
+class TokenUsage(TypedDict):
+    v: int
+    today: TokenToday
+    lanes: List[TokenLane]

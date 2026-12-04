@@ -35,24 +35,31 @@ def draw_overlay(canvas: Canvas, kind: str, offset: int = 0, tab: int = 0, news:
         filters_border(panel, shown, tab)
 
 
+def _compact_title(name: str) -> str:
+    title = _news.title(name)
+    return title[:-6] if title.endswith("father") and len(title) > 6 else title
+
+
 def filters_border(panel: Panel, shown: list[str], tab: int) -> None:
     """With more than one filter, their names in the top border, the shown one bright; ←/→ or a click switch them.
     Each name's cells, as drawn, go to Canvas.filter_hits: the one registry clicks are tested against."""
     if len(shown) < 2:
         return
     current = tab % len(shown)
-    parts: list[Part] = []
-    for index, name in enumerate(shown):
-        parts += ([(" · ", "dim")] if index else []) + [(_news.title(name), "title" if index == current else "dim")]
-    at = panel.border(parts, "WHAT'S NEW", margin=3)
-    if at is None:
-        return
-    x = at + 1  # border() pads the parts with a space
-    for index, name in enumerate(shown):
-        x += text_width(" · ") if index else 0
-        end = x + text_width(_news.title(name))
-        panel.canvas.filter_hits.append((panel.rect[0], x, end, index))
-        x = end
+    for labels in ([_news.title(name) for name in shown], [_compact_title(name) for name in shown]):
+        parts: list[Part] = []
+        for index, label in enumerate(labels):
+            parts += ([(" · ", "dim")] if index else []) + [(label, "title" if index == current else "dim")]
+        at = panel.border(parts, "WHAT'S NEW", margin=3)
+        if at is not None:
+            x = at + 1  # border() pads the parts with a space
+            for index, label in enumerate(labels):
+                x += text_width(" · ") if index else 0
+                end = x + text_width(label)
+                panel.canvas.filter_hits.append((panel.rect[0], x, end, index))
+                x = end
+            return
+    panel.border([(_news.title(shown[current]), "title")], "WHAT'S NEW", margin=2)
 
 
 def draw_help(canvas: Canvas, offset: int = 0) -> None:

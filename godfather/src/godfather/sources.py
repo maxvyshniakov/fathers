@@ -32,8 +32,13 @@ from typing import Any, Callable, Mapping, NamedTuple, Optional, Protocol, Union
 
 from .model import PsRow
 
-TOOLS = ("slotfather", "lanefather", "spawnfather")  # the names Godfather looks for (SPEC: built in)
-DEFAULT_TAGS = {"slotfather": "slot", "lanefather": "lane", "spawnfather": "spwn"}
+TOOLS = ("slotfather", "lanefather", "spawnfather", "tokenfather")  # the names Godfather looks for (SPEC: built in)
+DEFAULT_TAGS = {
+    "slotfather": "slot",
+    "lanefather": "lane",
+    "spawnfather": "spwn",
+    "tokenfather": "tokn",
+}
 TOOL_ALIASES: dict[str, tuple[str, ...]] = {"spawnfather": ("spawnfather", "junkfather")}
 CAPABILITIES_TIMEOUT: Optional[float] = 2.0
 SNAPSHOT_TIMEOUT: Optional[float] = 5.0

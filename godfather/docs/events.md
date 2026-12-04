@@ -1,6 +1,6 @@
 # Event schema, version 1
 
-The tools that feed Godfather (Slotfather, Lanefather, Spawnfather) each append one JSON object per line to
+The tools that feed Godfather (Slotfather, Lanefather, Spawnfather, Tokenfather) each append one JSON object per line to
 `events.jsonl` in their state directory; the tool's `capabilities --json` gives the absolute path. The design and
 the example events are in [SPEC.md](../SPEC.md#event-schema-version-1); this page is the reference.
 
@@ -81,10 +81,11 @@ it reads in `versions`):
 as read.
 
 The overview's EVENTS shows one tool's log at a time (fathers#152): its title, `SLOTS LOG`, `LANES LOG`, `SPAWNS
-LOG` or `FULL LOG`, is the switch (← → with EVENTS focused, `f`, a click on it), each log has its own columns, a
+LOG`, `TOKENS LOG` (with today's rollup in its border when `today.requests > 0`, fathers#269) or `FULL LOG`, is the switch (← → with EVENTS focused, `f`, a click on it), each log has its own columns, a
 Slotfather run is one row from its grant to what ended it (`r` shows the events as logged), and a run's trend is a
-mark on its row. Legacy `junkfather` lines in a migrated Spawnfather event log are read as Spawnfather events. What
-follows is how fathers#84 drew the merged feed; its formatters are the ones each log uses.
+mark on its row. Legacy `junkfather` lines in a migrated Spawnfather event log are read as Spawnfather events.
+Tokenfather's `usage.collected` and `usage.daily` events are formatted from their structured `details` (never
+`details.message`). What follows is how fathers#84 drew the merged feed; its formatters are the ones each log uses.
 
 The overview's EVENTS (fathers#84) was the same feed, newest first: time, source (the tag from the tool's
 capabilities, in its own colour), event, slots (Slotfather's only), label, detail and pid. Each source has a

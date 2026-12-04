@@ -897,7 +897,7 @@ def applicable(state: AppState) -> list[_actions.Action]:
 
 def settings_context(state: AppState) -> _settings.Context:
     return _settings.Context(state.interval, state.theme, state.model, state.refresh.error, state.frame.width,
-                             state.frame.height)
+                             state.frame.height, state.tools)
 
 
 def settings_result(state: AppState, panel: _settings.Panel, context: _settings.Context,

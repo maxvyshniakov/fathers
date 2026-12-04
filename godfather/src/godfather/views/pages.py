@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence, TypeVar, cast
+from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, cast
 
 from .. import actions as _actions
 from .. import entries as _entries
 from .. import layout as _layout
 from ..adapters import lanefather as _lanefather
 from ..adapters import spawnfather as _spawnfather
+from ..adapters import tokenfather as _tokenfather
 from ..events import Filter
 from ..layout import Rect
 from ..model import Entry, Lane, LaneRow, LaneTableRow, ProcessRow, ProcessTableRow
@@ -157,10 +158,10 @@ def project_heading(row: LaneTableRow) -> Part:
     return f"{row['project']} · {of}", "bold"
 
 
-def lane_facts(lane: Lane, model: Optional[Model], extra: list[tuple[str, list[Part], Link]]) \
-        -> list[tuple[str, list[Part], Link]]:
-    """LANE DETAILS: project, ticket, branch and base, worktree, claims, after, receipt, review, the latest log, and
-    the leases that run for it, each a link back to the overview."""
+def lane_facts(lane: Lane, model: Optional[Model], extra: list[tuple[str, list[Part], Link]],
+               tokens: Optional[Mapping[str, Any]] = None) -> list[tuple[str, list[Part], Link]]:
+    """LANE DETAILS: project, ticket, branch and base, worktree, claims, after, receipt, review, the latest log,
+    Tokenfather usage when matched, and the leases that run for it, each a link back to the overview."""
     facts: list[tuple[str, list[Part], Link]] = [("lane", [(dashboard_text(lane["id"]), "bold")], None),
                                                  ("project", [(dashboard_text(lane["project"]), "text")], None),
                                                  ("stage", [(_lanefather.stage(lane), "text")], None)]
@@ -183,6 +184,9 @@ def lane_facts(lane: Lane, model: Optional[Model], extra: list[tuple[str, list[P
     log = _lanefather.latest_log(lane)
     if log is not None:
         facts.append(("log", [(log[0] + " · ", "dim"), path_part(log[1])], None))
+    token_row = _tokenfather.for_lane(lane, tokens)
+    if token_row is not None and token_row["requests"] > 0:
+        facts.append(("tokens", [(dashboard_text(_tokenfather.lane_tokens_text(token_row)), "text")], None))
     facts.append(("", [], None))
     items = cast(list[dict[str, Any]], (model or {}).get("holders", []) + (model or {}).get("waiters", []))
     ids = _entries.entry_ids(items)
@@ -199,7 +203,8 @@ def lane_facts(lane: Lane, model: Optional[Model], extra: list[tuple[str, list[P
 
 
 def draw_lanes(canvas: Canvas, tool: Any, selected: Optional[int], model: Optional[Model],
-               moment: Optional[datetime.datetime], extra: Callable[[Lane], list[Any]] = lambda _: []) -> None:
+               moment: Optional[datetime.datetime], extra: Callable[[Lane], list[Any]] = lambda _: [],
+               tokens: Optional[Mapping[str, Any]] = None) -> None:
     """The Lanes page: LANES grouped by project, LANE DETAILS for the selected lane, its Lanefather events."""
     if tool.state == "unsupported":
         draw_notice(canvas, "lanes", [str(tool.problem), "The Lanes page needs a Lanefather with `status --json`."])
@@ -222,7 +227,7 @@ def draw_lanes(canvas: Canvas, tool: Any, selected: Optional[int], model: Option
             if lane is None:
                 _details.draw_facts(canvas, rect, "LANE DETAILS", [("", [("No lanes", "dim")], None)])
             else:
-                _details.draw_facts(canvas, rect, "LANE DETAILS", lane_facts(lane, model, extra(lane)))
+                _details.draw_facts(canvas, rect, "LANE DETAILS", lane_facts(lane, model, extra(lane), tokens))
         elif name == "events":
             draw_strip(canvas, rect, model, "lanefather", "lane",
                        lambda row: lane is not None and lane_event_of(row, lane), moment)

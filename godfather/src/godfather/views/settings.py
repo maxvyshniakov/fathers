@@ -51,4 +51,4 @@ def notes(panel: _settings.Panel, context: _settings.Context, width: int) -> lis
 
 def context_of(state: Any, width: int, height: int, model: Optional[dict[str, Any]] = None) -> _settings.Context:
     return _settings.Context(state.interval, state.theme, model if model is not None else state.model,
-                             state.refresh.error, width, height)
+                             state.refresh.error, width, height, state.tools)

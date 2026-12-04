@@ -254,7 +254,8 @@ def as_summary(lane: Mapping[str, Any]) -> dict[str, Any]:
     """A status lane in the shape of `show --json`, which DETAILS' lane facts read."""
     receipt, review = lane["receipt"], lane["review"]
     ticket = lane["ticket"]
-    return {"version": 1, "id": lane["id"], "project": lane["project"], "status": lane["status"],
+    return {"version": 1, "id": lane["id"], "project": lane["project"], "checkout": lane.get("checkout"),
+            "status": lane["status"],
             "repository": None, "ticket": {"number": ticket.get("number"), "url": ticket.get("url")},
             "branch": lane["branch"], "base": lane["base"], "worktree": lane["worktree"], "claims": lane["claims"],
             "after": lane["after"],

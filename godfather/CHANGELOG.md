@@ -6,6 +6,14 @@ Versions and release rules: [README.md](README.md#versions).
 
 ### Added
 
+- Tokenfather integration (fathers#269): Godfather discovers `tokenfather` (`tokn`) on the 10 s snapshot cadence,
+  surfaces a matched lane's `tokens` row (`<N> reqs · <W>u`, plus cache misses when non-zero) in Overview `DETAILS` and
+  Page `2` `LANE DETAILS` via strict `(project, lane_id)` joins, adds `TOKENS LOG` (with today's compact rollup in its
+  top border) and `tokn` rows in `FULL LOG` and `godfather events --source tokenfather` (formatting `usage.collected`
+  and `usage.daily` from structured `details`), shows Tokenfather's `ok` / `stale` / `unsupported` status under
+  Settings' `GODFATHER` section without adding an empty Settings section, and merges `tokenfather changelog --json`
+  into `What's new`.
+
 - Automatic seamless reload after reinstall: when `python3 install.py godfather` installs a newer release, a running
   Godfather automatically `exec`s into the new version as soon as no modal or action is open (preserving the active
   page), instead of requiring a manual restart. While a modal is open, `↻` stays in the footer until it closes.

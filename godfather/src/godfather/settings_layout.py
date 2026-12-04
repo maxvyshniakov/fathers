@@ -71,6 +71,26 @@ def pending_note(panel: _model.Panel, row: _schema.Row) -> tuple[str, str]:
 
 # The lines of the list
 
+def godfather_status_lines(context: _model.Context) -> list[Line]:
+    """Read-only status rows under GODFATHER for tools without a Settings section of their own (Tokenfather)."""
+    tool = context.tools.get("tokenfather")
+    if tool is None:
+        return []
+    state = getattr(tool, "state", "absent")
+    if state == "absent":
+        return []
+    problem = getattr(tool, "problem", None)
+    if state == "ok":
+        text, style = "ok", "ok"
+    elif state == "stale":
+        text = f"stale · {dashboard_text(problem)}" if problem else "stale"
+        style = "warn"
+    else:
+        text = dashboard_text(problem or "unsupported")
+        style = "bad"
+    return [Line("status", None, ((2, "tokenfather", "dim"), (2 + STATUS_LABEL, text, style)))]
+
+
 def status_lines(context: _model.Context, found: _schema.Section) -> list[Line]:
     def line(label: str, text: str, style: str = "text") -> Line:
         return Line("status", None, ((2, label, "dim"), (2 + STATUS_LABEL, text, style)))
@@ -182,6 +202,8 @@ def lines(panel: _model.Panel, context: _model.Context, inner: int = 0) -> list[
         if found:
             found.append(Line("rule", None, ()))
         found.append(section_title(panel, tool))
+        if tool == _schema.GODFATHER:
+            found.extend(godfather_status_lines(context))
         current = _model.section(panel, tool)
         if current is not None:
             if current.reply is not None:

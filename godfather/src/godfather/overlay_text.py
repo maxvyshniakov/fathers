@@ -279,6 +279,14 @@ def filters(news: _news.News) -> list[str]:
     return ["all", *(tool for tool in _news.TOOLS if tool in tools)]
 
 
+def filter_bar_width(shown: list[str], title: str = "WHAT'S NEW", margin: int = 3) -> int:
+    """The least overlay width whose top border fits `title` and every filter in `shown`."""
+    if len(shown) < 2:
+        return 0
+    size = sum(text_width(_news.title(name)) for name in shown) + text_width(" · ") * (len(shown) - 1) + 2
+    return 2 + text_width(f" {title} ") + margin + size + 2
+
+
 def news_lines(width: int, news: _news.News, read: Optional[_news.Read] = None, tool: str = "all") -> list[Line]:
     """What's new at `width` (at most TEXT_MOST): one timeline (fathers#102: no versions block; a stale install is
     the footer's ↻), the releases of every tool or of `tool`, newest first, each titled `Tool version · date`, an
@@ -364,9 +372,9 @@ def overlay_view(kind: str, width: int, height: int, offset: int = 0, tab: int =
         most = text + TEXT_INSET
         title, lines, shown = overlay_lines(kind, width, tab, news, read, visible)
     else:
-        most = OVERLAY_WIDTH
         title, lines, shown = overlay_lines(kind, _layout.overlay_text(width, OVERLAY_WIDTH, TEXT_INSET), tab, news,
                                             read)
+        most = max(OVERLAY_WIDTH, filter_bar_width(shown, title))
     box = _layout.centred(width, height, most, len(lines), OVERLAY_CHROME)
     visible = max(0, box.height - OVERLAY_CHROME)
     offset = _layout.clamp_scroll(offset, len(lines), visible)
