@@ -104,6 +104,7 @@ INTERVAL_RE = re.compile(r"^[0-9]+(s|sec|m|min|h|hr|d)?$")
 NO_CHECKOUT_EXIT = 42
 NO_CHECKOUT_MARKER = "FATHERS_NO_CHECKOUT="
 CLONE_HINT = "git clone https://github.com/maxvyshniakov/fathers.git ~/fathers"
+MAX_WRAPPER_BYTES = 64 * 1024
 
 
 class SyncRefusal(InstallError):
@@ -123,10 +124,14 @@ def _is_executable(path_str: str) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def _normalize_bin_dir(path: str | Path) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
+
+
 def _extract_sys_path_insert(source: str) -> str | None:
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return None
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -172,7 +177,7 @@ def _read_release_commit(release_dir: Path, package: str) -> str | None:
     if commit_file.is_file():
         try:
             commit_text = commit_file.read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError, ValueError):
             return None
         if not HEX40_RE.fullmatch(commit_text):
             return None
@@ -209,8 +214,15 @@ def installed_release_info(bin_dir: Path, package: str) -> InstalledRelease | No
     if not wrapper.is_file():
         return None
     try:
-        text = wrapper.read_text(encoding="utf-8")
+        with wrapper.open("rb") as handle:
+            raw = handle.read(MAX_WRAPPER_BYTES + 1)
     except OSError:
+        return None
+    if len(raw) > MAX_WRAPPER_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except (UnicodeDecodeError, ValueError):
         return None
     lines = text.splitlines()
     if not lines or not lines[0].startswith("#!"):
@@ -248,6 +260,52 @@ def _git_head(root: Path) -> str:
     return head
 
 
+def _shipping_paths_for(packages: Sequence[str]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for pkg in packages:
+        for path in SHIPPING_PATHS[pkg]:
+            if path not in seen:
+                seen.append(path)
+    return tuple(seen)
+
+
+def _dirty_shipping_entries(root: Path, paths: Sequence[str]) -> list[str]:
+    status = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            *paths,
+        ],
+        capture_output=True,
+        text=True,
+        env=clean_git_env(),
+    )
+    if status.returncode != 0:
+        raise InstallError(f"cannot inspect shipping paths in {root}")
+    if not status.stdout:
+        return []
+    entries: list[str] = []
+    tokens = status.stdout.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        entries.append(entry[3:] if len(entry) > 3 else entry)
+        if len(entry) >= 2 and (entry[0] in ("R", "C") or entry[1] in ("R", "C")):
+            idx += 1
+    return entries
+
+
 def needs_upgrade(
     root: Path,
     package: str,
@@ -259,6 +317,11 @@ def needs_upgrade(
     explicit_python: bool = False,
 ) -> tuple[bool, str]:
     """Return `(False, reason)` only when `package` and its companion commands are intact and match `head`."""
+    try:
+        if _dirty_shipping_entries(root, SHIPPING_PATHS[package]):
+            return (True, "uncommitted shipping inputs")
+    except InstallError:
+        return (True, "cannot inspect shipping inputs")
     if current is None:
         return (True, "not installed")
     if bin_dir is not None:
@@ -392,16 +455,21 @@ def sync_origin(
 
         remote_ref = f"{remote}/{branch}"
         ancestor = subprocess.run(
-            ["git", "-C", str(root), "merge-base", "--is-ancestor", "HEAD", remote_ref],
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"],
             capture_output=True,
             text=True,
             env=env,
         )
-        if ancestor.returncode != 0:
+        if ancestor.returncode == 1:
             raise SyncRefusal(f"refusing sync: local {branch} has commits not in {remote_ref}")
+        if ancestor.returncode != 0:
+            detail = (ancestor.stderr or ancestor.stdout).strip()
+            raise SyncRefusal(
+                f"refusing sync: cannot compare HEAD with {remote_ref}" + (f": {detail}" if detail else "")
+            )
 
         merged = subprocess.run(
-            ["git", "-C", str(root), "merge", "--ff-only", "--quiet", remote_ref],
+            ["git", "-C", str(root), "merge", "--ff-only", "--quiet", "FETCH_HEAD"],
             capture_output=True,
             text=True,
             env=env,
@@ -456,7 +524,11 @@ def _parse_hosts(host_arg: str) -> list[str]:
             config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")).expanduser()
             hosts_file = config_home / "fathers" / "hosts"
             if hosts_file.is_file():
-                for line in hosts_file.read_text(encoding="utf-8").splitlines():
+                try:
+                    hosts_text = hosts_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as error:
+                    raise ValueError(f"cannot read deploy hosts file {hosts_file}: {error}") from None
+                for line in hosts_text.splitlines():
                     entry = line.split("#", 1)[0].strip()
                     if entry:
                         hosts.append(entry)
@@ -530,9 +602,10 @@ def deploy_remote(
         return 2
 
     script = _remote_deploy_script(expect_sha, remote, branch)
+    remote_cmd = f"sh -lc {shlex.quote(script)}"
     for host in hosts:
         result = subprocess.run(
-            ["ssh", "--", host, "sh", "-lc", script],
+            ["ssh", "--", host, remote_cmd],
             capture_output=True,
             text=True,
         )
@@ -550,6 +623,27 @@ def deploy_remote(
                     break
             found = [item for item in found_raw.split(",") if item]
             if found == ["slotfather"]:
+                try:
+                    if expect_sha is not None:
+                        local_head = _git_head(root)
+                        if local_head != expect_sha:
+                            print(
+                                f"install: {host}: refusing slotfather/install.py --host: "
+                                f"expected HEAD {expect_sha}, found {local_head}",
+                                file=sys.stderr,
+                            )
+                            return 1
+                    dirty = _dirty_shipping_entries(root, SHIPPING_PATHS["slotfather"])
+                except InstallError as error:
+                    print(f"install: {host}: {error}", file=sys.stderr)
+                    return 1
+                if dirty:
+                    sample = ", ".join(dirty[:3])
+                    print(
+                        f"install: {host}: refusing to stream dirty slotfather shipping inputs ({sample})",
+                        file=sys.stderr,
+                    )
+                    return 1
                 print(f"install: {host}: no remote checkout; delegating to slotfather/install.py --host {host}")
                 streamed = subprocess.run(
                     [sys.executable, str(root / "slotfather" / "install.py"), "--host", host],
@@ -601,7 +695,7 @@ def render_systemd_units(
     if branch != "main":
         exec_parts.extend(["--branch", branch])
     if bin_dir is not None:
-        exec_parts.extend(["--bin", str(bin_dir)])
+        exec_parts.extend(["--bin", str(_normalize_bin_dir(bin_dir))])
     if installed_only:
         exec_parts.append("--installed-only")
     if packages is not None:
@@ -777,6 +871,7 @@ def install_all(
         )
         return 2
 
+    bin_dir = _normalize_bin_dir(bin_dir)
     target_packages = list(PACKAGES) if packages is None else list(packages)
     if installed_only:
         target_packages = [
@@ -817,6 +912,20 @@ def install_all(
     if not target_packages:
         print(f"install: no packages installed in {bin_dir}")
         return 0
+
+    try:
+        dirty = _dirty_shipping_entries(root, _shipping_paths_for(target_packages))
+    except InstallError as error:
+        print(f"install: {error}", file=sys.stderr)
+        return 1
+    if dirty:
+        sample = ", ".join(dirty[:5])
+        print(
+            f"install: refusing install: uncommitted shipping inputs ({sample}); "
+            "commit or stash them before installing",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         chosen_python = _validate_target_interpreter(python, target_packages)
@@ -961,9 +1070,57 @@ def _main_all(argv: list[str], *, root: Path = ROOT) -> int:
     if enable and not systemd_user:
         print("install: --enable requires --systemd-user", file=sys.stderr)
         return 2
-    if deploy_host is not None and (print_systemd or systemd_user):
-        print("install: --deploy cannot be combined with --print-systemd or --systemd-user", file=sys.stderr)
+    if print_systemd and systemd_user:
+        print("install: --print-systemd cannot be combined with --systemd-user", file=sys.stderr)
         return 2
+    if deploy_host is not None:
+        conflicts: list[str] = []
+        if print_systemd:
+            conflicts.append("--print-systemd")
+        if systemd_user:
+            conflicts.append("--systemd-user")
+        if check_installed_sha is not None:
+            conflicts.append("--check-installed")
+        if packages_arg is not None:
+            conflicts.append("--packages")
+        if bin_arg is not None:
+            conflicts.append("--bin")
+        if python_arg is not None:
+            conflicts.append("--python")
+        if force:
+            conflicts.append("--force")
+        if sync:
+            conflicts.append("--sync")
+        if installed_only:
+            conflicts.append("--installed-only")
+        if conflicts:
+            print(f"install: --deploy cannot be combined with {', '.join(conflicts)}", file=sys.stderr)
+            return 2
+    if print_systemd or systemd_user:
+        mode = "--print-systemd" if print_systemd else "--systemd-user"
+        conflicts = []
+        if sync:
+            conflicts.append("--sync")
+        if expect_sha is not None:
+            conflicts.append("--expect")
+        if check_installed_sha is not None:
+            conflicts.append("--check-installed")
+        if force:
+            conflicts.append("--force")
+        if conflicts:
+            print(f"install: {mode} cannot be combined with {', '.join(conflicts)}", file=sys.stderr)
+            return 2
+    if check_installed_sha is not None:
+        conflicts = []
+        if sync:
+            conflicts.append("--sync")
+        if expect_sha is not None:
+            conflicts.append("--expect")
+        if force:
+            conflicts.append("--force")
+        if conflicts:
+            print(f"install: --check-installed cannot be combined with {', '.join(conflicts)}", file=sys.stderr)
+            return 2
 
     try:
         parsed_packages = _parse_packages(packages_arg) if packages_arg is not None else None
@@ -971,7 +1128,8 @@ def _main_all(argv: list[str], *, root: Path = ROOT) -> int:
         print(f"install: {error}", file=sys.stderr)
         return 2
 
-    bin_dir = Path(bin_arg).expanduser() if bin_arg is not None else Path.home() / ".local" / "bin"
+    explicit_bin_dir = _normalize_bin_dir(bin_arg) if bin_arg is not None else None
+    bin_dir = explicit_bin_dir if explicit_bin_dir is not None else _normalize_bin_dir(Path.home() / ".local" / "bin")
 
     if print_systemd:
         try:
@@ -980,7 +1138,7 @@ def _main_all(argv: list[str], *, root: Path = ROOT) -> int:
                 root,
                 python=chosen_python,
                 interval=interval,
-                bin_dir=Path(bin_arg).expanduser() if bin_arg is not None else None,
+                bin_dir=explicit_bin_dir,
                 installed_only=installed_only,
                 packages=parsed_packages,
                 remote=remote,
@@ -1002,7 +1160,7 @@ def _main_all(argv: list[str], *, root: Path = ROOT) -> int:
             root,
             python=chosen_python,
             interval=interval,
-            bin_dir=Path(bin_arg).expanduser() if bin_arg is not None else None,
+            bin_dir=explicit_bin_dir,
             installed_only=installed_only,
             packages=parsed_packages,
             remote=remote,

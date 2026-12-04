@@ -211,6 +211,31 @@ class InstalledReleaseInfoTests(unittest.TestCase):
             )
             self.assertIsNone(INSTALL.installed_release_info(bin_dir, "lanefather"))
 
+    def test_binary_non_utf8_and_nul_files_return_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bin_dir = base / "bin"
+            bin_dir.mkdir(parents=True)
+
+            # Non-UTF-8 binary executable in bin_dir must return None instead of crashing.
+            (bin_dir / "slotfather").write_bytes(b"\xff\xfe\x00\x01")
+            self.assertIsNone(INSTALL.installed_release_info(bin_dir, "slotfather"))
+
+            # Valid UTF-8 header followed by NUL byte must return None (ast.parse ValueError on 3.11+).
+            (bin_dir / "slotfather").write_bytes(b"#!/usr/bin/python3\n\x00sys.path.insert(0, '/tmp')\n")
+            self.assertIsNone(INSTALL.installed_release_info(bin_dir, "slotfather"))
+
+            # Oversized binary/file in bin_dir must return None without reading unbounded memory.
+            (bin_dir / "slotfather").write_bytes(b"#!/usr/bin/python3\n" + b"a" * (INSTALL.MAX_WRAPPER_BYTES + 16))
+            self.assertIsNone(INSTALL.installed_release_info(bin_dir, "slotfather"))
+
+            # Non-UTF-8 COMMIT metadata must return None cleanly.
+            rel = base / "releases" / "bad-commit"
+            (rel / "lanefather").mkdir(parents=True)
+            (rel / "lanefather" / "COMMIT").write_bytes(b"\xff\xfe\x00\x01")
+            _write_wrapper(bin_dir, "lanefather", rel)
+            self.assertIsNone(INSTALL.installed_release_info(bin_dir, "lanefather"))
+
 
 class NeedsUpgradeTests(unittest.TestCase):
     def test_detects_shipping_changes_companion_commands_and_interpreter_changes(self) -> None:
@@ -268,6 +293,38 @@ class NeedsUpgradeTests(unittest.TestCase):
             sha3 = _head(repo)
             self.assertTrue(INSTALL.needs_upgrade(repo, "godfather", sha3, gf_info, sys.executable)[0])
             self.assertFalse(INSTALL.needs_upgrade(repo, "slotfather", sha3, sf_info, sys.executable)[0])
+
+    def test_missing_commit_and_dirty_shipping_paths_trigger_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = _init_fake_repo(base)
+            bin_dir = base / "bin"
+            head = _head(repo)
+
+            # Unknown commit (e.g. shallow clone) triggers upgrade.
+            missing_sha = "f" * 40
+            _seed_commit_release(base, bin_dir, "slotfather", missing_sha, style="version.json")
+            missing_info = INSTALL.installed_release_info(bin_dir, "slotfather")
+            stale, reason = INSTALL.needs_upgrade(
+                repo, "slotfather", head, missing_info, sys.executable, bin_dir=bin_dir,
+            )
+            self.assertTrue(stale)
+            self.assertIn("not found in checkout", reason)
+
+            # Dirty shipping path triggers upgrade for affected package only.
+            _seed_commit_release(base, bin_dir, "slotfather", head, style="version.json")
+            _seed_commit_release(base, bin_dir, "godfather", head, style="version.json")
+            sf_info = INSTALL.installed_release_info(bin_dir, "slotfather")
+            gf_info = INSTALL.installed_release_info(bin_dir, "godfather")
+            (repo / "slotfather" / "src" / "slotfather" / "cli.py").write_text("v = 999\n", encoding="utf-8")
+            stale_sf, reason_sf = INSTALL.needs_upgrade(
+                repo, "slotfather", head, sf_info, sys.executable, bin_dir=bin_dir,
+            )
+            self.assertTrue(stale_sf)
+            self.assertIn("uncommitted shipping inputs", reason_sf)
+            self.assertFalse(
+                INSTALL.needs_upgrade(repo, "godfather", head, gf_info, sys.executable, bin_dir=bin_dir)[0]
+            )
 
 
 class SyncOriginTests(unittest.TestCase):
@@ -329,6 +386,25 @@ class SyncOriginTests(unittest.TestCase):
             with self.assertRaises(INSTALL.SyncRefusal):
                 INSTALL.sync_origin(clone, lock_path=lock_path)
             self.assertEqual(local_sha, _head(clone))
+
+    def test_fast_forwards_single_branch_clone_via_fetch_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            upstream = _init_fake_repo(base / "up")
+            _git(upstream, "branch", "dev")
+            clone = base / "clone"
+            subprocess.run(
+                ["git", "clone", "-q", "--single-branch", "-b", "dev", str(upstream), str(clone)],
+                check=True,
+            )
+            _git(clone, "checkout", "-q", "-b", "main")
+            (upstream / "README.md").write_text("# single-branch upstream\n", encoding="utf-8")
+            _git(upstream, "commit", "-qam", "upstream main commit")
+            expected = _head(upstream)
+
+            synced = INSTALL.sync_origin(clone, lock_path=base / "sync.lock")
+            self.assertEqual(expected, synced)
+            self.assertEqual(expected, _head(clone))
 
 
 class InstallAllTests(unittest.TestCase):
@@ -471,6 +547,112 @@ class InstallAllTests(unittest.TestCase):
                 self.assertEqual(0, done.returncode, done.stderr)
                 self.assertIn("--sync", done.stdout)
 
+    def test_refuses_dirty_shipping_paths_before_mutating_bin_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = _init_fake_repo(base)
+            for pkg in INSTALL.PACKAGES:
+                self._write_stub_installer(repo, pkg)
+            _git(repo, "commit", "-qam", "stub installers")
+            bin_dir = base / "bin"
+
+            # Dirty slotfather shipping file refuses install_all before mutating bin_dir.
+            (repo / "slotfather" / "src" / "slotfather" / "cli.py").write_text("v = 'dirty'\n", encoding="utf-8")
+            err = io.StringIO()
+            with mock.patch.object(INSTALL, "_validate_target_interpreter", return_value=sys.executable), \
+                    mock.patch("sys.stderr", err):
+                rc = INSTALL.install_all(repo, bin_dir=bin_dir)
+            self.assertEqual(1, rc)
+            self.assertIn("uncommitted shipping inputs", err.getvalue())
+            self.assertFalse((bin_dir / "slotfather").exists())
+
+            # Unrelated clean package can still be installed when explicitly scoped.
+            with mock.patch.object(INSTALL, "_validate_target_interpreter", return_value=sys.executable), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                rc = INSTALL.install_all(repo, bin_dir=bin_dir, packages=["tokenfather"])
+            self.assertEqual(0, rc)
+            self.assertTrue((bin_dir / "tokenfather").is_file())
+            self.assertFalse((bin_dir / "slotfather").exists())
+
+            # Dirty godfather shipping file also refuses before mutating bin_dir.
+            _git(repo, "checkout", "--", "slotfather/src/slotfather/cli.py")
+            (repo / "godfather" / "src" / "godfather" / "app.py").write_text("v = 'dirty'\n", encoding="utf-8")
+            err2 = io.StringIO()
+            with mock.patch.object(INSTALL, "_validate_target_interpreter", return_value=sys.executable), \
+                    mock.patch("sys.stderr", err2):
+                rc = INSTALL.install_all(repo, bin_dir=bin_dir, packages=["godfather"])
+            self.assertEqual(1, rc)
+            self.assertIn("uncommitted shipping inputs", err2.getvalue())
+            self.assertFalse((bin_dir / "godfather").exists())
+
+    def test_relative_bin_dir_resolved_to_absolute_for_installers_and_systemd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = _init_fake_repo(base)
+            # Stub godfather installer that enforces absolute --bin just like the real one.
+            (repo / "godfather" / "install.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "bin_dir = Path(args[args.index('--bin') + 1])\n"
+                "if not bin_dir.is_absolute():\n"
+                "    print('godfather install: --bin takes an absolute directory', file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "bin_dir.mkdir(parents=True, exist_ok=True)\n"
+                "(bin_dir / 'godfather').write_text('#!/usr/bin/python3\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-qam", "strict absolute bin stub")
+            caller_cwd = base / "caller-cwd"
+            caller_cwd.mkdir()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(caller_cwd)
+                expected_bin = Path(os.path.abspath("./rel-bin"))
+
+                out = io.StringIO()
+                with mock.patch.object(INSTALL, "_validate_target_interpreter", return_value=sys.executable), \
+                        mock.patch("sys.stdout", out):
+                    rc = INSTALL._main_all(["--bin", "./rel-bin", "--print-systemd"], root=repo)
+                self.assertEqual(0, rc)
+                self.assertIn(f"--bin {expected_bin}", out.getvalue())
+
+                with mock.patch.object(INSTALL, "_validate_target_interpreter", return_value=sys.executable), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO):
+                    rc = INSTALL.install_all(repo, bin_dir=Path("./rel-bin"), packages=["godfather"])
+                self.assertEqual(0, rc)
+                self.assertTrue((expected_bin / "godfather").is_file())
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_conflicting_mode_flags_exit_2(self) -> None:
+        sha = "a" * 40
+        cases = [
+            ["all", "--deploy", "vm110", "--check-installed", sha],
+            ["all", "--deploy", "vm110", "--packages", "slotfather"],
+            ["all", "--deploy", "vm110", "--bin", "/tmp/bin"],
+            ["all", "--deploy", "vm110", "--python", sys.executable],
+            ["all", "--deploy", "vm110", "--force"],
+            ["all", "--deploy", "vm110", "--sync"],
+            ["all", "--deploy", "vm110", "--installed-only"],
+            ["all", "--print-systemd", "--systemd-user"],
+            ["all", "--print-systemd", "--systemd-user", "--enable"],
+            ["all", "--print-systemd", "--sync"],
+            ["all", "--systemd-user", "--expect", sha],
+            ["all", "--check-installed", sha, "--sync"],
+            ["all", "--check-installed", sha, "--expect", sha],
+            ["all", "--check-installed", sha, "--force"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv), \
+                    mock.patch.object(
+                        INSTALL.subprocess, "run", side_effect=AssertionError("subprocess must not run"),
+                    ), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = INSTALL.main(argv)
+            self.assertEqual(2, rc, err.getvalue())
+            self.assertIn("cannot be combined", err.getvalue())
+
 
 class DeployRemoteTests(unittest.TestCase):
     def test_rejects_invalid_hosts_before_spawning_ssh(self) -> None:
@@ -493,9 +675,11 @@ class DeployRemoteTests(unittest.TestCase):
             rc = INSTALL.deploy_remote(ROOT, "all", expect_sha="a" * 40)
         self.assertEqual(0, rc)
         self.assertEqual(2, len(calls))
-        self.assertEqual(["ssh", "--", "vm110", "sh", "-lc"], calls[0][:5])
-        self.assertEqual(["ssh", "--", "vm111", "sh", "-lc"], calls[1][:5])
-        self.assertIn("--expect", calls[0][5])
+        self.assertEqual(["ssh", "--", "vm110"], calls[0][:3])
+        self.assertEqual(["ssh", "--", "vm111"], calls[1][:3])
+        self.assertEqual(4, len(calls[0]))
+        self.assertTrue(calls[0][3].startswith("sh -lc "))
+        self.assertIn("--expect", calls[0][3])
 
         calls.clear()
         with tempfile.TemporaryDirectory() as tmp:
@@ -507,7 +691,56 @@ class DeployRemoteTests(unittest.TestCase):
                     mock.patch("sys.stdout", new_callable=io.StringIO):
                 rc = INSTALL.deploy_remote(ROOT, "configured")
         self.assertEqual(0, rc)
-        self.assertEqual([["ssh", "--", "build-box", "sh", "-lc"]], [c[:5] for c in calls])
+        self.assertEqual([["ssh", "--", "build-box"]], [c[:3] for c in calls])
+        self.assertTrue(calls[0][3].startswith("sh -lc "))
+
+    def test_ssh_wire_command_executes_under_posix_sh(self) -> None:
+        captured: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            captured.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sha = "a" * 40
+        with mock.patch.object(INSTALL.subprocess, "run", side_effect=fake_run):
+            rc = INSTALL.deploy_remote(ROOT, "devbox", expect_sha=sha)
+        self.assertEqual(0, rc)
+        self.assertEqual(1, len(captured))
+        wire_cmd = " ".join(captured[0][3:])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fathers_dir = home / "fathers"
+            (fathers_dir / ".git").mkdir(parents=True)
+            marker = home / "invoked.json"
+            (fathers_dir / "install.py").write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(home),
+                "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+            }
+            done = subprocess.run(["/bin/sh", "-c", wire_cmd], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, done.returncode, done.stderr)
+            self.assertEqual(
+                ["all", "--sync", "--installed-only", "--remote", "origin", "--branch", "main", "--expect", sha],
+                json.loads(marker.read_text(encoding="utf-8")),
+            )
+
+        # Without ~/fathers/.git, the same wire command exits NO_CHECKOUT_EXIT with found tools.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sf_bin = home / ".local" / "bin" / "slotfather"
+            sf_bin.parent.mkdir(parents=True)
+            sf_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            sf_bin.chmod(0o755)
+            env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+            done = subprocess.run(["/bin/sh", "-c", wire_cmd], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(INSTALL.NO_CHECKOUT_EXIT, done.returncode, done.stderr)
+            self.assertIn("FATHERS_NO_CHECKOUT=slotfather", done.stdout)
 
     def test_no_remote_checkout_delegates_slotfather_only_or_fails_closed(self) -> None:
         calls: list[list[str]] = []
@@ -524,8 +757,7 @@ class DeployRemoteTests(unittest.TestCase):
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             rc = INSTALL.deploy_remote(ROOT, "vm110")
         self.assertEqual(0, rc)
-        self.assertEqual(2, len(calls))
-        self.assertEqual([sys.executable, str(ROOT / "slotfather" / "install.py"), "--host", "vm110"], calls[1])
+        self.assertEqual([sys.executable, str(ROOT / "slotfather" / "install.py"), "--host", "vm110"], calls[-1])
 
         def fake_multi_tools(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(
@@ -542,6 +774,38 @@ class DeployRemoteTests(unittest.TestCase):
         self.assertEqual(3, rc)
         self.assertIn("git clone https://github.com/maxvyshniakov/fathers.git ~/fathers", err.getvalue())
 
+    def test_slotfather_fallback_refuses_expect_mismatch_and_dirty_tree(self) -> None:
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_fake_repo(Path(tmp))
+            head = _head(repo)
+
+            def fake_ssh_only(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "ssh":
+                    return subprocess.CompletedProcess(
+                        argv, INSTALL.NO_CHECKOUT_EXIT, stdout="FATHERS_NO_CHECKOUT=slotfather\n", stderr="",
+                    )
+                if argv[0] == "git":
+                    return real_run(argv, **kwargs)  # type: ignore[call-overload]
+                raise AssertionError(f"slotfather/install.py must not run: {argv}")
+
+            # 1. --expect mismatch must refuse before running slotfather/install.py --host.
+            err = io.StringIO()
+            with mock.patch.object(INSTALL.subprocess, "run", side_effect=fake_ssh_only), \
+                    mock.patch("sys.stderr", err):
+                rc = INSTALL.deploy_remote(repo, "vm110", expect_sha="0" * 40)
+            self.assertEqual(1, rc)
+            self.assertIn("expected HEAD", err.getvalue())
+
+            # 2. Dirty slotfather shipping path must refuse even when HEAD matches --expect.
+            (repo / "slotfather" / "src" / "slotfather" / "cli.py").write_text("v = 'dirty'\n", encoding="utf-8")
+            err2 = io.StringIO()
+            with mock.patch.object(INSTALL.subprocess, "run", side_effect=fake_ssh_only), \
+                    mock.patch("sys.stderr", err2):
+                rc = INSTALL.deploy_remote(repo, "vm110", expect_sha=head)
+            self.assertEqual(1, rc)
+            self.assertIn("dirty slotfather shipping inputs", err2.getvalue())
+
 
 class SystemdUnitsTests(unittest.TestCase):
     def test_renders_and_writes_units_and_handles_enable_on_macos_and_linux(self) -> None:
@@ -552,7 +816,8 @@ class SystemdUnitsTests(unittest.TestCase):
             installed_only=True,
         )
         self.assertIn("Type=oneshot", service)
-        self.assertIn(f"ExecStart=/usr/bin/python3 {ROOT.resolve() / 'install.py'} all --sync --installed-only", service)
+        expected_exec = f"ExecStart=/usr/bin/python3 {ROOT.resolve() / 'install.py'} all --sync --installed-only"
+        self.assertIn(expected_exec, service)
         self.assertIn("OnBootSec=2min", timer)
         self.assertIn("OnUnitActiveSec=15min", timer)
         self.assertIn("Persistent=true", timer)
@@ -621,6 +886,182 @@ class SystemdUnitsTests(unittest.TestCase):
             rc = INSTALL.main(["all", "--enable"])
         self.assertEqual(2, rc)
         self.assertIn("--enable requires --systemd-user", err.getvalue())
+
+
+class RealInstallerContractTests(unittest.TestCase):
+    @staticmethod
+    def _load_package_installer(pkg: str) -> ModuleType:
+        mod_name = f"fathers_contract_{pkg}_install"
+        if mod_name in sys.modules:
+            return sys.modules[mod_name]
+        spec = importlib.util.spec_from_file_location(mod_name, ROOT / pkg / "install.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        pkg_dir = str(ROOT / pkg)
+        saved_path = list(sys.path)
+        sys.path.insert(0, pkg_dir)
+        # Clear any namespace package shadowed by ROOT/<pkg> when cwd == ROOT.
+        existing = sys.modules.get(pkg)
+        if existing is not None and getattr(existing, "__file__", None) is None:
+            sys.modules.pop(pkg, None)
+        try:
+            sys.modules[mod_name] = module
+            spec.loader.exec_module(module)
+        finally:
+            sys.path[:] = saved_path
+        return module
+
+    @staticmethod
+    def _normalize_rel(pkg: str, raw_paths: list[str] | tuple[str, ...]) -> set[str]:
+        pkg_root = (ROOT / pkg).resolve()
+        repo_root = ROOT.resolve()
+        normalized: set[str] = set()
+        for entry in raw_paths:
+            path = Path(entry)
+            resolved = path.resolve() if path.is_absolute() else (pkg_root / path).resolve()
+            normalized.add(resolved.relative_to(repo_root).as_posix())
+        return normalized
+
+    def test_package_commands_and_shipping_paths_match_real_installers(self) -> None:
+        sf = self._load_package_installer("slotfather")
+        lf = self._load_package_installer("lanefather")
+        sp = self._load_package_installer("spawnfather")
+        gf = self._load_package_installer("godfather")
+        tf = self._load_package_installer("tokenfather")
+
+        # 1. PACKAGE_COMMANDS lockstep with real package installers.
+        self.assertEqual(tuple(sf.COMMANDS), INSTALL.PACKAGE_COMMANDS["slotfather"])
+        self.assertEqual(("lanefather",), INSTALL.PACKAGE_COMMANDS["lanefather"])
+        self.assertEqual(tuple(sp.TOOL_NAMES), INSTALL.PACKAGE_COMMANDS["spawnfather"])
+        self.assertEqual((gf.COMMAND,), INSTALL.PACKAGE_COMMANDS["godfather"])
+        self.assertEqual(("tokenfather",), INSTALL.PACKAGE_COMMANDS["tokenfather"])
+
+        # 2. SHIPPING_PATHS lockstep with each real installer's shipping/status inputs.
+        captured_sf: list[str] = []
+
+        def capture_identity(
+            _root: object,
+            _files: object,
+            status_paths: list[str],
+            **_kwargs: object,
+        ) -> dict[str, object]:
+            captured_sf.extend(status_paths)
+            return {}
+
+        with mock.patch.object(sf, "git_source_identity", side_effect=capture_identity):
+            sf.source_identity(ROOT / "slotfather")
+        self.assertEqual(
+            self._normalize_rel("slotfather", captured_sf),
+            set(INSTALL.SHIPPING_PATHS["slotfather"]),
+        )
+
+        captured_gf: list[str] = []
+
+        def capture_gf_identity(
+            _root: object,
+            _files: object,
+            status_paths: list[str],
+            **_kwargs: object,
+        ) -> dict[str, object]:
+            captured_gf.extend(status_paths)
+            return {}
+
+        with mock.patch.object(gf, "git_source_identity", side_effect=capture_gf_identity):
+            gf.source_identity(ROOT / "godfather")
+        self.assertEqual(
+            self._normalize_rel("godfather", captured_gf),
+            set(INSTALL.SHIPPING_PATHS["godfather"]),
+        )
+
+        captured_lf: list[str] = []
+
+        def capture_lf_commit(_src: object, paths: tuple[str, ...], **_kwargs: object) -> str:
+            captured_lf.extend(paths)
+            return "a" * 40
+
+        with mock.patch.object(lf, "committed_head", side_effect=capture_lf_commit):
+            lf.commit()
+        self.assertEqual(
+            self._normalize_rel("lanefather", captured_lf),
+            set(INSTALL.SHIPPING_PATHS["lanefather"]),
+        )
+
+        captured_sp: list[str] = []
+
+        def capture_sp_commit(_src: object, paths: tuple[str, ...], **_kwargs: object) -> str:
+            captured_sp.extend(paths)
+            return "a" * 40
+
+        with mock.patch.object(sp, "committed_head", side_effect=capture_sp_commit):
+            sp.commit()
+        # spawnfather/install.py also copies CHANGELOG.md into the release in populate().
+        self.assertEqual(
+            self._normalize_rel("spawnfather", captured_sp) | {"spawnfather/CHANGELOG.md"},
+            set(INSTALL.SHIPPING_PATHS["spawnfather"]),
+        )
+
+        self.assertEqual(
+            self._normalize_rel("tokenfather", tf.SHIPPING),
+            set(INSTALL.SHIPPING_PATHS["tokenfather"]),
+        )
+
+    def test_installed_release_info_parses_real_package_wrappers(self) -> None:
+        sf = self._load_package_installer("slotfather")
+        lf = self._load_package_installer("lanefather")
+        sp = self._load_package_installer("spawnfather")
+        gf = self._load_package_installer("godfather")
+        tf = self._load_package_installer("tokenfather")
+
+        commit = "e" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bin_dir = base / "bin"
+            bin_dir.mkdir(parents=True)
+
+            # slotfather: package_wrapper + ENV_SHEBANG replacement + version.json
+            sf_rel = base / "lib" / "slotfather" / "releases" / "rel1"
+            (sf_rel / "slotfather").mkdir(parents=True)
+            (sf_rel / "slotfather" / "version.json").write_text(
+                json.dumps({"v": 1, "commit": commit, "dirty": False}),
+                encoding="utf-8",
+            )
+            sf_payload = sf.package_wrapper(sf_rel, "slotfather")
+            assert sf_payload.startswith(sf.ENV_SHEBANG)
+            sf_payload = b"#!" + os.fsencode(sys.executable) + b"\n" + sf_payload[len(sf.ENV_SHEBANG) :]
+            (bin_dir / "slotfather").write_bytes(sf_payload)
+
+            # godfather: wrapper() + version.json
+            gf_rel = base / "lib" / "godfather" / "releases" / "rel1"
+            (gf_rel / "godfather").mkdir(parents=True)
+            (gf_rel / "godfather" / "version.json").write_text(
+                json.dumps({"v": 1, "commit": commit, "dirty": False}),
+                encoding="utf-8",
+            )
+            (bin_dir / "godfather").write_bytes(gf.wrapper(gf_rel, sys.executable))
+
+            # lanefather, spawnfather, tokenfather: LAUNCHER + share/<pkg>/current symlink + COMMIT
+            expected_rels: dict[str, Path] = {"slotfather": sf_rel, "godfather": gf_rel}
+            for pkg, mod in (("lanefather", lf), ("spawnfather", sp), ("tokenfather", tf)):
+                rel = base / "share" / pkg / "releases" / "rel1"
+                (rel / pkg).mkdir(parents=True)
+                (rel / pkg / "COMMIT").write_text(commit + "\n", encoding="utf-8")
+                current = base / "share" / pkg / "current"
+                current.symlink_to(rel)
+                (bin_dir / pkg).write_text(
+                    mod.LAUNCHER.format(python=sys.executable, current=str(current)),
+                    encoding="utf-8",
+                )
+                expected_rels[pkg] = rel
+
+            for pkg, rel in expected_rels.items():
+                with self.subTest(pkg=pkg):
+                    info = INSTALL.installed_release_info(bin_dir, pkg)
+                    self.assertIsNotNone(info)
+                    assert info is not None
+                    self.assertEqual(pkg, info.package)
+                    self.assertEqual(commit, info.commit)
+                    self.assertEqual(sys.executable, info.python)
+                    self.assertEqual(rel.resolve(), info.release_dir)
 
 
 if __name__ == "__main__":
