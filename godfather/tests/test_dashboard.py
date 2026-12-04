@@ -2,8 +2,10 @@
 """The dashboard against real queues: `dashboard --once` prints the same canvas the live view draws, so these tests
 read its text. Log history is checked on slotfather-dashboard itself."""
 from __future__ import annotations
+
 from helpers import ROOT, logged, mouse, rows_of
 import view as _view
+
 
 def judged(memory: dict[str, Any]) -> dict[str, Any]:
     """Memory facts with Slotfather's judgement of them, as its snapshot carries it (docs/contracts/slotfather.md):
@@ -23,11 +25,11 @@ import datetime
 import json
 import os
 import re
+from typing import Any, cast
 import unittest
 from unittest import mock
-from typing import Any, cast
-from godfather.layout import Rect
 
+from godfather.layout import Rect
 
 
 def load_dashboard():
@@ -136,7 +138,10 @@ class QueueTableTests(unittest.TestCase):
             # build is selected and tinted with its colour (#15): its text in its ink, its cells in its fill
             text = {cell[1] for cell in cells if cell[0] not in (" ", "■", "", "▪", ">")}
             self.assertEqual({style}, text, f"{label}: the selected row keeps its colour too")
-            self.assertTrue(all(cell[1] == self.tool.fill(style, self.tool.current_theme) for cell in cells if cell[0] == "▪"), label)
+            self.assertTrue(
+                all(cell[1] == self.tool.fill(style, self.tool.current_theme) for cell in cells if cell[0] == "▪"),
+                label,
+            )
         build = self.row(canvas, "build")
         self.assertEqual({"f0", "track"}, {cell[1] for cell in canvas.cells[build] if cell[0] == "■"},
                          "the CPU bar fills in the row's fill; its empty cells keep the track colour")
@@ -154,7 +159,8 @@ class QueueTableTests(unittest.TestCase):
                 canvas = self.draw(model, height=14)
                 lines = canvas.render(False).splitlines()
                 labels = [f"run{n}" for n in range(len(rows))]
-                starts = {lines[self.row(canvas, label)].index("■", lines[0].index("cpu use/share")) for label in labels}
+                cpu_col = lines[0].index("cpu use/share")
+                starts = {lines[self.row(canvas, label)].index("■", cpu_col) for label in labels}
                 self.assertEqual({lines[0].index("cpu use/share")}, starts, "every bar starts where the header does")
                 slashes = {lines[self.row(canvas, label)].index("/", min(starts)) for label in labels}
                 self.assertEqual(1, len(slashes), "use and share line up around the slash")
@@ -510,7 +516,8 @@ class DetailLayoutTests(unittest.TestCase):
         cwd = next(i for i,line in enumerate(lines) if "cwd" in line)
         self.assertLessEqual(meta-command, 3)
         self.assertLessEqual(cwd-meta, 3)
-        self.assertIn("\x1b[0m 1.5 of 4 cores", canvas.lines(True)[next(i for i, line in enumerate(lines) if re.search(r"cpu\s", line))])
+        cpu_row = next(i for i, line in enumerate(lines) if re.search(r"cpu\s", line))
+        self.assertIn("\x1b[0m 1.5 of 4 cores", canvas.lines(True)[cpu_row])
         self.assertNotIn("processes", canvas.tables)
         canvas = tool.Canvas(70, 20)
         canvas.scroll = {"details": 1000}
@@ -649,17 +656,18 @@ class MachineStatusTests(unittest.TestCase):
         perf=dict(kind="held",label="dg-striped perf JS parity vs CSS parity",count=8,pid=94502)
         cases=[("full",dict(holders=[dict(kind="held",label="a",count=4),dict(kind="held",label="b",count=4)]),
                 "unleased 0.2 · full · 8 of 8 held","status-normal"),
-               ("whole machine",dict(holders=[perf]),"unleased 0.2 · whole machine: dg-striped perf JS parity vs CSS parity",
-                "status-normal"),
-               ("memory",dict(memory_block="memory pressure: critical",used=2,free=6),"unleased 0.2 · memory short","bad"),
+               ("whole machine",dict(holders=[perf]),
+                "unleased 0.2 · whole machine: dg-striped perf JS parity vs CSS parity", "status-normal"),
+               ("memory",dict(memory_block="memory pressure: critical",used=2,free=6),
+                "unleased 0.2 · memory short","bad"),
                ("memory and full",dict(memory_block="memory pressure: warning"),
                 "unleased 0.2 · memory short · full · 8 of 8 held","bad"),
                ("cpu load",dict(load_block="CPU load 25.0: 22.0 unleased is at or above 12 cores",used=2,free=6),
                 "unleased 0.2 · CPU load high","bad"),
                ("memory budget",dict(memory_budget_block="expected memory 60000 MB exceeds 55706 MB",used=2,free=6),
                 "unleased 0.2 · memory budget full","bad"),
-               ("cpu load and full",dict(load_block="CPU load 25.0"),"unleased 0.2 · CPU load high · full · 8 of 8 held",
-                "bad"),
+               ("cpu load and full",dict(load_block="CPU load 25.0"),
+                "unleased 0.2 · CPU load high · full · 8 of 8 held", "bad"),
                ("every machine reason",dict(memory_block="memory pressure: critical",load_block="CPU load 25.0",
                                              memory_budget_block="expected memory",used=2,free=6),
                 "unleased 0.2 · memory short · memory budget full · CPU load high","bad"),
@@ -796,7 +804,9 @@ class MemoryBarTests(unittest.TestCase):
                 styles={text.strip():style for text,style in parts if text.strip()}
                 self.assertEqual("dim",styles["now"])
                 if kept:
-                    self.assertEqual(("dim","text"),(styles["avg"],styles["5.2/8"]),"labels muted, values in the text colour")
+                    self.assertEqual(
+                        ("dim", "text"), (styles["avg"], styles["5.2/8"]), "labels muted, values in the text colour",
+                    )
         for seconds,text in ((45,"−45s"),(61,"−60s"),(900,"−15m"),(3540,"−60m"),(3600,"−60m"),(7300,"−2h"),(400,"−7m")):
             self.assertEqual(text,tool.window_text(seconds),seconds)
         self.assertTrue(tool.machine_legend(summary,8,84)[0][0].startswith("−60m"),"84 columns of 43 s: an hour")
@@ -804,7 +814,11 @@ class MemoryBarTests(unittest.TestCase):
     def test_memory_bar_colour_reflects_pressure_without_a_separate_pressure_row(self):
         tool = load_dashboard()
         now = datetime.datetime.now(datetime.UTC)
-        for level, colour in ((1,"38;2;%d;%d;%d"%tool.current_theme.styles["chart0"][0]), (2,tool.sgr("bad",False)[4:-1]), (4,tool.sgr("bad",False)[4:-1])):
+        for level, colour in (
+            (1, "38;2;{};{};{}".format(*tool.current_theme.styles["chart0"][0])),
+            (2, tool.sgr("bad", False)[4:-1]),
+            (4, tool.sgr("bad", False)[4:-1]),
+        ):
             # the ramp's blue at the bar's start; under pressure (memory low) the theme's red, the whole bar
             with self.subTest(level=level):
                 canvas = tool.Canvas(90,24)
@@ -827,7 +841,7 @@ class MemoryBarTests(unittest.TestCase):
         rows=[i for i,line in enumerate(canvas.lines(False)) if "▄" in line or "▀" in line]
         self.assertEqual(2,len(rows),"two rows: never fewer, one cell of span")
         red=tool.current_theme.styles["chart7"][0]  # the ramp's red end: a full column's top, not the warning red
-        self.assertIn("38;2;%d;%d;%dm▄"%red,canvas.lines(True)[rows[0]])
+        self.assertIn("38;2;{};{};{}m▄".format(*red), canvas.lines(True)[rows[0]])
 
     def machine(self, tool: Any, height: int, width: int = 60, memory: dict[str, Any] | None = None,
                 load: float = 3, marks: Any = None) -> list[str]:
@@ -860,7 +874,8 @@ class MemoryBarTests(unittest.TestCase):
 
     def test_short_labels_values_in_one_column_and_bars_of_one_length(self):
         tool=load_dashboard()
-        memory=judged(dict(level=None,available=9216,total=32768,swap_total=11264,swap_free=1024))  # Linux: MemAvailable
+        # Linux: MemAvailable
+        memory = judged(dict(level=None, available=9216, total=32768, swap_total=11264, swap_free=1024))
         for width in (60,90):
             with self.subTest(width=width):
                 lines=self.machine(tool,13,width=width,memory=memory,load=10.1)
@@ -891,7 +906,9 @@ class MemoryBarTests(unittest.TestCase):
                 self.assertEqual(height,len(lines))
                 if side:
                     rows=[lines[row] for row in (2,3,4)]
-                    self.assertTrue(all(any(glyph in row for glyph in "▄█▀") for row in rows),"the chart level with the rows")
+                    self.assertTrue(
+                        all(any(glyph in row for glyph in "▄█▀") for row in rows), "the chart level with the rows",
+                    )
                     start=min(row.index(glyph) for row in rows for glyph in "▄█▀" if glyph in row)
                     self.assertTrue(all(row[start-2:start]=="  " for row in rows),"a gap of two cells")
                     axis=lines[5]
@@ -1024,7 +1041,9 @@ class MemoryBarTests(unittest.TestCase):
                          r"\+ load #\S* 3\.0/12 \. \+ mem #\S* normal \. \+ swap #\S* 7\.6/9G")
         narrow=self.machine(tool,3,width=56)
         line=next(line for line in narrow if "load " in line)
-        self.assertRegex(line,r"🆗 load 3\.0/12 (· )?🆗 mem normal (· )?🆗 swap 7\.6/9G","too narrow for bars: the numbers")
+        self.assertRegex(
+            line, r"🆗 load 3\.0/12 (· )?🆗 mem normal (· )?🆗 swap 7\.6/9G", "too narrow for bars: the numbers",
+        )
         self.assertNotIn("■",line)
         narrowest=next(line for line in self.machine(tool,3,width=tool.NARROW_MACHINE) if "load " in line)
         self.assertRegex(narrowest,r"load 3\.0/12 mem normal swap 7\.6/9G","the narrowest drops the marks")

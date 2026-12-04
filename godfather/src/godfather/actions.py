@@ -4,9 +4,9 @@ platform's opener or the pager; nothing here runs anything (app.py and sources.a
 
     QUEUE      one of your requests          Reprioritize to interactive, normal or batch   slotfather reprioritize
                a running yieldable lease of a lower class than a waiter   Ask to yield     slotfather ask-yield
-    SPAWNS     an orphan or expired entry    Reap (confirmed)                               spawnfather reap --id
-               an unowned process            Reap (confirmed)                               spawnfather reap --pid --force
-               a running owned entry         Extend TTL by 1 h, 4 h or 1 d                  spawnfather extend ID --ttl
+    SPAWNS     an orphan or expired entry    Reap (confirmed)                             spawnfather reap --id
+               an unowned process            Reap (confirmed)                             spawnfather reap --pid --force
+               a running owned entry         Extend TTL by 1 h, 4 h or 1 d                spawnfather extend ID --ttl
     LANES      a lane with a ticket          Open the ticket                                the platform opener
                a lane with a log             Open the latest log                            $PAGER (less -R +G)
                a lane with a worktree        Open the worktree                              the platform opener
@@ -16,11 +16,12 @@ An owner tool's action is offered only where its capabilities list it in `action
 review and sweep never are, whatever a tool advertises. A live owned entry is never reaped from here."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 import os
 import shlex
 import sys
-from dataclasses import dataclass
-from typing import Any, Mapping, Optional, cast
+from typing import Any, cast
 
 from .adapters import lanefather as _lanefather
 from .adapters import spawnfather as _spawnfather
@@ -88,7 +89,7 @@ def class_of(item: dict[str, Any], served: bool = False) -> str:
 
 
 def for_request(item: dict[str, Any], waiters: list[dict[str, Any]], advertised: Any,
-                uid: Optional[int] = None) -> list[Action]:
+                uid: int | None = None) -> list[Action]:
     """QUEUE: reprioritize one of your requests to another class; ask a running yieldable lease of a lower class than
     a waiter (that has yielded fewer than YIELDS_MAX times) to yield. Both need the holder's process start (status
     --json `start`), which the tool checks again. A request whose holder runs as another user (its `uid`, where
@@ -181,7 +182,7 @@ def for_lane(lane: Mapping[str, Any], advertised: Any) -> list[Action]:
 EVERY = frozenset({"reprioritize", "ask-yield", "reap", "extend", "park"})  # a re-check rebuilds any of them
 
 
-def revalidate(action: Action, snapshot: Optional[Mapping[str, Any]], uid: Optional[int] = None) -> Optional[Action]:
+def revalidate(action: Action, snapshot: Mapping[str, Any] | None, uid: int | None = None) -> Action | None:
     """The action as the row offers it now, in a fresh snapshot of its source, or None (SPEC 23, step 3): the row is
     found by its identity (a request by key, pid and start; an entry, unowned process or resource by key; a lane by
     project and id), its actions are built again from the fresh row and one with the same name and arguments must be

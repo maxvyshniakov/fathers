@@ -2,8 +2,9 @@
 notes and footer hints shared by the reducer and `views/settings.py`, with no canvas or terminal imports."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import dataclasses
-from typing import Any, NamedTuple, Optional, Sequence, cast
+from typing import Any, NamedTuple, cast
 
 from . import layout as _layout
 from . import settings_model as _model
@@ -19,7 +20,7 @@ class Line(NamedTuple):
     """One line of the list: kind is title, problem, status, row, note or rule; `focus` the row it selects (rows
     and their notes), parts are (column, text, style)."""
     kind: str
-    focus: Optional[_schema.Focus]
+    focus: _schema.Focus | None
     parts: tuple[tuple[int, str, str], ...]
 
 
@@ -42,7 +43,7 @@ class Geometry(NamedTuple):
 
 # Notes under a pending or typed row
 
-def answer_note(reply: Optional[dict[str, Any]], typed: bool) -> tuple[str, str]:
+def answer_note(reply: dict[str, Any] | None, typed: bool) -> tuple[str, str]:
     """Under a pending or typed row: why the tool refuses the value, or what it would do; "" for nothing to say."""
     if reply is None:
         return "checking…", "dim"
@@ -170,8 +171,8 @@ def row_lines(panel: _model.Panel, context: _model.Context, row: _schema.Row, va
     if selected and isinstance(warning, str) and warning:
         row_notes.append((dashboard_text(warning), "warn"))
     refusal = panel.refusal
-    if refusal is not None and (refusal.tool, refusal.key) == row.focus or refusal is not None and selected \
-            and refusal.tool == row.tool and _model.row_of(panel, context, (refusal.tool, refusal.key)) is None:
+    if (refusal is not None and (refusal.tool, refusal.key) == row.focus) or (refusal is not None and selected \
+            and refusal.tool == row.tool and _model.row_of(panel, context, (refusal.tool, refusal.key)) is None):
         row_notes.append(("✗ " + refusal.text, "bad"))  # under its row, or the one that took its place
     found = [Line("row", row.focus if row.editable else None, tuple(parts))]
     found += [Line("note", row.focus if row.editable else None, ((4, text, style),))

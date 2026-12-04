@@ -6,19 +6,18 @@ from __future__ import annotations
 
 import datetime as dt
 import os
-import tempfile
-import unittest
 from pathlib import Path
-from typing import Any, Optional
+import tempfile
+from typing import Any
+import unittest
 from unittest import mock
 
 import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
-import view as _view
 from helpers import logged, rows_of
 from test_state import Case, entry, model
+import view as _view
 
-from godfather import sources
-from godfather import theme
+from godfather import sources, theme
 from godfather.adapters import slotfather as adapter
 from godfather.layout import Rect
 
@@ -39,13 +38,15 @@ def raw_item(pid: int, since: str, kind: str = "held", **fields: Any) -> dict[st
                      asked_at=None, idle_since=None, est_start=None), **fields)
 
 
-def snapshot(holders: list[dict[str, Any]], waiters: Optional[list[dict[str, Any]]] = None,
-             entries: Optional[list[dict[str, Any]]] = None, events: Optional[list[dict[str, Any]]] = None) -> Any:
-    block: dict[str, Any] = {"v": 1, "directory": "/q", "slots": 4, "cores": 8, "saved": False, "basis": {}, "averages": [1, 1, 1],
-             "draining": 0, "advice": {"unleased_load": 0.0}, "holders": holders, "waiters": waiters or [], "used": len(holders),
-             "free": 4 - len(holders), "memory_block": None, "admission": None, "order": "window", "start": None,
-             "reserved": None, "limit": 0, "memory": {}, "history": [], "events": events or [],
-             "updated": stamp(NOW), "overtake_window": 600}
+def snapshot(holders: list[dict[str, Any]], waiters: list[dict[str, Any]] | None = None,
+             entries: list[dict[str, Any]] | None = None, events: list[dict[str, Any]] | None = None) -> Any:
+    block: dict[str, Any] = {
+        "v": 1, "directory": "/q", "slots": 4, "cores": 8, "saved": False, "basis": {}, "averages": [1, 1, 1],
+        "draining": 0, "advice": {"unleased_load": 0.0}, "holders": holders, "waiters": waiters or [],
+        "used": len(holders), "free": 4 - len(holders), "memory_block": None, "admission": None, "order": "window",
+        "start": None, "reserved": None, "limit": 0, "memory": {}, "history": [], "events": events or [],
+        "updated": stamp(NOW), "overtake_window": 600,
+    }
     found: dict[str, Any] = {"v": 2, "host": "mbp", "time": stamp(NOW), "dashboard": block}
     if entries is not None:
         found["entries"] = entries
@@ -53,7 +54,7 @@ def snapshot(holders: list[dict[str, Any]], waiters: Optional[list[dict[str, Any
 
 
 def released(when: dt.datetime, pid: int, ran: float = 2040, label: str = "gate",
-             lease: Optional[str] = None) -> dict[str, Any]:
+             lease: str | None = None) -> dict[str, Any]:
     """A lease.released line of Slotfather's event log (exit 0)."""
     found = logged("lease.released", when, label, pid, count=1, exit=0, ran=ran)
     if lease:
@@ -103,8 +104,9 @@ class AdapterTests(unittest.TestCase):
         for bad in ({"p50": "soon", "p90": 1, "runs": 3}, {"p50": 10, "p90": None, "runs": 3}, [1, 2], 7,
                     {"p50": 10, "p90": 20, "runs": True}):
             with self.subTest(bad=bad):
-                found = adapter.decode(snapshot([raw_item(41, since)],
-                                                entries=[{"pid": 41, "since": since, "lease_id": "a", "expected": bad}]))
+                found = adapter.decode(snapshot(
+                    [raw_item(41, since)], entries=[{"pid": 41, "since": since, "lease_id": "a", "expected": bad}],
+                ))
                 self.assertIsNone(found["holders"][0]["expected"])
 
     def test_an_outlier_marks_the_release_of_its_lease_and_a_slower_trend_the_release_that_turned_it(self) -> None:
@@ -139,7 +141,7 @@ class AdapterTests(unittest.TestCase):
         merged = rows_of([run_event("run.trend", NOW - dt.timedelta(hours=2), "old", TREND), released(NOW, 1),
                           run_event("run.trend", NOW + dt.timedelta(seconds=1), "straylight · gate",
                                     dict(TREND, verdict="steady"))])
-        self.assertEqual([None, "straylight · gate"], [row.get("run") or row.get("trend") and row["label"]
+        self.assertEqual([None, "straylight · gate"], [row.get("run") or (row.get("trend") and row["label"])
                                                        for row in merged])
 
 

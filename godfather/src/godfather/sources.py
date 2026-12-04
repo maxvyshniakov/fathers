@@ -16,6 +16,7 @@ like any other, never run.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import contextlib
 import dataclasses
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Mapping, NamedTuple, Optional, Protocol, Union, cast
+from typing import Any, NamedTuple, Protocol, cast
 
 from .model import PsRow
 
@@ -40,9 +41,9 @@ DEFAULT_TAGS = {
     "tokenfather": "tokn",
 }
 TOOL_ALIASES: dict[str, tuple[str, ...]] = {"spawnfather": ("spawnfather", "junkfather")}
-CAPABILITIES_TIMEOUT: Optional[float] = 2.0
-SNAPSHOT_TIMEOUT: Optional[float] = 5.0
-SETTINGS_TIMEOUT: Optional[float] = 5.0
+CAPABILITIES_TIMEOUT: float | None = 2.0
+SNAPSHOT_TIMEOUT: float | None = 5.0
+SETTINGS_TIMEOUT: float | None = 5.0
 ACTION_TIMEOUT = 30.0  # seconds an action may take (SPEC 24)
 PROCESS_TIMEOUT = 2.0  # seconds `ps` may take for the whole process table
 DISCOVERY_EVERY = 60.0  # seconds between capability checks of a tool
@@ -69,7 +70,7 @@ class SnapshotError(Exception):
     pass
 
 
-def fixtures() -> Optional[Path]:
+def fixtures() -> Path | None:
     value = os.environ.get("GODFATHER_FIXTURES")
     return Path(value) if value else None
 
@@ -107,26 +108,26 @@ class Runner(Protocol):
     @property
     def is_fixture(self) -> bool: ...
 
-    def which(self, tool: str) -> Optional[str]: ...
+    def which(self, tool: str) -> str | None: ...
 
     def realpath(self, path: str) -> str: ...
 
-    def run(self, tool: str, argv: list[str], timeout: Optional[float],
-            executable: Optional[str] = None) -> Reply: ...
+    def run(self, tool: str, argv: list[str], timeout: float | None,
+            executable: str | None = None) -> Reply: ...
 
-    def run_json(self, tool: str, argv: list[str], timeout: Optional[float],
-                 executable: Optional[str] = None) -> tuple[int, Any, str]: ...
+    def run_json(self, tool: str, argv: list[str], timeout: float | None,
+                 executable: str | None = None) -> tuple[int, Any, str]: ...
 
-    def act(self, tool: str, argv: list[str], actor: str, executable: Optional[str] = None,
+    def act(self, tool: str, argv: list[str], actor: str, executable: str | None = None,
             detach: bool = False) -> Reply: ...
 
     def event_log(self, tool: str, path: str) -> Path: ...
 
-    def process_cwd(self, pid: Any) -> Optional[str]: ...
+    def process_cwd(self, pid: Any) -> str | None: ...
 
-    def process_table(self) -> Optional[list[PsRow]]: ...
+    def process_table(self) -> list[PsRow] | None: ...
 
-    def local_host(self) -> Optional[str]: ...
+    def local_host(self) -> str | None: ...
 
 
 class SystemRunner:
@@ -136,7 +137,7 @@ class SystemRunner:
     def is_fixture(self) -> bool:
         return False
 
-    def which(self, tool: str) -> Optional[str]:
+    def which(self, tool: str) -> str | None:
         for candidate in TOOL_ALIASES.get(tool, (tool,)):
             found = shutil.which(candidate)
             if found:
@@ -146,8 +147,8 @@ class SystemRunner:
     def realpath(self, path: str) -> str:
         return os.path.realpath(path)
 
-    def run(self, tool: str, argv: list[str], timeout: Optional[float],
-            executable: Optional[str] = None) -> Reply:
+    def run(self, tool: str, argv: list[str], timeout: float | None,
+            executable: str | None = None) -> Reply:
         command = executable or self.which(tool)
         if not command:
             return Reply(127, "", f"{tool} not found")
@@ -163,11 +164,11 @@ class SystemRunner:
             return Reply(125, "", f"{tool} {' '.join(argv)} printed more than 4 MiB")
         return Reply(result.returncode, result.stdout, result.stderr)
 
-    def run_json(self, tool: str, argv: list[str], timeout: Optional[float],
-                 executable: Optional[str] = None) -> tuple[int, Any, str]:
+    def run_json(self, tool: str, argv: list[str], timeout: float | None,
+                 executable: str | None = None) -> tuple[int, Any, str]:
         return _decode_json_reply(tool, argv, self.run(tool, argv, timeout, executable))
 
-    def act(self, tool: str, argv: list[str], actor: str, executable: Optional[str] = None,
+    def act(self, tool: str, argv: list[str], actor: str, executable: str | None = None,
             detach: bool = False) -> Reply:
         command = [executable or self.which(tool) or tool, *argv] if tool else list(argv)
         if detach:
@@ -191,7 +192,7 @@ class SystemRunner:
     def event_log(self, tool: str, path: str) -> Path:
         return Path(path)
 
-    def process_cwd(self, pid: Any) -> Optional[str]:
+    def process_cwd(self, pid: Any) -> str | None:
         with contextlib.suppress(OSError):
             return os.readlink(f"/proc/{pid}/cwd")
         try:
@@ -201,7 +202,7 @@ class SystemRunner:
             return None
         return next((line[1:] for line in result.stdout.splitlines() if line.startswith("n")), None)
 
-    def process_table(self) -> Optional[list[PsRow]]:
+    def process_table(self) -> list[PsRow] | None:
         try:
             result = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,ppid=,pcpu=,rss=,comm="], capture_output=True,
                                     text=True, encoding="utf-8", errors="replace", timeout=PROCESS_TIMEOUT,
@@ -229,15 +230,15 @@ class SystemRunner:
             rows.append((pid, ppid, cpu, rss, name))
         return rows
 
-    def local_host(self) -> Optional[str]:
+    def local_host(self) -> str | None:
         return None
 
 
 class FixtureRunner:
     """Replays recorded replies from `root/<tool>/replies.json` and records mutating calls."""
 
-    def __init__(self, root: Union[str, Path], record_path: Union[str, Path, None] = None,
-                 sink: Optional[list[list[str]]] = None) -> None:
+    def __init__(self, root: str | Path, record_path: str | Path | None = None,
+                 sink: list[list[str]] | None = None) -> None:
         self.root = Path(root)
         self.record_path = Path(record_path) if record_path is not None else None
         self.sink = sink
@@ -252,22 +253,22 @@ class FixtureRunner:
                 return candidate
         return tool
 
-    def which(self, tool: str) -> Optional[str]:
+    def which(self, tool: str) -> str | None:
         folder = self.root / self._folder_name(tool)
         return str(folder) if folder.is_dir() else None
 
     def realpath(self, path: str) -> str:
         return os.path.realpath(path)
 
-    def _record_target(self) -> tuple[list[list[str]], Optional[Path]]:
+    def _record_target(self) -> tuple[list[list[str]], Path | None]:
         target = self.sink if self.sink is not None else recorded
         if self.record_path is not None:
             return target, self.record_path
         env_record = os.environ.get("GODFATHER_FIXTURES_RECORD")
         return target, Path(env_record) if env_record else None
 
-    def run(self, tool: str, argv: list[str], timeout: Optional[float],
-            executable: Optional[str] = None) -> Reply:
+    def run(self, tool: str, argv: list[str], timeout: float | None,
+            executable: str | None = None) -> Reply:
         del timeout, executable
         if is_write(argv):
             with _lock:
@@ -278,11 +279,11 @@ class FixtureRunner:
                         handle.write(json.dumps([tool, *argv]) + "\n")
         return _fixture_reply(self.root, self._folder_name(tool), argv)
 
-    def run_json(self, tool: str, argv: list[str], timeout: Optional[float],
-                 executable: Optional[str] = None) -> tuple[int, Any, str]:
+    def run_json(self, tool: str, argv: list[str], timeout: float | None,
+                 executable: str | None = None) -> tuple[int, Any, str]:
         return _decode_json_reply(tool, argv, self.run(tool, argv, timeout, executable))
 
-    def act(self, tool: str, argv: list[str], actor: str, executable: Optional[str] = None,
+    def act(self, tool: str, argv: list[str], actor: str, executable: str | None = None,
             detach: bool = False) -> Reply:
         del executable, detach
         with _lock:
@@ -299,13 +300,13 @@ class FixtureRunner:
         del path
         return self.root / self._folder_name(tool) / "events.jsonl"
 
-    def process_cwd(self, pid: Any) -> Optional[str]:
+    def process_cwd(self, pid: Any) -> str | None:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             found = json.loads((self.root / "host.json").read_text(encoding="utf-8")).get("cwd", {}).get(str(pid))
             return str(found) if found else None
         return None
 
-    def process_table(self) -> Optional[list[PsRow]]:
+    def process_table(self) -> list[PsRow] | None:
         try:
             found: Any = json.loads((self.root / "host.json").read_text(encoding="utf-8")).get("processes")
         except (OSError, ValueError, AttributeError):
@@ -321,7 +322,7 @@ class FixtureRunner:
                     rows.append((int(pid), int(ppid), cpu_val, int(rss), str(name)))
         return rows
 
-    def local_host(self) -> Optional[str]:
+    def local_host(self) -> str | None:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             named = json.loads((self.root / "host.json").read_text(encoding="utf-8")).get("host")
             if isinstance(named, str) and named:
@@ -340,27 +341,27 @@ def default_runner() -> Runner:
     return _SYSTEM_RUNNER
 
 
-def which(tool: str) -> Optional[str]:
+def which(tool: str) -> str | None:
     """The executable Godfather runs for `tool`: on PATH, or the fixture directory standing in for it."""
     return default_runner().which(tool)
 
 
-def run(tool: str, argv: list[str], timeout: Optional[float], executable: Optional[str] = None) -> Reply:
+def run(tool: str, argv: list[str], timeout: float | None, executable: str | None = None) -> Reply:
     """`tool ARGV...` with no shell, no terminal and a timeout: its exit code and output. A missing tool, a timeout
     and an oversized reply come back as a non-zero code with the reason on stderr, never as an exception."""
     return default_runner().run(tool, argv, timeout, executable)
 
 
-def act(tool: str, argv: list[str], actor: str, executable: Optional[str] = None, detach: bool = False) -> Reply:
+def act(tool: str, argv: list[str], actor: str, executable: str | None = None, detach: bool = False) -> Reply:
     """A row action (fathers#88): `tool ARGV...` (or, with no tool, ARGV as it is: the platform opener) with no
     shell, a 30 s timeout and GODFATHER_ACTOR in its environment; `detach` starts it in a session of its own and
-    does not wait (an opener that waits for what it opened is no failure). Under GODFATHER_FIXTURES it is recorded with its
-    actor, never run, and answered from DIR/<tool>/replies.json where a reply is recorded (else it succeeds)."""
+    does not wait (an opener that waits for what it opened is no failure). Under GODFATHER_FIXTURES it is recorded
+    with its actor, never run, and answered from DIR/<tool>/replies.json where a reply is recorded (else succeeds)."""
     return default_runner().act(tool, argv, actor, executable, detach)
 
 
-def run_json(tool: str, argv: list[str], timeout: Optional[float],
-             executable: Optional[str] = None) -> tuple[int, Any, str]:
+def run_json(tool: str, argv: list[str], timeout: float | None,
+             executable: str | None = None) -> tuple[int, Any, str]:
     """run() with its stdout read as JSON: (code, object or None, the first stderr line or why it is not JSON)."""
     return default_runner().run_json(tool, argv, timeout, executable)
 
@@ -371,13 +372,13 @@ def event_log(tool: str, path: str) -> Path:
     return default_runner().event_log(tool, path)
 
 
-def process_cwd(pid: Any) -> Optional[str]:
+def process_cwd(pid: Any) -> str | None:
     """The directory a holder was started in, which names its project better than most labels (moved from
     Slotfather: /proc where there is one, else lsof)."""
     return default_runner().process_cwd(pid)
 
 
-def process_table() -> Optional[list[PsRow]]:
+def process_table() -> list[PsRow] | None:
     """Every process on the machine as `ps -A` gives it, for MACHINE's top unleased processes (fathers#203): pid,
     parent pid, cpu %, rss KB and the command's base name; None when `ps` fails. Presentation, like a holder's
     directory: no tool owns the machine's process table. In fixture mode DIR/host.json's `processes`
@@ -387,19 +388,19 @@ def process_table() -> Optional[list[PsRow]]:
 
 # Pure capability helpers (kept acyclic in `sources`: no imports from `events` or `adapters.*`)
 
-def _dashboard_block(capabilities: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def _dashboard_block(capabilities: Mapping[str, Any] | None) -> dict[str, Any]:
     block = (capabilities or {}).get("dashboard")
     return cast(dict[str, Any], block) if isinstance(block, dict) else {}
 
 
-def _tag_of(capabilities: Optional[Mapping[str, Any]], fallback: str) -> str:
+def _tag_of(capabilities: Mapping[str, Any] | None, fallback: str) -> str:
     tag = _dashboard_block(capabilities).get("tag")
     if tag == "junk" and fallback == "spwn":
         return "spwn"
     return tag if isinstance(tag, str) and _TAG_RE.fullmatch(tag) else fallback
 
 
-def _log_path(capabilities: Optional[Mapping[str, Any]]) -> Optional[str]:
+def _log_path(capabilities: Mapping[str, Any] | None) -> str | None:
     log: Any = _dashboard_block(capabilities).get("events")
     if not isinstance(log, dict):
         return None
@@ -410,13 +411,13 @@ def _log_path(capabilities: Optional[Mapping[str, Any]]) -> Optional[str]:
     return path if isinstance(path, str) and path.startswith("/") else None
 
 
-def _settings_supported(capabilities: Optional[Mapping[str, Any]]) -> bool:
+def _settings_supported(capabilities: Mapping[str, Any] | None) -> bool:
     found: Any = _dashboard_block(capabilities).get("settings")
     versions: Any = cast(dict[str, Any], found).get("versions") if isinstance(found, dict) else None
     return isinstance(versions, list) and any(v in _SETTINGS_VERSIONS for v in cast(list[Any], versions))
 
 
-def _show_supported(capabilities: Optional[Mapping[str, Any]]) -> bool:
+def _show_supported(capabilities: Mapping[str, Any] | None) -> bool:
     show: Any = _dashboard_block(capabilities).get("show")
     versions: Any = cast(dict[str, Any], show).get("versions") if isinstance(show, dict) else None
     return isinstance(versions, list) and any(v in _SHOW_VERSIONS for v in cast(list[Any], versions))
@@ -428,15 +429,15 @@ def _show_supported(capabilities: Optional[Mapping[str, Any]]) -> bool:
 class Discovery:
     """Pure value representing what `<tool> capabilities --json` and PATH lookup found."""
     state: str = "absent"  # absent | unsupported | ok
-    problem: Optional[str] = None
-    executable: Optional[str] = None
-    resolved: Optional[str] = None
-    version: Optional[str] = None
-    capabilities: Optional[dict[str, Any]] = None
+    problem: str | None = None
+    executable: str | None = None
+    resolved: str | None = None
+    version: str | None = None
+    capabilities: dict[str, Any] | None = None
     checked_at: float = -math.inf
     looked_at: float = -math.inf
     generation: int = 0
-    transient_problem: Optional[str] = None
+    transient_problem: str | None = None
 
     @property
     def checked(self) -> float:
@@ -450,10 +451,10 @@ class Discovery:
 @dataclass(frozen=True)
 class SnapshotState:
     """Pure value representing the tool's last good decoded snapshot and any active poll/transient failure."""
-    snapshot: Optional[Mapping[str, Any]] = None
-    snapshot_at: Optional[float] = None
-    failed_at: Optional[float] = None
-    problem: Optional[str] = None
+    snapshot: Mapping[str, Any] | None = None
+    snapshot_at: float | None = None
+    failed_at: float | None = None
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -464,10 +465,10 @@ class ToolState:
     discovery: Discovery = field(default_factory=Discovery)
     snapshot_state: SnapshotState = field(default_factory=SnapshotState)
     poll_interval: float = 5.0
-    event_log: Optional[str] = None
-    event_problem: Optional[str] = None
+    event_log: str | None = None
+    event_problem: str | None = None
     settings_supported: bool = False
-    settings_problem: Optional[str] = None
+    settings_problem: str | None = None
     actions: tuple[str, ...] = ()
     show_supported: bool = False
 
@@ -480,7 +481,7 @@ class ToolState:
         return "ok"
 
     @property
-    def problem(self) -> Optional[str]:
+    def problem(self) -> str | None:
         if self.discovery.state == "absent":
             return None
         if self.discovery.state == "unsupported":
@@ -488,31 +489,31 @@ class ToolState:
         return self.snapshot_state.problem
 
     @property
-    def executable(self) -> Optional[str]:
+    def executable(self) -> str | None:
         return self.discovery.executable
 
     @property
-    def resolved(self) -> Optional[str]:
+    def resolved(self) -> str | None:
         return self.discovery.resolved
 
     @property
-    def version(self) -> Optional[str]:
+    def version(self) -> str | None:
         return self.discovery.version
 
     @property
-    def capabilities(self) -> Optional[dict[str, Any]]:
+    def capabilities(self) -> dict[str, Any] | None:
         return self.discovery.capabilities
 
     @property
-    def snapshot(self) -> Optional[Mapping[str, Any]]:
+    def snapshot(self) -> Mapping[str, Any] | None:
         return self.snapshot_state.snapshot
 
     @property
-    def snapshot_at(self) -> Optional[float]:
+    def snapshot_at(self) -> float | None:
         return self.snapshot_state.snapshot_at
 
     @property
-    def failed_at(self) -> Optional[float]:
+    def failed_at(self) -> float | None:
         return self.snapshot_state.failed_at
 
     @property
@@ -520,13 +521,13 @@ class ToolState:
         return self.discovery.generation
 
 
-def snapshot_argv(capabilities: Optional[Mapping[str, Any]]) -> list[str]:
+def snapshot_argv(capabilities: Mapping[str, Any] | None) -> list[str]:
     snapshot: Any = _dashboard_block(capabilities).get("snapshot")
     argv: Any = cast(dict[str, Any], snapshot).get("argv") if isinstance(snapshot, dict) else None
     return [str(part) for part in cast(list[Any], argv)] if isinstance(argv, list) else []
 
 
-def poll_interval(capabilities: Optional[Mapping[str, Any]], default: float = 5.0,
+def poll_interval(capabilities: Mapping[str, Any] | None, default: float = 5.0,
                   minimum: float = 5.0, maximum: float = 10.0) -> float:
     """Seconds between a tool's polls: its capabilities' `dashboard.snapshot.poll` hint clamped to 5–10 (SPEC 9)."""
     snapshot: Any = _dashboard_block(capabilities).get("snapshot")
@@ -547,7 +548,7 @@ def discovery_due(disc: Discovery, now: float, resolved: Any = _UNSET) -> bool:
     return bool(resolved != disc.resolved)
 
 
-def on_path_checked(disc: Discovery, now_or_resolved: Any, maybe_now: Optional[float] = None) -> Discovery:
+def on_path_checked(disc: Discovery, now_or_resolved: Any, maybe_now: float | None = None) -> Discovery:
     """Record a 10 s path check that found the same resolved executable."""
     if maybe_now is not None:
         now = float(maybe_now)
@@ -562,8 +563,8 @@ def on_discovered(
     prev: Discovery,
     name: str,
     adapter: Any,
-    executable: Optional[str],
-    resolved: Optional[str] = None,
+    executable: str | None,
+    resolved: str | None = None,
     code: int = 0,
     value: Any = None,
     problem: str = "",
@@ -649,9 +650,9 @@ def on_discovered(
 
 def reconcile_discovery(
     first: Discovery,
-    second: Union[Discovery, SnapshotState],
-    third: Union[SnapshotState, float, None] = None,
-    fourth: Optional[float] = None,
+    second: Discovery | SnapshotState,
+    third: SnapshotState | float | None = None,
+    fourth: float | None = None,
 ) -> SnapshotState:
     """Reconcile `SnapshotState` after discovery: clear `snapshot`/`snapshot_at`/`failed_at` when transitioning to
     `absent` or `unsupported`; preserve last good `snapshot` and mark stale on transient capabilities failure."""
@@ -685,8 +686,8 @@ def on_snapshot(
     *,
     value: Any = _UNSET,
     failure: Any = _UNSET,
-    now: Optional[float] = None,
-    expected_generation: Optional[int] = None,
+    now: float | None = None,
+    expected_generation: int | None = None,
 ) -> SnapshotState:
     """Pure transition for a snapshot poll result, guarded by `expected_generation` so a stale poll cannot clobber
     newer discovery state."""
@@ -698,18 +699,28 @@ def on_snapshot(
     else:
         raw_value = (None if third is _UNSET else third) if value is _UNSET else value
         snap_failure = (None if fourth is _UNSET else fourth) if failure is _UNSET else failure
-        if isinstance(fifth, int) and not isinstance(fifth, bool) and sixth is _UNSET and expected_generation is None and now is not None:
+        if (
+            isinstance(fifth, int)
+            and not isinstance(fifth, bool)
+            and sixth is _UNSET
+            and expected_generation is None
+            and now is not None
+        ):
             gen = fifth
             wall_arg = now
         else:
             wall_arg = fifth if now is None else now
-            gen = sixth if expected_generation is None and isinstance(sixth, int) and not isinstance(sixth, bool) else expected_generation
+            gen = (
+                sixth
+                if expected_generation is None and isinstance(sixth, int) and not isinstance(sixth, bool)
+                else expected_generation
+            )
     if disc.state in ("absent", "unsupported"):
         return SnapshotState()
     if gen is not None and gen != disc.generation:
         return snap
     wall_now = float(wall_arg) if isinstance(wall_arg, (int, float)) and not isinstance(wall_arg, bool) else time.time()
-    snap_value = cast(Optional[Mapping[str, Any]], raw_value) if isinstance(raw_value, Mapping) else None
+    snap_value = cast(Mapping[str, Any] | None, raw_value) if isinstance(raw_value, Mapping) else None
     if snap_failure is None and snap_value is not None:
         return SnapshotState(snapshot=snap_value, snapshot_at=wall_now, failed_at=None, problem=None)
     return SnapshotState(
@@ -747,8 +758,8 @@ def build_tool_state(name: str, adapter: Any, disc: Discovery, snap: SnapshotSta
     block = _dashboard_block(caps)
     has_dashboard = caps.get("v") == 1 and isinstance(caps.get("dashboard"), dict)
     if not has_dashboard or not block:
-        ev_log: Optional[str] = None
-        ev_prob: Optional[str] = f"{name} {ver}: no dashboard contract; update {name}"
+        ev_log: str | None = None
+        ev_prob: str | None = f"{name} {ver}: no dashboard contract; update {name}"
     elif not isinstance(block.get("events"), dict):
         ev_log = None
         ev_prob = f"{name} {ver}: no event log; update {name}"
@@ -757,7 +768,7 @@ def build_tool_state(name: str, adapter: Any, disc: Discovery, snap: SnapshotSta
         ev_prob = None if ev_log is not None else f"{name} {ver}: its event log needs a newer godfather"
     if not has_dashboard:
         set_ok = False
-        set_prob: Optional[str] = f"{name} {ver}: no dashboard contract; update {name}"
+        set_prob: str | None = f"{name} {ver}: no dashboard contract; update {name}"
     elif not _settings_supported(caps):
         set_ok = False
         set_prob = f"{name} {disc.version or ''}: no settings contract; update {name}".replace(" :", ":")
@@ -784,7 +795,7 @@ def build_tool_state(name: str, adapter: Any, disc: Discovery, snap: SnapshotSta
 
 
 def poll_snapshot(name: str, adapter: Any, disc: Discovery,
-                  runner: Optional[Runner] = None) -> Mapping[str, Any]:
+                  runner: Runner | None = None) -> Mapping[str, Any]:
     """Run `<tool> <snapshot_argv>` once and decode it through `adapter`. Raises SnapshotError on any failure."""
     if disc.state in ("absent", "unsupported"):
         raise SnapshotError(disc.problem or f"{name} is {disc.state}")
@@ -820,7 +831,7 @@ class ToolClient:
         name: str,
         adapter: Any,
         *,
-        runner: Optional[Runner] = None,
+        runner: Runner | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
     ) -> None:
@@ -893,8 +904,8 @@ class ToolClient:
                     return self._view
                 gen = disc.generation
             try:
-                decoded: Optional[Mapping[str, Any]] = poll_snapshot(self.name, self.adapter, disc, self.runner)
-                failure: Optional[str] = None
+                decoded: Mapping[str, Any] | None = poll_snapshot(self.name, self.adapter, disc, self.runner)
+                failure: str | None = None
             except (SnapshotError, ValueError) as error:
                 decoded = None
                 failure = str(error)

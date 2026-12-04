@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
-import unittest
 from pathlib import Path
+import tempfile
 from typing import Any
+import unittest
 
 from helpers import ROOT
 
@@ -196,8 +196,10 @@ class ValidatorCopyTests(unittest.TestCase):
         shared = ROOT.parent / "common" / "eventcheck.py"
         if not shared.is_file():
             self.skipTest("outside the fathers repository")
-        self.assertFalse((ROOT / "src" / "godfather" / "eventcheck.py").exists(),
-                         "do not commit a duplicate src/godfather/eventcheck.py; vendor common/eventcheck.py on install")
+        self.assertFalse(
+            (ROOT / "src" / "godfather" / "eventcheck.py").exists(),
+            "do not commit a duplicate src/godfather/eventcheck.py; vendor common/eventcheck.py on install",
+        )
         loaded = getattr(events._eventcheck, "__file__", None)  # pyright: ignore[reportPrivateUsage]
         self.assertIsNotNone(loaded)
         assert loaded is not None

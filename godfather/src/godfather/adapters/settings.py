@@ -4,7 +4,7 @@ Lanefather releases before fathers#130) or 5 (Lanefather and Spawnfather, father
 a failure with the tool's message."""
 from __future__ import annotations
 
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 SETTINGS_VERSIONS = (1,)  # `settings --json` versions, and capabilities' `dashboard.settings.versions`
 DONE, INVALID, CONFLICT = 0, 2, 3
@@ -19,7 +19,7 @@ class SettingsError(Exception):
 class Conflict(SettingsError):
     """`settings set` with a revision that no longer matches (exit 3); `reply` is the current settings."""
 
-    def __init__(self, reply: Optional[dict[str, Any]], message: str = "changed elsewhere") -> None:
+    def __init__(self, reply: dict[str, Any] | None, message: str = "changed elsewhere") -> None:
         super().__init__(message)
         self.reply = reply
 
@@ -28,7 +28,7 @@ class ReadOnly(SettingsError):
     """A refusal because the settings cannot be changed here (exit 4 or 5)."""
 
 
-def supported(capabilities: Optional[dict[str, Any]]) -> bool:
+def supported(capabilities: dict[str, Any] | None) -> bool:
     """Whether a tool's capabilities advertise a settings contract this Godfather reads."""
     block: Any = (capabilities or {}).get("dashboard")
     found: Any = cast(dict[str, Any], block).get("settings") if isinstance(block, dict) else None
@@ -86,8 +86,8 @@ class SettingsClient:
 
     TIMEOUT = TIMEOUT
 
-    def __init__(self, executable: Optional[str] = None, tool: str = "slotfather",
-                 runner: Optional[Any] = None) -> None:
+    def __init__(self, executable: str | None = None, tool: str = "slotfather",
+                 runner: Any | None = None) -> None:
         self.executable, self.tool, self.runner = executable, tool, runner
 
     def call(self, argv: list[str]) -> tuple[int, Any]:
@@ -127,11 +127,11 @@ class SettingsClient:
             raise SettingsError(self.error(value, "not saved"))
         return validate_reply(self.tool, cast(dict[str, Any], value))
 
-    def set(self, key: str, value: str, revision: Optional[str] = None) -> dict[str, Any]:
+    def set(self, key: str, value: str, revision: str | None = None) -> dict[str, Any]:
         """Saves one value; the settings as they are now. Raises Conflict, ReadOnly or SettingsError."""
         return self.changed(*self.call(["set", key, value, *(["--revision", revision] if revision else [])]))
 
-    def reset(self, key: Optional[str], revision: Optional[str] = None) -> dict[str, Any]:
+    def reset(self, key: str | None, revision: str | None = None) -> dict[str, Any]:
         """Resets one key, or every setting of the tool (None)."""
         target = [key] if key else ["--all"]
         return self.changed(*self.call(["reset", *target, *(["--revision", revision] if revision else [])]))

@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any, NamedTuple, Optional, Union, cast
+from typing import Any, NamedTuple, cast
 
 from .. import theme as _theme
 from .. import tui as _tui
 from .. import version as _version
-from ..text import text_width
-
 from ..model import Dashboard as Model
 from ..model import Request as Item
+from ..text import text_width
 
 Part = tuple[str, str]
 
@@ -63,7 +62,7 @@ def marks_of(canvas: _tui.Canvas) -> Marks:
     return canvas.marks if isinstance(canvas.marks, Marks) else EMOJI
 
 
-def stale_install(model: Optional[Model]) -> bool:
+def stale_install(model: Model | None) -> bool:
     """A newer install waits for a restart: the footer shows ↻ and the changelog marks the newer releases new."""
     return bool(model and model.get("installed") not in (None, _version.running_source()))
 
@@ -155,7 +154,7 @@ def priority_of(value: Any) -> str:
     return value if isinstance(value, str) and value in PRIORITIES else "normal"
 
 
-def ticket_of(value: Any) -> Union[str, None]:
+def ticket_of(value: Any) -> str | None:
     """A ticket as Slotfather reads one: short printable text, `#12` as `12`, empty or "none" as no ticket."""
     if isinstance(value, int) and not isinstance(value, bool):
         value = str(value)
@@ -174,7 +173,7 @@ def meta_text(meta: dict[str, str]) -> str:
     return ",".join(f"{k}={v if plain.fullmatch(v) else json.dumps(v)}" for k, v in meta.items())
 
 
-def expected_run(item: Item) -> Optional[dict[str, Any]]:
+def expected_run(item: Item) -> dict[str, Any] | None:
     """A request's expected run as Slotfather gives it (fathers#106): {"key", "p50", "p90", "runs", "fallback"}."""
     found: Any = item.get("expected")
     if not isinstance(found, dict):

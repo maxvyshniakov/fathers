@@ -6,21 +6,24 @@ never imported. A tool without `changelog --json` shows its version only, from `
 `capabilities --json`. The read state is one version per tool in Godfather's own state directory."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
+from dataclasses import dataclass
 import json
 import os
-import re
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional, cast
+import re
+from typing import Any, NamedTuple, cast
 
 from fathers_common.atomic import atomic_write
-from fathers_common.changelog import RELEASE, UNRELEASED, entries as _changelog_entries
+from fathers_common.changelog import RELEASE, UNRELEASED
+from fathers_common.changelog import entries as _changelog_entries
 
 from . import sources as _sources
 from . import version as _version
 
-TOOLS = ("godfather", "slotfather", "lanefather", "spawnfather", "tokenfather")  # the versions row's order, and a date's ties
+# The versions row's order, and a date's ties.
+TOOLS = ("godfather", "slotfather", "lanefather", "spawnfather", "tokenfather")
 TOOL_ALIASES: dict[str, frozenset[str]] = {"spawnfather": frozenset({"spawnfather", "junkfather"})}
 TIMEOUT = 2.0  # seconds for each call
 CONTRACT = 1
@@ -79,7 +82,8 @@ def parse_changelog(text: str) -> list[Release]:
 
 def version_key(version: str) -> tuple[int, ...]:
     """A version's numbers, its build metadata (`+1138486`, a commit) left out: never ordered by a hash."""
-    return tuple(int(part) for part in re.findall(r"\d+", version.split("+")[0])) or (-1,)
+    parts = tuple(int(part) for part in re.findall(r"\d+", version.split("+")[0]))
+    return parts if parts else (-1,)
 
 
 def released(version: str) -> bool:
@@ -116,9 +120,9 @@ class Installed:
     """A tool's row in the versions line. state: ok · stale (Godfather: a newer install waits for a restart) ·
     versions (no `changelog --json`) · absent · failed (no version either) · reading (not asked yet)."""
     tool: str
-    version: Optional[str]
+    version: str | None
     state: str
-    problem: Optional[str] = None
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,8 +142,8 @@ def ordered(items: list[Item]) -> tuple[Item, ...]:
     return tuple(item for _, item in indexed)
 
 
-def own(text: Optional[str] = None, stale: Optional[bool] = None,
-        commit: Optional[str] = None) -> tuple[Installed, list[Item]]:
+def own(text: str | None = None, stale: bool | None = None,
+        commit: str | None = None) -> tuple[Installed, list[Item]]:
     """Godfather's row and its entries, Unreleased ones too (the running commit's, or `commit`), from its own
     CHANGELOG.md."""
     text = _version.changelog_text() if text is None else text
@@ -160,7 +164,7 @@ def own(text: Optional[str] = None, stale: Optional[bool] = None,
     return Installed("godfather", _version.VERSION, "stale" if stale else "ok"), items
 
 
-def from_reply(tool: str, value: Any) -> Optional[tuple[str, list[Item]]]:
+def from_reply(tool: str, value: Any) -> tuple[str, list[Item]] | None:
     """A `changelog --json` reply as (version, entries), or None where it is not the contract: another `v` or tool,
     no version, entries that are not a list. An entry missing a string field is skipped; an Unreleased one
     (`unreleased: true`, `version` null) needs only its section and text, and its `source` is the installed commit."""
@@ -168,8 +172,12 @@ def from_reply(tool: str, value: Any) -> Optional[tuple[str, list[Item]]]:
         return None
     reply = cast(dict[str, Any], value)
     allowed = TOOL_ALIASES.get(tool, frozenset({tool}))
-    if reply.get("v", CONTRACT) != CONTRACT or reply.get("tool") not in allowed or not isinstance(reply.get("version"), str) \
-            or not isinstance(reply.get("entries"), list):
+    if (
+        reply.get("v", CONTRACT) != CONTRACT
+        or reply.get("tool") not in allowed
+        or not isinstance(reply.get("version"), str)
+        or not isinstance(reply.get("entries"), list)
+    ):
         return None
     items: list[Item] = []
     for entry in cast(list[Any], reply["entries"]):
@@ -188,7 +196,7 @@ def from_reply(tool: str, value: Any) -> Optional[tuple[str, list[Item]]]:
     return str(reply["version"]), items
 
 
-def _extract_discovered(name: str, discovered: Any) -> tuple[bool, Optional[str], Optional[str]]:
+def _extract_discovered(name: str, discovered: Any) -> tuple[bool, str | None, str | None]:
     """Extract (was_provided, executable, version) from a ToolState, ToolClient, Discovery or mapping."""
     if discovered is None:
         return False, None, None
@@ -224,7 +232,7 @@ def _extract_discovered(name: str, discovered: Any) -> tuple[bool, Optional[str]
 
 
 def tool(name: str, discovered: Any = None,
-         runner: Optional[_sources.Runner] = None) -> tuple[Installed, list[Item]]:
+         runner: _sources.Runner | None = None) -> tuple[Installed, list[Item]]:
     """One tool's row and entries: `changelog --json`, else its version alone from `version --json` or
     `capabilities --json` (reusing already-discovered executable/version when given)."""
     active_runner = runner if runner is not None else _sources.default_runner()
@@ -251,8 +259,8 @@ def tool(name: str, discovered: Any = None,
     return Installed(name, None, "failed", problem), []
 
 
-def load(text: Optional[str] = None, stale: Optional[bool] = None, commit: Optional[str] = None,
-         discovered: Any = None, runner: Optional[_sources.Runner] = None) -> News:
+def load(text: str | None = None, stale: bool | None = None, commit: str | None = None,
+         discovered: Any = None, runner: _sources.Runner | None = None) -> News:
     """Every tool's news, Godfather's first: what the overlay and the footer show; `commit` stands in for the running
     one (the goldens and the demo, so a commit changes no picture)."""
     row, items = own(text, stale, commit)
@@ -265,7 +273,7 @@ def load(text: Optional[str] = None, stale: Optional[bool] = None, commit: Optio
     return News(tuple(rows), ordered(items))
 
 
-def placeholder(text: Optional[str] = None) -> News:
+def placeholder(text: str | None = None) -> News:
     """Before the tools have answered: Godfather's own news, the others being read."""
     row, items = own(text, False)
     return News((row, *(Installed(name, None, "reading") for name in TOOLS[1:])), ordered(items))
@@ -280,7 +288,7 @@ def read_version(value: str) -> tuple[int, ...]:
     return version_key(value.split("+")[0])
 
 
-def unread(news: Optional[News], read: Read) -> list[Item]:
+def unread(news: News | None, read: Read) -> list[Item]:
     """The entries not read yet; all of a tool's while it has none. An Unreleased entry until its install's token is
     read; a release above the one read in the timeline (newest first), or by version where the one read is gone."""
     if news is None:
@@ -303,7 +311,7 @@ def unread(news: Optional[News], read: Read) -> list[Item]:
     return found
 
 
-def mark_read(news: Optional[News], read: Read) -> Read:
+def mark_read(news: News | None, read: Read) -> Read:
     """Every tool read up to its newest entry, its Unreleased ones where it has them; a tool with none keeps what it
     had."""
     marked = dict(read)

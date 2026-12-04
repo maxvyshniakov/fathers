@@ -7,8 +7,8 @@ from __future__ import annotations
 import importlib.util
 import unittest
 
-import view as _view
 from helpers import ROOT
+import view as _view
 
 
 def goldens_tool():

@@ -8,11 +8,12 @@ its own. Settings is a value too (`settings_model.Panel`): its reads, checks and
 events."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import dataclasses
-import datetime
 from dataclasses import dataclass, field
+import datetime
 from enum import StrEnum
-from typing import Any, Mapping, Optional, Sequence, Union, cast
+from typing import Any, cast
 
 from . import actions as _actions
 from . import entries as _entries
@@ -115,7 +116,7 @@ class PageScreen:
         return "requests"
 
 
-ScreenState = Union[OverviewScreen, PageScreen]
+ScreenState = OverviewScreen | PageScreen
 
 
 @dataclass(frozen=True)
@@ -161,7 +162,7 @@ class ActionMenu:
     """A row's actions (fathers#88): only those its tool advertises and that apply to it now; `cursor` the one Enter
     picks, none until one is chosen, so a second Enter never runs the first."""
     actions: tuple[_actions.Action, ...]
-    cursor: Optional[int] = None
+    cursor: int | None = None
     kind: str = "actions"
 
     def __post_init__(self) -> None:
@@ -211,8 +212,8 @@ class Confirm:
             raise ValueError(f"invalid Confirm kind: {self.kind!r}")
 
 
-Overlay = Union[Help, News, SettingsPanel, ActionMenu, Reason, Confirm]
-Modal = Union[FilterEdit, Overlay]
+Overlay = Help | News | SettingsPanel | ActionMenu | Reason | Confirm
+Modal = FilterEdit | Overlay
 
 _UNSET: Any = object()
 _DEFAULT_SCREEN = OverviewScreen()
@@ -224,7 +225,7 @@ class UiState:
     active modal (`FilterEdit`, `ActionMenu`, `Reason`, `Confirm`, `Help`, `News`, `SettingsPanel`), and EVENTS'
     filter criteria."""
     screen: ScreenState
-    modal: Optional[Modal]
+    modal: Modal | None
     filter: _events_view.Filter
 
     def __init__(
@@ -292,7 +293,7 @@ class UiState:
         return self.screen.came_from
 
     @property
-    def overlay(self) -> Optional[Overlay]:
+    def overlay(self) -> Overlay | None:
         return None if self.modal is None or isinstance(self.modal, FilterEdit) else self.modal
 
     @property
@@ -308,7 +309,7 @@ class UiState:
 class Refresh:
     """The model refresh (fathers#24): initial until the first reply, then live, or stale with why."""
     kind: str = "initial"
-    error: Optional[str] = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -324,7 +325,7 @@ class Notice:
 class Selection:
     """The selected entry by identity (fathers#21), and where it last was, so the selection moves to its neighbour
     in the same group when it ends."""
-    key: Optional[EntryId] = None
+    key: EntryId | None = None
     index: int = 0
     group: str = "holders"
     position: int = 0
@@ -335,8 +336,8 @@ class Loaded:
     """A details load that finished: its facts, or why it failed (fathers#23), and when."""
     at: float
     lane: Any = None
-    cwd: Optional[str] = None
-    error: Optional[str] = None
+    cwd: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -346,9 +347,9 @@ class Tool:
     Lanefather whether it answers `show --json`."""
     name: str
     state: str = "absent"
-    problem: Optional[str] = None
-    snapshot: Optional[Mapping[str, Any]] = None  # model.Lanes or model.Processes
-    stale_since: Optional[datetime.datetime] = None
+    problem: str | None = None
+    snapshot: Mapping[str, Any] | None = None  # model.Lanes or model.Processes
+    stale_since: datetime.datetime | None = None
     actions: tuple[str, ...] = ()
     show: bool = False
 
@@ -372,35 +373,35 @@ class Frame:
     width: int = 0
     height: int = 0
     tables: dict[str, dict[str, Any]] = field(default_factory=lambda: cast(dict[str, dict[str, Any]], {}))
-    version_at: Optional[tuple[int, int, int]] = None
+    version_at: tuple[int, int, int] | None = None
     hints: tuple[tuple[int, int, int, str], ...] = ()
     order: tuple[str, ...] = ("requests",)  # Tab's order, as layout.overview() placed the panels
     filters: tuple[tuple[int, int, int, int], ...] = ()  # what's new's tool filters: (row, from, to, tab)
-    switch: Optional[tuple[int, int, int]] = None  # EVENTS' title, which cycles its log (fathers#152): (row, from, to)
+    switch: tuple[int, int, int] | None = None  # EVENTS' title, which cycles its log (fathers#152): (row, from, to)
     targets: tuple[tuple[int, int, int, Target], ...] = ()  # links to a page's row: (row, from, to, target)
 
-    def hint_at(self, x: int, y: int) -> Optional[str]:
+    def hint_at(self, x: int, y: int) -> str | None:
         return hint_at(self.hints, x, y)
 
-    def target_at(self, x: int, y: int) -> Optional[Target]:
+    def target_at(self, x: int, y: int) -> Target | None:
         """Where a click on a link (a summary, DETAILS' lane or process row, a page's link back) goes."""
         return next((target for row, start, end, target in reversed(self.targets) if row == y and start <= x < end),
                     None)
 
-    def filter_at(self, x: int, y: int) -> Optional[int]:
+    def filter_at(self, x: int, y: int) -> int | None:
         """The tool filter a click in what's new's top border lands on, None between them."""
         return next((tab for row, start, end, tab in self.filters if row == y and start <= x < end), None)
 
 
 @dataclass(frozen=True)
 class AppState:
-    model: Optional[Model] = None
+    model: Model | None = None
     refresh: Refresh = Refresh()
-    notice: Optional[Notice] = None
+    notice: Notice | None = None
     ui: UiState = field(default_factory=UiState)
     selection: Selection = Selection()
     scroll: dict[str, int] = field(default_factory=lambda: cast(dict[str, int], {}))  # QUEUE, DETAILS, EVENTS
-    glow: dict[str, float] = field(default_factory=lambda: cast(dict[str, float], {}))  # when each last scrolled or flashed
+    glow: dict[str, float] = field(default_factory=lambda: cast(dict[str, float], {}))  # last scroll/flash time
     details: dict[DetailsKey, Loaded] = field(default_factory=lambda: cast(dict[DetailsKey, Loaded], {}))
     colours: dict[EntryId, int] = field(default_factory=lambda: cast(dict[EntryId, int], {}))
     fresh_events: int = 0  # events the filter lets through that arrived while EVENTS was scrolled down
@@ -410,13 +411,13 @@ class AppState:
     news: Any = None  # news.News: what's new, once the tools answered
     read: dict[str, str] = field(default_factory=lambda: cast(dict[str, str], {}))  # news.Read: newest read, by tool
     frame: Frame = Frame()
-    moment: Optional[datetime.datetime] = None  # the wall-clock second the screen is drawn at (Tick; fathers#138)
+    moment: datetime.datetime | None = None  # the wall-clock second the screen is drawn at (Tick; fathers#138)
     # A table's selected row other than QUEUE's, by the row's identity: EVENTS' cursor (fathers#152; without one it
     # is on its newest row, and stays there as new ones arrive) and each page's row (fathers#85)
     picked: dict[str, Any] = field(default_factory=lambda: cast(dict[str, Any], {}))
     tools: dict[str, Tool] = field(default_factory=lambda: cast(dict[str, Tool], {}))  # Lanefather, Spawnfather
     acting: frozenset[tuple[Any, ...]] = frozenset()  # the actions in flight (action_key()), each started once
-    slotfather_notice: Optional[tuple[str, ...]] = None  # notice lines when Slotfather is absent or unsupported
+    slotfather_notice: tuple[str, ...] | None = None  # notice lines when Slotfather is absent or unsupported
 
     @property
     def focus(self) -> str:
@@ -435,11 +436,11 @@ class AppState:
         return self.ui.came_from
 
     @property
-    def overlay(self) -> Optional[Overlay]:
+    def overlay(self) -> Overlay | None:
         return self.ui.overlay
 
     @property
-    def modal(self) -> Optional[Modal]:
+    def modal(self) -> Modal | None:
         return self.ui.modal
 
     @property
@@ -447,7 +448,7 @@ class AppState:
         return self.ui.events_filter
 
 
-def with_modal(state: AppState, modal: Optional[Modal]) -> AppState:
+def with_modal(state: AppState, modal: Modal | None) -> AppState:
     if modal == state.ui.modal:
         return state
     return dataclasses.replace(state, ui=dataclasses.replace(state.ui, modal=modal))
@@ -470,11 +471,11 @@ class Mouse:
 
 @dataclass(frozen=True)
 class ModelLoaded:
-    model: Optional[Model]
+    model: Model | None
     colours: int  # the drawing theme's holder colours (theme.Theme.holders()) leases get: required, as a builtin
     # theme has six and a lease given a seventh would name a style it lacks
-    problem: Optional[str] = None  # why the model shown is stale
-    notice: Optional[tuple[str, ...]] = None  # what stands in for the overview when Slotfather is absent/unsupported
+    problem: str | None = None  # why the model shown is stale
+    notice: tuple[str, ...] | None = None  # what stands in for the overview when Slotfather is absent/unsupported
 
 
 @dataclass(frozen=True)
@@ -486,8 +487,8 @@ class ModelFailed:
 class DetailsLoaded:
     key: DetailsKey
     lane: Any = None
-    cwd: Optional[str] = None
-    error: Optional[str] = None
+    cwd: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -502,7 +503,7 @@ class SettingsOpened:
 class SettingsSections:
     """The tools' sections, read after Settings opened; `problem` why none could be."""
     sections: tuple[_settings.Section, ...]
-    problem: Optional[str] = None
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -511,8 +512,8 @@ class SettingsRead:
     when the read began."""
     tool: str
     generation: int
-    reply: Optional[dict[str, Any]] = None
-    problem: Optional[str] = None
+    reply: dict[str, Any] | None = None
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -521,7 +522,7 @@ class SettingsChecked:
     tool: str
     key: str
     value: str
-    revision: Optional[str]
+    revision: str | None
     reply: dict[str, Any]
 
 
@@ -531,7 +532,7 @@ class SettingsWritten:
     printed them, and its message."""
     request: _settings.Request
     outcome: str
-    reply: Optional[dict[str, Any]] = None
+    reply: dict[str, Any] | None = None
     message: str = ""
 
 
@@ -582,11 +583,13 @@ class Drawn:
 class Tick:
     """The loop's pass: a Settings change settles and is saved, a notice expires; `moment` is the wall clock, which
     the state keeps to the second, so ages on screen move once a second and a pass within one changes nothing."""
-    moment: Optional[datetime.datetime] = None
+    moment: datetime.datetime | None = None
 
 
-Event = Union[Key, Mouse, ModelLoaded, ModelFailed, DetailsLoaded, SettingsOpened, SettingsSections, SettingsRead,
-              SettingsChecked, SettingsWritten, SettingsFailed, NewsLoaded, ToolLoaded, ActionDone, HandOff, Drawn, Tick]
+Event = (
+    Key | Mouse | ModelLoaded | ModelFailed | DetailsLoaded | SettingsOpened | SettingsSections | SettingsRead
+    | SettingsChecked | SettingsWritten | SettingsFailed | NewsLoaded | ToolLoaded | ActionDone | HandOff | Drawn | Tick
+)
 
 
 # Effects, for the app to carry out
@@ -619,7 +622,7 @@ def details_key(item: dict[str, Any], identity: EntryId) -> DetailsKey:
     return identity, "request" if item.get("kind") == "waiting" else "lease"
 
 
-def overlay_box(state: AppState, overlay: Union[Help, News]) -> OverlayView:
+def overlay_box(state: AppState, overlay: Help | News) -> OverlayView:
     """Where an overlay is on this screen and how much of it shows: the geometry its keys and the wheel use."""
     tab = overlay.tab if isinstance(overlay, News) else 0
     return _overlays.overlay_view(overlay.kind, state.frame.width, state.frame.height, overlay.scroll, tab,
@@ -657,7 +660,7 @@ def closed_news(before: AppState, state: AppState, quitting: bool = False) -> Re
 # Queries and transitions shared by the modes
 
 def move(state: AppState, index: int, by_key: bool = False,
-         known: Optional[tuple[list[dict[str, Any]], list[EntryId]]] = None) -> AppState:
+         known: tuple[list[dict[str, Any]], list[EntryId]] | None = None) -> AppState:
     """The one way the selection moves (fathers#21): to the entry at `index`, kept in range. A key move starts QUEUE's
     and DETAILS' scroll over; any move to another entry starts DETAILS' over. `known`: the entries and their ids,
     where the caller has them."""
@@ -682,7 +685,7 @@ def entries(state: AppState) -> tuple[list[dict[str, Any]], list[EntryId]]:
     return found, _entries.entry_ids(found)
 
 
-def resolve(state: AppState, known: Optional[tuple[list[dict[str, Any]], list[EntryId]]] = None) -> int:
+def resolve(state: AppState, known: tuple[list[dict[str, Any]], list[EntryId]] | None = None) -> int:
     """The selected entry's index now: where its identity is, else its neighbour in the same group (the one that
     took its place), else the nearest row."""
     found, ids = known or entries(state)
@@ -731,7 +734,7 @@ def glowing(state: AppState, now: float) -> set[str]:
     return {name for name, when in state.glow.items() if now - when < SCROLL_GLOW}
 
 
-def fade(state: AppState, now: float) -> Optional[float]:
+def fade(state: AppState, now: float) -> float | None:
     """Seconds until the next thumb goes back to its colour, None while none glows: one repaint, then."""
     due = [when + SCROLL_GLOW - now for when in state.glow.values() if now - when < SCROLL_GLOW]
     return max(0.0, min(due)) if due else None
@@ -776,7 +779,7 @@ def event_rows(state: AppState) -> list[dict[str, Any]]:
     return _events_view.newest_first(state.model, state.ui.filter)
 
 
-def event_index(state: AppState, rows: Optional[list[dict[str, Any]]] = None) -> int:
+def event_index(state: AppState, rows: list[dict[str, Any]] | None = None) -> int:
     """EVENTS' cursor (fathers#152): the row picked while it is shown, else the newest."""
     rows = event_rows(state) if rows is None else rows
     picked = state.picked.get("events")
@@ -824,12 +827,12 @@ def tool(state: AppState, name: str) -> Tool:
     return state.tools.get(name) or Tool(name)
 
 
-def selected_item(state: AppState) -> Optional[dict[str, Any]]:
+def selected_item(state: AppState) -> dict[str, Any] | None:
     found = items(state)
     return found[min(state.selection.index, len(found) - 1)] if found else None
 
 
-def selected_cwd(state: AppState) -> Optional[str]:
+def selected_cwd(state: AppState) -> str | None:
     """The selected request's holder directory, once its details loaded: the worktree join's fallback."""
     item = selected_item(state)
     if item is None or state.selection.key is None:
@@ -838,7 +841,7 @@ def selected_cwd(state: AppState) -> Optional[str]:
     return known.cwd if known is not None else None
 
 
-def page_rows(state: AppState, page: Optional[str] = None) -> Sequence[Mapping[str, Any]]:
+def page_rows(state: AppState, page: str | None = None) -> Sequence[Mapping[str, Any]]:
     """A page's table rows, from its tool's last good snapshot; a row without a `key` is not selectable."""
     which = state.ui.page if page is None else page
     if which == "lanes":
@@ -848,8 +851,8 @@ def page_rows(state: AppState, page: Optional[str] = None) -> Sequence[Mapping[s
     return []
 
 
-def page_index(state: AppState, page: Optional[str] = None,
-               rows: Optional[Sequence[Mapping[str, Any]]] = None) -> Optional[int]:
+def page_index(state: AppState, page: str | None = None,
+               rows: Sequence[Mapping[str, Any]] | None = None) -> int | None:
     """The selected row of a page: the one picked while it is there, else the first selectable one."""
     which = state.ui.page if page is None else page
     rows = page_rows(state, which) if rows is None else rows
@@ -912,7 +915,7 @@ def settings_result(state: AppState, panel: _settings.Panel, context: _settings.
         state = dataclasses.replace(state, interval=context.interval, theme=context.theme)
         effects.append(REMEMBER)
     context = settings_context(state)
-    modal: Optional[Modal] = panel
+    modal: Modal | None = panel
     for request in requests:
         if request.kind in ("open", "read", "check", "set", "reset"):
             effects.append(Effect("settings", item=request))

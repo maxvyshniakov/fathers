@@ -9,9 +9,10 @@ led by its page key: lanes on the left, spawns on the right; a click opens its p
 Nothing here runs a command: every value comes from the snapshots the sources polled (state.Tool)."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from .. import actions as _actions
 from .. import entries as _entries
@@ -31,7 +32,7 @@ from . import events as _events
 from .common import Model
 
 Fact = tuple[str, list[Part]]
-Link = Optional[tuple[Any, ...]]  # a document row's target, or none
+Link = tuple[Any, ...] | None  # a document row's target, or none
 PAGE_KEYS = {"lanes": "2", "spawns": "3"}
 TITLES = {"lanes": "LANES", "spawns": "SPAWNS"}
 TOOL_NAMES = {"lanes": "Lanefather", "spawns": "Spawnfather"}
@@ -66,7 +67,7 @@ MARK = 4  # a row's state mark and the gap after it
 
 
 def draw_table(canvas: Canvas, rect: Rect, name: str, title: str, spec: list[Spec], rows: Sequence[Row],
-               selected: Optional[int], values: Callable[[Row], dict[str, Any]],
+               selected: int | None, values: Callable[[Row], dict[str, Any]],
                heading: Callable[[Row], Part], note: str = "") -> None:
     """A page's table: its columns in the top border, a heading row for each unselectable row (a project, a
     separator), the selected row marked as QUEUE's is; clicks reach rows through row_items."""
@@ -76,7 +77,7 @@ def draw_table(canvas: Canvas, rect: Rect, name: str, title: str, spec: list[Spe
     table.header(panel, title)
     if note and rect.width > 40:
         canvas.right(rect.y, rect.x + rect.width - 2, f" {note} ", "dim")
-    row_items: list[Optional[int]] = [index if row.get("key") is not None else None for index, row in enumerate(rows)]
+    row_items: list[int | None] = [index if row.get("key") is not None else None for index, row in enumerate(rows)]
     offset, visible = panel.viewport(len(rows), selected, row_items=row_items)
     if not rows:
         panel.put(0, "Nothing to show", "dim")
@@ -94,8 +95,8 @@ def draw_table(canvas: Canvas, rect: Rect, name: str, title: str, spec: list[Spe
             panel.mark(line, "text")
 
 
-def draw_strip(canvas: Canvas, rect: Rect, model: Optional[Model], source: str, tag: str,
-               matches: Callable[[dict[str, Any]], bool], moment: Optional[datetime.datetime]) -> None:
+def draw_strip(canvas: Canvas, rect: Rect, model: Model | None, source: str, tag: str,
+               matches: Callable[[dict[str, Any]], bool], moment: datetime.datetime | None) -> None:
     """The EVENTS strip under a page's table: its tool's log, only the rows `matches` takes (the selected row's)."""
     rows = [row for row in cast(list[dict[str, Any]], (model or {}).get("events") or [])
             if row.get("source") == source and matches(row)]
@@ -108,7 +109,7 @@ def long(seconds: float) -> str:
     return minutes(seconds) if seconds < 86400 else span(seconds).removesuffix("00h")
 
 
-def age(moment: Optional[datetime.datetime], since: Any) -> str:
+def age(moment: datetime.datetime | None, since: Any) -> str:
     if moment is None or not isinstance(since, datetime.datetime):
         return "—"
     return long((moment - since).total_seconds())
@@ -136,7 +137,7 @@ LANE_COLUMNS: list[Spec] = [("state", "", 2, False, 0), ("lane", "lane", 0, Fals
                             ("age", "age", 6, True, 1)]
 
 
-def lane_values(row: LaneRow, marks: _common.Marks, moment: Optional[datetime.datetime]) -> dict[str, Any]:
+def lane_values(row: LaneRow, marks: _common.Marks, moment: datetime.datetime | None) -> dict[str, Any]:
     ticket = row["ticket"].get("number")
     receipt = row["receipt"]["status"]
     review = row["review"]
@@ -158,8 +159,8 @@ def project_heading(row: LaneTableRow) -> Part:
     return f"{row['project']} · {of}", "bold"
 
 
-def lane_facts(lane: Lane, model: Optional[Model], extra: list[tuple[str, list[Part], Link]],
-               tokens: Optional[Mapping[str, Any]] = None) -> list[tuple[str, list[Part], Link]]:
+def lane_facts(lane: Lane, model: Model | None, extra: list[tuple[str, list[Part], Link]],
+               tokens: Mapping[str, Any] | None = None) -> list[tuple[str, list[Part], Link]]:
     """LANE DETAILS: project, ticket, branch and base, worktree, claims, after, receipt, review, the latest log,
     Tokenfather usage when matched, and the leases that run for it, each a link back to the overview."""
     facts: list[tuple[str, list[Part], Link]] = [("lane", [(dashboard_text(lane["id"]), "bold")], None),
@@ -202,9 +203,9 @@ def lane_facts(lane: Lane, model: Optional[Model], extra: list[tuple[str, list[P
     return facts + extra
 
 
-def draw_lanes(canvas: Canvas, tool: Any, selected: Optional[int], model: Optional[Model],
-               moment: Optional[datetime.datetime], extra: Callable[[Lane], list[Any]] = lambda _: [],
-               tokens: Optional[Mapping[str, Any]] = None) -> None:
+def draw_lanes(canvas: Canvas, tool: Any, selected: int | None, model: Model | None,
+               moment: datetime.datetime | None, extra: Callable[[Lane], list[Any]] = lambda _: [],
+               tokens: Mapping[str, Any] | None = None) -> None:
     """The Lanes page: LANES grouped by project, LANE DETAILS for the selected lane, its Lanefather events."""
     if tool.state == "unsupported":
         draw_notice(canvas, "lanes", [str(tool.problem), "The Lanes page needs a Lanefather with `status --json`."])
@@ -319,7 +320,7 @@ def action_summary(row: ProcessRow, available: Sequence[_actions.Action]) -> lis
     return [("none", "dim")]
 
 
-def process_facts(row: ProcessRow, model: Optional[Model], lanes: Optional[dict[str, Any]],
+def process_facts(row: ProcessRow, model: Model | None, lanes: dict[str, Any] | None,
                   elapsed: float, advertised: Any = ()) -> list[tuple[str, list[Part], Link]]:
     """SPAWN DETAILS: an owned entry's command, directory, log, owner and whether it lives, keep, mode, its
     resource, its TTL, and its lease and lane as links; an unowned process's command and why; an unowned resource's
@@ -411,8 +412,8 @@ def process_links(entries: Sequence[Entry], elapsed: float, label: str = "spawns
 spawn_links = process_links
 
 
-def draw_spawns(canvas: Canvas, tool: Any, selected: Optional[int], model: Optional[Model],
-                lanes: Optional[dict[str, Any]], moment: Optional[datetime.datetime]) -> None:
+def draw_spawns(canvas: Canvas, tool: Any, selected: int | None, model: Model | None,
+                lanes: dict[str, Any] | None, moment: datetime.datetime | None) -> None:
     """The Spawns page: owned entries, a separator, the last sweep's unowned processes and resources; SPAWN
     DETAILS for the selection; its Spawnfather events."""
     if tool.state == "unsupported":

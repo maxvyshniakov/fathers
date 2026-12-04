@@ -11,6 +11,7 @@ background, so a key moves the selection within one frame. A fault here ends the
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import datetime
 import json
@@ -26,7 +27,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Mapping, cast
+from typing import Any, cast
 
 from fathers_common.atomic import atomic_write
 from fathers_common.cli import format_top_help
@@ -590,7 +591,7 @@ class Live:
     def action_work(self, job: tuple[_actions.Action, str]) -> _state.Event:
         try:
             return self.screen.act(*job)
-        except Exception as failure:  # noqa: BLE001 - a failed action is a footer line, never the end of the view
+        except Exception as failure:
             return _state.ActionDone(job[0].tool, False, str(failure) or type(failure).__name__,
                                      _state.action_key(job[0]))
 
@@ -620,7 +621,7 @@ class Live:
     def settings_work(self, request: _settings_model.Request) -> _state.Event:
         try:
             return self.screen.settings_call(request)
-        except Exception as failure:  # noqa: BLE001 - a failed call is shown in Settings, never the end of the view
+        except Exception as failure:
             return settings_failed(request, failure)
 
     def load_model(self) -> None:
@@ -759,8 +760,8 @@ class Live:
                 self.loop()
 
     def should_reload(self) -> bool:
-        """True when a newer installed release can seamlessly replace this process via os.execve: idle (no open
-        modal, no in-flight action), running from an installed entry point, and not already reloaded from this digest."""
+        """True when a newer installed release can seamlessly replace this process via os.execve: idle (no open modal,
+        no in-flight action), running from an installed entry point, and not already reloaded from this digest."""
         if os.environ.get("GODFATHER_NO_AUTO_RELOAD"):
             return False
         if not _common.stale_install(self.state.model):
@@ -866,9 +867,10 @@ def once(width: int | None, height: int | None, colour: bool | None, interval: f
         size_now = shutil.get_terminal_size((120, 40))
         canvas = Canvas(width or size_now.columns, height or size_now.lines, theme, _common.marks_for(ascii_only))
         canvas.focus = state.ui.focus
+        page_row = _state.page_index(state, state.ui.page) if state.ui.page != "overview" else None
         _overview.dashboard_draw(canvas, model, error=error, cwd=cwd, notice=screen.notice(),
                                  moment=datetime.datetime.now(datetime.UTC), tools=tools, page=state.ui.page,
-                                 page_row=_state.page_index(state, state.ui.page) if state.ui.page != "overview" else None)
+                                 page_row=page_row)
     tty = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
     print(canvas.render(colour if colour is not None else tty, ascii_only))
     return 1 if model is None else 0  # the frame says why: no tool, no contract, or a failed snapshot
@@ -876,7 +878,7 @@ def once(width: int | None, height: int | None, colour: bool | None, interval: f
 
 def event_text(event: _events.Event, tag: str) -> str:
     """One `godfather events` line: the local time, the source tag, the kind, the subject's label or id and the
-    one-line detail EVENTS shows. The validator let no control character through; none is printed whatever a line held."""
+    one-line detail EVENTS shows. The validator let no control character through; none is printed."""
     shown = _events.shown(event)  # the detail EVENTS shows (fathers#84), from the event's fields
     detail = "".join(text for text, _ in shown.detail)
     fields = [event.when.astimezone().strftime("%Y-%m-%d %H:%M:%S"), f"{tag:<4}", f"{event.kind:<22}",
@@ -986,7 +988,12 @@ def command(argv: list[str]) -> int:
                 raise UsageError(f"{argv[0]} cannot be combined with other options")
             if len(argv) > 1:
                 raise UsageError(f"unexpected argument {argv[1]!r}")
-            print(_version.text(_version.running_identity()) if _version.running_source() else f"godfather {_version.VERSION}")
+            version_text = (
+                _version.text(_version.running_identity())
+                if _version.running_source()
+                else f"godfather {_version.VERSION}"
+            )
+            print(version_text)
             return 0
         elif argv[0] in ("--help", "-h"):
             print(USAGE)
@@ -1027,10 +1034,8 @@ def command(argv: list[str]) -> int:
         return once(width, height, colour, interval, resolved, page)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return refuse("godfather", Usage("the live view needs an interactive terminal; --once prints one frame"))
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         dashboard_live(interval, theme)
-    except KeyboardInterrupt:
-        pass
     return 0
 
 
@@ -1040,7 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
         return command(words)
     except Refused as error:
         return refuse("godfather", error)
-    except Exception as error:  # noqa: BLE001 - one line on the terminal, the traceback in the log (docs/cli.md)
+    except Exception as error:
         logged_traceback(words)
         detail = " ".join(str(error).split())
         summary = f"{type(error).__name__}: {detail}" if detail else type(error).__name__

@@ -7,7 +7,8 @@ import copy
 from typing import Any, cast
 import unittest
 
-from test_lanes import GRID, STRAYLIGHT, Case, decoded as lanes_decoded
+from test_lanes import GRID, STRAYLIGHT, Case
+from test_lanes import decoded as lanes_decoded
 from test_procs import snapshot as procs_snapshot
 
 from godfather import state as state_module
@@ -74,7 +75,9 @@ class JoinTests(unittest.TestCase):
 
     def test_beside_an_older_lanefather_the_worktree_names_the_project(self) -> None:
         older = lanes(checkouts=False)
-        moved = lane_owned("jwt0002", "worktree", f"/fixture/straylight/worktrees/{LANE}", project="/elsewhere/straylight")
+        moved = lane_owned(
+            "jwt0002", "worktree", f"/fixture/straylight/worktrees/{LANE}", project="/elsewhere/straylight",
+        )
         scratch = lane_owned("jdir002", "dir", "/tmp/scratch", project="/elsewhere/straylight")
         found = spawns(*OWNED, moved, scratch)
         self.assertEqual(["jwt0001", "jdir001", "jwt0002"],

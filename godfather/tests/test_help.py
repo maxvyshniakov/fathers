@@ -10,13 +10,16 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 from helpers import drawn_state
 import view as _view
+
 view = _view.current()
 
 
 class HelpTests(unittest.TestCase):
     def test_sections_in_order_terms_in_a_column_and_hanging_descriptions(self) -> None:
-        self.assertEqual(["KEYS", "STATES", "PRIORITY", "SLOTS", "QUEUE", "DETAILS", "EVENTS", "PAGES", "MACHINE", "SETTINGS"],
-                         [title for title, _ in view.HELP])
+        self.assertEqual(
+            ["KEYS", "STATES", "PRIORITY", "SLOTS", "QUEUE", "DETAILS", "EVENTS", "PAGES", "MACHINE", "SETTINGS"],
+            [title for title, _ in view.HELP],
+        )
         lines = view.help_lines(60)
         texts = ["".join(text for text, _ in parts) for parts in lines]
         titles = [index for index, parts in enumerate(lines) if parts and parts[0][1] == "title"]
@@ -29,7 +32,9 @@ class HelpTests(unittest.TestCase):
             terms = [entry for entry in entries if entry[0]]
             column = view.HELP_INDENT + max(view.text_width(entry[0]) for entry in terms) + view.HELP_GAP
             for term, description in ((entry[0], entry[1]) for entry in terms):
-                parts = next(lines[i] for i in range(start, len(lines)) if len(lines[i]) == 4 and lines[i][1][0] == term)
+                parts = next(
+                    lines[i] for i in range(start, len(lines)) if len(lines[i]) == 4 and lines[i][1][0] == term
+                )
                 self.assertEqual("bold", parts[1][1], f"{title}: {term} stands out")
                 self.assertEqual(column, view.text_width("".join(text for text, _ in parts[:3])),
                                  f"{title}: {term}'s description starts in the section's column, emoji too")
@@ -52,7 +57,10 @@ class HelpTests(unittest.TestCase):
                 info = canvas.help_view
                 lines = canvas.render(False).splitlines()
                 title_x = lines[info.y].index(f" {title} ") + 1
-                inside = [line[info.x + 1:info.x + info.width - 1] for line in lines[info.y + 1:info.y + info.height - 2]]
+                inside = [
+                    line[info.x + 1:info.x + info.width - 1]
+                    for line in lines[info.y + 1:info.y + info.height - 2]
+                ]
                 first = next(text for text in inside if text.strip())
                 self.assertEqual(title_x, info.x + 1 + len(first) - len(first.lstrip()), first)
                 self.assertEqual(title_x, info.x + 3)

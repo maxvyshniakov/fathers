@@ -2,13 +2,14 @@
 select-text keys."""
 from __future__ import annotations
 
-import view as _view
-
 import datetime
 import os
 import re
-import unittest
 from typing import Any
+import unittest
+
+import view as _view
+
 
 def judged(memory: dict[str, Any]) -> dict[str, Any]:
     """Memory facts with Slotfather's judgement of them, as its snapshot carries it (docs/contracts/slotfather.md):

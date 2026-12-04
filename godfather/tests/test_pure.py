@@ -7,12 +7,12 @@ import copy
 import datetime
 import json
 import re
-import unittest
 from typing import Any
+import unittest
 
-import view as _view
 from helpers import ROOT
 from test_goldens import goldens_tool
+import view as _view
 
 VIEWS = ROOT / "src" / "godfather" / "views"
 

@@ -5,14 +5,15 @@ new rows arrive; scrolled down, the rows above are counted and Home goes back to
 from __future__ import annotations
 
 import datetime
-import unittest
 from typing import Any, cast
+import unittest
 
 import helpers
 from helpers import logged, rows_of
 from test_state import entry, model
 
-from godfather import reducer, state as state_module, tui
+from godfather import reducer, tui
+from godfather import state as state_module
 from godfather.model import Dashboard
 from godfather.views import common, details, overview
 

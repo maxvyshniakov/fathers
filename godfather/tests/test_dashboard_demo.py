@@ -1,13 +1,13 @@
 """The navigation scene (the README media) advances recorded observations without inventing queue events."""
 import importlib.util
 import itertools
-import unittest
 from pathlib import Path
 from typing import Any
+import unittest
 from unittest.mock import patch
 
-import view as _view
 from helpers import ROOT
+import view as _view
 
 
 def load_demo() -> Any:

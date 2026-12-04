@@ -4,16 +4,19 @@ value (fathers#17), the selection by entry identity (fathers#21), the details' l
 apart from the refresh state (fathers#24), and the audit and UI state-machine regression cases."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
 import datetime
+from typing import Any
 import unittest
-from typing import Any, Callable, Optional
 
-import helpers  # noqa: F401 - src/ on sys.path
-import view as _view
+import helpers
 from test_settings import INTERVAL, SAFETY, SLOTS, THEME, PanelCase, Settings, idle
+import view as _view
 
-from godfather import actions, events as events_module, reducer, settings_layout, settings_model, state as state_module
+from godfather import actions, reducer, settings_layout, settings_model
+from godfather import events as events_module
+from godfather import state as state_module
 from godfather.layout import Rect
 
 
@@ -25,7 +28,7 @@ def entry(n: int, kind: str = "held", since: Any = None, **fields: Any) -> dict[
                      yieldable=False, yields=0, asked="", asked_at=None, idle_since=None), **fields)
 
 
-def model(holders: list[dict[str, Any]], waiters: Optional[list[dict[str, Any]]] = None, **fields: Any) -> dict[str, Any]:
+def model(holders: list[dict[str, Any]], waiters: list[dict[str, Any]] | None = None, **fields: Any) -> dict[str, Any]:
     now = datetime.datetime.now(datetime.UTC)
     return dict(dict(holders=holders, waiters=waiters or [], slots=8, cores=12, saved=False, averages=(1.0, 1.0, 1.0),
                      advice=dict(unleased_load=0, jobs=4, capacity=8), admission=3, memory_block=None,
@@ -39,7 +42,7 @@ class Case(unittest.TestCase):
         self.tool: Any = _view.fresh()
         self.addCleanup(_view.fresh)
 
-    def screen(self, found: Optional[dict[str, Any]] = None, width: int = 156, height: int = 43) -> Any:
+    def screen(self, found: dict[str, Any] | None = None, width: int = 156, height: int = 43) -> Any:
         """An app state over a drawn overview of `found` (three running, two waiting by default)."""
         found = found if found is not None else model([entry(n) for n in range(3)],
                                                       [entry(n, "waiting") for n in range(3, 5)])
@@ -86,7 +89,7 @@ class ModeTableTests(Case):
         def nothing(_: Any) -> object:
             return True
 
-        def overlay(kind: Optional[str], **fields: int) -> Check:
+        def overlay(kind: str | None, **fields: int) -> Check:
             return lambda state: (
                 state.ui.overlay is None
                 if kind is None
@@ -95,7 +98,7 @@ class ModeTableTests(Case):
                 and all(getattr(state.ui.overlay, name) == value for name, value in fields.items())
             )
 
-        def focus(name: str, shows: Optional[str] = None) -> Check:
+        def focus(name: str, shows: str | None = None) -> Check:
             return lambda state: state.ui.focus == name and (shows is None or state.ui.shows == shows)
 
         def scrolled_far(state: Any) -> object:
@@ -129,7 +132,7 @@ class ModeTableTests(Case):
         events = self.start(Mode.OVERVIEW_EVENTS).frame.tables["events"]
         page, last = events["visible"] - 1, events["count"] - events["visible"]
 
-        def cursor(index: int, offset: Optional[int]) -> Check:
+        def cursor(index: int, offset: int | None) -> Check:
             return lambda state: (self.tool.event_index(state), state.scroll.get("events")) == (index, offset)
 
         overview_base = {key: value for key, value in main.items() if key not in ("\r", "\n", "a")}
@@ -314,8 +317,14 @@ class ModeTableTests(Case):
 
         settings_edit_mode: dict[str, Row] = {
             "esc": ({"ui"}, [], lambda state: not state.ui.modal.editing),
-            "\r": ({"ui", "interval"}, ["remember"], lambda state: not state.ui.modal.editing and state.interval == 3.0),
-            "\n": ({"ui", "interval"}, ["remember"], lambda state: not state.ui.modal.editing and state.interval == 3.0),
+            "\r": (
+                {"ui", "interval"}, ["remember"],
+                lambda state: not state.ui.modal.editing and state.interval == 3.0,
+            ),
+            "\n": (
+                {"ui", "interval"}, ["remember"],
+                lambda state: not state.ui.modal.editing and state.interval == 3.0,
+            ),
             "\t": ({"ui", "interval"}, ["remember"], lambda state: not state.ui.modal.editing
                    and state.ui.modal.focus == ("godfather", "theme")),
             **{key: ({"ui"}, [], lambda state: state.ui.modal.buffer == "") for key in ("\x7f", "\b", "\x15")},
@@ -420,7 +429,9 @@ class ModeTableTests(Case):
                 reply={"v": 1, "tool": "slotfather", "writable": True, "status": [{"label": "queue", "value": "/q"}],
                        "sections": [{"id": "order", "settings": rows}]},
             )
-            state = dataclasses.replace(state, interval=2.0, frame= dataclasses.replace(state.frame, width=90, height=16))
+            state = dataclasses.replace(
+                state, interval=2.0, frame=dataclasses.replace(state.frame, width=90, height=16),
+            )
             panel = settings_model.Panel(
                 sections=(section,),
                 focus=("godfather", "interval"),
@@ -1069,7 +1080,9 @@ class NoticeTests(Case):
         class Screen(tool.Screen):
             def settings_sections(self) -> Any:
                 asked.append(threading.current_thread())
-                return [settings_model.Section("slotfather", problem="slotfather settings: capacity.json is unreadable")]
+                return [
+                    settings_model.Section("slotfather", problem="slotfather settings: capacity.json is unreadable"),
+                ]
 
         live = tool.Live(0, 1, Screen(), 1.0, "auto")
         self.addCleanup(live.close)

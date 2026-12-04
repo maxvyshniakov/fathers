@@ -8,6 +8,7 @@ import fcntl
 import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
@@ -15,9 +16,8 @@ import subprocess
 import sys
 import tempfile
 import termios
-import unittest
-from pathlib import Path
 from typing import Any
+import unittest
 
 from helpers import ROOT
 import terminal

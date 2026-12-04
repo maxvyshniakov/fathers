@@ -1,22 +1,22 @@
 """The event schema v1 validator: SPEC.md's examples pass strict, every schema rule has a failing fixture."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import io
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
-import unittest
-from contextlib import redirect_stdout
-from pathlib import Path
 from typing import Any
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent / "common"))
 
-import eventcheck  # noqa: E402  common/eventcheck.py, the shared validator
+import eventcheck
 
 FIXTURES = ROOT / "tests" / "fixtures" / "events"
 VALID: dict[str, Any] = {

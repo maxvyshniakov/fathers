@@ -9,26 +9,27 @@ adapter reads it, capabilities and a `settings --json` reply, with scene.json ho
 summaries the scene recorded, and CHANGELOG.md the changelog the changelog screen shows, so a new entry in the real
 one changes no golden. tests/goldens/ holds plain text (`.txt`) for every layout scene and exact escape sequences in
 the owner's two themes (`.seti.ansi`, Seti dark; `.prolight.ansi`, Pro Light) for the curated palette-representative
-subset (`COLOUR_SCENES`): the overview wide
-(156×43), at 100 and at 76 columns (one column), short (156×20 and 100×30), the help and Settings overlays, and what's new
-(fathers#102); and, from tests/fixtures/expected/ (the scene with lease ids, expected runs and an event log of an
-outlier and slower trends, fathers#108), the overview at 100 columns with an overrun lease and with a waiter
-selected; and the overview with Tab's focus on EVENTS, and at 76 columns on DETAILS (fathers#139).
+subset (`COLOUR_SCENES`): the overview wide (156×43), at 100 and at 76 columns (one column), short (156×20 and
+100×30), the help and Settings overlays, and what's new (fathers#102); and, from tests/fixtures/expected/ (the scene
+with lease ids, expected runs and an event log of an outlier and slower trends, fathers#108), the overview at 100
+columns with an overrun lease and with a waiter selected; and the overview with Tab's focus on EVENTS, and at 76
+columns on DETAILS (fathers#139).
 tests/fixtures/news/ is what the tools answer for what's new (`changelog --json`, or only their
 version); the overview screens have everything read (the footer muted), the `unread-` ones and what's new have
 Slotfather's newest release unread.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 import contextlib
 import datetime as dt
 import importlib.util
 import json
 import os
+from pathlib import Path
 import sys
 import time
-from pathlib import Path
-from typing import Any, Iterable, Iterator, cast
+from typing import Any, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -407,7 +408,8 @@ def render(name: str, theme: str | None) -> str:
     the lanes and the chart's window go in as data, the theme and marks with the canvas, the commit what's new shows as
     an argument. No module is patched (fathers#138); the only thing set from outside is the process environment
     (environment(): the fixture folder, the time zone and the terminal's colours), which is what the tools read."""
-    from godfather import app, entries, events, overlay_text, reducer, state, theme as themes, tui
+    from godfather import app, entries, events, overlay_text, reducer, state, tui
+    from godfather import theme as themes
     from godfather.adapters import slotfather as adapter
     from godfather.views import common, overview
 
@@ -422,7 +424,7 @@ def render(name: str, theme: str | None) -> str:
             event = int(row or 0)
             if folder_name:
                 overlay = folder_name
-    if overlay == "expected" or overlay == "mixed-all":
+    if overlay in {"expected", "mixed-all"}:
         overlay = {"expected": "expected:0", "mixed-all": "mixed:all"}[overlay]
     folder, found_filter = SCENE, None
     if overlay and overlay.startswith("expected"):
@@ -478,16 +480,18 @@ def render(name: str, theme: str | None) -> str:
         opened = reducer.open_page(state.settle(state.AppState(model=model, tools=tools), 0.0)[0], page)
         canvas = tui.Canvas(width, height, palette, common.marks_for(False))
         canvas.focus = opened.ui.focus if page != "overview" else focus
+        page_row = state.page_index(opened, opened.ui.page) if opened.ui.page != "overview" else None
         overview.dashboard_draw(canvas, model, selected, shown, cwd="~/straylight", news=found, read=read,
                                 moment=moment, events_filter=found_filter, event=event, tools=tools,
-                                page=opened.ui.page,
-                                page_row=state.page_index(opened, opened.ui.page) if opened.ui.page != "overview" else None)
+                                page=opened.ui.page, page_row=page_row)
         return canvas.render(theme is not None)
 
 
 # fathers#156: MACHINE alone, for each reason the queue admits nothing (and one where it admits): its border says why
 ADMISSION: dict[str, dict[str, Any]] = {
-    "full": {"holders": [{"kind": "held", "label": "build", "count": 4}, {"kind": "held", "label": "gate", "count": 4}]},
+    "full": {
+        "holders": [{"kind": "held", "label": "build", "count": 4}, {"kind": "held", "label": "gate", "count": 4}],
+    },
     "whole-machine": {"holders": [{"kind": "held", "label": "dg-striped perf JS parity vs CSS parity", "count": 8}]},
     "queue-ahead": {"used": 6, "free": 2, "waiters": [{"kind": "waiting", "count": 4}]},
     "draining": {"slots": 4, "used": 6, "free": 0, "draining": 2},
@@ -505,7 +509,8 @@ def admission_screen(name: str, theme: str | None) -> str:
     """MACHINE at 72x13 over a model whose queue admits nothing for one reason (ADMISSION)."""
     import datetime as dt
 
-    from godfather import theme as themes, tui
+    from godfather import theme as themes
+    from godfather import tui
     from godfather.layout import Rect
     from godfather.model import Dashboard
     from godfather.views import common, machine
@@ -528,16 +533,21 @@ def admission_screen(name: str, theme: str | None) -> str:
 # fathers#203: MACHINE while the load outside leases is high, its chart's place naming the processes behind it, beside
 # the gauges and under them
 UNLEASED: dict[str, tuple[int, int]] = {"side": (72, 7), "stacked": (50, 11)}
-UNLEASED_TOP = [(812, 312.4, 2_516_582, "com.apple.Virtualization.VirtualMachine"),
-                (9120, 148.0, 1_153_434, "Google Chrome Helper (Renderer)"), (433, 61.2, 655_360, "Code Helper (Plugin)"),
-                (77, 12.5, 92_160, "WindowServer"), (1500, 4.0, 307_200, "Slack")]
+UNLEASED_TOP = [
+    (812, 312.4, 2_516_582, "com.apple.Virtualization.VirtualMachine"),
+    (9120, 148.0, 1_153_434, "Google Chrome Helper (Renderer)"),
+    (433, 61.2, 655_360, "Code Helper (Plugin)"),
+    (77, 12.5, 92_160, "WindowServer"),
+    (1500, 4.0, 307_200, "Slack"),
+]
 
 
 def unleased_screen(name: str, theme: str | None) -> str:
     """MACHINE alone over a model whose unleased load is high, with the top unleased processes (UNLEASED)."""
     import datetime as dt
 
-    from godfather import theme as themes, tui
+    from godfather import theme as themes
+    from godfather import tui
     from godfather.layout import Rect
     from godfather.model import Dashboard
     from godfather.views import common, machine

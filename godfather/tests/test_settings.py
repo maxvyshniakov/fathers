@@ -11,18 +11,19 @@ import copy
 import dataclasses
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from typing import Any, cast
 import unittest
-from pathlib import Path
-from typing import Any, Optional, cast
 from unittest import mock
 
 from helpers import FakeSlotfather, FakeTool
 
-from godfather import app, reducer, settings_layout, settings_model, settings_schema, state as state_module, tui
+from godfather import app, reducer, settings_layout, settings_model, settings_schema, tui
+from godfather import state as state_module
 from godfather.model import Dashboard
 from godfather.text import span
 from godfather.views import settings as settings_view
@@ -104,7 +105,7 @@ class Settings:
     settings call it asks for carried out at once (app.Screen.settings_call) and its answer sent back."""
 
     def __init__(self, clock: Clock, interval: float = 1.0, theme: str = "auto",
-                 model: Optional[dict[str, Any]] = None, width: int = 90, height: int = 40) -> None:
+                 model: dict[str, Any] | None = None, width: int = 90, height: int = 40) -> None:
         self.clock, self.screen = clock, app.Screen()
         self.deferred = False  # True: settings calls wait in `waiting` until answer() (a slow tool, the live worker)
         self.waiting: list[Any] = []
@@ -143,8 +144,8 @@ class Settings:
         self.clock.now += seconds
         return self.send(state_module.Tick())
 
-    def show(self, model: Optional[dict[str, Any]] = None, width: Optional[int] = None,
-             height: Optional[int] = None) -> None:
+    def show(self, model: dict[str, Any] | None = None, width: int | None = None,
+             height: int | None = None) -> None:
         """The model and screen size the next keys see, as a new snapshot and a drawn frame give them."""
         if model is not None:
             self.state = dataclasses.replace(self.state, model=model)
@@ -166,15 +167,15 @@ class Settings:
     def geometry(self) -> settings_layout.Geometry:
         return settings_layout.geometry(self.panel, self.context())
 
-    def canvas(self, model: Optional[dict[str, Any]] = None, width: Optional[int] = None,
-               height: Optional[int] = None) -> tui.Canvas:
+    def canvas(self, model: dict[str, Any] | None = None, width: int | None = None,
+               height: int | None = None) -> tui.Canvas:
         self.show(model, width, height)
         canvas = tui.Canvas(self.state.frame.width, self.state.frame.height)
         settings_view.draw(canvas, self.panel, self.context())
         return canvas
 
-    def text(self, model: Optional[dict[str, Any]] = None, width: Optional[int] = None,
-             height: Optional[int] = None) -> str:
+    def text(self, model: dict[str, Any] | None = None, width: int | None = None,
+             height: int | None = None) -> str:
         """The panel's own rows of the rendered screen, as text."""
         canvas = self.canvas(model, width, height)
         y, x, h, w = self.geometry().rect
@@ -234,7 +235,7 @@ class PanelCase(unittest.TestCase):
             path.write_text(text + "\n")
         self.assertEqual(path.read_text(), text + "\n", f"{path.name} differs; SNAPSHOT_UPDATE=1 rewrites it")
 
-    def saved_capacity(self) -> Optional[dict[str, Any]]:
+    def saved_capacity(self) -> dict[str, Any] | None:
         return self.fake.read()["capacity"]
 
     def saved_order(self) -> dict[str, Any]:
@@ -1330,7 +1331,7 @@ class CompatibilityTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def write_provider(self, tool: str, reply: Any, replies: Optional[dict[str, Any]] = None) -> None:
+    def write_provider(self, tool: str, reply: Any, replies: dict[str, Any] | None = None) -> None:
         folder = self.root / tool
         folder.mkdir(parents=True, exist_ok=True)
         capabilities = {"v": 1, "tool": tool, "version": "0.1.5", "dashboard": {
@@ -1383,7 +1384,9 @@ class CompatibilityTests(unittest.TestCase):
                 if row["key"].startswith("order."):
                     row["revision"] = "rev-older-order-2"
         self.write_provider("slotfather", slot_doc, {
-            "settings check order.idle_cpu 0.3 --json": {"code": 0, "json": {"ok": True, "error": None, "preview": None}},
+            "settings check order.idle_cpu 0.3 --json": {
+                "code": 0, "json": {"ok": True, "error": None, "preview": None},
+            },
             "settings set order.idle_cpu 0.3 --revision rev-older-order --json": {"code": 0, "json": updated_slot},
         })
         self.write_provider("lanefather", lane_doc)

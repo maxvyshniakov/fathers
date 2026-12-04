@@ -61,11 +61,11 @@ def fresh() -> Any:
     """Every module reloaded, in import order, so module state (theme, marks, what's new) starts over."""
     modules: list[ModuleType] = []
     for name in ("godfather.theme", "godfather.keys", "godfather.tui", "godfather.layout", "godfather.widgets",
-                 "godfather.news", "godfather.views.common", "godfather.views.queue", "godfather.views.events", "godfather.views.details",
-                 "godfather.views.machine", "godfather.overlay_text", "godfather.views.overlays", "godfather.settings_schema",
-                 "godfather.settings_model", "godfather.settings_layout",
-                 "godfather.views.settings", "godfather.views.overview", "godfather.state", "godfather.reducer",
-                 "godfather.app"):
+                 "godfather.news", "godfather.views.common", "godfather.views.queue", "godfather.views.events",
+                 "godfather.views.details", "godfather.views.machine", "godfather.overlay_text",
+                 "godfather.views.overlays", "godfather.settings_schema", "godfather.settings_model",
+                 "godfather.settings_layout", "godfather.views.settings", "godfather.views.overview",
+                 "godfather.state", "godfather.reducer", "godfather.app"):
         importlib.reload(importlib.import_module(name))
     for name in NAMES:
         modules.append(importlib.import_module(name))

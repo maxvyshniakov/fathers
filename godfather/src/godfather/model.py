@@ -6,15 +6,16 @@ Past the adapter the screen reads these shapes and nothing else of the tools' JS
 Python 3.9 has no NotRequired: a shape's optional keys are a `total=False` subclass of its required ones."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import datetime
-from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict, Union
+from typing import Any, Literal, TypedDict
 
-Moment = Optional[datetime.datetime]
-TreeRow = Tuple[int, float, int, str]  # pid, cpu %, rss KB, name
-PsRow = Tuple[int, int, float, int, str]  # pid, parent pid, cpu %, rss KB, name: a row of `ps` (fathers#203)
+Moment = datetime.datetime | None
+TreeRow = tuple[int, float, int, str]  # pid, cpu %, rss KB, name
+PsRow = tuple[int, int, float, int, str]  # pid, parent pid, cpu %, rss KB, name: a row of `ps` (fathers#203)
 
 
-def missing(raw: Mapping[str, Any], required: Tuple[str, ...]) -> Optional[str]:
+def missing(raw: Mapping[str, Any], required: tuple[str, ...]) -> str | None:
     """The first of `required` that `raw` lacks or holds as null, None when it has them all."""
     return next((key for key in required if raw.get(key) is None), None)
 
@@ -37,35 +38,35 @@ class _Request(TypedDict):
     pid: int
     procs: int
     yields: int
-    cpu: Optional[float]
+    cpu: float | None
     rss: int
-    tree: List[TreeRow]
+    tree: list[TreeRow]
     queue: str
     label: str
     cmd: str
     meta: str
     workdir: str
     asked: str
-    context: Dict[str, Any]
+    context: dict[str, Any]
     priority: str
     since: Moment
     granted: Moment
     asked_at: Moment
     idle_since: Moment
     est_start: Moment
-    lease_id: Optional[str]
-    expected: Optional[Expected]
+    lease_id: str | None
+    expected: Expected | None
     overrun: bool
-    start: Optional[str]
+    start: str | None
     style: str  # the holder colour, the app's: `legacy` and `text` until it assigns one
 
 
 class Request(_Request, total=False):
     """A QUEUE row: a running lease or a waiting request."""
-    ticket: Optional[str]
+    ticket: str | None
     lock: str  # the lock this lease waits on, if any
-    served: Optional[str]
-    reprioritized: Optional[str]
+    served: str | None
+    reprioritized: str | None
     yieldable: bool
     passable: bool
     all: bool
@@ -76,7 +77,7 @@ class Request(_Request, total=False):
 # The keys a request must carry in the snapshot; the others have defaults (docs/contracts/slotfather.md, item)
 REQUEST_REQUIRED = ("kind", "count", "pid", "procs", "yields", "rss")
 
-HistoryStep = Tuple[datetime.datetime, datetime.datetime, int]  # held slots from start to end
+HistoryStep = tuple[datetime.datetime, datetime.datetime, int]  # held slots from start to end
 
 
 class _Dashboard(TypedDict):
@@ -85,44 +86,44 @@ class _Dashboard(TypedDict):
     slots: int
     cores: int
     saved: bool
-    basis: Dict[str, Any]
-    averages: Tuple[float, ...]
+    basis: dict[str, Any]
+    averages: tuple[float, ...]
     draining: int
-    advice: Dict[str, Any]
-    holders: List[Request]
-    waiters: List[Request]
+    advice: dict[str, Any]
+    holders: list[Request]
+    waiters: list[Request]
     used: int
     free: int
-    memory_block: Optional[str]
-    admission: Optional[int]
+    memory_block: str | None
+    admission: int | None
     order: str
     start: Moment
     reserved: Moment
     limit: float
-    memory: Dict[str, Any]
-    history: List[HistoryStep]
-    events: List[Dict[str, Any]]
+    memory: dict[str, Any]
+    history: list[HistoryStep]
+    events: list[dict[str, Any]]
     updated: datetime.datetime
     overtake_window: float
-    host: Optional[str]
+    host: str | None
 
 
 class Dashboard(_Dashboard, total=False):
     """The overview's model: Slotfather's dashboard block decoded, plus what the app adds each load."""
     installed: Any
-    sources: List[Tuple[str, str]]
-    events_skipped: Dict[str, Dict[str, int]]  # lines skipped per source and why
-    fresh_sources: List[str]
+    sources: list[tuple[str, str]]
+    events_skipped: dict[str, dict[str, int]]  # lines skipped per source and why
+    fresh_sources: list[str]
     uid: int
-    actions: List[str]
+    actions: list[str]
     events_note: str
     stale_since: datetime.datetime
     history_window: float  # the chart's span, set only by the demo scene and its goldens
-    unleased_top: List[TreeRow]  # MACHINE's top processes outside leases while unleased load is high (fathers#203)
+    unleased_top: list[TreeRow]  # MACHINE's top processes outside leases while unleased load is high (fathers#203)
     # fathers#206: why CPU load or the expected-peak memory budget holds new leases beside running ones; the adapter
     # always sets them (None from an older Slotfather), models drawn by tests and the demo may leave them out
-    load_block: Optional[str]
-    memory_budget_block: Optional[str]
+    load_block: str | None
+    memory_budget_block: str | None
 
 
 DASHBOARD_REQUIRED = ("slots", "cores", "used", "free", "advice", "memory", "overtake_window")
@@ -131,18 +132,18 @@ ADVICE_REQUIRED = ("unleased_load",)  # what MACHINE's border reads of `advice`
 
 # Lanefather: `lanefather status --json` (docs/contracts/lanefather.md); a missing field reads as empty
 
-LaneKey = Tuple[str, str]  # (the project's state directory, the lane id)
+LaneKey = tuple[str, str]  # (the project's state directory, the lane id)
 
 
 class Ticket(TypedDict):
-    number: Optional[str]
-    url: Optional[str]
+    number: str | None
+    url: str | None
 
 
 class Receipt(TypedDict):
     status: str
-    tree_match: Optional[bool]
-    path: Optional[str]
+    tree_match: bool | None
+    path: str | None
 
 
 class Review(TypedDict):
@@ -156,49 +157,49 @@ class Lane(TypedDict):
     key: LaneKey
     project: str
     state_dir: str
-    repository: Optional[str]
-    checkout: Optional[str]  # its project's main checkout: the project a Spawnfather lane owner names
+    repository: str | None
+    checkout: str | None  # its project's main checkout: the project a Spawnfather lane owner names
     status: str
     ticket: Ticket
-    branch: Optional[str]
-    base: Optional[str]
-    worktree: Optional[str]
-    claims: List[str]
-    after: List[str]
+    branch: str | None
+    base: str | None
+    worktree: str | None
+    claims: list[str]
+    after: list[str]
     created: Moment
     receipt: Receipt
-    post_merge: Optional[str]
+    post_merge: str | None
     review: Review
-    logs: Dict[str, str]
+    logs: dict[str, str]
     outcome: Any
 
 
 class Gate(TypedDict):
-    status: Optional[str]
-    sha: Optional[str]
+    status: str | None
+    sha: str | None
     at: Moment
 
 
 class _Project(TypedDict):
     project: str
     state_dir: str
-    repository: Optional[str]
-    checkout: Optional[str]  # its main checkout's real path (Lanefather `checkout`); None from an older Lanefather
-    lanes: List[Lane]
+    repository: str | None
+    checkout: str | None  # its main checkout's real path (Lanefather `checkout`); None from an older Lanefather
+    lanes: list[Lane]
 
 
 class Project(_Project, total=False):
     """A registered project: its lanes, or the error that kept them from being read."""
     error: str
-    cap: Optional[int]
+    cap: int | None
     active: int
     planned: int
-    gate: Optional[Gate]
+    gate: Gate | None
 
 
 class Lanes(TypedDict):
     time: Moment
-    projects: List[Project]
+    projects: list[Project]
 
 
 class LaneRow(Lane):
@@ -211,79 +212,79 @@ class ProjectRow(TypedDict):
     kind: Literal["project"]
     project: str
     state_dir: str
-    error: Optional[str]
+    error: str | None
     active: int
-    cap: Optional[int]
+    cap: int | None
     count: int
 
 
-LaneTableRow = Union[ProjectRow, LaneRow]
+LaneTableRow = ProjectRow | LaneRow
 
 
 # Spawnfather: `spawnfather status --json` (docs/contracts/spawnfather.md); a missing field reads as empty
 
 class Resource(TypedDict):
-    kind: Optional[str]
-    id: Optional[str]
-    name: Optional[str]
+    kind: str | None
+    id: str | None
+    name: str | None
 
 
 class Entry(TypedDict):
     """An owned entry."""
     id: str
-    key: Tuple[str, str]  # ("entry", id)
+    key: tuple[str, str]  # ("entry", id)
     kind: Literal["entry"]
     phase: str
     owner: str
-    session: Optional[str]
-    agent: Optional[str]
-    lane: Optional[str]
-    owner_kind: Optional[str]  # claude · codex · shell · lane; None from an older Spawnfather
-    lane_project: Optional[str]  # a lane owner's project (its main checkout), or a tagged entry's lane's
-    owner_alive: Optional[bool]
+    session: str | None
+    agent: str | None
+    lane: str | None
+    owner_kind: str | None  # claude · codex · shell · lane; None from an older Spawnfather
+    lane_project: str | None  # a lane owner's project (its main checkout), or a tagged entry's lane's
+    owner_alive: bool | None
     age: float
-    ttl: Optional[float]
+    ttl: float | None
     ttl_left: float
     no_ttl: bool
-    keep: Optional[str]
-    pid: Optional[int]
-    pgid: Optional[int]
-    processes: Optional[int]
-    label: Optional[str]
-    mode: Optional[str]
-    cwd: Optional[str]
-    argv: List[str]
-    log: Optional[str]
-    resource: Optional[Resource]
+    keep: str | None
+    pid: int | None
+    pgid: int | None
+    processes: int | None
+    label: str | None
+    mode: str | None
+    cwd: str | None
+    argv: list[str]
+    log: str | None
+    resource: Resource | None
     state: str  # running · orphan · expired
 
 
 class Unowned(TypedDict):
     """A process the last sweep found that no entry owns."""
     kind: Literal["unowned"]
-    key: Tuple[str, int, str]  # ("pid", pid, start)
+    key: tuple[str, int, str]  # ("pid", pid, start)
     pid: int
     start: str
     cmd: str
-    cwd: Optional[str]
-    root: Optional[str]
+    cwd: str | None
+    root: str | None
     why: str
-    age: Optional[float]
-    alive: Optional[bool]
+    age: float | None
+    alive: bool | None
 
 
 class UnownedResource(TypedDict):
     """A resource the last sweep found that no entry owns (a worktree, a browser session)."""
     kind: Literal["resource"]
-    key: Tuple[str, str, str]  # ("resource", kind, id)
+    key: tuple[str, str, str]  # ("resource", kind, id)
     resource_kind: str
     id: str
-    name: Optional[str]
+    name: str | None
     why: str
-    branch: Optional[str]
-    repo: Optional[str]
-    age: Optional[float]
-    size: Optional[float]
+    branch: str | None
+    repo: str | None
+    age: float | None
+    size: float | None
 
 
 class Separator(TypedDict):
@@ -292,22 +293,22 @@ class Separator(TypedDict):
     label: str
 
 
-ProcessRow = Union[Entry, Unowned, UnownedResource]
-ProcessTableRow = Union[Entry, Separator, Unowned, UnownedResource]
+ProcessRow = Entry | Unowned | UnownedResource
+ProcessTableRow = Entry | Separator | Unowned | UnownedResource
 
 
 class Sweep(TypedDict):
-    time: Optional[str]
+    time: str | None
     result: Any
 
 
 class Processes(TypedDict):
     time: Moment
-    entries: List[Entry]
-    unowned: List[Unowned]
-    unowned_resources: List[UnownedResource]
+    entries: list[Entry]
+    unowned: list[Unowned]
+    unowned_resources: list[UnownedResource]
     sweep: Sweep
-    errors: List[str]
+    errors: list[str]
 
 
 # Tokenfather: `tokenfather status --json` (tokenfather/report.py build_status)
@@ -334,4 +335,4 @@ class TokenLane(TypedDict):
 class TokenUsage(TypedDict):
     v: int
     today: TokenToday
-    lanes: List[TokenLane]
+    lanes: list[TokenLane]

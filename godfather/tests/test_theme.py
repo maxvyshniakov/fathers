@@ -1,19 +1,17 @@
 """Dashboard colours from the terminal's theme (#14): tokens, mixed surfaces, holder colours and the chart gradient."""
 from __future__ import annotations
 
-import view as _view
-
 import itertools
 import os
 import re
 import select
-import unittest
 from typing import Any
+import unittest
 from unittest import mock
 
-from godfather import settings_model
-from godfather import theme
+import view as _view
 
+from godfather import settings_model, theme
 
 LIGHT_BG, LIGHT_FG = (0xFD, 0xFC, 0xFA), (0x2A, 0x2A, 0x2A)
 DARK_BG, DARK_FG = (0x28, 0x2C, 0x34), (0xFF, 0xFF, 0xFF)
@@ -52,7 +50,7 @@ class ColourTests(unittest.TestCase):
         self.assertAlmostEqual(21, theme.contrast((0, 0, 0), (255, 255, 255)))
         self.assertAlmostEqual(1, theme.contrast(DARK_BG, DARK_BG))
         self.assertEqual(theme.contrast(LIGHT_BG, DARK_BG), theme.contrast(DARK_BG, LIGHT_BG))
-        self.assertAlmostEqual(4.54, theme.contrast((118, 118, 118), (255, 255, 255)), places=2)  # #767676, the WCAG AA grey
+        self.assertAlmostEqual(4.54, theme.contrast((118, 118, 118), (255, 255, 255)), places=2)  # #767676 WCAG AA grey
         self.assertTrue(theme.is_light(LIGHT_BG))
         self.assertFalse(theme.is_light(DARK_BG))
 
@@ -72,9 +70,9 @@ REFERENCES = {"light": (0xFD, 0xFC, 0xFA), "dark": (0x1E, 0x1E, 0x1E)}
 RESERVED = {"light": [hexes("#0969da #cf222e #4d2d00"), hexes("#0000ee #cd0000 #cdcd00"),
                       hexes("#4078f2 #e45649 #c18401"), hexes("#3b75ff #e5492b #c6c440")],  # GitHub Light, xterm,
             # One Light, Pro Light
-            "dark": [hexes("#81a2be #cc6666 #f0c674"), hexes("#61afef #e06c75 #e5c07b"), hexes("#0000ee #cd0000 #cdcd00"),
-                     hexes("#bd93f9 #ff5555 #f1fa8c"), hexes("#89b4fa #f38ba8 #f9e2af"),
-                     hexes("#43a5d5 #c22832 #e0c64f")]}  # Ghostty, One Dark, xterm, Dracula, Catppuccin Mocha, Seti
+            "dark": [hexes("#81a2be #cc6666 #f0c674"), hexes("#61afef #e06c75 #e5c07b"),
+                     hexes("#0000ee #cd0000 #cdcd00"), hexes("#bd93f9 #ff5555 #f1fa8c"),
+                     hexes("#89b4fa #f38ba8 #f9e2af"), hexes("#43a5d5 #c22832 #e0c64f")]}
 # The owner's pick (2026-11-11), "Neon": OKLCH hues in the order holders get them
 ORDER = ["hot pink", "orange", "acid green", "spring teal", "cyan", "electric violet", "magenta", "green"]
 NEON_HUES = [350, 68, 138, 172, 205, 288, 318, 152]
@@ -98,7 +96,9 @@ class HolderColourTests(unittest.TestCase):
                         self.assertGreaterEqual(ink[0], fill[0] - 0.005, f"{holder}: never darker on a dark one")
                     self.assertLessEqual(ink[1], theme.INK_CHROMA + 0.005, f"{holder}: the ink's chroma is capped")
                     # sRGB's violet is narrow up there: a nudge lighter still keeps a clear tint
-                    self.assertGreater(fill[1], 0.07 if fill[0] > 0.8 else 0.1, f"{holder}: a vivid fill, not a muddy one")
+                    self.assertGreater(
+                        fill[1], 0.07 if fill[0] > 0.8 else 0.1, f"{holder}: a vivid fill, not a muddy one",
+                    )
                     self.assertTrue(0.66 <= fill[0] <= 0.87, f"{holder}: the fill's lightness, or a nudge from it")
 
     def test_every_ink_reads_at_four_point_six_to_one(self) -> None:
@@ -118,7 +118,9 @@ class HolderColourTests(unittest.TestCase):
                 for holder in holders:
                     self.assertGreaterEqual(theme.distance(holder.fill, blue), theme.RESERVED_APART, f"{holder}: focus")
                     self.assertGreaterEqual(theme.distance(holder.fill, red), theme.RESERVED_APART, f"{holder}: over")
-                    self.assertGreaterEqual(theme.distance(holder.fill, yellow), theme.RESERVED_APART, f"{holder}: idle")
+                    self.assertGreaterEqual(
+                        theme.distance(holder.fill, yellow), theme.RESERVED_APART, f"{holder}: idle",
+                    )
                 for first, second in itertools.combinations(holders, 2):
                     self.assertGreaterEqual(theme.distance(first.fill, second.fill), theme.HOLDER_APART - 1e-9)
                 self.assertEqual(8, len(holders), "these palettes leave room for every hue")
@@ -157,7 +159,7 @@ class HolderColourTests(unittest.TestCase):
         fills = [found.styles[f"f{n}"][0] for n in range(found.holders())]
         self.assertEqual([plain.styles[f"f{n}"][0] for n in range(plain.holders())], fills)
         for background in (REFERENCES["light"], REFERENCES["dark"]):
-            tokens = theme.resolve("auto", None, {"SLOTFATHER_TERMINAL_BG": "#%02x%02x%02x" % background})
+            tokens = theme.resolve("auto", None, {"SLOTFATHER_TERMINAL_BG": "#{:02x}{:02x}{:02x}".format(*background)})
             for fill in (tokens.styles[f"f{n}"][0] for n in range(tokens.holders())):
                 for name in ("accent", "bad", "warn"):
                     self.assertGreaterEqual(theme.distance(cast_rgb(fill), cast_rgb(tokens.styles[name][0])),
@@ -204,7 +206,9 @@ class MutedTests(unittest.TestCase):
         self.assertEqual(8, theme.resolve("auto", theme.Answers(), {}).styles["dim"][0])
         self.assertEqual(8, theme.resolve("terminal", answered(fg=fg, bg=bg), {}).styles["dim"][0])
         self.assertEqual((245, "d"), theme.resolve("builtin", answered(fg=fg, bg=bg), {}).styles["dim"])
-        explicit = theme.resolve("auto", None, {"SLOTFATHER_TERMINAL_BG": "#111213", "SLOTFATHER_TERMINAL_FG": "#cacecd"})
+        explicit = theme.resolve(
+            "auto", None, {"SLOTFATHER_TERMINAL_BG": "#111213", "SLOTFATHER_TERMINAL_FG": "#cacecd"},
+        )
         self.assertEqual(theme.muted(fg, bg), explicit.styles["dim"][0], "the environment's colours too")
 
     def test_a_scheme_switch_recomputes_it(self) -> None:
@@ -232,8 +236,8 @@ class MutedTests(unittest.TestCase):
             line = canvas.lines(True)[2]
             dim = cast_rgb(tool.current_theme.styles["dim"][0])
             drawn = cast_rgb(tool.current_theme.styles["frame"][0])
-            self.assertTrue(line.startswith("\x1b[0;38;2;%d;%d;%dm" % drawn + "│"), line[:40])
-            self.assertIn("\x1b[0;38;2;%d;%d;%dm" % dim + "label", line, "muted text in its own colour")
+            self.assertTrue(line.startswith("\x1b[0;38;2;{};{};{}m".format(*drawn) + "│"), line[:40])
+            self.assertIn("\x1b[0;38;2;{};{};{}m".format(*dim) + "label", line, "muted text in its own colour")
             self.assertLess(theme.contrast(drawn, bg), theme.contrast(dim, bg), "the frame paler than muted text")
             self.assertGreaterEqual(theme.contrast(drawn, bg), 2.5, "but at least 2.5:1")
         finally:
@@ -460,7 +464,9 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual((None, "░", "outline", "none", False),
                              (found.selection, found.track, found.free, found.source, found.light))
             self.assertEqual((8, 8), (found.styles["track"][0], found.styles["free"][0]))
-            self.assertEqual([h.ink for h in theme.holder_pairs(None, False)], [found.styles[f"h{n}"][0] for n in range(8)])
+            self.assertEqual(
+                [h.ink for h in theme.holder_pairs(None, False)], [found.styles[f"h{n}"][0] for n in range(8)],
+            )
         hinted = theme.Answers()
         hinted.feed("\x1b[?997;2n")
         self.assertTrue(theme.resolve("auto", hinted, {}).light, "a light-scheme notification picks the light set")
@@ -526,8 +532,8 @@ class DrawingTests(unittest.TestCase):
                     self.assertEqual(dim, drawn, "without our muted colour: the same token")
 
     def test_the_selection_is_the_mixed_colour_or_bold(self) -> None:
-        for environ, expect in ((LIGHT_ENV, "48;2;%d;%d;%d" % theme.mix(LIGHT_BG, LIGHT_FG, 0.10)),
-                                (DARK_ENV, "48;2;%d;%d;%d" % theme.mix(DARK_BG, DARK_FG, 0.10))):
+        for environ, expect in ((LIGHT_ENV, "48;2;{};{};{}".format(*theme.mix(LIGHT_BG, LIGHT_FG, 0.10))),
+                                (DARK_ENV, "48;2;{};{};{}".format(*theme.mix(DARK_BG, DARK_FG, 0.10)))):
             self.tool.set_theme(theme.resolve("auto", None, environ))
             self.assertEqual(f"\x1b[0;{expect}m", self.tool.sgr("text", True), "selected text keeps its colour")
             self.assertNotIn("56;62;74", self.tool.sgr("h0", True))
@@ -566,8 +572,12 @@ class DrawingTests(unittest.TestCase):
         import dataclasses
         import inspect
 
-        self.assertIs(inspect.Parameter.empty, inspect.signature(self.tool.dashboard_colours).parameters["count"].default)
-        self.assertIs(dataclasses.MISSING, {f.name: f for f in dataclasses.fields(self.tool.ModelLoaded)}["colours"].default)
+        self.assertIs(
+            inspect.Parameter.empty, inspect.signature(self.tool.dashboard_colours).parameters["count"].default,
+        )
+        self.assertIs(
+            dataclasses.MISSING, {f.name: f for f in dataclasses.fields(self.tool.ModelLoaded)}["colours"].default,
+        )
         builtin = theme.resolve("builtin", None, {})
         found = {"holders": [dict(key=n, kind="held") for n in range(8)], "waiters": [], "events": []}
         state, _ = self.tool.reduce(self.tool.AppState(), self.tool.ModelLoaded(found, builtin.holders()), 0.0)

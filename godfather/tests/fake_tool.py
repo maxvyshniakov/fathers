@@ -63,7 +63,8 @@ SPAWN_ENVIRONMENT = (("SPAWNFATHER_STATE", "State directory", "Where entries, lo
                      ("SPAWNFATHER_SCRATCH_ROOTS", "Extra scratch roots",
                       "Directories (colon-separated) the sweep treats like an agent's scratchpad."),
                      ("SPAWNFATHER_CLAUDE_SESSIONS", "Claude Code sessions", "Claude Code's live-session registry."),
-                     ("SPAWNFATHER_LANE_RECORDS", "Lane records", "Where the lane of a working directory is looked up."))
+                     ("SPAWNFATHER_LANE_RECORDS", "Lane records",
+                      "Where the lane of a working directory is looked up."))
 STATUS = {"lanefather": [("settings", "/fake/config/lanefather/settings.json"),
                          ("events", "/fake/state/lanefather/events.jsonl"),
                          ("projects", "2 registered in /fake/state/lanefather/projects.json")],

@@ -2,21 +2,22 @@
 put while scrolled, the footer's what's new opens it."""
 from __future__ import annotations
 
-from helpers import ROOT
-import view as _view
-
+from collections.abc import Callable
 import dataclasses
 import datetime
 import os
 import re
 import select
 import threading
+from typing import Any, Protocol, cast
 import unittest
-from typing import Any, Callable, Protocol, cast
+
+from helpers import ROOT, drawn_state
+import view as _view
 
 from godfather import theme
-from helpers import drawn_state
 from godfather.layout import Rect
+
 
 def judged(memory: dict[str, Any]) -> dict[str, Any]:
     """Memory facts with Slotfather's judgement of them, as its snapshot carries it (docs/contracts/slotfather.md):
@@ -102,7 +103,9 @@ class LoaderTests(unittest.TestCase):
     def test_a_result_is_kept_under_its_own_key_never_the_selected_one(self) -> None:
         view = tool()
         model = {"holders": [dict(key=(n, None), kind="held", pid=n) for n in (1, 2)], "waiters": []}
-        state, effects = view.reduce(view.AppState(model=model), view.ModelLoaded(model, view.current_theme.holders()), 100.0)
+        state, effects = view.reduce(
+            view.AppState(model=model), view.ModelLoaded(model, view.current_theme.holders()), 100.0,
+        )
         a = view.details_key(model["holders"][0], ((1, None), 0))
         b = view.details_key(model["holders"][1], ((2, None), 0))
         self.assertEqual([a], [effect.key for effect in effects if effect.kind == "load-details"], "row a loads")
@@ -159,8 +162,11 @@ class FocusTests(unittest.TestCase):
                 frames = {"requests": canvas.cells[5][0], "details": canvas.cells[5][40], "events": canvas.cells[15][0]}
                 for name, cell in frames.items():
                     self.assertEqual("accent" if name == focus else "frame", cell[1], name)
-                self.assertEqual("\x1b[0;38;2;%d;%d;%dm" % view.current_theme.styles["accent"][0], view.sgr("accent", False),
-                                 "our accent blue")
+                self.assertEqual(
+                    "\x1b[0;38;2;{};{};{}m".format(*view.current_theme.styles["accent"][0]),
+                    view.sgr("accent", False),
+                    "our accent blue",
+                )
 
     def test_frames_are_light_and_rounded_and_focus_shows_by_colour_and_heavy_rules(self) -> None:
         view = tool()
@@ -178,7 +184,9 @@ class FocusTests(unittest.TestCase):
         self.assertFalse(set("┏┓┗┛┃━┍┑┕┙") & set(rested), "the others: light and rounded")
         self.assertEqual({"accent"}, {cell[1] for cell in (canvas.cells[0][40], canvas.cells[0][79],
                                                             canvas.cells[5][40], canvas.cells[9][60])})
-        self.assertEqual({"frame"}, {cell[1] for cell in (canvas.cells[0][0], canvas.cells[5][39], canvas.cells[15][0])})
+        self.assertEqual(
+            {"frame"}, {cell[1] for cell in (canvas.cells[0][0], canvas.cells[5][39], canvas.cells[15][0])},
+        )
         lines = canvas.lines(True)
         blue = view.sgr("accent", False)
         self.assertIn(blue + "┏", lines[0], "the focused corner in our blue")
@@ -317,7 +325,9 @@ class FocusRestsOnDrawnPanelsTests(unittest.TestCase):
         view = tool()
         canvas = view.Canvas(160, 40)
         view.dashboard_draw(canvas, sample_model())
-        self.assertEqual(["requests", "events", "details", "requests"], tabs(canvas), "left column down, then the right")
+        self.assertEqual(
+            ["requests", "events", "details", "requests"], tabs(canvas), "left column down, then the right",
+        )
         self.assertEqual("details", tabs(canvas, "back_tab")[1], "Shift-Tab backwards")
         narrow = view.Canvas(100, 60)
         view.dashboard_draw(narrow, sample_model())
@@ -333,7 +343,9 @@ class FocusRestsOnDrawnPanelsTests(unittest.TestCase):
                 machine = next(y for y, line in enumerate(lines) if " MACHINE " in line)
                 self.assertEqual(beside, " DETAILS " in lines[machine], "on MACHINE's row")
                 self.assertEqual(beside, "events" in canvas.tables, "a hidden EVENTS is no Tab stop")
-                self.assertTrue(lines[machine].startswith("╭─ MACHINE "), "MACHINE on the left (alone: the whole width)")
+                self.assertTrue(
+                    lines[machine].startswith("╭─ MACHINE "), "MACHINE on the left (alone: the whole width)",
+                )
                 order = tabs(canvas)
                 expected = ["requests", "events", "details", "requests"] if beside else ["requests", "details",
                                                                                          "requests", "details"]
@@ -489,8 +501,10 @@ class WhatsNewLayoutTests(unittest.TestCase):
         title = dict((part[0], part[1]) for part in lines[start])
         self.assertEqual(("text", "bold", "dim", "ok"), (title["Godfather "], title["0.2.0"], title["2026-12-01"],
                                                          title["new"]))
-        self.assertEqual(["Godfather · unreleased · installed 81abd86 · new", "", "FIXED", "", "• Not out yet.", "", ""],
-                         text[:start], "an install from main: its Unreleased entries are what is installed")
+        self.assertEqual(
+            ["Godfather · unreleased · installed 81abd86 · new", "", "FIXED", "", "• Not out yet.", "", ""],
+            text[:start], "an install from main: its Unreleased entries are what is installed",
+        )
         self.assertEqual(("text", "bold", "accent"), tuple(dict(lines[0])[key] for key in
                                                            ("Godfather", "unreleased", "installed 81abd86")))
         self.assertEqual([("ADDED", "dim")], lines[start + 2], "caps, the dim label colour, not bold")

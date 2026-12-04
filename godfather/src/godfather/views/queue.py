@@ -3,13 +3,13 @@ requests, one row each, the selected one marked on both frames."""
 from __future__ import annotations
 
 import datetime
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 from .. import layout as _layout
 from ..layout import Rect
+from ..text import minutes, short, span, text_width
 from ..theme import Theme
 from ..tui import Canvas
-from ..text import minutes, short, span, text_width
 from ..widgets import Panel, Part, Table, Value
 from . import common as _common
 from .common import Item, Model, cell_run, fill, share, share_style
@@ -80,7 +80,7 @@ QUEUE_COLUMNS = [("label", "label", False), ("slots", "slots", False), ("cpu", "
                  ("time", "time", True), ("pid", "pid", True)]
 
 
-def queue_layout(inner: int, model: Model, moment: Optional[datetime.datetime] = None) -> QueueLayout:
+def queue_layout(inner: int, model: Model, moment: datetime.datetime | None = None) -> QueueLayout:
     """The QUEUE table's columns in `inner` cells, shared out by their natural widths (Table.share): a wide table
     lets the CPU bar grow with its column up to twice CPU_BAR; a narrow one shrinks the label first, then drops pid,
     time and cpu use/share in that order."""
@@ -90,11 +90,11 @@ def queue_layout(inner: int, model: Model, moment: Optional[datetime.datetime] =
     shares = [share(item, model) for item in holders]
     use_width = max([3] + [len(f"{used:.1f}") for used, _ in shares])
     share_width = max([1] + [len(short(allotted)) for _, allotted in shares])
+    wait_width = max((text_width(waiting_text(item, n)) for n, item in enumerate(waiters, 1)), default=0)
     natural = {
         "label": max(10, min(QUEUE_LABEL_MAX, max([0] + [text_width(str(item["label"])) for item in items]))),
         "slots": _common.cells_width([int(item["count"]) for item in items]),
-        "cpu": max(len("cpu use/share"), CPU_BAR + 1 + use_width + 1 + share_width,
-                   max([0] + [text_width(waiting_text(item, n)) for n, item in enumerate(waiters, 1)])),
+        "cpu": max(len("cpu use/share"), CPU_BAR + 1 + use_width + 1 + share_width, wait_width),
         "time": max([8] + [text_width(time_cell(item, moment)[0]) for item in items if moment is not None]),
         "pid": max([6] + [len(str(item["pid"])) for item in items])}
     table = Table.share(inner, QUEUE_COLUMNS, natural, "label")
@@ -151,7 +151,7 @@ def draw_requests(canvas: Canvas, rect: Rect, model: Model, selected: int, momen
     holders = model["holders"]
     waiters = model["waiters"]
     items = holders + waiters
-    row_items: list[Optional[int]] = list(range(len(holders)))
+    row_items: list[int | None] = list(range(len(holders)))
     if holders and waiters:
         row_items.append(None)  # visual separator, never a selectable request
     row_items.extend(range(len(holders), len(items)))

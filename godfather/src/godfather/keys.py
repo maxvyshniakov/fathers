@@ -38,7 +38,7 @@ class Key(str):
     """A key as typed, with the US-QWERTY key at its position when the terminal said which (`base`)."""
     base: str | None = None
 
-    def __new__(cls, text: str, base: str | None = None) -> "Key":
+    def __new__(cls, text: str, base: str | None = None) -> Key:
         key = super().__new__(cls, text)
         key.base = base
         return key

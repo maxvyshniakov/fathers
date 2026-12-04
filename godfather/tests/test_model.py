@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import copy
 import json
-import re
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
-from pathlib import Path
 from typing import Any
+import unittest
 
 from helpers import ROOT
 
@@ -119,8 +119,9 @@ class SlotfatherTests(unittest.TestCase):
 class OtherToolTests(unittest.TestCase):
     def test_a_row_without_the_field_that_names_it_is_the_notice(self) -> None:
         """Never dropped quietly: a producer that renamed the field would make work vanish from a healthy source."""
-        cases: list[tuple[Any, dict[str, Any], str]] = [(lanefather, {"v": 1, "projects": [{"state_dir": "/s", "lanes": [{"status": "active"}]}]},
-                  "a lane has no id; update lanefather"),
+        cases: list[tuple[Any, dict[str, Any], str]] = [
+            (lanefather, {"v": 1, "projects": [{"state_dir": "/s", "lanes": [{"status": "active"}]}]},
+             "a lane has no id; update lanefather"),
                  (lanefather, {"v": 1, "projects": [{"project": "p", "lanes": []}]},
                   "a project has no state_dir; update lanefather"),
                  (spawnfather, {"v": 2, "entries": [{"label": "no id"}]}, "an entry has no id; update spawnfather"),

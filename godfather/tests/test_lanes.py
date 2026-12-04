@@ -8,21 +8,22 @@ import dataclasses
 import datetime
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
-from pathlib import Path
 from typing import Any, cast
+import unittest
 from unittest import mock
 
 import helpers
 from helpers import ROOT
 from test_state import entry, model
 
-from godfather import app, reducer, sources, state as state_module, tui
+from godfather import app, reducer, sources, tui
+from godfather import state as state_module
 from godfather.adapters import lanefather
 from godfather.model import Dashboard, Lanes
 from godfather.views import overview
@@ -110,9 +111,11 @@ class JoinTests(unittest.TestCase):
 def fake_lanefather(folder: str, lane: str, calls: Path) -> Path:
     """A `lanefather` in `folder` that records its argv in `calls` and shows `lane` of project `p`."""
     command = Path(folder) / "lanefather"
-    command.write_text("#!" + sys.executable + "\nimport json,sys\nfrom pathlib import Path\n"
-                       + f"Path({str(calls)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-                       + 'print(json.dumps({"version":1,"id":' + json.dumps(lane) + ',"project":"p","status":"active"}))\n')
+    command.write_text(
+        "#!" + sys.executable + "\nimport json,sys\nfrom pathlib import Path\n"
+        + f"Path({str(calls)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        + 'print(json.dumps({"version":1,"id":' + json.dumps(lane) + ',"project":"p","status":"active"}))\n',
+    )
     command.chmod(0o755)
     return command
 

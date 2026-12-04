@@ -3,21 +3,20 @@ discovery states (`absent` / `ok` / `stale` / `unsupported`), Settings `STATUS`,
 `TOKENS LOG` / `FULL LOG`, `godfather --once`, `godfather events --source tokenfather`, and `What's new`."""
 from __future__ import annotations
 
-import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
-
 import datetime as dt
 import json
 import math
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
-from pathlib import Path
 from typing import Any, cast
+import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
 from helpers import ROOT, logged, rows_of
 
 from godfather import app, events, news, overlay_text, settings_layout, settings_model, sources, state
@@ -122,9 +121,8 @@ class AdapterDecodeTests(unittest.TestCase):
             sample_snapshot(lanes={}),
         ]
         for payload in bad_payloads:
-            with self.subTest(payload=payload):
-                with self.assertRaises(sources.SnapshotError):
-                    _tokenfather.decode(payload)
+            with self.subTest(payload=payload), self.assertRaises(sources.SnapshotError):
+                _tokenfather.decode(payload)
 
         # Bad today fields (empty day, bool/negative/non-whole ints, bool/negative/non-finite floats).
         bad_today_fields: list[tuple[str, Any]] = [
@@ -202,7 +200,9 @@ class JoinAndFormatTests(unittest.TestCase):
         self.assertEqual(14, fallback["requests"])
 
         # Lane with error never matches.
-        self.assertIsNone(_tokenfather.for_lane({"id": "gf-tokenfather", "project": "fathers", "error": "gone"}, decoded))
+        self.assertIsNone(
+            _tokenfather.for_lane({"id": "gf-tokenfather", "project": "fathers", "error": "gone"}, decoded),
+        )
 
     def test_lane_tokens_text_and_today_summary(self) -> None:
         decoded = _tokenfather.decode(sample_snapshot())
@@ -280,7 +280,12 @@ class DiscoveryAndSettingsTests(unittest.TestCase):
         for st, problem, expected_text, expected_style in (
             ("ok", None, "ok", "ok"),
             ("stale", "timeout", "stale · timeout", "warn"),
-            ("unsupported", "tokenfather 0.0.1: no dashboard contract", "tokenfather 0.0.1: no dashboard contract", "bad"),
+            (
+                "unsupported",
+                "tokenfather 0.0.1: no dashboard contract",
+                "tokenfather 0.0.1: no dashboard contract",
+                "bad",
+            ),
         ):
             with self.subTest(state=st):
                 ctx = settings_model.Context(tools={"tokenfather": state.Tool("tokenfather", st, problem)})
@@ -339,8 +344,16 @@ class ViewsAndEventsTests(unittest.TestCase):
         zero_snap = sample_snapshot()
         zero_snap["lanes"][0]["requests"] = 0
         zero_tokens = _tokenfather.decode(zero_snap)
-        self.assertEqual([], [parts for name, parts in _details.lane_facts({"lane": "gf-tokenfather"}, summary, 50, zero_tokens) if name == "tokens"])
-        self.assertEqual([], [parts for name, parts, _ in _pages.lane_facts(cast(Any, lane), None, [], zero_tokens) if name == "tokens"])
+        self.assertEqual(
+            [],
+            [parts for name, parts in _details.lane_facts({"lane": "gf-tokenfather"}, summary, 50, zero_tokens)
+             if name == "tokens"],
+        )
+        self.assertEqual(
+            [],
+            [parts for name, parts, _ in _pages.lane_facts(cast(Any, lane), None, [], zero_tokens)
+             if name == "tokens"],
+        )
 
     def test_tokenfather_event_formatting_and_tokens_log_border(self) -> None:
         collected = events.tokenfather_shown(
@@ -433,7 +446,9 @@ class ViewsAndEventsTests(unittest.TestCase):
         }), encoding="utf-8")
         present_news = news.load("# GF\n\n## 0.1.0 - 2026-11-12\n\n### Added\n\n- hi.\n", stale=False, runner=runner)
         self.assertIn("tokenfather", overlay_text.filters(present_news))
-        self.assertTrue(any(item.tool == "tokenfather" and item.text == "status --json." for item in present_news.items))
+        self.assertTrue(
+            any(item.tool == "tokenfather" and item.text == "status --json." for item in present_news.items),
+        )
 
     def test_whats_new_five_tools_shows_filter_bar_and_hit_targets(self) -> None:
         found = news.News(

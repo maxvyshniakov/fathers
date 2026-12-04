@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 import textwrap
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple
 
 from . import layout as _layout
 from . import news as _news
@@ -263,7 +263,7 @@ def bullet(lines: list[Line], text: str, width: int) -> None:
 def sections(lines: list[Line], items: list[_news.Item], width: int) -> None:
     """A release's entries under their section headings (ADDED, FIXED: caps, the dim label colour), one blank line
     after each heading and between entries."""
-    section: Optional[str] = None
+    section: str | None = None
     for item in items:
         if item.section != section:
             section = item.section
@@ -287,7 +287,7 @@ def filter_bar_width(shown: list[str], title: str = "WHAT'S NEW", margin: int = 
     return 2 + text_width(f" {title} ") + margin + size + 2
 
 
-def news_lines(width: int, news: _news.News, read: Optional[_news.Read] = None, tool: str = "all") -> list[Line]:
+def news_lines(width: int, news: _news.News, read: _news.Read | None = None, tool: str = "all") -> list[Line]:
     """What's new at `width` (at most TEXT_MOST): one timeline (fathers#102: no versions block; a stale install is
     the footer's ↻), the releases of every tool or of `tool`, newest first, each titled `Tool version · date`, an
     install from main's Unreleased entries `Tool · unreleased · installed <commit>`; `installed` marks what is
@@ -329,7 +329,7 @@ def news_lines(width: int, news: _news.News, read: Optional[_news.Read] = None, 
 _waiting: list[_news.News] = []  # Godfather's own news, the tools being read: what shows before they answer
 
 
-def shown_news(news: Optional[_news.News]) -> _news.News:
+def shown_news(news: _news.News | None) -> _news.News:
     if news is not None:
         return news
     if not _waiting:
@@ -340,8 +340,8 @@ def shown_news(news: Optional[_news.News]) -> _news.News:
 LAID_OUT: dict[tuple[Any, ...], list[Line]] = {}  # an overlay's text by what it was laid out from: keys reuse it
 
 
-def overlay_lines(kind: str, width: int, tab: int = 0, news: Optional[_news.News] = None,
-                  read: Optional[_news.Read] = None, height: int = 0) -> tuple[str, list[Line], list[str]]:
+def overlay_lines(kind: str, width: int, tab: int = 0, news: _news.News | None = None,
+                  read: _news.Read | None = None, height: int = 0) -> tuple[str, list[Line], list[str]]:
     """An overlay's title, its text at `width`, and what's new's filters: help, or what's new filtered by `tab`
     (0: all). Laid out once per text and width, so scrolling never wraps it again."""
     if kind == "help":
@@ -362,7 +362,7 @@ def overlay_lines(kind: str, width: int, tab: int = 0, news: Optional[_news.News
 
 
 def overlay_view(kind: str, width: int, height: int, offset: int = 0, tab: int = 0,
-                 news: Optional[_news.News] = None, read: Optional[_news.Read] = None
+                 news: _news.News | None = None, read: _news.Read | None = None
                  ) -> tuple[OverlayView, list[Line], str, list[str]]:
     """Where an overlay goes on a screen this size and what of it shows from `offset` (kept in range): the one
     geometry painting, the keys and the wheel share; its lines, title and what's new's filters too."""
@@ -400,8 +400,11 @@ def action_lines(overlay: Any) -> list[Line]:
         return [[("Why park it? An empty reason cancels.", "dim")], [], *target, [],
                 [("reason   ", "dim"), (overlay.text, "text"), ("_", "key")]]
     command = wrap(action.shown(overlay.reason), ACTION_WIDTH - TEXT_INSET - 9)  # the whole command, never cut
-    return [*target, *([[("reason   ", "dim"), (overlay.reason, "text")]] if overlay.reason else []), [],
-            *[[("runs     " if index == 0 else " " * 9, "dim"), (line, "accent")] for index, line in enumerate(command)]]
+    cmd_lines: list[Line] = [
+        [("runs     " if index == 0 else " " * 9, "dim"), (line, "accent")]
+        for index, line in enumerate(command)
+    ]
+    return [*target, *([[("reason   ", "dim"), (overlay.reason, "text")]] if overlay.reason else []), [], *cmd_lines]
 
 
 def action_box(overlay: Any, width: int, height: int) -> _layout.Rect:

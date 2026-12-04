@@ -17,15 +17,16 @@ done; `r` shows every event as logged instead. A run's trend and outlier are mar
 of their own. `/` edits a text filter in the bottom border; it filters within the log shown."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import datetime
-from typing import Any, Mapping, Optional, cast
+from typing import Any, cast
 
 from ..adapters import tokenfather as _tokenfather
-from ..layout import Rect
-from ..tui import Canvas
-from ..text import clock, span, text_width
-from ..widgets import FLEXIBLE_MIN, FOCUS_FRAME, REST_FRAME, Panel, Part, Spec, Table
 from ..events import ALL, SWITCH_FLASH, Filter, Model, shown_rows, view_of, views
+from ..layout import Rect
+from ..text import clock, span, text_width
+from ..tui import Canvas
+from ..widgets import FLEXIBLE_MIN, FOCUS_FRAME, REST_FRAME, Panel, Part, Spec, Table
 from . import common as _common
 from .common import cell_run, cells_width
 
@@ -67,7 +68,7 @@ def source_style(tag: str) -> str:
     return SOURCE_STYLES.get(tag, "dim")
 
 
-def filter_note(model: Model, found: Filter, tokens: Optional[Mapping[str, Any]] = None) -> list[Part]:
+def filter_note(model: Model, found: Filter, tokens: Mapping[str, Any] | None = None) -> list[Part]:
     """The top border's note after the title: why there are no events, `raw`, the text filter (`"710"`), and today's
     Tokenfather rollup on TOKENS LOG."""
     parts: list[Part] = []
@@ -85,7 +86,7 @@ def filter_note(model: Model, found: Filter, tokens: Optional[Mapping[str, Any]]
     return parts
 
 
-def skipped_note(model: Model) -> Optional[Part]:
+def skipped_note(model: Model) -> Part | None:
     """Lines the reader skipped since Godfather started, and why (`3 lines skipped: other host`), so a log whose
     lines all go unread says so (fathers#84 review)."""
     from ..events import SKIP_WORDS
@@ -113,10 +114,10 @@ def mark_of(row: dict[str, Any], marks: _common.Marks) -> list[Part]:
     return [(" " + mark, "warn" if found != "faster" else "dim")] if mark else []
 
 
-def outcome(row: dict[str, Any], marks: _common.Marks, moment: Optional[datetime.datetime]) -> list[Part]:
+def outcome(row: dict[str, Any], marks: _common.Marks, moment: datetime.datetime | None) -> list[Part]:
     """How a run went (`ok 1m13s ▲`, `exit 1 · 7s`, `gave up 5m`), `running 3m` while it holds its slots."""
     if row.get("running"):
-        start = cast(Optional[datetime.datetime], row.get("start"))
+        start = cast(datetime.datetime | None, row.get("start"))
         held = span((moment - start).total_seconds()) if moment and start else ""
         return [(f"running {held}".strip(), "text")]
     return event_result(row) + mark_of(row, marks)
@@ -140,7 +141,7 @@ def event_cells(row: dict[str, Any], size: int, style: str = "text") -> list[Par
     return cell_run(int(row.get("count") or 0), size, style, hollow=not row.get("filled"))
 
 
-def slot_values(row: dict[str, Any], marks: _common.Marks, moment: Optional[datetime.datetime],
+def slot_values(row: dict[str, Any], marks: _common.Marks, moment: datetime.datetime | None,
                 size: int) -> dict[str, Any]:
     """SLOTS LOG's cells: a run's wait and outcome; a grant or an end as logged in their columns; another kind's
     word where the wait goes, its detail where the outcome goes."""
@@ -166,7 +167,7 @@ def slot_values(row: dict[str, Any], marks: _common.Marks, moment: Optional[date
             "pid": (str(row.get("pid") or ""), "dim")}
 
 
-def description(row: dict[str, Any], marks: _common.Marks, moment: Optional[datetime.datetime]) -> list[Part]:
+def description(row: dict[str, Any], marks: _common.Marks, moment: datetime.datetime | None) -> list[Part]:
     """FULL LOG's one sentence from the event's fields: `sid-kit build · ok 1s · 1 slot`, `review-fixes · red · 2
     suites`, `vite dev · ttl 4h00m`."""
     if row.get("kind") == "run.trend":
@@ -252,9 +253,9 @@ def narrowed(spec: list[Spec], width: int) -> list[Spec]:
     return found
 
 
-def row_values(view: str, row: dict[str, Any], marks: _common.Marks, moment: Optional[datetime.datetime],
+def row_values(view: str, row: dict[str, Any], marks: _common.Marks, moment: datetime.datetime | None,
                size: int) -> dict[str, Any]:
-    when = (clock(cast(Optional[datetime.datetime], row.get("when")), moment), "dim")
+    when = (clock(cast(datetime.datetime | None, row.get("when")), moment), "dim")
     if view == "slotfather":
         return {"time": when, **slot_values(row, marks, moment, size)}
     if view == ALL:
@@ -265,9 +266,9 @@ def row_values(view: str, row: dict[str, Any], marks: _common.Marks, moment: Opt
             "pid": (str(row.get("pid") or ""), "dim")}
 
 
-def draw_events(canvas: Canvas, rect: Rect, model: Model, moment: Optional[datetime.datetime] = None,
-                found: Optional[Filter] = None, selected: Optional[int] = None,
-                tokens: Optional[Mapping[str, Any]] = None) -> None:
+def draw_events(canvas: Canvas, rect: Rect, model: Model, moment: datetime.datetime | None = None,
+                found: Filter | None = None, selected: int | None = None,
+                tokens: Mapping[str, Any] | None = None) -> None:
     """EVENTS: the log the title names, newest first, in its columns. Scrolled down, what arrived since is counted
     in its bottom border (Home goes back to it); the text field, while it is open, takes that place. `selected` is
     the row its cursor is on while DETAILS shows it (fathers#152), marked as QUEUE's selected row is."""
@@ -303,7 +304,7 @@ def draw_events(canvas: Canvas, rect: Rect, model: Model, moment: Optional[datet
             panel.mark(line, "text")
 
 
-def switch_title(model: Model, view: str, width: int, frame: str = "frame", lit: Optional[set[str]] = None) -> list[Part]:
+def switch_title(model: Model, view: str, width: int, frame: str = "frame", lit: set[str] | None = None) -> list[Part]:
     """The title: `❮ SLOTS LOG ❯` where it cycles and there is room, else the bare title. The arrows are in the
     frame's colour (`frame`), each in the foreground while its switch flashes (`lit`, the scrollbar's Canvas.glow)."""
     name = TITLES.get(view, "EVENTS")

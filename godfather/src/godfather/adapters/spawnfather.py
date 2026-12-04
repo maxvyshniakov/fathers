@@ -3,12 +3,12 @@ owned entries, the last sweep's unowned processes and resources, the spawns summ
 joins of an entry to a request and to a lane. Godfather reads no file of Spawnfather's; reap and extend run its CLI."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import datetime
-from typing import Any, Mapping, Optional, Union, cast
+from typing import Any, cast
 
 from .. import sources as _sources
-from ..model import (Entry, Lane, ProcessRow, Processes, ProcessTableRow, Resource, Separator, Unowned,
-                     UnownedResource)
+from ..model import Entry, Lane, Processes, ProcessRow, ProcessTableRow, Resource, Separator, Unowned, UnownedResource
 from ..text import minutes
 from . import decoding as _decoding
 from . import lanefather as _lanefather
@@ -19,19 +19,19 @@ DASHBOARD_VERSIONS = (1,)
 SNAPSHOT_VERSIONS = (1, 2)  # 2 adds `cpu` and a worktree's repo, branch, age and size; both read alike
 ORDER = ("running", "orphan", "expired")  # owned entries on the page: running first, then orphan, then expired
 RowKey = tuple[Any, ...]  # ("entry", id) · ("pid", pid, start) · ("resource", kind, id)
-Decoded = Optional[Mapping[str, Any]]  # a decoded snapshot as the screen keeps it (Processes), or none
-Row = Union[Entry, Unowned, UnownedResource]
+Decoded = Mapping[str, Any] | None  # a decoded snapshot as the screen keeps it (Processes), or none
+Row = Entry | Unowned | UnownedResource
 
 
-def actions(capabilities: Optional[dict[str, Any]]) -> tuple[str, ...]:
+def actions(capabilities: dict[str, Any] | None) -> tuple[str, ...]:
     return _lanefather.actions(capabilities)
 
 
-def show_supported(_: Optional[dict[str, Any]]) -> bool:
+def show_supported(_: dict[str, Any] | None) -> bool:
     return False
 
 
-def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
+def unsupported(capabilities: dict[str, Any]) -> str | None:
     """Why a capabilities answer names no status snapshot this Godfather reads, None when it names one."""
     block = _lanefather.dashboard_block(capabilities)
     if capabilities.get("v") not in CAPABILITIES_VERSIONS or block.get("v") not in DASHBOARD_VERSIONS:
@@ -61,7 +61,7 @@ def _entry(raw: dict[str, Any]) -> Entry:
     argv: Any = raw.get("argv")
     processes: Any = raw.get("processes")
     owner_alive: Any = raw.get("owner_alive")
-    held: Optional[Resource] = {"kind": _decoding.str_or_none(resource.get("kind")),
+    held: Resource | None = {"kind": _decoding.str_or_none(resource.get("kind")),
                                 "id": _decoding.str_or_none(resource.get("id")),
                                 "name": _decoding.str_or_none(resource.get("name"))} if resource else None
     found: Entry = {"id": str(raw["id"]), "key": ("entry", str(raw["id"])), "kind": "entry",
@@ -144,7 +144,7 @@ def unowned_resources(decoded: Decoded) -> list[UnownedResource]:
     return cast(list[UnownedResource], (decoded or {}).get("unowned_resources") or [])
 
 
-def unowned(decoded: Decoded) -> list[Union[Unowned, UnownedResource]]:
+def unowned(decoded: Decoded) -> list[Unowned | UnownedResource]:
     """The last sweep's unowned processes, then its unowned resources."""
     return [*unowned_processes(decoded), *unowned_resources(decoded)]
 
@@ -183,7 +183,7 @@ def page_rows(decoded: Decoded) -> list[ProcessTableRow]:
     return rows
 
 
-def find(decoded: Decoded, key: Any) -> Optional[ProcessTableRow]:
+def find(decoded: Decoded, key: Any) -> ProcessTableRow | None:
     return next((row for row in page_rows(decoded) if row.get("key") == tuple(key or ())), None)
 
 
@@ -211,7 +211,7 @@ def tree_pids(item: Mapping[str, Any]) -> set[int]:
     return found
 
 
-def of_request(item: Mapping[str, Any], decoded: Decoded, lane: Optional[Mapping[str, Any]]) -> list[Entry]:
+def of_request(item: Mapping[str, Any], decoded: Decoded, lane: Mapping[str, Any] | None) -> list[Entry]:
     """The owned entries of a request: those whose leader or group pid is in its process tree, or that belong to its
     lane (the lane the request joins to, by the lane rule below)."""
     pids = tree_pids(item)
@@ -250,7 +250,7 @@ def of_lane(lane: Mapping[str, Any], decoded: Decoded) -> list[Entry]:
     return sorted(found, key=lambda entry: entry.get("owner_kind") != "lane")
 
 
-def lease_of(entry: Mapping[str, Any], items: list[dict[str, Any]]) -> Optional[int]:
+def lease_of(entry: Mapping[str, Any], items: list[dict[str, Any]]) -> int | None:
     """The request (its index) whose process tree holds the entry's leader or group, None where none does."""
     for index, item in enumerate(items):
         pids = tree_pids(item)
@@ -259,7 +259,7 @@ def lease_of(entry: Mapping[str, Any], items: list[dict[str, Any]]) -> Optional[
     return None
 
 
-def lane_of(entry: Mapping[str, Any], lanes_decoded: Decoded) -> Optional[Lane]:
+def lane_of(entry: Mapping[str, Any], lanes_decoded: Decoded) -> Lane | None:
     """The lane an entry belongs to, by the lane rule; None where no project's lane takes it."""
     return next((lane for lane in _lanefather.lanes(lanes_decoded) if in_lane(entry, lane)), None)
 
@@ -272,7 +272,7 @@ def ttl_text(entry: Mapping[str, Any], elapsed: float = 0.0) -> str:
     return minutes(left) if left > 0 else "expired"
 
 
-def elapsed(decoded: Decoded, moment: Optional[datetime.datetime]) -> float:
+def elapsed(decoded: Decoded, moment: datetime.datetime | None) -> float:
     """Seconds since the snapshot was taken, so ages tick between polls."""
     taken = (decoded or {}).get("time")
     if moment is None or not isinstance(taken, datetime.datetime):

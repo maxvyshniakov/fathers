@@ -6,8 +6,8 @@ from __future__ import annotations
 import datetime
 import math
 import os
-import unicodedata
 from typing import Any
+import unicodedata
 
 Part = tuple[str, str]  # (text, style)
 

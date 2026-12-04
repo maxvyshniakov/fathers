@@ -3,29 +3,31 @@
 Tokens are palette indices or the terminal's default foreground, so they follow the theme live: text, bold, hotkeys,
 cursor and status use the default foreground (SGR 39); ok, warn, bad and accent are ANSI green, yellow, red and blue.
 Muted text and every frame share one token: bright black (8), or, where the terminal reports its foreground and
-background, a mix of the two that reads at 4.5:1 and stays dimmer than the text (muted()). The surfaces the palette lacks (the selected row's
-background, a bar's track and a free slot) are mixed in OKLab from the background and foreground the terminal reports
-(OSC 10/11). Without a report COLORFGBG says light or dark; without that either, they are drawn with no background
-colour. Holder colours are ours: per holder a vivid fill (blocks, bars, the selection) and an ink of the same hue that
-reads on the background (labels, numbers), with every fill kept apart from the theme's blue, red and yellow. The load
-chart runs from the theme's blue to its red in OKLab.
+background, a mix of the two that reads at 4.5:1 and stays dimmer than the text (muted()). The surfaces the palette
+lacks (the selected row's background, a bar's track and a free slot) are mixed in OKLab from the background and
+foreground the terminal reports (OSC 10/11). Without a report COLORFGBG says light or dark; without that either, they
+are drawn with no background colour. Holder colours are ours: per holder a vivid fill (blocks, bars, the selection) and
+an ink of the same hue that reads on the background (labels, numbers), with every fill kept apart from the theme's blue,
+red and yellow. The load chart runs from the theme's blue to its red in OKLab.
 
 Modes: auto (the above), terminal (tokens only: no mixed surfaces, the chart in palette steps) and builtin (the fixed
 256-colour palette from before #14, for themes such as Solarized where bright black is close to the background)."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import functools
 import math
 import os
 import re
 import select
 import time
-from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+import types
+from typing import NamedTuple
 
-RGB = Tuple[int, int, int]
-Lab = Tuple[float, float, float]
-Colour = Union[None, int, RGB]  # None: the terminal's default foreground; int: a palette index; RGB: true colour
-Style = Tuple[Colour, str]  # (colour, attributes: b bold, d dim, r reverse)
+RGB = tuple[int, int, int]
+Lab = tuple[float, float, float]
+Colour = None | int | RGB  # None: the terminal's default foreground; int: a palette index; RGB: true colour
+Style = tuple[Colour, str]  # (colour, attributes: b bold, d dim, r reverse)
 
 MODES = ("auto", "terminal", "builtin")
 DEFAULT_MODE = "auto"
@@ -53,7 +55,7 @@ HOLDERS = len(HOLDER_HUES)
 # EVENTS' source tags (fathers#84): one ink per tool, by the holder rules (kept apart from the accent, bad and warn
 # tokens, never in the blue range), so a tag reads as its tool's colour on any background
 SOURCE_HUES = (("source-slot", 172.0), ("source-lane", 300.0), ("source-spawn", 60.0), ("source-token", 138.0))
-BUILTIN_SOURCES: Dict[str, Colour] = {"source-slot": 79, "source-lane": 141, "source-spawn": 216, "source-token": 150}
+BUILTIN_SOURCES: dict[str, Colour] = {"source-slot": 79, "source-lane": 141, "source-spawn": 216, "source-token": 150}
 
 
 class Holder(NamedTuple):
@@ -71,7 +73,7 @@ BLUE_HUES = (225.0, 280.0)  # OKLCH hues no fill turns into, whatever the theme'
 LIGHTNESS_STEP = 0.005
 # Our chromatic tokens (owner, 2026-11-12), the same in every theme but `terminal` mode: (dark, light) variants that
 # go with the Neon holders and the chart's ramp. Each reads at TOKEN_INK or more on the background it is drawn on.
-SEMANTIC: Dict[str, Tuple[str, str]] = {
+SEMANTIC: dict[str, tuple[str, str]] = {
     "accent": ("#4da3ff", "#1f6feb"),  # the focused frame, links, released
     "ok": ("#3ddc84", "#15803d"),  # granted, "ok" status words
     "warn": ("#ffc23d", "#a16207"),  # an idle bar, warnings
@@ -96,9 +98,11 @@ DEVICE_ATTRIBUTES = b"\x1b[c"  # every terminal answers it, after the answers be
 # keys is never taken for one, nor held back waiting for its end.
 OSC_LONGEST = 80
 # A cursor position report (CSI row ; column R) answers ask()'s glyph probe.
-REPORT = re.compile(r"\x1b\]\d[^\x07\x1b]{0,%d}(?:\x07|\x1b\\)|\x1b\[\?[0-9;]*[nc]|\x1b\[\d+;\d+R" % OSC_LONGEST)
-OSC_PARTIAL = r"\](?:\d[^\x07\x1b]{0,%d}\x1b?)?" % OSC_LONGEST
-REPORT_PARTIAL = re.compile(r"\x1b(?:%s|\[\?[0-9;]*|\[\d+;?\d*)?$" % OSC_PARTIAL)
+REPORT = re.compile(
+    rf"\x1b\]\d[^\x07\x1b]{{0,{OSC_LONGEST}}}(?:\x07|\x1b\\)|\x1b\[\?[0-9;]*[nc]|\x1b\[\d+;\d+R"
+)
+OSC_PARTIAL = rf"\](?:\d[^\x07\x1b]{{0,{OSC_LONGEST}}}\x1b?)?"
+REPORT_PARTIAL = re.compile(rf"\x1b(?:{OSC_PARTIAL}|\[\?[0-9;]*|\[\d+;?\d*)?$")
 COLOUR_REPLY = re.compile(r"\x1b\](10|11|4;(\d+));([^\x07\x1b]*)")
 SCHEME_REPLY = re.compile(r"\x1b\[\?997;([12])n")
 POSITION_REPLY = re.compile(r"\x1b\[(\d+);(\d+)R")
@@ -108,14 +112,14 @@ XTERM = [(0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0), (0, 0, 238), (205, 
          (0, 255, 255), (255, 255, 255)]
 
 # The palette before #14, kept as the builtin mode. Frames share the muted token.
-BUILTIN_HOLDERS: List[Colour] = [75, 79, 216, 141, 110, 186]
-BUILTIN: Dict[str, Style] = {
+BUILTIN_HOLDERS: list[Colour] = [75, 79, 216, 141, 110, 186]
+BUILTIN: dict[str, Style] = {
     "text": (None, ""), "bold": (None, "b"), "dim": (245, "d"), "frame": (245, "d"), "title": (None, "b"),
     "key": (255, "b"), "key-active": (255, "bu"),
     "accent": (75, ""), "cursor": (255, "b"), "status-normal": (255, ""), "ok": (114, ""), "warn": (179, ""),
     "bad": (167, ""), "legacy": (176, ""), "badge-ok": (114, "br"), "badge-warn": (179, "br"),
     "badge-bad": (167, "br"), "track": (239, "d"), "free": (239, "d")}
-TOKENS: Dict[str, Style] = {
+TOKENS: dict[str, Style] = {
     "text": (None, ""), "bold": (None, "b"), "dim": (8, ""), "frame": (8, ""), "title": (None, "b"), "key": (None, "b"),
     "key-active": (None, "bu"),
     "accent": (4, ""), "cursor": (None, "b"), "status-normal": (None, ""), "ok": (2, ""), "warn": (3, ""),
@@ -146,7 +150,7 @@ def oklab(rgb: RGB) -> Lab:
             0.0259040371 * long + 0.7827717662 * medium - 0.8086757660 * short)
 
 
-def _linear_rgb(lab: Lab) -> Tuple[float, float, float]:
+def _linear_rgb(lab: Lab) -> tuple[float, float, float]:
     lightness, a, b = lab
     long = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3
     medium = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3
@@ -215,7 +219,7 @@ def hex_colour(text: str) -> RGB:
     return int(text[1:3], 16), int(text[3:5], 16), int(text[5:7], 16)
 
 
-def lch(rgb: RGB) -> Tuple[float, float, float]:
+def lch(rgb: RGB) -> tuple[float, float, float]:
     """(lightness, chroma, hue) in OKLCH."""
     lightness, a, b = oklab(rgb)
     return lightness, math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360
@@ -232,7 +236,7 @@ def ink_for(lightness: float, angle: float, background: RGB) -> RGB:
     return colour
 
 
-def semantic(name: str, background: Optional[RGB], light: bool) -> RGB:
+def semantic(name: str, background: RGB | None, light: bool) -> RGB:
     """Our `name` token for this background: its light or dark variant, moved away from the background in
     lightness until it reads at TOKEN_INK (a reference background where it is unknown)."""
     colour = hex_colour(SEMANTIC[name][1 if light else 0])
@@ -245,20 +249,20 @@ def semantic(name: str, background: Optional[RGB], light: bool) -> RGB:
     return colour
 
 
-def reserved_for(background: Optional[RGB], light: bool) -> Tuple[RGB, RGB, RGB]:
+def reserved_for(background: RGB | None, light: bool) -> tuple[RGB, RGB, RGB]:
     """What no holder fill comes near: our accent (focus), bad (over share) and warn (idle) for this background."""
     accent, bad, warn = (semantic(name, background, light) for name in ("accent", "bad", "warn"))
     return accent, bad, warn
 
 
-def chart_ramp(light: bool, steps: int = 8) -> List[RGB]:
+def chart_ramp(light: bool, steps: int = 8) -> list[RGB]:
     """`steps` colours along CHART_STOPS in OKLCH, the hue the short way round (indigo, through purple and magenta,
     to red), each stop deepened by CHART_LIGHT_DEEPEN on a light background. The last is the chart's top and a full
     bar's end; a critical bar is all of it."""
     stops = [lch(hex_colour(stop)) for stop in CHART_STOPS]
     if light:
         stops = [(level - CHART_LIGHT_DEEPEN, chroma, angle) for level, chroma, angle in stops]
-    found: List[RGB] = []
+    found: list[RGB] = []
     for step in range(steps):
         where = step / (steps - 1) * (len(stops) - 1)
         index = min(int(where), len(stops) - 2)
@@ -270,8 +274,8 @@ def chart_ramp(light: bool, steps: int = 8) -> List[RGB]:
     return found
 
 
-def holder_pairs(background: Optional[RGB], light: bool,
-                 reserved: Optional[Sequence[RGB]] = None) -> List[Holder]:
+def holder_pairs(background: RGB | None, light: bool,
+                 reserved: Sequence[RGB] | None = None) -> list[Holder]:
     """The holders for this background in HOLDER_HUES order: each hue's fill, turned away a few degrees at a
     time from a reserved colour (the theme's blue, red and yellow) it is within RESERVED_APART of, or from an earlier
     holder within HOLDER_APART; a hue that finds no room within MOST_TURN is dropped. The ink keeps the fill's turn
@@ -279,16 +283,16 @@ def holder_pairs(background: Optional[RGB], light: bool,
     return list(_holder_pairs(background, light, tuple(reserved or reserved_for(background, light))))
 
 
-def source_inks(background: Optional[RGB], light: bool, reserved: Sequence[RGB]) -> Dict[str, RGB]:
+def source_inks(background: RGB | None, light: bool, reserved: Sequence[RGB]) -> dict[str, RGB]:
     """EVENTS' source tag colours by token: SOURCE_HUES placed as holder fills are, each tag in its fill's ink."""
     return {pair.name: pair.ink for pair in _holder_pairs(background, light, tuple(reserved), SOURCE_HUES)}
 
 
 @functools.lru_cache(maxsize=64)
-def _holder_pairs(background: Optional[RGB], light: bool, reserved: Tuple[RGB, ...],
-                  hues: Tuple[Tuple[str, float], ...] = HOLDER_HUES) -> Tuple[Holder, ...]:
+def _holder_pairs(background: RGB | None, light: bool, reserved: tuple[RGB, ...],
+                  hues: tuple[tuple[str, float], ...] = HOLDER_HUES) -> tuple[Holder, ...]:
     surface = background or (LIGHT_REFERENCE if light else DARK_REFERENCE)
-    found: List[Holder] = []
+    found: list[Holder] = []
     level = FILL_LIGHT if light else FILL_DARK
     for name, angle in hues:
         fill = oklch(level, FILL_CHROMA, angle)
@@ -308,18 +312,18 @@ def _holder_pairs(background: Optional[RGB], light: bool, reserved: Tuple[RGB, .
     return tuple(found)
 
 
-def gradient(low: RGB, high: RGB, steps: int = CHART_STEPS) -> List[RGB]:
+def gradient(low: RGB, high: RGB, steps: int = CHART_STEPS) -> list[RGB]:
     """`steps` colours from low to high in OKLab, ends included."""
     return [mix(low, high, step / (steps - 1)) for step in range(steps)]
 
 
 # What the terminal says about its colours
 
-def parse_colour(text: str) -> Optional[RGB]:
+def parse_colour(text: str) -> RGB | None:
     """An X11 colour spec as terminals report and accept it: rgb:R/G/B (1-4 hex digits each), rgba:R/G/B/A, #rgb or
     #rrggbb; None for anything else."""
     text = text.strip().lower()
-    parts: List[str] = []
+    parts: list[str] = []
     if text.startswith(("rgb:", "rgba:")):
         parts = text.split(":", 1)[1].split("/")[:3]
     elif text.startswith("#") and len(text) in (4, 7, 10, 13):
@@ -337,12 +341,12 @@ class Answers:
     its last change notification ("light" or "dark")."""
 
     def __init__(self) -> None:
-        self.foreground: Optional[RGB] = None
-        self.background: Optional[RGB] = None
-        self.palette: Dict[int, RGB] = {}
-        self.scheme: Optional[str] = None
+        self.foreground: RGB | None = None
+        self.background: RGB | None = None
+        self.palette: dict[int, RGB] = {}
+        self.scheme: str | None = None
         self.finished = False  # the device attributes came back: nothing more answers this query
-        self.column: Optional[int] = None  # where ask()'s probe left the cursor, 1-based
+        self.column: int | None = None  # where ask()'s probe left the cursor, 1-based
 
     def feed(self, report: str) -> bool:
         """Takes one report (see REPORT); True when it changed a colour or the scheme."""
@@ -371,10 +375,10 @@ class Answers:
         return before != colour
 
 
-def split_reports(data: str) -> Tuple[List[str], str, str]:
+def split_reports(data: str) -> tuple[list[str], str, str]:
     """(the reports in data, the rest of it, a report cut off at its end that the next read completes)."""
-    reports: List[str] = []
-    rest: List[str] = []
+    reports: list[str] = []
+    rest: list[str] = []
     index = 0
     while index < len(data):
         found = REPORT.match(data, index)
@@ -419,21 +423,21 @@ def ask(fd_in: int, fd_out: int, answers: Answers, timeout: float = QUERY_TIMEOU
 
 class Theme(NamedTuple):
     mode: str
-    styles: Dict[str, Style]
-    selection: Optional[RGB]  # the selected row's background; None: the row is bold instead
+    styles: dict[str, Style]
+    selection: RGB | None  # the selected row's background; None: the row is bold instead
     selected_text: Colour  # the colour of default-foreground text on a selected row (builtin: 252), None to keep it
     track: str  # a bar's empty cell
     free: str  # "block": a free slot is a block in the free colour; "outline": it is outlined
     light: bool
-    background: Optional[RGB]
+    background: RGB | None
     source: str  # where the background came from: terminal, environment, COLORFGBG or none
-    tints: Dict[str, RGB] = {}  # a selected running row's background by its holder style (#15); else `selection`
+    tints: Mapping[str, RGB] = types.MappingProxyType({})  # selected running row bg by holder style (#15)
 
     def holders(self) -> int:
         return sum(name.startswith("h") and name[1:].isdigit() for name in self.styles)
 
 
-def colorfgbg(value: Optional[str]) -> Optional[Tuple[RGB, RGB]]:
+def colorfgbg(value: str | None) -> tuple[RGB, RGB] | None:
     """(foreground, background) by COLORFGBG's palette indices ("15;0", or "15;default;0"), as xterm draws them."""
     fields = (value or "").split(";")
     if len(fields) < 2 or not fields[0].isdigit() or not fields[-1].isdigit():
@@ -444,7 +448,7 @@ def colorfgbg(value: Optional[str]) -> Optional[Tuple[RGB, RGB]]:
     return XTERM[fore], XTERM[back]
 
 
-def setting(name: str, environ: Mapping[str, str]) -> Tuple[str, Optional[str]]:
+def setting(name: str, environ: Mapping[str, str]) -> tuple[str, str | None]:
     """(variable, value) of GODFATHER_<name>, else SLOTFATHER_<name> while the new name is unset (Godfather took
     the dashboard over from Slotfather, and its theme variables keep working)."""
     for prefix in ("GODFATHER_", "SLOTFATHER_"):
@@ -453,7 +457,7 @@ def setting(name: str, environ: Mapping[str, str]) -> Tuple[str, Optional[str]]:
     return "GODFATHER_" + name, None
 
 
-def checked_mode(value: Optional[str], variable: str = "GODFATHER_THEME") -> str:
+def checked_mode(value: str | None, variable: str = "GODFATHER_THEME") -> str:
     """GODFATHER_THEME: auto when unset; ValueError for a value that is not a mode."""
     if value is None or value == "":
         return DEFAULT_MODE
@@ -462,7 +466,7 @@ def checked_mode(value: Optional[str], variable: str = "GODFATHER_THEME") -> str
     return value
 
 
-def environment_colour(name: str, environ: Mapping[str, str]) -> Optional[RGB]:
+def environment_colour(name: str, environ: Mapping[str, str]) -> RGB | None:
     """GODFATHER_TERMINAL_BG / _FG (SLOTFATHER_TERMINAL_BG / _FG where unset); ValueError for one that is not a
     colour."""
     variable, value = setting("TERMINAL_" + name, environ)
@@ -474,8 +478,8 @@ def environment_colour(name: str, environ: Mapping[str, str]) -> Optional[RGB]:
     return colour
 
 
-def resolve(mode: str, answers: Optional[Answers] = None,
-            environ: Optional[Mapping[str, str]] = None) -> Theme:
+def resolve(mode: str, answers: Answers | None = None,
+            environ: Mapping[str, str] | None = None) -> Theme:
     """The theme for `mode` from what the terminal answered, overridden by GODFATHER_TERMINAL_BG/_FG, else
     COLORFGBG, else nothing known."""
     environ = os.environ if environ is None else environ
@@ -517,11 +521,11 @@ def resolve(mode: str, answers: Optional[Answers] = None,
         if foreground is not None:  # muted text and frames: ours, not bright black, which many themes hide
             dim = muted(foreground, background)
             styles["dim"], styles["frame"] = (dim, ""), (frame(dim, background), "")
-        selection: Optional[RGB] = mix(background, ink, SELECTION_MIX)
+        selection: RGB | None = mix(background, ink, SELECTION_MIX)
         tints = {f"h{n}": tint(background, holder.fill, holder.ink) for n, holder in enumerate(holders)}
     else:
         selection, tints = None, {}
-    chart: List[Colour] = [4, 4, 4, 5, 5, 1, 1, 1] if mode == "terminal" else list(chart_ramp(light, CHART_STEPS))
+    chart: list[Colour] = [4, 4, 4, 5, 5, 1, 1, 1] if mode == "terminal" else list(chart_ramp(light, CHART_STEPS))
     styles.update({f"chart{n}": (colour, "") for n, colour in enumerate(chart)})
     return Theme(mode, styles, selection, None, "■" if mixing else "░", "block" if mixing else "outline",
                  light, background, source, tints)
@@ -568,8 +572,8 @@ def tint(background: RGB, fill: RGB, ink: RGB) -> RGB:
     return found
 
 
-def from_environment(environ: Optional[Mapping[str, str]] = None, answers: Optional[Answers] = None,
-                     mode: Optional[str] = None) -> Theme:
+def from_environment(environ: Mapping[str, str] | None = None, answers: Answers | None = None,
+                     mode: str | None = None) -> Theme:
     """The theme GODFATHER_THEME (SLOTFATHER_THEME where unset, or `mode`) names; raises ValueError for a bad
     setting."""
     environ = os.environ if environ is None else environ
@@ -577,7 +581,7 @@ def from_environment(environ: Optional[Mapping[str, str]] = None, answers: Optio
     return resolve(mode or checked_mode(value, variable), answers, environ)
 
 
-def sgr_colour(colour: Colour, layer: int = 3) -> List[str]:
+def sgr_colour(colour: Colour, layer: int = 3) -> list[str]:
     """SGR parameters for a colour: layer 3 foreground, 4 background. Palette 0-15 use the 16-colour codes."""
     if colour is None:
         return []

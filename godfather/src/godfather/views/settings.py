@@ -5,7 +5,7 @@ from settings_layout.geometry(), which the reducer's keys and clicks use too; no
 from __future__ import annotations
 
 import textwrap
-from typing import Any, Optional
+from typing import Any
 
 from .. import settings_layout as _layout
 from .. import settings_model as _settings
@@ -49,6 +49,6 @@ def notes(panel: _settings.Panel, context: _settings.Context, width: int) -> lis
     return found[:3]
 
 
-def context_of(state: Any, width: int, height: int, model: Optional[dict[str, Any]] = None) -> _settings.Context:
+def context_of(state: Any, width: int, height: int, model: dict[str, Any] | None = None) -> _settings.Context:
     return _settings.Context(state.interval, state.theme, model if model is not None else state.model,
                              state.refresh.error, width, height, state.tools)

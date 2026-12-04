@@ -6,12 +6,12 @@ from __future__ import annotations
 import datetime
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import unittest
-from pathlib import Path
 from typing import Any, cast
+import unittest
 from unittest import mock
 
 import helpers  # noqa: F401  # pyright: ignore[reportUnusedImport] - src/ on sys.path
@@ -32,8 +32,10 @@ TABLE = [(1, 0, 0.5, 20_000, "launchd"),
          (4102, 4101, 90.0, 100_000, "esbuild"),  # its child, not in the rows Slotfather gave
          (5200, 1, 30.0, 40_000, "python3"),  # a waiting request: no lease
          (77, 1, 12.5, 92_160, "WindowServer")]
-HELD: dict[str, Any] = {"kind": "held", "pid": 4100, "count": 2, "label": "build", "tree": [[4100, 400.0, 900_000, "bun"],
-                                                                            [4101, 350.0, 500_000, "node"]]}
+HELD: dict[str, Any] = {
+    "kind": "held", "pid": 4100, "count": 2, "label": "build",
+    "tree": [[4100, 400.0, 900_000, "bun"], [4101, 350.0, 500_000, "node"]],
+}
 WAITING: dict[str, Any] = {"kind": "waiting", "pid": 5200, "count": 1, "label": "check", "tree": []}
 
 
@@ -165,7 +167,8 @@ class TableTests(unittest.TestCase):
     def test_ps_is_read_by_columns_with_the_commands_base_name(self) -> None:
         output = (f"    1     0   0.0  20000 /sbin/launchd\n"
                   f"  812     1 312,4 2516582 /System/Library/Frameworks/Virtualization.framework/VirtualMachine\n"
-                  f" 9120     1 148.0 1153434 /Applications/Google Chrome.app/Contents/Google Chrome Helper (Renderer)\n"
+                  " 9120     1 148.0 1153434 "
+                  "/Applications/Google Chrome.app/Contents/Google Chrome Helper (Renderer)\n"
                   f" 9200     2   5.0       0 kworker/u16:2\n"
                   f" 9201     1   nan    1000 bad-float\n"
                   f"  bad\n"
