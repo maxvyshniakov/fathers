@@ -20,6 +20,7 @@ A daemon no entry or lease owns, idle (under 1% CPU, its session unchanged) for 
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import io
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ import shutil
 import stat
 import subprocess
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, NamedTuple
 
 from . import cpu as _cpu
 from . import defaults as _defaults
@@ -55,13 +56,13 @@ def directory() -> Path:
 
 class Session(NamedTuple):
     name: str
-    files: List[Path]
+    files: list[Path]
     newest: float  # the latest change of any of its files
     size: int  # bytes
-    daemon: Optional[int]  # the pid its .pid file names
+    daemon: int | None  # the pid its .pid file names
 
     @property
-    def starter(self) -> Optional[int]:
+    def starter(self) -> int | None:
         found = STARTER.search(self.name)
         return int(found[1]) if found and int(found[1]) > 1 else None  # pid 1 is launchd, never a starter
 
@@ -70,10 +71,10 @@ class Session(NamedTuple):
         return str(next((f for f in self.files if f.suffix == ".sock"), self.files[0].with_suffix(".sock")))
 
 
-_CACHE: Dict[str, Any] = {}
+_CACHE: dict[str, Any] = {}
 
 
-def sessions(where: Path) -> Dict[str, Session]:
+def sessions(where: Path) -> dict[str, Session]:
     """The session files at the top of `where`, by session name, read again only when the folder changed (a file
     added or removed changes its mtime; the supervisor asks every 15 s); {} when it does not exist."""
     try:
@@ -88,12 +89,12 @@ def sessions(where: Path) -> Dict[str, Session]:
     return dict(found)
 
 
-def read_sessions(where: Path) -> Dict[str, Session]:
+def read_sessions(where: Path) -> dict[str, Session]:
     """The session files at the top of `where`, by session name; {} when it does not exist. Regular files and
     sockets only, never a symbolic link, a directory or a dotfile."""
-    grouped: Dict[str, List[Path]] = {}
-    sizes: Dict[str, int] = {}
-    newest: Dict[str, float] = {}
+    grouped: dict[str, list[Path]] = {}
+    sizes: dict[str, int] = {}
+    newest: dict[str, float] = {}
     try:
         listing = list(os.scandir(where))
     except OSError:
@@ -111,7 +112,7 @@ def read_sessions(where: Path) -> Dict[str, Session]:
         grouped.setdefault(name, []).append(Path(item.path))
         sizes[name] = sizes.get(name, 0) + info.st_size
         newest[name] = max(newest.get(name, 0.0), info.st_mtime)
-    found: Dict[str, Session] = {}
+    found: dict[str, Session] = {}
     for name, files in grouped.items():
         daemon = None
         pid_file = next((f for f in files if f.suffix == ".pid"), None)
@@ -130,7 +131,7 @@ def is_browser(proc: _procs.Proc) -> bool:
     return proc.program.startswith("agent-browser")
 
 
-def sockets(pids: Sequence[int]) -> Optional[Dict[int, List[str]]]:
+def sockets(pids: Sequence[int]) -> dict[int, list[str]] | None:
     """pid -> the Unix socket paths it holds (one lsof call); None when lsof cannot be asked."""
     if not pids:
         return {}
@@ -138,7 +139,7 @@ def sockets(pids: Sequence[int]) -> Optional[Dict[int, List[str]]]:
         text = _procs.run(["lsof", "-nP", "-a", "-p", ",".join(map(str, pids)), "-U", "-Fpn"], ok=(0, 1))
     except _procs.ProcError:
         return None
-    found: Dict[int, List[str]] = {}
+    found: dict[int, list[str]] = {}
     pid = None
     for line in text.splitlines():
         if line.startswith("p") and line[1:].isdigit():
@@ -151,20 +152,20 @@ def sockets(pids: Sequence[int]) -> Optional[Dict[int, List[str]]]:
 
 class Daemon(NamedTuple):
     proc: _procs.Proc
-    session: Optional[Session]
+    session: Session | None
     how: str  # "pid file", "socket", or "" when unmatched
 
     @property
-    def starter(self) -> Optional[int]:
+    def starter(self) -> int | None:
         return self.session.starter if self.session is not None else None
 
 
 class Survey:
     """One look at the session directory and the daemons in a process table."""
 
-    def __init__(self, table: _procs.Table, where: Optional[Path] = None,
-                 socket_reader: Optional[Callable[[Sequence[int]], Optional[Dict[int, List[str]]]]] = None,
-                 uid: Optional[int] = None, cached: bool = False):
+    def __init__(self, table: _procs.Table, where: Path | None = None,
+                 socket_reader: Callable[[Sequence[int]], dict[int, list[str]] | None] | None = None,
+                 uid: int | None = None, cached: bool = False):
         """`cached`: the folder as last read while unchanged (the supervisor's and a reap's look for daemons);
         the sweep reads it afresh."""
         self.table = table
@@ -174,9 +175,9 @@ class Survey:
         named = {s.daemon: s for s in self.sessions.values() if s.daemon is not None}
         candidates = [p for p in table.procs.values() if p.uid == uid and is_browser(p)
                       and (p.pid in named or p.ppid == 1)]
-        self.daemons: List[Daemon] = []
+        self.daemons: list[Daemon] = []
         self.unresolved = False  # a daemon whose session could not be told
-        unmatched: List[_procs.Proc] = []
+        unmatched: list[_procs.Proc] = []
         for proc in candidates:
             session = named.get(proc.pid)
             if session is not None:
@@ -196,7 +197,7 @@ class Survey:
         else:
             self.daemons += [Daemon(p, None, "") for p in unmatched]
 
-    def starter_of(self, daemon: Daemon) -> Optional[_procs.Proc]:
+    def starter_of(self, daemon: Daemon) -> _procs.Proc | None:
         """The process that started the daemon's session, while it runs: the pid in the session's name, started no
         later than the daemon (a later process has taken the pid)."""
         found = self.table.get(daemon.starter)
@@ -204,17 +205,17 @@ class Survey:
             return None
         return found if found.started <= daemon.proc.started else None
 
-    def held_sessions(self) -> Set[str]:
+    def held_sessions(self) -> set[str]:
         return {d.session.name for d in self.daemons if d.session is not None}
 
     # Part A
 
-    def leftovers(self, now: float) -> List[Session]:
+    def leftovers(self, now: float) -> list[Session]:
         """Sessions whose daemon and starting pid are gone and whose files are older than a day."""
         if self.unresolved:
             return []
         held = self.held_sessions()
-        found: List[Session] = []
+        found: list[Session] = []
         for session in self.sessions.values():
             if session.name in held or now - session.newest < BROWSER_LEFTOVER_AGE:
                 continue
@@ -228,10 +229,10 @@ class Survey:
 
     # Part B
 
-    def daemons_below(self, members: Iterable[_procs.Proc]) -> List[_procs.Proc]:
+    def daemons_below(self, members: Iterable[_procs.Proc]) -> list[_procs.Proc]:
         """The daemons whose starting process is one of `members` (an entry's processes)."""
         pids = {p.pid for p in members}
-        found: List[_procs.Proc] = []
+        found: list[_procs.Proc] = []
         for daemon in self.daemons:
             starter = self.starter_of(daemon)
             if starter is not None and starter.pid in pids and daemon.proc.pid not in pids:
@@ -240,7 +241,7 @@ class Survey:
 
     def rule(self, leases: _cpu.Rule) -> _cpu.Rule:
         """The CPU report's daemon step: a daemon whose starting process a lease claims is that lease's."""
-        claims: Dict[int, _cpu.Owner] = {}
+        claims: dict[int, _cpu.Owner] = {}
         for daemon in self.daemons:
             starter = self.starter_of(daemon)
             if starter is None:
@@ -250,9 +251,9 @@ class Survey:
                 claims[daemon.proc.pid] = {**owner, "via": f"agent-browser daemon {daemon.proc.pid}"}
         return _cpu.Rule("lease", claims)
 
-    def idle(self, owned: Set[int], leases: _cpu.Rule, now: float) -> List[Dict[str, Any]]:
+    def idle(self, owned: set[int], leases: _cpu.Rule, now: float) -> list[dict[str, Any]]:
         """Daemons no entry or lease owns, idle for an hour: what the sweep reports."""
-        found: List[Dict[str, Any]] = []
+        found: list[dict[str, Any]] = []
         for daemon in self.daemons:
             proc = daemon.proc
             if proc.pid in owned:
@@ -274,7 +275,7 @@ class Survey:
         return found
 
 
-def still_leftover(session: Session, table: Optional[_procs.Table], now: float) -> Optional[str]:
+def still_leftover(session: Session, table: _procs.Table | None, now: float) -> str | None:
     """Read again right before its files go: why the session is no longer a leftover, or None. Any of its files
     (any suffix) changed within the day, its `.pid` now names a running agent-browser program, or its starting pid
     runs again: a daemon that started during the sweep keeps its socket and pid file."""
@@ -305,12 +306,12 @@ def still_leftover(session: Session, table: Optional[_procs.Table], now: float) 
 
 
 def clean(survey: Survey, now: float, dry_run: bool,
-          reader: Optional[Callable[[], Optional[_procs.Table]]] = None) -> Dict[str, Any]:
+          reader: Callable[[], _procs.Table | None] | None = None) -> dict[str, Any]:
     """Remove (or, in a dry run, list) the leftover sessions' files. The process table is read again before the
     removals start, and each session is checked again right before its files go (still_leftover). Returns the
     report part."""
     found = survey.leftovers(now)
-    report: Dict[str, Any] = {"dir": str(survey.where), "sessions": len(survey.sessions), "removed": 0,
+    report: dict[str, Any] = {"dir": str(survey.where), "sessions": len(survey.sessions), "removed": 0,
                               "files": 0, "bytes": 0, "names": [], "notes": []}
     if survey.unresolved:
         report["notes"].append("an agent-browser daemon's session cannot be told (lsof failed): nothing removed")
@@ -341,12 +342,12 @@ def clean(survey: Survey, now: float, dry_run: bool,
     return report
 
 
-def text(report: Mapping[str, Any], dry_run: bool) -> List[str]:
+def text(report: Mapping[str, Any], dry_run: bool) -> list[str]:
     """The browser part of the sweep's text."""
     leftovers = as_dict(report.get("leftovers"))
     names = [str(name) for name in as_list(leftovers.get("names"))]
     removed = int(leftovers.get("removed") or 0)
-    lines: List[str] = []
+    lines: list[str] = []
     if removed:
         verb = "would remove" if dry_run else "removed"
         more = removed - len(names)
@@ -388,7 +389,7 @@ class BrowserCall(NamedTuple):
 class _CommentPreservingStream(io.StringIO):
     """StringIO whose readline() stops before '\\n' so shlex comments keep '\\n' as a command separator."""
 
-    def readline(self, size: Optional[int] = -1) -> str:
+    def readline(self, size: int | None = -1) -> str:
         line = super().readline() if size is None else super().readline(size)
         if line.endswith("\n"):
             self.seek(self.tell() - 1)
@@ -400,11 +401,11 @@ def _is_redirection(token: str) -> bool:
     return token == ">|" or (bool(token) and ("<" in token or ">" in token) and all(ch in "<>&" for ch in token))
 
 
-def _expand_operator_token(token: str) -> List[str]:
+def _expand_operator_token(token: str) -> list[str]:
     """Split contiguous shlex punctuation runs (e.g. '\\n\\n', ';\\n', '&&\\n', ');') into individual operators."""
     if not token or not all(ch in _OPERATORS for ch in token):
         return [token]
-    parts: List[str] = []
+    parts: list[str] = []
     idx = 0
     while idx < len(token):
         for op in _MULTI_OPS:
@@ -418,7 +419,7 @@ def _expand_operator_token(token: str) -> List[str]:
     return parts
 
 
-def _split_simple_commands(command: str) -> List[List[str]]:
+def _split_simple_commands(command: str) -> list[list[str]]:
     """Split a shell string into simple-command word lists, stripping redirections and operators."""
     lexer = shlex.shlex(_CommentPreservingStream(command), posix=True, punctuation_chars=_OPERATORS)
     lexer.whitespace, lexer.whitespace_split = " \t\r", True
@@ -426,11 +427,11 @@ def _split_simple_commands(command: str) -> List[List[str]]:
         raw_tokens = list(lexer)
     except ValueError:
         return []
-    tokens: List[str] = []
+    tokens: list[str] = []
     for raw in raw_tokens:
         tokens.extend(_expand_operator_token(raw))
-    commands: List[List[str]] = []
-    current: List[str] = []
+    commands: list[list[str]] = []
+    current: list[str] = []
     idx = 0
     while idx < len(tokens):
         token = tokens[idx]
@@ -458,9 +459,9 @@ def _valid_session_name(name: str) -> bool:
     return bool(name) and not name.startswith((".", "-")) and bool(_owner.SAFE_NAME.match(name))
 
 
-def _parse_agent_browser_args(args: Sequence[str], effective_vars: Mapping[str, str]) -> Optional[BrowserCall]:
-    explicit_session: Optional[str] = None
-    subcommand: Optional[str] = None
+def _parse_agent_browser_args(args: Sequence[str], effective_vars: Mapping[str, str]) -> BrowserCall | None:
+    explicit_session: str | None = None
+    subcommand: str | None = None
     saw_double_dash = False
     idx = 0
     while idx < len(args):
@@ -503,9 +504,9 @@ def _parse_agent_browser_args(args: Sequence[str], effective_vars: Mapping[str, 
     return BrowserCall(session_name, "close" if subcommand == "close" else "use")
 
 
-def _parse_simple_command(words: List[str], shell_vars: Dict[str, str], depth: int) -> List[BrowserCall]:
+def _parse_simple_command(words: list[str], shell_vars: dict[str, str], depth: int) -> list[BrowserCall]:
     idx = 0
-    inline_vars: Dict[str, str] = {}
+    inline_vars: dict[str, str] = {}
     while idx < len(words):
         matched = _ASSIGNMENT.match(words[idx])
         if not matched:
@@ -619,7 +620,7 @@ def _parse_simple_command(words: List[str], shell_vars: Dict[str, str], depth: i
             continue
         if prog in _SHELLS and depth < _MAX_PARSE_DEPTH:
             scan = idx + 1
-            script: Optional[str] = None
+            script: str | None = None
             while scan < len(words):
                 tok = words[scan]
                 if tok in ("--", "-"):
@@ -658,24 +659,24 @@ def _parse_simple_command(words: List[str], shell_vars: Dict[str, str], depth: i
     return [call] if call is not None else []
 
 
-def _parse_script(command: str, initial_vars: Mapping[str, str], depth: int) -> List[BrowserCall]:
+def _parse_script(command: str, initial_vars: Mapping[str, str], depth: int) -> list[BrowserCall]:
     if "agent-browser" not in command:
         return []
     shell_vars = dict(initial_vars)
-    found: List[BrowserCall] = []
+    found: list[BrowserCall] = []
     for words in _split_simple_commands(command):
         found.extend(_parse_simple_command(words, shell_vars, depth))
     return found
 
 
-def parse_invocations(command: str, env: Optional[Mapping[str, str]] = None) -> List[BrowserCall]:
+def parse_invocations(command: str, env: Mapping[str, str] | None = None) -> list[BrowserCall]:
     """Parse foreground `agent-browser` invocations in command position from a Bash command string."""
     if "agent-browser" not in command:
         return []
     from . import background as _background
     if _background.owns_itself(command):
         return []
-    initial: Dict[str, str] = {}
+    initial: dict[str, str] = {}
     source = os.environ if env is None else env
     raw_session = source.get("AGENT_BROWSER_SESSION")
     if isinstance(raw_session, str) and raw_session:
@@ -683,7 +684,7 @@ def parse_invocations(command: str, env: Optional[Mapping[str, str]] = None) -> 
     return _parse_script(command, initial, 0)
 
 
-def _active_browser_entries(store: Store, browser_dir: Path, session_name: str) -> List[Entry]:
+def _active_browser_entries(store: Store, browser_dir: Path, session_name: str) -> list[Entry]:
     target_dir = str(browser_dir)
     return [
         entry for entry in store.entries()
@@ -706,7 +707,7 @@ def _pid_exists(pid: int) -> bool:
     return True
 
 
-def _entry_is_live(entry: Entry, browser_dir: Path, session_name: str, table: Optional[_procs.Table]) -> bool:
+def _entry_is_live(entry: Entry, browser_dir: Path, session_name: str, table: _procs.Table | None) -> bool:
     if entry.get("state") != _entry.RUNNING:
         return False
     pid = entry.get("pid")
@@ -725,7 +726,7 @@ def _entry_is_live(entry: Entry, browser_dir: Path, session_name: str, table: Op
     return _pid_exists(pid)
 
 
-def _owner_env(base_env: Mapping[str, str], session_id: str, table: Optional[_procs.Table]) -> Dict[str, str]:
+def _owner_env(base_env: Mapping[str, str], session_id: str, table: _procs.Table | None) -> dict[str, str]:
     session_env = dict(base_env)
     codex_id = base_env.get("CODEX_THREAD_ID") or base_env.get("CODEX_SESSION_ID")
     claude_id = base_env.get("CLAUDE_CODE_SESSION_ID")
@@ -746,14 +747,14 @@ def _owner_env(base_env: Mapping[str, str], session_id: str, table: Optional[_pr
     return session_env
 
 
-def _command_from_hook(data: Mapping[str, Any]) -> Optional[str]:
+def _command_from_hook(data: Mapping[str, Any]) -> str | None:
     if data.get("tool_name") not in ("Bash", "shell", "local_shell", "exec_command"):
         return None
     command = as_dict(data.get("tool_input")).get("command")
     if isinstance(command, str):
         return command
     if isinstance(command, list):
-        words: List[str] = []
+        words: list[str] = []
         for word in as_list(command):
             if not isinstance(word, str):
                 return None
@@ -765,14 +766,14 @@ def _command_from_hook(data: Mapping[str, Any]) -> Optional[str]:
 def observe_pre_tool_use(
     data: Mapping[str, Any],
     store: Store,
-    env: Optional[Mapping[str, str]] = None,
-    spawn: Optional[Callable[[List[str]], None]] = None,
+    env: Mapping[str, str] | None = None,
+    spawn: Callable[[list[str]], None] | None = None,
     *,
-    now: Optional[float] = None,
-    where: Optional[Path] = None,
-    reader: Optional[Callable[[], Optional[_procs.Table]]] = None,
-    socket_reader: Optional[Callable[[Sequence[int]], Optional[Dict[int, List[str]]]]] = None,
-) -> List[List[str]]:
+    now: float | None = None,
+    where: Path | None = None,
+    reader: Callable[[], _procs.Table | None] | None = None,
+    socket_reader: Callable[[Sequence[int]], dict[int, list[str]] | None] | None = None,
+) -> list[list[str]]:
     """Observe a `PreToolUse` Bash event for foreground `agent-browser` calls.
 
     Touches the idle TTL of already-owned live browser sessions; for unowned, restarting, or stale sessions with no
@@ -789,9 +790,9 @@ def observe_pre_tool_use(
     if not calls:
         return []
 
-    active_sessions: List[str] = []
-    restarting: Set[str] = set()
-    saw_close: Set[str] = set()
+    active_sessions: list[str] = []
+    restarting: set[str] = set()
+    saw_close: set[str] = set()
     for call in calls:
         if call.action == "close":
             saw_close.add(call.session)
@@ -805,17 +806,17 @@ def observe_pre_tool_use(
 
     at = time.time() if now is None else now
     browser_dir = where or directory()
-    table: Optional[_procs.Table] = None
+    table: _procs.Table | None = None
     table_loaded = False
 
-    def load_table() -> Optional[_procs.Table]:
+    def load_table() -> _procs.Table | None:
         nonlocal table, table_loaded
         if not table_loaded:
             table = (reader or _procs.read_or_none)()
             table_loaded = True
         return table
 
-    to_watch: List[str] = []
+    to_watch: list[str] = []
     for session_name in active_sessions:
         if session_name in restarting:
             to_watch.append(session_name)
@@ -853,7 +854,7 @@ def observe_pre_tool_use(
     who = _owner.resolve(_owner_env(base_env, session_id, table), table, cwd_str, store,
                          agent=agent_str, claims=False)
 
-    spawned: List[List[str]] = []
+    spawned: list[list[str]] = []
     for session_name in to_watch:
         if session_name in live_by_session and session_name not in restarting:
             continue
@@ -891,10 +892,10 @@ def _find_new_daemon(
     browser_dir: Path,
     session_name: str,
     before_epoch: float,
-    pre_existing_pids: Set[int],
+    pre_existing_pids: set[int],
     uid: int,
-    socket_reader: Optional[Callable[[Sequence[int]], Optional[Dict[int, List[str]]]]] = None,
-) -> Optional[_procs.Proc]:
+    socket_reader: Callable[[Sequence[int]], dict[int, list[str]] | None] | None = None,
+) -> _procs.Proc | None:
     survey = Survey(table, browser_dir, socket_reader=socket_reader, uid=uid, cached=False)
     min_started = int(before_epoch) - 1
     for daemon in survey.daemons:
@@ -940,13 +941,13 @@ class BrowserDriver:
     def holds_leader(self) -> bool:
         return False
 
-    def check_interrupt(self, store: Store, entry_id: str) -> Optional[bool]:
+    def check_interrupt(self, store: Store, entry_id: str) -> bool | None:
         return None
 
     def wait(self, timeout: float) -> None:
         self.eyes.wait(timeout)
 
-    def refresh(self, store: Store, entry: Entry, seen_at: float) -> Optional[bool]:
+    def refresh(self, store: Store, entry: Entry, seen_at: float) -> bool | None:
         from . import reap as _reap
         table = self.reader()
         running, _ = _reap.members(entry, table)
@@ -959,10 +960,10 @@ class BrowserDriver:
                           {"how": "gone"})
         return True
 
-    def finish_external(self, store: Store, entry: Optional[Entry]) -> bool:
+    def finish_external(self, store: Store, entry: Entry | None) -> bool:
         return True
 
-    def finish_ttl(self, store: Store, entry_id: str, result: Dict[str, Any]) -> bool:
+    def finish_ttl(self, store: Store, entry_id: str, result: dict[str, Any]) -> bool:
         return True
 
 
@@ -973,23 +974,23 @@ def watch_session(
     browser_dir: Path,
     owner_session: str,
     before_epoch: float,
-    owner_kind: Optional[str] = None,
-    owner_pid: Optional[int] = None,
-    owner_pid_start: Optional[str] = None,
-    owner_lane: Optional[str] = None,
-    agent_id: Optional[str] = None,
-    agent_type: Optional[str] = None,
+    owner_kind: str | None = None,
+    owner_pid: int | None = None,
+    owner_pid_start: str | None = None,
+    owner_lane: str | None = None,
+    agent_id: str | None = None,
+    agent_type: str | None = None,
     cwd: str = "/",
-    pre_existing_pids: Optional[Set[int]] = None,
-    env: Optional[Mapping[str, str]] = None,
+    pre_existing_pids: set[int] | None = None,
+    env: Mapping[str, str] | None = None,
     settle: float = BROWSER_SETTLE,
     poll_interval: float = 0.25,
-    timer: Optional[Any] = None,
-    reader: Optional[Callable[[], _procs.Table]] = None,
-    socket_reader: Optional[Callable[[Sequence[int]], Optional[Dict[int, List[str]]]]] = None,
-    eyes: Optional[Any] = None,
-    reaper: Optional[Callable[..., Dict[str, Any]]] = None,
-    uid: Optional[int] = None,
+    timer: Any | None = None,
+    reader: Callable[[], _procs.Table] | None = None,
+    socket_reader: Callable[[Sequence[int]], dict[int, list[str]] | None] | None = None,
+    eyes: Any | None = None,
+    reaper: Callable[..., dict[str, Any]] | None = None,
+    uid: int | None = None,
 ) -> int:
     """Wait for a foreground `agent-browser` daemon to appear for `session_name`, adopt it, and supervise it."""
     if not _valid_session_name(session_name) or not owner_session:
@@ -1004,7 +1005,7 @@ def watch_session(
     effective_uid = os.getuid() if uid is None else uid
     pre_pids = set(pre_existing_pids or ())
 
-    def check() -> Optional[Tuple[_procs.Table, _procs.Proc]]:
+    def check() -> tuple[_procs.Table, _procs.Proc] | None:
         try:
             tbl = read_table()
         except _procs.ProcError:
@@ -1021,9 +1022,9 @@ def watch_session(
     base_env = os.environ if env is None else env
     session_env = _owner_env(base_env, owner_session, table)
 
-    entry_id: Optional[str] = None
-    adopted_entry: Optional[Entry] = None
-    who: Dict[str, Any] = {}
+    entry_id: str | None = None
+    adopted_entry: Entry | None = None
+    who: dict[str, Any] = {}
     ttl = _settings.value("own.browser_ttl", store.root)
 
     with store.lock():
@@ -1142,7 +1143,7 @@ def close_session(
     table: _procs.Table,
     targets: Sequence[_procs.Proc],
     grace: float = _defaults.GRACE,
-    runner: Optional[Callable[[List[str], float], Any]] = None,
+    runner: Callable[[list[str], float], Any] | None = None,
 ) -> bool:
     """Gracefully close an owned foreground `agent-browser` session before signalling any remaining processes.
 
@@ -1184,7 +1185,7 @@ def close_session(
 
     env_bin = os.environ.get("SPAWNFATHER_AGENT_BROWSER_BIN")
     if env_bin is not None:
-        binary: Optional[str] = env_bin or None
+        binary: str | None = env_bin or None
     else:
         default_dir = Path.home() / ".agent-browser"
         try:

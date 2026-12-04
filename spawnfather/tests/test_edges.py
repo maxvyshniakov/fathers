@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -27,10 +27,10 @@ def running(pid: int, start: str, cmd: str, entry_id: str = "jedge") -> Entry:
 
 
 class EdgeTests(Case):
-    def no_stop(self, targets: List[procs.Proc], grace: float) -> Dict[str, Any]:
+    def no_stop(self, targets: list[procs.Proc], grace: float) -> dict[str, Any]:
         self.fail("the second reaper signalled")
 
-    def quiet_sweep(self, **options: Any) -> Dict[str, Any]:
+    def quiet_sweep(self, **options: Any) -> dict[str, Any]:
         """A sweep on this state directory that lists no resource kind (no docker, simctl or tailscale call)."""
         with mock.patch.object(resources, "unowned", return_value=([], [])):
             return sweep.sweep(self.store, cwds={}, sessions=[], **options)
@@ -43,7 +43,7 @@ class EdgeTests(Case):
         mine = procs.Table.read().get(child.pid)
         assert mine is not None
         self.store.save(running(child.pid, mine.start, mine.cmd))
-        sent: List[Tuple[int, float]] = []
+        sent: list[tuple[int, float]] = []
 
         def kill(pid: int, sig: int) -> None:
             sent.append((sig, time.monotonic()))
@@ -101,8 +101,8 @@ class EdgeTests(Case):
         self.assertLessEqual(len(by_id["jwithlog"].get("log_tail") or []), 10)
         self.assertNotIn("log_tail", by_id["jmissing"])
         self.assertNotIn("log_tail", by_id["jdirlog"])
-        saved_sweep: Dict[str, Any] = json.loads((self.state / "sweep.json").read_text())
-        saved_gone: List[Dict[str, Any]] = saved_sweep.get("gone") or []
+        saved_sweep: dict[str, Any] = json.loads((self.state / "sweep.json").read_text())
+        saved_gone: list[dict[str, Any]] = saved_sweep.get("gone") or []
         saved_by_id = {g["id"]: g for g in saved_gone}
         self.assertEqual("Killed: 9", (saved_by_id["jwithlog"].get("log_tail") or [""])[-1])
         logged = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]

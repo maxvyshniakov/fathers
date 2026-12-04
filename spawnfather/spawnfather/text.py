@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import re
-from typing import Any, Optional
+from typing import Any
 
 UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -31,7 +31,7 @@ def duration(value: float) -> str:
     return f"{hours // 24}d{hours % 24}h"
 
 
-def iso(epoch: Any) -> Optional[str]:
+def iso(epoch: Any) -> str | None:
     """Epoch seconds as RFC 3339 UTC with milliseconds (Godfather's time format); None for anything else."""
     if not isinstance(epoch, (int, float)):
         return None

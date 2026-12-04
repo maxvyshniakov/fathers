@@ -19,13 +19,15 @@ process (`spawnfather reap ...`), so the agent never waits for a grace period. I
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 import json
 import os
 import shlex
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any
 
 from . import background as _background
 from . import entry as _entry
@@ -41,7 +43,7 @@ TERMINAL_SESSION_END_REASONS = frozenset({
 })
 
 
-def _is_terminal_session_end(data: Dict[str, Any]) -> bool:
+def _is_terminal_session_end(data: dict[str, Any]) -> bool:
     """Whether a SessionEnd payload ends the session for good.
 
     Omitted/null `reason` is treated as terminal (Codex and older hooks). When present, `reason` must be a known
@@ -54,13 +56,13 @@ def _is_terminal_session_end(data: Dict[str, Any]) -> bool:
     return isinstance(reason, str) and reason in TERMINAL_SESSION_END_REASONS
 
 
-def _is_other_session_end(data: Dict[str, Any]) -> bool:
+def _is_other_session_end(data: dict[str, Any]) -> bool:
     """Whether a SessionEnd payload carries `reason: "other"` (ambiguous: T3 Code between turns or CLI signal exit)."""
     reason = data.get("reason")
     return isinstance(reason, str) and reason == "other"
 
 
-def plan(data: Dict[str, Any], store: Store, now: Optional[float] = None) -> Optional[List[str]]:
+def plan(data: dict[str, Any], store: Store, now: float | None = None) -> list[str] | None:
     """The reap arguments this event calls for, or None when there is nothing of its owner to reap."""
     now = time.time() if now is None else now
     event, session = data.get("hook_event_name"), data.get("session_id")
@@ -96,8 +98,8 @@ def plan(data: Dict[str, Any], store: Store, now: Optional[float] = None) -> Opt
     return None
 
 
-def handle(data: Dict[str, Any], store: Store, spawn: Optional[Callable[[List[str]], None]] = None,
-           emit: Optional[Callable[[Dict[str, Any]], None]] = None) -> Optional[List[str]]:
+def handle(data: dict[str, Any], store: Store, spawn: Callable[[list[str]], None] | None = None,
+           emit: Callable[[dict[str, Any]], None] | None = None) -> list[str] | None:
     """Act on one event: write a claim, answer a background Bash call (`emit`, default stdout), or start a reap
     (`spawn`, default detached). Returns the reap's arguments."""
     event = data.get("hook_event_name")
@@ -115,10 +117,9 @@ def handle(data: Dict[str, Any], store: Store, spawn: Optional[Callable[[List[st
     if event == _reap.Lifecycle.SESSION_END:
         if _is_terminal_session_end(data):
             from . import leftovers as _leftovers  # here: PreToolUse, on every Bash call, does not need it
-            try:
+            # On OSError the sweep has one proof less, and keeps that session's processes report-only.
+            with contextlib.suppress(OSError):
                 _leftovers.record_end(store, data.get("session_id"), data.get("reason"))
-            except OSError:
-                pass  # the sweep then has one proof less, and keeps that session's processes report-only
         elif not _is_other_session_end(data):
             return None
     arguments = plan(data, store)
@@ -128,14 +129,14 @@ def handle(data: Dict[str, Any], store: Store, spawn: Optional[Callable[[List[st
     return arguments
 
 
-def _owner_command(data: Dict[str, Any]) -> Optional[str]:
+def _owner_command(data: dict[str, Any]) -> str | None:
     if data.get("tool_name") not in ("Bash", "shell", "local_shell", "exec_command"):
         return None
     command = as_dict(data.get("tool_input")).get("command")
     if isinstance(command, str):
         return command
     if isinstance(command, list):
-        words: List[str] = []
+        words: list[str] = []
         for word in as_list(command):
             if not isinstance(word, str):
                 return None
@@ -144,7 +145,7 @@ def _owner_command(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def detached(argv: List[str]) -> None:
+def detached(argv: list[str]) -> None:
     log = Store().root / "hook.out"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(os.devnull, "rb") as null, open(log, "ab") as out:
@@ -157,7 +158,7 @@ def main() -> int:
         data = json.load(sys.stdin)
         if isinstance(data, dict):
             handle(as_dict(data), Store())
-    except Exception as error:  # noqa: BLE001 - a hook fails open
+    except Exception as error:
         from . import events as _events
         _events.write(Store().root, "hook.failed", {"type": "hook", "id": "spawnfather-hook"}, _events.tool("hook"),
                       {"error": repr(error)}, "error")

@@ -3,6 +3,7 @@ resources registered by Lanefather, `reap --owner lane:...` with the requester's
 --override, --stop-inside), `reap --worktree`, the hand-over to a fix lane, and the guards no override lifts."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -10,14 +11,14 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any
 import unittest
 
-from support import as_entry
-
 import eventcheck
-from spawnfather import dirs, entry, owner, reap, sweep
+from support import as_entry
 from test_worktrees import WorktreeCase
+
+from spawnfather import dirs, entry, owner, reap, sweep
 
 
 class LaneOwnerTests(unittest.TestCase):
@@ -49,14 +50,14 @@ class LaneResourceTests(WorktreeCase):
         return f"lane:{project or self.project}/{lane_id}"
 
     def own_lane(self, kind: str, path: Path, lane_id: str = "a", project: str | None = None, ok: int = 0
-                 ) -> Dict[str, Any]:
+                 ) -> dict[str, Any]:
         done = self.cli("own-resource", "--owner", self.lane(lane_id, project), "--kind", kind, "--id", str(path),
                         "--json")
         self.assertEqual(ok, done.returncode, done.stderr)
         return json.loads(done.stdout) if done.returncode == 0 else {}
 
     def reap_lane(self, *options: str, lane_id: str = "a", project: str | None = None, ok: int = 0
-                  ) -> List[Dict[str, Any]]:
+                  ) -> list[dict[str, Any]]:
         done = self.cli("reap", "--owner", self.lane(lane_id, project), "--json", *options)
         self.assertEqual(ok, done.returncode, done.stdout + done.stderr)
         return json.loads(done.stdout)["results"]
@@ -298,10 +299,8 @@ class StopInsideTests(WorktreeCase):
         return pid
 
     def stop(self, pid: int) -> None:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.kill(pid, 9)
-        except ProcessLookupError:
-            pass
 
     def test_stop_inside_stops_a_leftover_daemon_then_removes_the_worktree(self):
         self.use_real_procs(lsof=True)

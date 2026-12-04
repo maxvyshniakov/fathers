@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import time
-from typing import List, Optional
 from unittest import mock
 
 from support import Case, as_entry
@@ -12,8 +11,8 @@ from spawnfather import hook, leftovers
 
 
 class PlanTests(Case):
-    def entry(self, entry_id: str, agent: Optional[str] = None, keep: str = "owner", session: str = "s1",
-              expires: Optional[float] = None, state: str = "running", auto: Optional[str] = None) -> None:
+    def entry(self, entry_id: str, agent: str | None = None, keep: str = "owner", session: str = "s1",
+              expires: float | None = None, state: str = "running", auto: str | None = None) -> None:
         self.store.save(as_entry({"id": entry_id, "state": state, "keep": keep, "created": time.time(),
                          "expires": expires or time.time() + 3600, "auto": auto,
                          "owner": {"kind": "claude", "session": session, "agent": agent}}))
@@ -46,7 +45,7 @@ class PlanTests(Case):
 
     def test_session_end_with_other_schedules_if_owner_dead_reap_without_recording_end(self):
         self.entry("j1", keep="session")
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         payload = {"hook_event_name": "SessionEnd", "session_id": "s1", "reason": "other"}
         expected = ["reap", "--owner", "s1", "--lifecycle", "SessionEnd", "--if-owner-dead",
                     "--reason", "session-end (other)", "--quiet", "--via", "hook"]
@@ -59,7 +58,7 @@ class PlanTests(Case):
         self.entry("j1", keep="session")
         for reason in ("resume", "", 123, True, ["other"]):
             with self.subTest(reason=reason):
-                spawned: List[List[str]] = []
+                spawned: list[list[str]] = []
                 payload = {"hook_event_name": "SessionEnd", "session_id": "s1", "reason": reason}
                 self.assertIsNone(hook.plan(payload, self.store))
                 self.assertIsNone(hook.handle(payload, self.store, spawn=spawned.append))
@@ -73,7 +72,7 @@ class PlanTests(Case):
         self.assertIn("--expired", hook.plan({"hook_event_name": "Stop", "session_id": "s1"}, self.store) or [])
 
     def test_pre_tool_use_claims_only_commands_that_name_spawnfather_or_junkfather(self):
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         for idx, command in enumerate(("ls -la", "spawnfather own -- vite", "junkfather own -- vite")):
             hook.handle({"hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": f"t{idx}",
                          "agent_id": "a1", "tool_name": "Bash", "tool_input": {"command": command}}, self.store,
@@ -84,15 +83,15 @@ class PlanTests(Case):
 
     def test_a_reap_runs_detached(self):
         self.entry("j1", agent="a1")
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         hook.handle({"hook_event_name": "SubagentStop", "session_id": "s1", "agent_id": "a1"}, self.store,
                     spawn=spawned.append)
         self.assertEqual(1, len(spawned))
         self.assertEqual(["reap", "--owner", "s1", "--agent", "a1"], spawned[0][3:8])
 
     def test_pre_tool_use_spawns_browser_watch_for_foreground_agent_browser_call(self):
-        spawned: List[List[str]] = []
-        emitted: List[object] = []
+        spawned: list[list[str]] = []
+        emitted: list[object] = []
         payload = {
             "hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": "t1",
             "agent_id": "a1", "agent_type": "Explore", "cwd": str(self.tmp), "tool_name": "Bash",
@@ -112,7 +111,7 @@ class PlanTests(Case):
         from spawnfather import browser, cli
 
         # Valid list[str] command (Codex shell/exec_command) preserves shell quoting and leading-dash values
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         payload = {
             "hook_event_name": "PreToolUse", "session_id": "-sess", "tool_use_id": "t1",
             "agent_id": "-a1", "agent_type": "-custom", "cwd": str(self.tmp), "tool_name": "shell",
@@ -151,7 +150,7 @@ class PlanTests(Case):
             "browser_dir": str(browser_dir),
             "owner": {"kind": "claude", "session": "s1", "agent": "a1"},
         }))
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         # Close call does not touch expires and spawns nothing
         hook.handle({
             "hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": "t1", "tool_name": "Bash",
@@ -170,7 +169,7 @@ class PlanTests(Case):
         self.assertFalse((self.state / "events.jsonl").exists())
 
         # Background call rewritten by background.rewrite does not spawn browser-watch
-        emitted: List[object] = []
+        emitted: list[object] = []
         hook.handle({
             "hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": "t3", "tool_name": "Bash",
             "tool_input": {"command": "agent-browser --session other open https://example.com",

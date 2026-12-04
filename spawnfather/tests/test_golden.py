@@ -7,12 +7,14 @@ file with SPAWNFATHER_GOLDEN_WRITE=1 and says why in its commit.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any, Dict, List, Mapping, Optional, Sequence, cast
+from typing import Any, cast
 import unittest
 from unittest import mock
 
@@ -33,17 +35,17 @@ TTY = re.compile(r"\bttys?\d+\b|\bpts/\d+\b")
 class Recorder:
     """Collects a scenario's steps and masks what differs between runs."""
 
-    def __init__(self, case: "GoldenTests"):
+    def __init__(self, case: GoldenTests):
         self.case = case
-        self.steps: List[Dict[str, Any]] = []
-        self.pids: List[int] = []
+        self.steps: list[dict[str, Any]] = []
+        self.pids: list[int] = []
 
     def pid(self, pid: Any) -> Any:
         if pid not in self.pids:
             self.pids.append(pid)
         return pid
 
-    def run(self, *args: str, env: Dict[str, str], input: Optional[str] = None) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, env: dict[str, str], input: str | None = None) -> subprocess.CompletedProcess[str]:
         if args[:1] == ("own",) and "--detach" not in args:
             sup = self.case.fake_proc(cmd="python3")
             real_record = launch.record_child
@@ -60,7 +62,7 @@ class Recorder:
         return result
 
     def snapshot(self, name: str) -> None:
-        entries: List[Dict[str, Any]] = [plain(e) for e in sorted(self.case.store.entries(),
+        entries: list[dict[str, Any]] = [plain(e) for e in sorted(self.case.store.entries(),
                                                                  key=lambda e: (e.get("created") or 0, e["id"]))]
         for entry in entries:
             if entry.get("label") == "short-lived" and entry.get("seen"):
@@ -69,7 +71,7 @@ class Recorder:
                 if isinstance(entry.get(key), int):
                     self.pid(entry[key])
             for key in ("supervisor", "owner"):
-                if isinstance(cast(Dict[str, Any], entry.get(key) or {}).get("pid"), int):
+                if isinstance(cast(dict[str, Any], entry.get(key) or {}).get("pid"), int):
                     self.pid(entry[key]["pid"])
         path = self.case.state / "events.jsonl"
         lines = path.read_text().splitlines() if path.exists() else []
@@ -83,7 +85,7 @@ class Recorder:
         text = ISO.sub("<time>", text)
         text = EPOCH.sub("<t>", text)
         text = TTY.sub("<tty>", text)
-        ids: Dict[str, str] = {}
+        ids: dict[str, str] = {}
         text = ENTRY.sub(lambda m: ids.setdefault(m[0], f"<id{len(ids) + 1}>"), text)
         for index, pid in enumerate([os.getpid(), *self.pids]):
             text = re.sub(rf"(?<![\w.]){pid}(?![\w.])", f"<pid{index}>", text)
@@ -137,9 +139,9 @@ class GoldenTests(Case):
             for line in path.read_text().splitlines():
                 if not line:
                     continue
-                event = cast(Dict[str, Any], json.loads(line))
+                event = cast(dict[str, Any], json.loads(line))
                 if event.get("kind") == "entry.owned":
-                    subject = cast(Dict[str, Any], event.get("subject") or {})
+                    subject = cast(dict[str, Any], event.get("subject") or {})
                     entry_id = subject.get("id")
                     if isinstance(entry_id, str):
                         found.add(entry_id)
@@ -253,9 +255,9 @@ class GoldenTests(Case):
         me = os.getpid()
         now = 1_900_000_000.0
         here = table(proc(me, ppid=1, start="Thu Nov 12 09:00:00 2026", cmd="python3"))
-        base: Dict[str, Any] = {"v": 1, "argv": ["sleep", "600"], "keep": "owner", "owner": {}, "group": True,
+        base: dict[str, Any] = {"v": 1, "argv": ["sleep", "600"], "keep": "owner", "owner": {}, "group": True,
                                 "ttl": 3600.0, "expires": now + 3600, "known": [], "mode": "detached"}
-        entries: List[Dict[str, Any]] = [
+        entries: list[dict[str, Any]] = [
             {**base, "id": "j000001", "state": "starting", "created": now - 61, "pid": None},
             {**base, "id": "j000002", "state": "starting", "created": now - 30, "pid": None},
             {**base, "id": "j000003", "state": "running", "created": now - 10, "pid": 4243, "pgid": 4243,
@@ -318,15 +320,15 @@ class GoldenTests(Case):
         cwds = {510: f"{root}/s1", 600: f"{root}/s1", 601: f"{root}/s1", 700: f"{root}/s1", 701: f"{root}/s1",
                 710: f"{root}/s1", 711: f"{root}/s1", 900: f"{root}/s1", 910: f"{root}/s1", 920: f"{root}/s1",
                 930: "/repo/.claude/worktrees/w1"}
-        owned: Dict[str, Any] = {
+        owned: dict[str, Any] = {
             "v": 1, "id": "j0000a1", "state": "running", "pid": 920, "pgid": 920, "start": B, "seen": "sleep 600",
             "group": True, "known": [[920, B]], "argv": ["sleep", "600"], "expires": 1_900_003_600.0,
             "keep": "owner", "owner": {}, "created": 1_899_999_000.0, "mode": "detached", "ttl": 3600.0}
-        held: Dict[str, Any] = {**owned, "id": "j0000a2", "pid": None, "pgid": None, "known": [], "mode": "resource",
+        held: dict[str, Any] = {**owned, "id": "j0000a2", "pid": None, "pgid": None, "known": [], "mode": "resource",
                                 "group": False, "resource": {"kind": "simulator", "id": "UDID-HELD"}}
         self.store.save(as_entry(owned))
         self.store.save(as_entry(held))
-        listings: Dict[str, Any] = {
+        listings: dict[str, Any] = {
             "simulator": {"UDID-HELD": {"name": "iPhone"}, "UDID-FREE": {"name": "iPad"}},
             "docker": None, "tailscale-serve": {"https:443": {"target": "http://127.0.0.1:6006"}},
             "safari-tp": {"4242": {"pid": 4242}}}
@@ -420,10 +422,8 @@ class GoldenTests(Case):
 
         def kill() -> None:
             if start is not None and procs.identities([pid]).get(pid) == start:
-                try:
+                with contextlib.suppress(OSError):
                     os.kill(pid, 9)
-                except OSError:
-                    pass
         self.addCleanup(kill)
         return pid
 
@@ -439,7 +439,7 @@ class GoldenTests(Case):
         launch.record_child(self.store, record["id"], child, os.getpid())
         self.store.update(record["id"], lambda e: e.update(state="gone", ended=1.0, known=[]))
         self.record.snapshot("gone")
-        seen: List[Any] = []
+        seen: list[Any] = []
 
         def pause(_seconds: float) -> None:
             seen.append(self.store.load(record["id"]))
@@ -464,7 +464,7 @@ class GoldenTests(Case):
         r.pid(entry["pid"])
         r.pid(entry["supervisor"]["pid"])
         r.run("own", "--detach", "--ttl", "1h", "--", "sleep", "600", env=self.as_claude)
-        second = [plain(e) for e in self.store.entries() if e["id"] != entry["id"]][0]
+        second = next(plain(e) for e in self.store.entries() if e["id"] != entry["id"])
         r.pid(second["pid"])
         r.pid(second["supervisor"]["pid"])
         self.wait_owned(entry["id"], second["id"])

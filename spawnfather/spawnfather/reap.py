@@ -23,12 +23,13 @@ reap as `failed` and the entry keeps running.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 from enum import Enum
 import os
 import signal
 import time
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, NamedTuple
 
 from . import browser as _browser
 from . import entry as _entry
@@ -37,9 +38,9 @@ from . import owner as _owner
 from . import procs as _procs
 from . import safety as _safety
 from . import settings as _settings
+from .entry import Entry
 from .errors import NOT_FOUND, REFUSED, Refused
 from .procs import command_matches
-from .entry import Entry
 from .state import Store
 
 ROUNDS = 3  # reads of the entry's members: a process forked during the grace period is found by the next one
@@ -53,9 +54,9 @@ class Lifecycle(str, Enum):
     SESSION_END = "SessionEnd"
 
 
-def seen_commands(entry: Entry) -> Dict[Tuple[int, str], str]:
+def seen_commands(entry: Entry) -> dict[tuple[int, str], str]:
     """(pid, start) -> the command last recorded for that member; empty for an entry written before `known_seen`."""
-    seen: Dict[Tuple[int, str], str] = {}
+    seen: dict[tuple[int, str], str] = {}
     for item in entry.get("known_seen") or []:
         with contextlib.suppress(TypeError, ValueError):
             pid, start, cmd = item
@@ -66,8 +67,8 @@ def seen_commands(entry: Entry) -> Dict[Tuple[int, str], str]:
 DIRECT, GROUP, BELOW = 3, 2, 1  # how an entry holds a process: by its own identity, through its leader's group, below
 
 
-def members(entry: Entry, table: _procs.Table, uid: Optional[int] = None, force: bool = False, ours: bool = False
-            ) -> Tuple[List[_procs.Proc], str]:
+def members(entry: Entry, table: _procs.Table, uid: int | None = None, force: bool = False, ours: bool = False
+            ) -> tuple[list[_procs.Proc], str]:
     """The entry's processes that may be signalled, and how they were found: "leader", "known", or why there are
     none ("gone", "pid reused", "command changed").
 
@@ -81,13 +82,13 @@ def members(entry: Entry, table: _procs.Table, uid: Optional[int] = None, force:
 
 
 def holds(entry: Entry, table: _procs.Table, force: bool = False, ours: bool = False
-          ) -> Tuple[Dict[int, Tuple[_procs.Proc, int]], str]:
+          ) -> tuple[dict[int, tuple[_procs.Proc, int]], str]:
     """`members` before the signalling policy, each with how the entry holds it: DIRECT (its leader, a known
     member, a daemon), GROUP (in its verified leader's group) or BELOW (a descendant of one of those)."""
     leader = table.get(entry.get("pid"))
-    found: Dict[int, Tuple[_procs.Proc, int]] = {}
+    found: dict[int, tuple[_procs.Proc, int]] = {}
     seen = seen_commands(entry)
-    refused: Set[int] = set()
+    refused: set[int] = set()
     how = "gone"
     if leader is not None and leader.start == _procs.norm(entry.get("start") or ""):
         last = seen.get((leader.pid, leader.start))
@@ -127,7 +128,7 @@ def holds(entry: Entry, table: _procs.Table, force: bool = False, ours: bool = F
 
 
 def targets_of(store: Store, entry: Entry, table: _procs.Table, force: bool = False, *, protect_background: bool = False
-               ) -> Tuple[List[_procs.Proc], str]:
+               ) -> tuple[list[_procs.Proc], str]:
     """What a reap of the entry signals: its `members`, and for an adopted entry (`adopt`, a background call's
     shell) less what another active entry holds more firmly (`claimed_elsewhere`): what runs in an adopted shell
     may be owned on its own (an attached `spawnfather own --keep-for session` runs in the shell's group), and an
@@ -144,17 +145,17 @@ def targets_of(store: Store, entry: Entry, table: _procs.Table, force: bool = Fa
     return found, how
 
 
-def outranked(level: int, other: Optional[Tuple[int, bool]]) -> bool:
+def outranked(level: int, other: tuple[int, bool] | None) -> bool:
     """Whether another entry's hold (its level, and whether that entry is newer) beats this entry's `level`: a
     firmer hold wins, and of two equal holds the newer entry's, the more explicit decision."""
     return other is not None and (other[0] > level or (other[0] == level and other[1]))
 
 
 def claimed_elsewhere(store: Store, entry: Entry, table: _procs.Table, *, background_only: bool = False
-                      ) -> Dict[int, Tuple[int, bool]]:
+                      ) -> dict[int, tuple[int, bool]]:
     """pid -> (the firmest hold another active process entry has on it, whether that entry is newer than `entry`):
     its `holds`, and its live supervisor (pid and start time) held DIRECT with its descendants BELOW."""
-    claimed: Dict[int, Tuple[int, bool]] = {}
+    claimed: dict[int, tuple[int, bool]] = {}
     created = float(entry.get("created") or 0)
 
     def claim(pid: int, level: int, newer: bool) -> None:
@@ -188,8 +189,8 @@ def join_daemons(store: Store, entry: Entry, table: _procs.Table) -> Entry:
     return _entry.daemons(store, entry["id"], found) or entry
 
 
-def daemons_started(entry: Entry, table: _procs.Table, found: Optional[List[_procs.Proc]] = None
-                    ) -> List[_procs.Proc]:
+def daemons_started(entry: Entry, table: _procs.Table, found: list[_procs.Proc] | None = None
+                    ) -> list[_procs.Proc]:
     """The agent-browser daemons, not yet the entry's, whose starting process is one of its members (`found`, else
     as `members` finds them now); [] at once when no agent-browser program runs."""
     if not any(_browser.is_browser(p) for p in table.procs.values()):
@@ -197,10 +198,10 @@ def daemons_started(entry: Entry, table: _procs.Table, found: Optional[List[_pro
     return _browser.Survey(table, cached=True).daemons_below(found if found is not None else members(entry, table)[0])
 
 
-def stop(targets: List[_procs.Proc], grace: float,
-         look: Optional[Callable[[List[int]], Dict[int, Tuple[str, str]]]] = None,
+def stop(targets: list[_procs.Proc], grace: float,
+         look: Callable[[list[int]], dict[int, tuple[str, str]]] | None = None,
          kill: Callable[[int, int], None] = os.kill, now: Callable[[], float] = time.monotonic,
-         pause: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
+         pause: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     """SIGTERM to each target whose start time and command are unchanged (`look`: pid -> (start, command)), SIGKILL
     to those still there after `grace` seconds.
     Returns {"result": stopped|killed|gone|failed, "signalled": [...], "left": [...]}; failed also when the process
@@ -208,14 +209,14 @@ def stop(targets: List[_procs.Proc], grace: float,
     look = look or (lambda pids: _procs.identities(pids, command=True))
     expected = {p.pid: p for p in targets}
 
-    def remaining(pids: List[int]) -> List[int]:
+    def remaining(pids: list[int]) -> list[int]:
         """Those of `pids` still the process that was read: same start time, and the same command or program."""
         here = look(pids)
         return [pid for pid in pids if pid in here and here[pid][0] == expected[pid].start
                 and command_matches(here[pid][1], expected[pid].cmd)]
 
-    signalled: List[int] = []
-    left: List[int] = list(expected)
+    signalled: list[int] = []
+    left: list[int] = list(expected)
     try:
         live = remaining(list(expected))
         if not live:
@@ -243,7 +244,7 @@ def stop(targets: List[_procs.Proc], grace: float,
     return {"result": "failed" if left else "killed", "signalled": signalled, "left": left}
 
 
-Stopper = Callable[[List[_procs.Proc], float], Dict[str, Any]]  # stop(), or a test's stand-in
+Stopper = Callable[[list[_procs.Proc], float], dict[str, Any]]  # stop(), or a test's stand-in
 
 
 class ReapOutcome(NamedTuple):
@@ -251,22 +252,22 @@ class ReapOutcome(NamedTuple):
     row (a resource's {kind, id}, what --stop-inside stopped)."""
     result: str
     how: str
-    pids: List[int]
-    end: Dict[str, Any]
-    error: Dict[str, Any]
+    pids: list[int]
+    end: dict[str, Any]
+    error: dict[str, Any]
     reason: str
     emit: Callable[[bool], None]
-    extra: Dict[str, Any] = {}
+    extra: dict[str, Any] | None = None
 
 
 class Target(NamedTuple):
     """Uniform adapter for a process or resource entry inside `reap`."""
     how: str
-    dry_run: Callable[[], Dict[str, Any]]
+    dry_run: Callable[[], dict[str, Any]]
     teardown: Callable[[Entry], ReapOutcome]
 
 
-def require_owner(owner: str, agent: Optional[str] = None, *, lifecycle: Optional[Lifecycle] = None) -> _entry.Guard:
+def require_owner(owner: str, agent: str | None = None, *, lifecycle: Lifecycle | None = None) -> _entry.Guard:
     """A `begin_reap` guard requiring `entry` to still match this owner selector."""
     return lambda e: None if matches_owner(e, owner, agent, lifecycle=lifecycle) else "owner changed"
 
@@ -278,16 +279,16 @@ def require_lane(lane: str) -> _entry.Guard:
     ) else "owner changed"
 
 
-def require_lane_owner(lane: Dict[str, Any], held: Optional[List[str]] = None) -> _entry.Guard:
+def require_lane_owner(lane: dict[str, Any], held: list[str] | None = None) -> _entry.Guard:
     """A `begin_reap` guard requiring `entry` to still be the lane owner's, or tagged with that lane
     (`matches_lane_owner`; `held`: the lane's worktrees as selected)."""
     return lambda e: None if matches_lane_owner(e, lane, held or []) else "owner changed"
 
 
-def selector_guard(*, owner: Optional[str] = None, agent: Optional[str] = None, lane: Optional[str] = None,
-                   lifecycle: Optional[Lifecycle] = None, expired: bool = False, now: _entry.Clock = None,
-                   allowed: Optional[_entry.Guard] = None, held: Optional[List[str]] = None
-                   ) -> Optional[_entry.Guard]:
+def selector_guard(*, owner: str | None = None, agent: str | None = None, lane: str | None = None,
+                   lifecycle: Lifecycle | None = None, expired: bool = False, now: _entry.Clock = None,
+                   allowed: _entry.Guard | None = None, held: list[str] | None = None
+                   ) -> _entry.Guard | None:
     """The lock-time guard for a reap selector: owner, lane, expiry, and any extra `allowed` guard. `held`: with a
     lane owner, the lane's worktrees as selected (`lane_worktrees`)."""
     if owner and _owner.is_lane_owner(owner):
@@ -302,22 +303,22 @@ def selector_guard(*, owner: Optional[str] = None, agent: Optional[str] = None, 
 
 
 def _process_target(store: Store, entry: Entry, reason: str, grace: float, force: bool, table: _procs.Table,
-                    stopper: Stopper, actor: Optional[Dict[str, Any]], reader: Callable[[], _procs.Table],
-                    lifecycle: Optional[Lifecycle], dry_run: bool) -> Target:
+                    stopper: Stopper, actor: dict[str, Any] | None, reader: Callable[[], _procs.Table],
+                    lifecycle: Lifecycle | None, dry_run: bool) -> Target:
     entry_id = str(entry["id"])
     if not dry_run:
         entry = join_daemons(store, entry, table)
     protect_background = lifecycle == Lifecycle.SUBAGENT_STOP
     initial_targets, initial_how = targets_of(store, entry, table, force=force, protect_background=protect_background)
 
-    def preview() -> Dict[str, Any]:
+    def preview() -> dict[str, Any]:
         return {"id": entry_id, "result": "would-stop" if initial_targets else "gone", "reason": reason,
                 "pids": [p.pid for p in initial_targets], "how": initial_how}
 
     def teardown(current: Entry) -> ReapOutcome:
-        pids: List[int] = []
-        outcome: Dict[str, Any] = {"result": "gone", "signalled": [], "left": []}
-        results: List[str] = []
+        pids: list[int] = []
+        outcome: dict[str, Any] = {"result": "gone", "signalled": [], "left": []}
+        results: list[str] = []
         cur_table = table
         targets, how = targets_of(store, current, cur_table, force=force, protect_background=protect_background)
         if targets and current.get("browser_session"):
@@ -375,8 +376,8 @@ def _process_target(store: Store, entry: Entry, reason: str, grace: float, force
     return Target(how=initial_how, dry_run=preview, teardown=teardown)
 
 
-def _claim_and_finish(store: Store, entry: Entry, reason: str, table: Optional[_procs.Table],
-                      guard: Optional[_entry.Guard], target: Target, report_failure: bool) -> Dict[str, Any]:
+def _claim_and_finish(store: Store, entry: Entry, reason: str, table: _procs.Table | None,
+                      guard: _entry.Guard | None, target: Target, report_failure: bool) -> dict[str, Any]:
     """Claim `entry` under the store lock, run `target.teardown`, record `end_reap`, and emit its event."""
     entry_id = str(entry["id"])
     me, why = _entry.begin_reap(store, entry_id, reason, table, allowed=guard)
@@ -391,16 +392,16 @@ def _claim_and_finish(store: Store, entry: Entry, reason: str, table: Optional[_
     if done or report_failure:
         outcome.emit(done)
     return {"id": entry_id, "result": outcome.result, "reason": outcome.reason,
-            "pids": outcome.pids, "how": outcome.how, **outcome.extra}
+            "pids": outcome.pids, "how": outcome.how, **(outcome.extra or {})}
 
 
-def reap(store: Store, entry_id: str, reason: str, grace: Optional[float] = None, dry_run: bool = False,
-         force: bool = False, table: Optional[_procs.Table] = None, stopper: Optional[Stopper] = None,
-         actor: Optional[Dict[str, Any]] = None, reader: Optional[Callable[[], _procs.Table]] = None,
-         report_failure: bool = True, *, lifecycle: Optional[Lifecycle] = None,
-         owner: Optional[str] = None, agent: Optional[str] = None,
-         allowed: Optional[_entry.Guard] = None, evidence: Optional[Dict[str, Any]] = None,
-         stopping: bool = False) -> Dict[str, Any]:
+def reap(store: Store, entry_id: str, reason: str, grace: float | None = None, dry_run: bool = False,
+         force: bool = False, table: _procs.Table | None = None, stopper: Stopper | None = None,
+         actor: dict[str, Any] | None = None, reader: Callable[[], _procs.Table] | None = None,
+         report_failure: bool = True, *, lifecycle: Lifecycle | None = None,
+         owner: str | None = None, agent: str | None = None,
+         allowed: _entry.Guard | None = None, evidence: dict[str, Any] | None = None,
+         stopping: bool = False) -> dict[str, Any]:
     """End one running entry. Returns {"id", "result", "reason", "pids", "how"}; result "skipped" when the entry
     is not running (someone else reaped it, it exited, it is still starting) or the guard no longer holds,
     "would-stop" in a dry run. `table` serves the first read only; every later round reads the machine again
@@ -435,7 +436,7 @@ def reap(store: Store, entry_id: str, reason: str, grace: Optional[float] = None
         try:
             table = table or reader()
         except _procs.ProcError as error:
-            unread: Dict[str, Any] = {"reason": reason, "left": [], "error": str(error)}
+            unread: dict[str, Any] = {"reason": reason, "left": [], "error": str(error)}
             if not dry_run:  # like any failed reap: last_error on the entry, and the event that opens a streak
                 _entry.noted_error(store, entry_id, unread)
                 if report_failure:
@@ -449,8 +450,8 @@ def reap(store: Store, entry_id: str, reason: str, grace: Optional[float] = None
 
 
 def reap_unowned(store: Store, pid: int, table: _procs.Table, force: bool, reason: str,
-                 grace: Optional[float] = None,
-                 dry_run: bool = False, via: Optional[str] = None) -> List[Dict[str, Any]]:
+                 grace: float | None = None,
+                 dry_run: bool = False, via: str | None = None) -> list[dict[str, Any]]:
     """Stop an unowned process: only with `force`, only one the last sweep listed, only when it is still the same
     process (start time and command) and still unowned (safety.force_refusal). The one result row; Refused (exit 6
     when the pid does not run, else 3) when refused."""
@@ -481,8 +482,8 @@ def reap_unowned(store: Store, pid: int, table: _procs.Table, force: bool, reaso
 
 
 def reap_identity(store: Store, pid: int, started: float, cmd: str, table: _procs.Table, reason: str, *,
-                  tree: bool = False, grace: Optional[float] = None, dry_run: bool = False, via: Optional[str] = None,
-                  stopper: Optional[Stopper] = None) -> List[Dict[str, Any]]:
+                  tree: bool = False, grace: float | None = None, dry_run: bool = False, via: str | None = None,
+                  stopper: Stopper | None = None) -> list[dict[str, Any]]:
     """Stop an unowned process its caller names by its identity {pid, started (epoch seconds), cmd}: Slotfather's
     live sweep, which decided it may go (fathers#171). No sweep of Spawnfather's need have listed it; the policy is
     `reap --pid --force`'s (safety.force_refusal with that identity: the start within EPOCH_SLACK and the command,
@@ -517,7 +518,7 @@ def reap_identity(store: Store, pid: int, started: float, cmd: str, table: _proc
              "how": "unowned, by identity"}]
 
 
-def matches_owner(entry: Entry, owner: str, agent: Optional[str], *, lifecycle: Optional[Lifecycle] = None) -> bool:
+def matches_owner(entry: Entry, owner: str, agent: str | None, *, lifecycle: Lifecycle | None = None) -> bool:
     """`reap --owner OWNER [--agent AGENT]`: a session's entries (not those handed away), or a subagent's entries
     not kept for the session. The SubagentStop hook also excludes its auto-owned background calls."""
     who = entry.get("owner") or {}
@@ -529,14 +530,14 @@ def matches_owner(entry: Entry, owner: str, agent: Optional[str], *, lifecycle: 
     return who.get("agent") == owner and entry.get("keep") == "owner"
 
 
-def select(store: Store, ids: List[str], owner: Optional[str], agent: Optional[str], lane: Optional[str],
-           table: Optional[_procs.Table] = None, pid: Optional[int] = None, *, lifecycle: Optional[Lifecycle] = None
-           ) -> Tuple[List[Entry], List[Dict[str, Any]]]:
+def select(store: Store, ids: list[str], owner: str | None, agent: str | None, lane: str | None,
+           table: _procs.Table | None = None, pid: int | None = None, *, lifecycle: Lifecycle | None = None
+           ) -> tuple[list[Entry], list[dict[str, Any]]]:
     """The running or starting entries one `reap` selector names (--id, --owner, --lane, or --pid with `table`),
     and a result row for each id given that names no such entry or each reaping entry holding `pid`."""
     entries = store.entries()
     running = [e for e in entries if e.get("state") in _entry.OPEN]
-    missing: List[Dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
     if ids:
         known = {e["id"] for e in running}
         for entry_id in [i for i in ids if i not in known]:
@@ -564,7 +565,7 @@ def select(store: Store, ids: List[str], owner: Optional[str], agent: Optional[s
     return selected, missing
 
 
-def matches_lane_owner(entry: Entry, lane: Dict[str, Any], held: List[str]) -> bool:
+def matches_lane_owner(entry: Entry, lane: dict[str, Any], held: list[str]) -> bool:
     """`reap --owner lane:<project>/<id>`: the lane owner's own entries (project and id both), and an agent's or a
     shell's entries tagged with that lane: of the same project, or of none and started inside one of the lane's
     worktrees (`held`). A bare lane id never selects another project's lane (fathers#171)."""
@@ -579,13 +580,13 @@ def matches_lane_owner(entry: Entry, lane: Dict[str, Any], held: List[str]) -> b
     return any(cwd == path or cwd.startswith(path.rstrip("/") + "/") for path in held)
 
 
-def lane_worktrees(entries: List[Entry], lane: Dict[str, Any]) -> List[str]:
+def lane_worktrees(entries: list[Entry], lane: dict[str, Any]) -> list[str]:
     """The worktrees the lane owner holds."""
     return [str((e.get("resource") or {}).get("id")) for e in entries if e.get("mode") == "resource"
             and (e.get("resource") or {}).get("kind") == "worktree" and _owner.same_lane(e.get("owner") or {}, lane)]
 
 
-def removal_order(entry: Entry) -> Tuple[int, int, str]:
+def removal_order(entry: Entry) -> tuple[int, int, str]:
     """A lane's reap ends its processes first, then other resources, then its worktrees, then its folders, the
     deepest path of each first (a scratch folder may hold a worktree's build output, never the reverse)."""
     resource = entry.get("resource") or {}
@@ -595,7 +596,7 @@ def removal_order(entry: Entry) -> Tuple[int, int, str]:
     return rank, -path.count("/"), path
 
 
-def results_text(results: List[Dict[str, Any]]) -> str:
+def results_text(results: list[dict[str, Any]]) -> str:
     """`reap` results for people, one line each."""
     if not results:
         return "nothing to reap"

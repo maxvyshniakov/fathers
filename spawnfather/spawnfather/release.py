@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
 
 PACKAGE_ROOT = str(Path(__file__).resolve().parent.parent)
 
@@ -21,7 +20,7 @@ def commit() -> str:
         return " (checkout)"
 
 
-def installed_commit() -> Optional[str]:
+def installed_commit() -> str | None:
     """The installed release's commit (12 characters), None from a checkout."""
     found = commit().strip(" ()")
     return found if found and found != "checkout" else None

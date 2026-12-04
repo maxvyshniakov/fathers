@@ -23,6 +23,8 @@ routes no entry owns are reported in unowned.json's `resources`, never stopped.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+import contextlib
 import os
 from pathlib import Path
 import plistlib
@@ -30,7 +32,7 @@ import re
 import stat
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any
 
 from . import browser as _browser
 from . import cpu as _cpu
@@ -44,17 +46,25 @@ from . import resources as _resources
 from . import safety as _safety
 from . import settings as _settings
 from . import worktrees as _worktrees
-from .defaults import (GONE_LOG_BYTES, GONE_LOG_LINE_MAX, GONE_LOG_LINES, KEEP_FINISHED, REAPING_STUCK,
-                       STARTING_STUCK, WORKTREE_IDLE)
+from .defaults import (
+    GONE_LOG_BYTES,
+    GONE_LOG_LINE_MAX,
+    GONE_LOG_LINES,
+    KEEP_FINISHED,
+    REAPING_STUCK,
+    STARTING_STUCK,
+    WORKTREE_IDLE,
+)
 from .entry import Entry
-from .state import Store, VERSION, as_dict, as_list, read_json, write_atomic
+from .state import VERSION, Store, as_dict, as_list, read_json, write_atomic
 from .text import duration
+
 LABEL = "com.spawnfather.sweep"
 WORKTREES = ("/.claude/worktrees/", "/.codex/worktrees/")
 SPLIT = re.compile(r"[\s=:,]+")
 
 
-def scratch_roots(uid: Optional[int] = None) -> List[str]:
+def scratch_roots(uid: int | None = None) -> list[str]:
     uid = os.getuid() if uid is None else uid
     roots = [f"/private/tmp/claude-{uid}/", f"/tmp/claude-{uid}/"]
     extra = os.environ.get("SPAWNFATHER_SCRATCH_ROOTS") or os.environ.get("JUNKFATHER_SCRATCH_ROOTS") or ""
@@ -62,7 +72,7 @@ def scratch_roots(uid: Optional[int] = None) -> List[str]:
     return roots
 
 
-def points_into(path: str, roots: List[str]) -> Optional[str]:
+def points_into(path: str, roots: list[str]) -> str | None:
     """Why a path is in an agent's space: the root or worktree marker it is under, or None."""
     if not path.startswith("/"):
         return None
@@ -76,11 +86,11 @@ def points_into(path: str, roots: List[str]) -> Optional[str]:
     return None
 
 
-def unowned(table: _procs.Table, cwds: Dict[int, str], owned: Set[int], roots: List[str],
-            sessions_alive: Dict[int, bool], uid: Optional[int] = None) -> List[Dict[str, Any]]:
+def unowned(table: _procs.Table, cwds: dict[int, str], owned: set[int], roots: list[str],
+            sessions_alive: dict[int, bool], uid: int | None = None) -> list[dict[str, Any]]:
     uid = os.getuid() if uid is None else uid
     skip = _safety.protected(table)
-    found: Dict[int, Dict[str, Any]] = {}
+    found: dict[int, dict[str, Any]] = {}
     for proc in table.procs.values():
         if not _safety.reportable(proc, uid, skip, owned):
             continue
@@ -105,7 +115,7 @@ def unowned(table: _procs.Table, cwds: Dict[int, str], owned: Set[int], roots: L
                            "tree": [proc.pid] + [p.pid for p in below]}
     # One item per tree (drop those whose ancestor is reported too) and per process group (a browser's helpers).
     tops = [item for pid, item in found.items() if not any(a in found for a in table.ancestors(pid))]
-    groups: Dict[int, Dict[str, Any]] = {}
+    groups: dict[int, dict[str, Any]] = {}
     for item in sorted(tops, key=lambda i: i["pid"]):
         first = groups.get(item["pgid"])
         if first is None:
@@ -117,28 +127,28 @@ def unowned(table: _procs.Table, cwds: Dict[int, str], owned: Set[int], roots: L
     return sorted(groups.values(), key=lambda item: -(item["age"] or 0))
 
 
-def agent_sessions(table: _procs.Table) -> Dict[int, bool]:
+def agent_sessions(table: _procs.Table) -> dict[int, bool]:
     """Agent session processes in the table (Claude Code, Codex): each is alive by being there."""
     return {p.pid: True for p in table.procs.values() if _safety.agent(p)}
 
 
-Leases = Callable[[], Tuple[Optional[List[Dict[str, Any]]], str]]
+Leases = Callable[[], tuple[list[dict[str, Any]] | None, str]]
 
 
-def sweep(store: Store, dry_run: bool = False, table: Optional[_procs.Table] = None,
-          cwds: Optional[Dict[int, str]] = None, sessions: Optional[List[Dict[str, Any]]] = None,
-          now: Optional[float] = None, grace: Optional[float] = None, leases: Optional[Leases] = None,
-          environ: Optional[_leftovers.Environments] = None, stopper: Optional[_reap.Stopper] = None
-          ) -> Dict[str, Any]:
+def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None,
+          cwds: dict[int, str] | None = None, sessions: list[dict[str, Any]] | None = None,
+          now: float | None = None, grace: float | None = None, leases: Leases | None = None,
+          environ: _leftovers.Environments | None = None, stopper: _reap.Stopper | None = None
+          ) -> dict[str, Any]:
     """One pass. `leases` reads Slotfather's queue (cpu.leases, `slotfather status --json`); `environ` reads the
     unowned processes' session variables (procs.environments) and `stopper` stops those whose session is gone
     (reap.stop; leftovers.py)."""
     now = time.time() if now is None else now
     grace = _settings.value("reap.grace", store.root) if grace is None else grace
-    report: Dict[str, Any] = {"v": VERSION, "at": now, "dry_run": dry_run, "reaped": [], "gone": [], "pruned": 0,
+    report: dict[str, Any] = {"v": VERSION, "at": now, "dry_run": dry_run, "reaped": [], "gone": [], "pruned": 0,
                               "running": 0, "unowned": [], "stopped_unowned": [], "unowned_resources": [],
                               "notes": [], "errors": []}
-    members_of: Dict[str, Tuple[Optional[str], Sequence[_procs.Proc]]] = {}
+    members_of: dict[str, tuple[str | None, Sequence[_procs.Proc]]] = {}
     try:
         table = table or _procs.Table.read()
     except _procs.ProcError as error:
@@ -146,7 +156,7 @@ def sweep(store: Store, dry_run: bool = False, table: Optional[_procs.Table] = N
         return report
     if sessions is None:
         sessions = _owner.registry()
-    owned: Set[int] = set()
+    owned: set[int] = set()
     snapshot = _resources.Snapshot(table)
     survey = _browser.Survey(table)
     for entry in store.entries():
@@ -245,14 +255,14 @@ def sweep(store: Store, dry_run: bool = False, table: Optional[_procs.Table] = N
     return report
 
 
-def sweep_worktrees(store: Store, table: _procs.Table, cwds: Optional[Dict[int, str]], now: float, dry_run: bool,
-                    owned: Dict[str, str], grace: float) -> Dict[str, Any]:
+def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | None, now: float, dry_run: bool,
+                    owned: dict[str, str], grace: float) -> dict[str, Any]:
     """Every repository's linked worktrees (worktrees.repositories). One no entry and no live Lanefather lane owns
     goes through worktrees.plan, the guarded removal an owned worktree's stop uses, with 24 h of quiet required, and
     resources.stop runs it; the others are reported. A first look with the sweep's process table picks the
     candidates; plan reads everything again right before. `git worktree prune` drops the entries whose folder is
     gone. A dry run removes and prunes nothing."""
-    found: Dict[str, Any] = {"removed": [], "pruned": [], "kept": [], "notes": []}
+    found: dict[str, Any] = {"removed": [], "pruned": [], "kept": [], "notes": []}
     lanes = _worktrees.lane_worktrees()
     if not lanes.known:
         found["notes"].append("Lanefather's project registry cannot be read: no worktree under .claude/worktrees is "
@@ -274,11 +284,11 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: Optional[Dict[int, 
             if item.get("prunable") or not os.path.isdir(path) or f"worktree:{path}" in owned or path in lanes.paths:
                 continue
             branch = item.get("branch")
-            resource: Dict[str, Any] = {"kind": "worktree", "id": path, "repo": main, "common": common,
+            resource: dict[str, Any] = {"kind": "worktree", "id": path, "repo": main, "common": common,
                                         "branch": branch}
             key = _resources.key(resource)
             why = _worktrees.refusal(item, main, table, cwds, items, idle=WORKTREE_IDLE, now=now, lanes=lanes)
-            steps: List[List[str]] = []
+            steps: list[list[str]] = []
             if why is None:
                 try:
                     steps = _worktrees.plan(resource, idle=WORKTREE_IDLE, now=now, lanes=lanes)
@@ -289,7 +299,7 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: Optional[Dict[int, 
                                       "size": sizes[key] if key in sizes else _worktrees.size(path), "key": key,
                                       "why": f"an unowned worktree, kept: {why}"})
                 continue
-            removed: Dict[str, Any] = {**resource, "size": _worktrees.size(path),
+            removed: dict[str, Any] = {**resource, "size": _worktrees.size(path),
                                        "delete_branch": branch if len(steps) > 1 else None,
                                        "result": "would-remove" if dry_run else "removed"}
             if not dry_run:
@@ -317,14 +327,14 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: Optional[Dict[int, 
     return found
 
 
-def cpu_report(table: _procs.Table, cwds: Dict[int, str],
-               members_of: Dict[str, Tuple[Optional[str], Sequence[_procs.Proc]]],
-               sessions: Optional[List[Dict[str, Any]]], leases: Tuple[Optional[List[Dict[str, Any]]], str],
-               survey: "_browser.Survey") -> Tuple[Dict[str, Any], "_cpu.Rule"]:
+def cpu_report(table: _procs.Table, cwds: dict[int, str],
+               members_of: dict[str, tuple[str | None, Sequence[_procs.Proc]]],
+               sessions: list[dict[str, Any]] | None, leases: tuple[list[dict[str, Any]] | None, str],
+               survey: _browser.Survey) -> tuple[dict[str, Any], _cpu.Rule]:
     """Whose processes the busy cores belong to (cpu.py): entries, Slotfather leases (`leases`: the queue Leases
     read, or None and why not; and the agent-browser daemons their processes started), agent sessions. Also the
     lease rule, empty without Slotfather."""
-    notes: List[str] = []
+    notes: list[str] = []
     rules = [_cpu.entry_rule(members_of)]
     queue, why = leases
     lease_rule = _cpu.Rule("lease", {})
@@ -337,12 +347,12 @@ def cpu_report(table: _procs.Table, cwds: Dict[int, str],
     return _cpu.report(table, rules, cwds, notes), lease_rule
 
 
-def reap_due_or_orphaned(store: Store, entry: Entry, now: float, table: Optional[_procs.Table],
-                         sessions: Optional[List[Dict[str, Any]]], grace: float, dry_run: bool
-                         ) -> Optional[Dict[str, Any]]:
+def reap_due_or_orphaned(store: Store, entry: Entry, now: float, table: _procs.Table | None,
+                         sessions: list[dict[str, Any]] | None, grace: float, dry_run: bool
+                         ) -> dict[str, Any] | None:
     """Reap `entry` if its TTL passed or its owner is gone; returns the reap result row, or None."""
-    reason: Optional[str] = None
-    guard: Optional[_entry.Guard] = None
+    reason: str | None = None
+    guard: _entry.Guard | None = None
     if _entry.due(entry, now):
         reason = "ttl expired"
         guard = _entry.require_due(now)
@@ -355,11 +365,11 @@ def reap_due_or_orphaned(store: Store, entry: Entry, now: float, table: Optional
                       table=use_table, actor=_events.tool("sweep"), allowed=guard)
 
 
-def sweep_resource(store: Store, entry: Entry, snapshot: "_resources.Snapshot", report: Dict[str, Any],
-                   now: float, sessions: Optional[List[Dict[str, Any]]], grace: float, dry_run: bool) -> None:
+def sweep_resource(store: Store, entry: Entry, snapshot: _resources.Snapshot, report: dict[str, Any],
+                   now: float, sessions: list[dict[str, Any]] | None, grace: float, dry_run: bool) -> None:
     """A resource entry: gone when its kind says so, reaped past its TTL or when its owner is gone, left alone while
     whether it runs cannot be told."""
-    resource: Dict[str, Any] = entry.get("resource") or {}
+    resource: dict[str, Any] = entry.get("resource") or {}
     alive = snapshot.alive(resource)
     if alive is False:
         if not dry_run:
@@ -379,11 +389,11 @@ def sweep_resource(store: Store, entry: Entry, snapshot: "_resources.Snapshot", 
     report["running"] += 1
 
 
-def record(store: Store, report: Dict[str, Any]) -> None:
+def record(store: Store, report: dict[str, Any]) -> None:
     """unowned.json, sweep.json and the sweep's events: one unowned.reported per process not reported before."""
     before = as_dict(read_json(store.root / "unowned.json"))
-    items: List[Dict[str, Any]] = [as_dict(i) for i in as_list(before.get("items"))]
-    resources: List[Dict[str, Any]] = [as_dict(i) for i in as_list(before.get("resources"))]
+    items: list[dict[str, Any]] = [as_dict(i) for i in as_list(before.get("items"))]
+    resources: list[dict[str, Any]] = [as_dict(i) for i in as_list(before.get("resources"))]
     seen = {(i.get("pid"), i.get("start")) for i in items}
     seen_resources = {i.get("key") for i in resources}
     # A kind that could not be listed keeps its last report, so the next sweep does not report it as new again.
@@ -414,7 +424,7 @@ def record(store: Store, report: Dict[str, Any]) -> None:
                   "error" if report["errors"] else None)
 
 
-def result_of(report: Dict[str, Any]) -> Dict[str, Any]:
+def result_of(report: dict[str, Any]) -> dict[str, Any]:
     return {"reaped": [r["id"] for r in report["reaped"] if r["result"] in _reap.STOPPED],
             "failed": [r["id"] for r in report["reaped"] if r["result"] == "failed"],
             "gone": [g["id"] for g in report["gone"]], "running": report["running"],
@@ -426,20 +436,16 @@ def result_of(report: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def prune(store: Store, entry: Entry) -> None:
-    try:
+    with contextlib.suppress(OSError):
         store.path(entry["id"]).unlink()
-    except OSError:
-        pass
     log = entry.get("log")
     if isinstance(log, str) and log.startswith(str(store.logs_dir) + "/"):
-        try:
+        with contextlib.suppress(OSError):
             Path(log).unlink()
-        except OSError:
-            pass
 
 
-def text(report: Dict[str, Any], quiet: bool = False) -> str:
-    lines: List[str] = []
+def text(report: dict[str, Any], quiet: bool = False) -> str:
+    lines: list[str] = []
     for result in report["reaped"]:
         verbs = {"would-stop": "would reap", "would-fail": "would keep"}  # text, not a state
         verb = verbs.get(result["result"], "reaped")  # text, not a state
@@ -479,8 +485,8 @@ def text(report: Dict[str, Any], quiet: bool = False) -> str:
     return "\n".join(lines)
 
 
-def worktrees_text(found: Dict[str, Any], dry_run: bool) -> List[str]:
-    lines: List[str] = []
+def worktrees_text(found: dict[str, Any], dry_run: bool) -> list[str]:
+    lines: list[str] = []
     for item in map(as_dict, as_list(found.get("removed"))):
         branch = f" and its branch {item['delete_branch']}" if item.get("delete_branch") else ""
         lines.append(f"{'would remove' if dry_run else 'removed'} worktree {item.get('id')}{branch}")
@@ -489,7 +495,7 @@ def worktrees_text(found: Dict[str, Any], dry_run: bool) -> List[str]:
     return lines
 
 
-def _read_log_info(path: Any) -> Optional[Tuple[int, float, Optional[List[str]]]]:
+def _read_log_info(path: Any) -> tuple[int, float, list[str] | None] | None:
     """Safe metadata (size, mtime) and bounded trailing lines for an entry's log file.
 
     Returns None if `path` is missing, not a regular file, or unreadable. Checks `stat` before opening (and
@@ -534,17 +540,17 @@ def _read_log_info(path: Any) -> Optional[Tuple[int, float, Optional[List[str]]]
     return st.st_size, st.st_mtime, (lines or None)
 
 
-def _gone_details(entry: Entry, how: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _gone_details(entry: Entry, how: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return `(event_details, report_details)` for an owned entry found gone.
 
     `event_details` (written to `events.jsonl`) carries only safe metadata (`how`, `exit`, `log`, `log_size`,
     `log_mtime`) and never raw log lines; `report_details` (local `sweep --json` and `sweep.json`) adds `log_tail`.
     """
-    event_details: Dict[str, Any] = {"how": how}
+    event_details: dict[str, Any] = {"how": how}
     code = entry.get("exit")
     if isinstance(code, int) and not isinstance(code, bool):
         event_details["exit"] = code
-    report_details: Dict[str, Any] = dict(event_details)
+    report_details: dict[str, Any] = dict(event_details)
     log = entry.get("log")
     if isinstance(log, str) and log:
         info = _read_log_info(log)
@@ -561,11 +567,11 @@ def _gone_details(entry: Entry, how: str) -> Tuple[Dict[str, Any], Dict[str, Any
     return event_details, report_details
 
 
-def _age(seconds: Optional[float]) -> str:
+def _age(seconds: float | None) -> str:
     return "age ?" if seconds is None else f"age {duration(seconds)}"
 
 
-def plist(command: List[str], interval: int, directory: Path) -> str:
+def plist(command: list[str], interval: int, directory: Path) -> str:
     environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")}
     for primary, legacy in (
         ("SPAWNFATHER_STATE", "JUNKFATHER_STATE"),
@@ -581,7 +587,7 @@ def plist(command: List[str], interval: int, directory: Path) -> str:
     return plistlib.dumps(data).decode()
 
 
-def default_command() -> List[str]:
+def default_command() -> list[str]:
     launcher = os.path.expanduser("~/.local/bin/spawnfather")
     if os.path.isfile(launcher):
         return [sys.executable, launcher, "sweep", "--quiet"]

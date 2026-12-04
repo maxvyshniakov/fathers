@@ -15,9 +15,10 @@ expires. This module holds the shared mechanics once:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import time
-from typing import Any, Callable, Dict, Optional, Protocol, Tuple, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from . import entry as _entry
 from . import events as _events
@@ -29,7 +30,7 @@ from .state import Store
 
 T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True)
-Reaper = Callable[..., Dict[str, Any]]
+Reaper = Callable[..., dict[str, Any]]
 
 
 def retry_delay(failures: int) -> float:
@@ -42,9 +43,9 @@ class StreakState:
     """Pure state for a supervision loop's TTL-reap failure streak and process-table read backoff."""
 
     failures: int = 0
-    retry_at: Optional[float] = None
-    deadline: Optional[float] = None
-    read_retry_at: Optional[float] = None
+    retry_at: float | None = None
+    deadline: float | None = None
+    read_retry_at: float | None = None
 
     @property
     def report_failure(self) -> bool:
@@ -55,7 +56,7 @@ class StreakState:
         """Whether backoff permits a TTL reap attempt at `now_mono`."""
         return self.retry_at is None or now_mono >= self.retry_at
 
-    def reconcile(self, entry: Optional[Entry], now: float) -> StreakState:
+    def reconcile(self, entry: Entry | None, now: float) -> StreakState:
         """Clear a reap-failure streak when `entry` has no TTL, is not due, or moved to a different deadline."""
         if self.failures == 0 and self.retry_at is None and self.deadline is None:
             return self
@@ -66,7 +67,7 @@ class StreakState:
             return StreakState(read_retry_at=self.read_retry_at)
         return self
 
-    def record_reap_failure(self, now_mono: float, deadline: Optional[float] = None) -> StreakState:
+    def record_reap_failure(self, now_mono: float, deadline: float | None = None) -> StreakState:
         """Advance the failure streak and compute the next monotonic retry timestamp."""
         failures = self.failures + 1
         return StreakState(
@@ -98,7 +99,7 @@ class StreakState:
         return StreakState(failures=self.failures, retry_at=self.retry_at, deadline=self.deadline)
 
 
-def compute_wait(entry: Optional[Entry], now: float, now_mono: float, streak: StreakState, max_wait: float) -> float:
+def compute_wait(entry: Entry | None, now: float, now_mono: float, streak: StreakState, max_wait: float) -> float:
     """How long the supervision loop waits before its next look: at most `max_wait`, shortened to the entry's
     finite TTL horizon (`no_ttl` -> `max_wait`), extended by reap-failure backoff while still due on the same
     deadline, and bounded by `read_retry_at` after a `ProcError` so expiry never spin-waits at 0.0 s."""
@@ -121,7 +122,7 @@ class Timer:
     wall: Callable[[], float] = time.time
     pause: Callable[[float], None] = time.sleep
 
-    def poll_until(self, check: Callable[[], Optional[T]], timeout: float, interval: float) -> Optional[T]:
+    def poll_until(self, check: Callable[[], T | None], timeout: float, interval: float) -> T | None:
         """Call `check` until it returns a non-None value or `timeout` monotonic seconds pass."""
         deadline = self.clock() + timeout
         while True:
@@ -143,7 +144,7 @@ class Driver(Protocol[T_co]):
     @property
     def wait_first(self) -> bool: ...
 
-    def check_interrupt(self, store: Store, entry_id: str) -> Optional[T_co]:
+    def check_interrupt(self, store: Store, entry_id: str) -> T_co | None:
         """Handle an external interrupt (e.g. SIGTERM/SIGINT/SIGHUP); return a value to stop, else None."""
         ...
 
@@ -155,16 +156,16 @@ class Driver(Protocol[T_co]):
         """Wait up to `timeout` seconds for events or the next tick."""
         ...
 
-    def refresh(self, store: Store, entry: Entry, seen_at: float) -> Optional[T_co]:
+    def refresh(self, store: Store, entry: Entry, seen_at: float) -> T_co | None:
         """Refresh liveness/known members. Raise `procs.ProcError` on unreadable process table.
         Return a value to end supervision, or None to keep supervising."""
         ...
 
-    def finish_external(self, store: Store, entry: Optional[Entry]) -> T_co:
+    def finish_external(self, store: Store, entry: Entry | None) -> T_co:
         """The entry disappeared or moved to a non-running state (`reaped`, `failed`, `gone`, `exited`)."""
         ...
 
-    def finish_ttl(self, store: Store, entry_id: str, result: Dict[str, Any]) -> T_co:
+    def finish_ttl(self, store: Store, entry_id: str, result: dict[str, Any]) -> T_co:
         """The entry's TTL reap succeeded (`result['result'] in reap.STOPPED`)."""
         ...
 
@@ -173,8 +174,8 @@ class Driver(Protocol[T_co]):
         ...
 
 
-def _wait_reaping(store: Store, entry_id: str, entry: Optional[Entry], driver: Driver[T], timer: Timer
-                  ) -> Tuple[Optional[Entry], Optional[T]]:
+def _wait_reaping(store: Store, entry_id: str, entry: Entry | None, driver: Driver[T], timer: Timer
+                  ) -> tuple[Entry | None, T | None]:
     """Wait out a concurrent reaper (`state == reaping`), still checking driver interrupts."""
     while entry is not None and entry.get("state") == _entry.REAPING:
         interrupted = driver.check_interrupt(store, entry_id)
@@ -185,7 +186,7 @@ def _wait_reaping(store: Store, entry_id: str, entry: Optional[Entry], driver: D
     return entry, None
 
 
-def _finish_external(store: Store, entry_id: str, entry: Optional[Entry], driver: Driver[T]) -> T:
+def _finish_external(store: Store, entry_id: str, entry: Entry | None, driver: Driver[T]) -> T:
     """Complete supervision after an external state change, notifying on `reaped` after cleanup succeeds."""
     result = driver.finish_external(store, entry)
     if entry is not None and entry.get("state") == _entry.REAPED:
@@ -194,9 +195,9 @@ def _finish_external(store: Store, entry_id: str, entry: Optional[Entry], driver
 
 
 def run(store: Store, entry_id: str, driver: Driver[T], *,
-        timer: Optional[Timer] = None,
-        reaper: Optional[Reaper] = None,
-        reader: Optional[Callable[[], _procs.Table]] = None) -> T:
+        timer: Timer | None = None,
+        reaper: Reaper | None = None,
+        reader: Callable[[], _procs.Table] | None = None) -> T:
     """Run the shared per-entry supervision loop for `driver`."""
     timer = timer or Timer()
     reap_entry = reaper or _reap.reap
@@ -257,7 +258,7 @@ def run(store: Store, entry_id: str, driver: Driver[T], *,
         if not _entry.due(entry, now) or not streak.ready_to_reap(timer.clock()):
             continue
 
-        reap_kwargs: Dict[str, Any] = {
+        reap_kwargs: dict[str, Any] = {
             "actor": _events.tool("supervisor"),
             "report_failure": streak.report_failure,
             "allowed": _entry.require_due(timer.wall),

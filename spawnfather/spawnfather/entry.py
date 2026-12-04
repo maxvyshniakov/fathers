@@ -12,53 +12,54 @@ held (someone else moved the entry first), in which case nothing is written. No 
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 import os
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from . import procs as _procs
-from .state import Store, VERSION
+from .state import VERSION, Store
 
 
 class _Written(TypedDict):
     """The keys `new` writes into every entry (docs/reference.md, Entry)."""
     v: int
     id: str
-    label: Optional[str]
-    argv: List[str]
+    label: str | None
+    argv: list[str]
     cwd: str
     created: float
     ttl: float
     expires: float
     keep: str  # owner | session
-    owner: Dict[str, Any]  # owner.py: kind, session, agent, agent_type, pid, pid_start, lane
+    owner: dict[str, Any]  # owner.py: kind, session, agent, agent_type, pid, pid_start, lane
     mode: str  # attached | detached | adopted | resource
     state: str  # STATES
-    pid: Optional[int]
-    pgid: Optional[int]
-    start: Optional[str]
-    seen: Optional[str]
+    pid: int | None
+    pgid: int | None
+    start: str | None
+    seen: str | None
     group: bool
-    known: List[List[Any]]  # [pid, start]
-    supervisor: Optional[Dict[str, Any]]  # {pid, start}
-    log: Optional[str]
+    known: list[list[Any]]  # [pid, start]
+    supervisor: dict[str, Any] | None  # {pid, start}
+    log: str | None
 
 
 class Entry(_Written, total=False):
     """An entry as `entries/<id>.json` holds it. The keys below are absent from entries older releases wrote
     (`known_seen`, `handed`, `claim_note`) or appear with the state that sets them. A file is read as it is
     (state.entry_of): code that cannot rule out an older or damaged file reads with `.get`, as it always did."""
-    known_seen: List[List[Any]]  # [pid, start, command]
-    handed: List[Dict[str, Any]]  # {at, from, to}
+    known_seen: list[list[Any]]  # [pid, start, command]
+    handed: list[dict[str, Any]]  # {at, from, to}
     claim_note: str
-    resource: Dict[str, Any]  # resource entries: {kind, id, name, ...}
-    reaping: Dict[str, Any]  # {reason, at, by, by_start} while reaping
-    ended: Optional[float]
-    exit: Optional[int]
-    end: Optional[Dict[str, Any]]  # {reason, result, how, pids} once reaped
+    resource: dict[str, Any]  # resource entries: {kind, id, name, ...}
+    reaping: dict[str, Any]  # {reason, at, by, by_start} while reaping
+    ended: float | None
+    exit: int | None
+    end: dict[str, Any] | None  # {reason, result, how, pids} once reaped
     error: str  # why it failed
-    last_error: Dict[str, Any]  # the last reap that failed: {at, ...}
-    daemons: List[List[Any]]  # [pid, start, command]: detached daemons its processes started (browser.py)
+    last_error: dict[str, Any]  # the last reap that failed: {at, ...}
+    daemons: list[list[Any]]  # [pid, start, command]: detached daemons its processes started (browser.py)
     auto: str  # "background" (background.py) or "browser" (foreground agent-browser daemon, browser.py)
     tool_use_id: str  # the background call's
     no_ttl: bool  # a main-session background call's: `expires` is far away (defaults.NO_TTL), the session ends it
@@ -82,8 +83,8 @@ OPEN = (RUNNING, STARTING)  # reap, hand and extend take it
 ACTIVE = (RUNNING, STARTING, REAPING)  # list and status show it; the supervisor keeps watching it
 
 
-def new(store: Store, argv: List[str], ttl: float, keep: str, label: Optional[str], owner: Dict[str, Any],
-        mode: str, cwd: str, now: Optional[float] = None) -> Entry:
+def new(store: Store, argv: list[str], ttl: float, keep: str, label: str | None, owner: dict[str, Any],
+        mode: str, cwd: str, now: float | None = None) -> Entry:
     """A starting entry, not yet saved. `owner["claim_note"]` moves to the entry."""
     now = time.time() if now is None else now
     return {"v": VERSION, "id": store.new_id(), "label": label, "argv": argv, "cwd": cwd, "created": now,
@@ -100,11 +101,11 @@ def set_known(entry: Entry, found: Sequence[_procs.Proc]) -> None:
 
 
 def _move(store: Store, entry_id: str, allowed: Callable[[Entry], bool], change: Callable[[Entry], None]
-          ) -> Optional[Entry]:
+          ) -> Entry | None:
     """Apply `change` when `allowed` holds for the entry as read under the lock; the entry, or None."""
-    applied: List[bool] = []
+    applied: list[bool] = []
 
-    def step(e: Entry) -> Optional[bool]:
+    def step(e: Entry) -> bool | None:
         if not allowed(e):
             return False
         change(e)
@@ -127,7 +128,7 @@ def save_starting(store: Store, entry: Entry) -> None:
         store.save(entry)
 
 
-def started(store: Store, entry_id: str, leader: _procs.Proc, supervisor: Dict[str, Any]) -> Optional[Entry]:
+def started(store: Store, entry_id: str, leader: _procs.Proc, supervisor: dict[str, Any]) -> Entry | None:
     """starting -> running, with the leader's identity: it leads a group of its own, and is its only known member."""
     def change(e: Entry) -> None:
         e.update({"state": RUNNING, "pid": leader.pid, "pgid": leader.pid, "start": leader.start,
@@ -136,8 +137,8 @@ def started(store: Store, entry_id: str, leader: _procs.Proc, supervisor: Dict[s
     return _move(store, entry_id, _from(STARTING), change)
 
 
-def failed(store: Store, entry_id: str, error: str, now: Optional[float] = None, start_error: bool = False
-           ) -> Optional[Entry]:
+def failed(store: Store, entry_id: str, error: str, now: float | None = None, start_error: bool = False
+           ) -> Entry | None:
     """starting -> failed: its command could not start, its identity could not be read, or it never started.
     `start_error`: the command's own start failed, whose error replaces a failure the sweep recorded meanwhile
     ("never started"), as it always did."""
@@ -156,8 +157,8 @@ def adopted(store: Store, entry: Entry, leader: _procs.Proc, members: Sequence[_
     return entry
 
 
-def resource_owned(store: Store, entry: Entry, resource: Dict[str, Any], holds: Callable[[Entry], bool]
-                   ) -> Tuple[Optional[Entry], Optional[str]]:
+def resource_owned(store: Store, entry: Entry, resource: dict[str, Any], holds: Callable[[Entry], bool]
+                   ) -> tuple[Entry | None, str | None]:
     """A new entry (from `new`) for a resource that runs now, saved as running; refused (None and the id of the
     holder) when a live entry holds that resource already."""
     entry.update({"state": RUNNING, "group": False, "resource": resource})
@@ -171,14 +172,14 @@ def resource_owned(store: Store, entry: Entry, resource: Dict[str, Any], holds: 
 
 # Running
 
-def refreshed(store: Store, entry_id: str, members_of: Callable[[Entry], List[_procs.Proc]],
-              code: Optional[int], now: Optional[float] = None) -> Tuple[Optional[Entry], bool, int]:
+def refreshed(store: Store, entry_id: str, members_of: Callable[[Entry], list[_procs.Proc]],
+              code: int | None, now: float | None = None) -> tuple[Entry | None, bool, int]:
     """The supervisor's refresh of a running entry: its `known` members as `members_of` finds them now; with none
     left and its command's exit `code` known, running -> exited. Returns (the entry, whether it exited, how many
     members remain); the entry is None when it was not running or nothing was written."""
-    result: Dict[str, int] = {"done": 0, "left": 0}
+    result: dict[str, int] = {"done": 0, "left": 0}
 
-    def step(e: Entry) -> Optional[bool]:
+    def step(e: Entry) -> bool | None:
         if e.get("state") != RUNNING:
             return False
         members = members_of(e)
@@ -197,7 +198,7 @@ def refreshed(store: Store, entry_id: str, members_of: Callable[[Entry], List[_p
     return entry, bool(result["done"]), int(result["left"])
 
 
-def known(store: Store, entry_id: str, members: Sequence[_procs.Proc]) -> Optional[Entry]:
+def known(store: Store, entry_id: str, members: Sequence[_procs.Proc]) -> Entry | None:
     """A running entry's `known` members, refreshed (by a sweep when no supervisor does it)."""
     return _move(store, entry_id, _from(RUNNING), lambda e: set_known(e, members))
 
@@ -216,13 +217,13 @@ def with_daemons(entry: Entry, found: Sequence[_procs.Proc]) -> Entry:
     return copy
 
 
-def daemons(store: Store, entry_id: str, found: Sequence[_procs.Proc]) -> Optional[Entry]:
+def daemons(store: Store, entry_id: str, found: Sequence[_procs.Proc]) -> Entry | None:
     """A running entry's detached daemons (agent-browser's, which launchd adopted) join its `daemons`, which a reap
     takes with its members (reap.members)."""
     return _move(store, entry_id, _from(RUNNING), lambda e: add_daemons(e, found))
 
 
-def gone(store: Store, entry_id: str, now: Optional[float] = None) -> Optional[Entry]:
+def gone(store: Store, entry_id: str, now: float | None = None) -> Entry | None:
     """running -> gone: nothing of it runs any more (a process entry also forgets its known members)."""
     at = time.time() if now is None else now
 
@@ -234,12 +235,12 @@ def gone(store: Store, entry_id: str, now: Optional[float] = None) -> Optional[E
     return _move(store, entry_id, _from(RUNNING), change)
 
 
-def revived(store: Store, entry_id: str) -> Optional[Entry]:
+def revived(store: Store, entry_id: str) -> Entry | None:
     """gone -> running: a sweep took it for ended while the supervisor's own child still runs."""
     return _move(store, entry_id, _from(GONE), lambda e: e.update({"state": RUNNING, "ended": None}))
 
 
-def extended(store: Store, entry_id: str, ttl: float, now: Optional[float] = None) -> Optional[Entry]:
+def extended(store: Store, entry_id: str, ttl: float, now: float | None = None) -> Entry | None:
     """A new TTL from now, for a running or starting entry."""
     at = time.time() if now is None else now
 
@@ -249,7 +250,7 @@ def extended(store: Store, entry_id: str, ttl: float, now: Optional[float] = Non
     return _move(store, entry_id, _from(*OPEN), change)
 
 
-def touch(store: Store, entry_id: str, now: Optional[float] = None) -> Optional[Entry]:
+def touch(store: Store, entry_id: str, now: float | None = None) -> Entry | None:
     """Refresh an open entry's `expires` to `now + ttl` without shortening it or changing `no_ttl`."""
     at = time.time() if now is None else now
 
@@ -262,26 +263,26 @@ def touch(store: Store, entry_id: str, now: Optional[float] = None) -> Optional[
     return _move(store, entry_id, _from(*OPEN), change)
 
 
-def no_ttl(store: Store, entry_id: str) -> Optional[Entry]:
+def no_ttl(store: Store, entry_id: str) -> Entry | None:
     """A running or starting entry now has no TTL (a lane owner's, once handed to one, fathers#171)."""
     from .defaults import NO_TTL
     return _move(store, entry_id, _from(*OPEN),
                  lambda e: e.update({"no_ttl": True, "ttl": NO_TTL, "expires": float(e.get("created") or 0) + NO_TTL}))
 
 
-def due(entry: Entry, now: Optional[float] = None) -> bool:
+def due(entry: Entry, now: float | None = None) -> bool:
     """Whether `entry` has a finite TTL whose deadline has passed."""
     at = time.time() if now is None else now
     return not entry.get("no_ttl") and at >= float(entry.get("expires") or 0)
 
 
-def handed(store: Store, entry_id: str, target: Dict[str, Any], now: Optional[float] = None
-           ) -> Optional[Tuple[Entry, Dict[str, Any]]]:
+def handed(store: Store, entry_id: str, target: dict[str, Any], now: float | None = None
+           ) -> tuple[Entry, dict[str, Any]] | None:
     """A running or starting entry now belongs to a copy of `target` (kept for that owner), which takes the entry's
     lane when it has none; `handed` records the move. Returns the entry (its new owner in `owner`) and the previous
     owner."""
     at = time.time() if now is None else now
-    before: Dict[str, Any] = {}
+    before: dict[str, Any] = {}
 
     def change(e: Entry) -> None:
         before.update(e.get("owner") or {})
@@ -292,7 +293,7 @@ def handed(store: Store, entry_id: str, target: Dict[str, Any], now: Optional[fl
     return None if entry is None else (entry, before)
 
 
-def noted_error(store: Store, entry_id: str, error: Dict[str, Any], now: Optional[float] = None) -> Optional[Entry]:
+def noted_error(store: Store, entry_id: str, error: dict[str, Any], now: float | None = None) -> Entry | None:
     """A running entry's `last_error`: a reap that could not start (an unreadable process table)."""
     at = time.time() if now is None else now
     return _move(store, entry_id, _from(RUNNING), lambda e: e.update({"last_error": {"at": at, **error}}))
@@ -306,13 +307,13 @@ Guard = Callable[[Entry], bool | str | None]
 
 def require_due(now: Clock = None) -> Guard:
     """A `begin_reap` guard requiring `entry` to be past its finite TTL (at `now`, a clock callable, or now)."""
-    def check(entry: Entry) -> Optional[str]:
+    def check(entry: Entry) -> str | None:
         at = now() if callable(now) else now
         return None if due(entry, at) else "not expired"
     return check
 
 
-def all_of(*guards: Optional[Guard]) -> Optional[Guard]:
+def all_of(*guards: Guard | None) -> Guard | None:
     """Compose non-None guards left-to-right; the first refusal wins."""
     active = tuple(g for g in guards if g is not None)
     if not active:
@@ -329,7 +330,7 @@ def all_of(*guards: Optional[Guard]) -> Optional[Guard]:
     return check
 
 
-def guard_why(guard: Optional[Guard], entry: Entry, reason: str = "") -> Optional[str]:
+def guard_why(guard: Guard | None, entry: Entry, reason: str = "") -> str | None:
     """Why `guard` refuses `entry`, or None when it allows the reap."""
     if guard is None:
         return None
@@ -341,8 +342,8 @@ def guard_why(guard: Optional[Guard], entry: Entry, reason: str = "") -> Optiona
     return verdict
 
 
-def begin_reap(store: Store, entry_id: str, reason: str, table: Optional[_procs.Table] = None,
-               allowed: Optional[Guard] = None) -> Tuple[Optional[int], str]:
+def begin_reap(store: Store, entry_id: str, reason: str, table: _procs.Table | None = None,
+               allowed: Guard | None = None) -> tuple[int | None, str]:
     """running -> reaping, held by this process; (its pid, "") when claimed, or (None, why) as seen under the store
     lock when the entry no longer runs, `allowed` refuses it, or another reaper has it. `allowed` is checked under
     the store lock with the state, so a predicate on the owner (a lifecycle reap's, fathers#189) and a handoff
@@ -354,9 +355,9 @@ def begin_reap(store: Store, entry_id: str, reason: str, table: Optional[_procs.
         except _procs.ProcError:
             table = None
     mine = ((table.get(me) if table is not None else None) or _procs.Proc(me, 0, 0, 0, "", "", "")).start
-    why: List[str] = []
+    why: list[str] = []
 
-    def step(e: Entry) -> Optional[bool]:
+    def step(e: Entry) -> bool | None:
         state = e.get("state")
         if state == REAPING:
             why.append("another reaper has it")
@@ -384,8 +385,8 @@ def begin_reap(store: Store, entry_id: str, reason: str, table: Optional[_procs.
     return me, ""
 
 
-def end_reap(store: Store, entry_id: str, me: int, done: bool, end: Dict[str, Any], error: Dict[str, Any]
-             ) -> Optional[Entry]:
+def end_reap(store: Store, entry_id: str, me: int, done: bool, end: dict[str, Any], error: dict[str, Any]
+             ) -> Entry | None:
     """reaping -> reaped (with `end`) when done, else back to running (with `last_error`); only for the reaper that
     holds it."""
     def change(e: Entry) -> None:
@@ -400,6 +401,6 @@ def end_reap(store: Store, entry_id: str, me: int, done: bool, end: Dict[str, An
                  change)
 
 
-def release_stuck(store: Store, entry_id: str) -> Optional[Entry]:
+def release_stuck(store: Store, entry_id: str) -> Entry | None:
     """reaping -> running: its reaper died before it finished (the sweep decides that)."""
     return _move(store, entry_id, _from(REAPING), lambda e: e.update({"state": RUNNING}))

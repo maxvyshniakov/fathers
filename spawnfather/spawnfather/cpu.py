@@ -16,10 +16,11 @@ launchd). A rule is a mapping pid -> owner, so another module adds one without c
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import os
 import subprocess
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, NamedTuple
 
 from fathers_common import proc as _proc
 
@@ -30,20 +31,20 @@ from .state import as_dict, as_list
 
 VERSION = 1
 CMD_MAX = 120
-Owner = Dict[str, Any]  # {"kind": entry|lease|session, "id", "label"}
+Owner = dict[str, Any]  # {"kind": entry|lease|session, "id", "label"}
 
 
 class Rule(NamedTuple):
     """One attribution step: the processes it claims (a process below one of them is claimed too)."""
     kind: str
-    claims: Dict[int, Owner]
+    claims: dict[int, Owner]
 
 
 # The rules
 
-def entry_rule(members: Mapping[str, Tuple[Optional[str], Sequence[_procs.Proc]]]) -> Rule:
+def entry_rule(members: Mapping[str, tuple[str | None, Sequence[_procs.Proc]]]) -> Rule:
     """Entry id -> (label, its members as the sweep found them)."""
-    claims: Dict[int, Owner] = {}
+    claims: dict[int, Owner] = {}
     for entry_id, (label, found) in members.items():
         for proc in found:
             claims.setdefault(proc.pid, {"kind": "entry", "id": entry_id, "label": label})
@@ -52,23 +53,23 @@ def entry_rule(members: Mapping[str, Tuple[Optional[str], Sequence[_procs.Proc]]
 
 def lease_rule(leases: Sequence[Mapping[str, Any]], table: _procs.Table) -> Rule:
     """Slotfather's entries: each holder that still runs with the start time Slotfather recorded, and its tree."""
-    claims: Dict[int, Owner] = {}
+    claims: dict[int, Owner] = {}
     for lease in leases:
         pid = lease.get("pid")
         holder = table.get(pid if isinstance(pid, int) else None)
         if holder is None or not same_start(str(lease.get("start") or ""), holder):
             continue
         owner: Owner = {"kind": "lease", "id": str(lease.get("id") or pid), "label": lease.get("label")}
-        tree: List[int] = [p for p in as_list(lease.get("tree")) if isinstance(p, int)]
+        tree: list[int] = [p for p in as_list(lease.get("tree")) if isinstance(p, int)]
         for member in [holder.pid, *tree]:
             claims.setdefault(member, owner)
     return Rule("lease", claims)
 
 
-def session_rule(table: _procs.Table, sessions: Optional[Sequence[Mapping[str, Any]]]) -> Rule:
+def session_rule(table: _procs.Table, sessions: Sequence[Mapping[str, Any]] | None) -> Rule:
     """Every agent session's process; its id from Claude Code's registry when that names the pid."""
     by_pid = {r.get("pid"): r.get("sessionId") for r in sessions or [] if r.get("sessionId")}
-    claims: Dict[int, Owner] = {}
+    claims: dict[int, Owner] = {}
     for proc in table.procs.values():
         if _safety.agent(proc):
             kind = "claude" if _safety.claude(proc.cmd) else "codex"
@@ -88,7 +89,7 @@ def same_start(lstart: str, proc: _procs.Proc) -> bool:
 
 # Slotfather, through its CLI
 
-def leases(command: Optional[str] = None) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+def leases(command: str | None = None) -> tuple[list[dict[str, Any]] | None, str]:
     """Slotfather's queue entries from `slotfather status --json`, or None and why not (missing, failed)."""
     if command is not None:
         name = command
@@ -121,7 +122,7 @@ def leases(command: Optional[str] = None) -> Tuple[Optional[List[Dict[str, Any]]
 
 # The report
 
-def owner_of(pid: int, table: _procs.Table, rules: Sequence[Rule]) -> Optional[Owner]:
+def owner_of(pid: int, table: _procs.Table, rules: Sequence[Rule]) -> Owner | None:
     """The owner of the first rule that claims the process or one of its ancestors."""
     chain = [pid, *table.ancestors(pid)]
     for rule in rules:
@@ -132,11 +133,11 @@ def owner_of(pid: int, table: _procs.Table, rules: Sequence[Rule]) -> Optional[O
 
 
 def report(table: _procs.Table, rules: Sequence[Rule], cwds: Mapping[int, str], notes: Sequence[str] = (),
-           top: int = CPU_TOP) -> Dict[str, Any]:
+           top: int = CPU_TOP) -> dict[str, Any]:
     """The busy cores by owner, and the top unattributed process trees."""
-    by_kind: Dict[str, float] = {rule.kind: 0.0 for rule in rules}
-    owners: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    trees: Dict[int, Dict[str, Any]] = {}
+    by_kind: dict[str, float] = {rule.kind: 0.0 for rule in rules}
+    owners: dict[tuple[str, str], dict[str, Any]] = {}
+    trees: dict[int, dict[str, Any]] = {}
     total = unattributed = 0.0
     for proc in table.procs.values():
         if proc.cpu <= 0:
@@ -170,7 +171,7 @@ def report(table: _procs.Table, rules: Sequence[Rule], cwds: Mapping[int, str], 
             "unattributed": round(unattributed, 2), "owners": ranked, "top": heavy, "notes": list(notes)}
 
 
-def text(found: Mapping[str, Any]) -> List[str]:
+def text(found: Mapping[str, Any]) -> list[str]:
     """The report for people: one summary line, then the unattributed trees."""
     if not found:
         return []

@@ -28,10 +28,11 @@ whose start time and command were read again, SIGKILL after the grace.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import os
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, NamedTuple
 
 from . import browser as _browser
 from . import entry as _entry
@@ -45,8 +46,8 @@ from .state import Store, as_dict, as_list, read_json, write_atomic
 
 SESSION = "CLAUDE_CODE_SESSION_ID"
 SESSION_PID = "CLAUDE_PID"
-Environment = Optional[Dict[str, List[str]]]
-Environments = Callable[[Mapping[int, str]], Dict[int, Environment]]
+Environment = dict[str, list[str]] | None
+Environments = Callable[[Mapping[int, str]], dict[int, Environment]]
 
 
 # The SessionEnd record
@@ -59,7 +60,7 @@ def _safe(session: Any) -> bool:
     return isinstance(session, str) and bool(_owner.SAFE_NAME.match(session)) and not session.startswith(".")
 
 
-def record_end(store: Store, session: Any, reason: Any, now: Optional[float] = None) -> Optional[Path]:
+def record_end(store: Store, session: Any, reason: Any, now: float | None = None) -> Path | None:
     """What the SessionEnd hook writes: the session ended, when and why. None for an id that cannot name a file."""
     if not _safe(session):
         return None
@@ -69,7 +70,7 @@ def record_end(store: Store, session: Any, reason: Any, now: Optional[float] = N
     return path
 
 
-def ended(store: Store, session: str) -> Optional[Dict[str, Any]]:
+def ended(store: Store, session: str) -> dict[str, Any] | None:
     """The SessionEnd record of `session`, or None."""
     if not _safe(session):
         return None
@@ -100,17 +101,17 @@ def prune(store: Store, now: float) -> None:
 class Holders(NamedTuple):
     """What the sweep must never stop: the processes and groups of active entries, and every process of a Slotfather
     lease with what runs below it (None when the leases cannot be read, and why)."""
-    entries: Set[int]
-    groups: Set[int]
-    leases: Optional[Set[int]]
+    entries: set[int]
+    groups: set[int]
+    leases: set[int] | None
     leases_why: str = ""
 
 
-def entry_holds(store: Store, table: _procs.Table) -> Tuple[Set[int], Set[int]]:
+def entry_holds(store: Store, table: _procs.Table) -> tuple[set[int], set[int]]:
     """The pids and process groups active entries name: their members as reap finds them, and every pid, group,
     known member and supervisor their records name (without checking start times: here more is safer)."""
-    pids: Set[int] = set()
-    groups: Set[int] = set()
+    pids: set[int] = set()
+    groups: set[int] = set()
     for entry in store.entries():
         if entry.get("state") not in _entry.ACTIVE or entry.get("mode") == "resource":
             continue
@@ -128,10 +129,10 @@ def entry_holds(store: Store, table: _procs.Table) -> Tuple[Set[int], Set[int]]:
     return pids, groups
 
 
-def lease_holds(queue: Sequence[Mapping[str, Any]], table: _procs.Table, claimed: Sequence[int] = ()) -> Set[int]:
+def lease_holds(queue: Sequence[Mapping[str, Any]], table: _procs.Table, claimed: Sequence[int] = ()) -> set[int]:
     """Every pid a Slotfather lease names (its holder and its tree, verified or not), the pids `claimed` for a lease
     elsewhere (cpu.lease_rule, the agent-browser daemons a lease's process started), and everything below them."""
-    pids: Set[int] = {int(p) for p in claimed}
+    pids: set[int] = {int(p) for p in claimed}
     for lease in queue:
         for value in [lease.get("pid"), *as_list(lease.get("tree"))]:
             if isinstance(value, int) and not isinstance(value, bool) and value > 1:
@@ -141,15 +142,15 @@ def lease_holds(queue: Sequence[Mapping[str, Any]], table: _procs.Table, claimed
 
 # The decision
 
-def tops_of(item: Mapping[str, Any]) -> List[int]:
+def tops_of(item: Mapping[str, Any]) -> list[int]:
     return [int(item["pid"]), *(int(p) for p in as_list(item.get("also")))]
 
 
-def link(item: Mapping[str, Any], envs: Mapping[int, Environment]) -> Tuple[Optional[str], Optional[str]]:
+def link(item: Mapping[str, Any], envs: Mapping[int, Environment]) -> tuple[str | None, str | None]:
     """(session, None) when the report item's processes name that one Claude Code session; (None, why) when they
     name one but not certainly; (None, None) when none of them names a session."""
     tops = tops_of(item)
-    named: Set[str] = set()
+    named: set[str] = set()
     for pid in tops:
         named.update((envs.get(pid) or {}).get(SESSION) or [])
     if not named:
@@ -202,7 +203,7 @@ def _session_process_gone(value: str, top: _procs.Proc, table: _procs.Table) -> 
 
 
 def gone(session: str, tops: Sequence[_procs.Proc], envs: Mapping[int, Environment], table: _procs.Table,
-         registry: Optional[Sequence[Mapping[str, Any]]], store: Store) -> Tuple[Optional[bool], str]:
+         registry: Sequence[Mapping[str, Any]] | None, store: Store) -> tuple[bool | None, str]:
     """True and the proof when `session` is certainly gone; False when it runs; None and why it cannot be told."""
     if registry is None:
         return None, "Claude Code's session registry cannot be read"
@@ -211,7 +212,7 @@ def gone(session: str, tops: Sequence[_procs.Proc], envs: Mapping[int, Environme
         return False, "the session runs"
     if any(not _record_gone(r, table) for r in records):
         return None, "Claude Code's registry names a process for the session that may still be it"
-    proofs: List[str] = []
+    proofs: list[str] = []
     pids = {p: sorted(set((envs.get(p.pid) or {}).get(SESSION_PID) or [])) for p in tops}
     for top, values in pids.items():
         if len(values) > 1:
@@ -231,7 +232,7 @@ def gone(session: str, tops: Sequence[_procs.Proc], envs: Mapping[int, Environme
     return True, "; ".join(proofs)
 
 
-def refusal(item: Mapping[str, Any], table: _procs.Table, holders: Holders) -> Optional[str]:
+def refusal(item: Mapping[str, Any], table: _procs.Table, holders: Holders) -> str | None:
     """Why a report item whose session is gone must still not be stopped, or None."""
     tree = {int(p) for p in as_list(item.get("tree"))}
     chain = {a for pid in tops_of(item) for a in table.ancestors(pid)}
@@ -248,9 +249,9 @@ def refusal(item: Mapping[str, Any], table: _procs.Table, holders: Holders) -> O
     return None
 
 
-def targets(item: Mapping[str, Any], table: _procs.Table) -> List[_procs.Proc]:
+def targets(item: Mapping[str, Any], table: _procs.Table) -> list[_procs.Proc]:
     """What the stop signals: each top process and its descendants that safety.forced_targets allows."""
-    found: Dict[int, _procs.Proc] = {}
+    found: dict[int, _procs.Proc] = {}
     for pid in tops_of(item):
         for proc in _safety.forced_targets(pid, table):
             found.setdefault(proc.pid, proc)
@@ -259,15 +260,15 @@ def targets(item: Mapping[str, Any], table: _procs.Table) -> List[_procs.Proc]:
 
 # The sweep's pass
 
-def stop_gone(store: Store, items: List[Dict[str, Any]], table: _procs.Table,
-              registry: Optional[Sequence[Mapping[str, Any]]], holders: Holders, grace: float, dry_run: bool,
-              now: float, environ: Optional[Environments] = None, stopper: Optional[_reap.Stopper] = None
-              ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def stop_gone(store: Store, items: list[dict[str, Any]], table: _procs.Table,
+              registry: Sequence[Mapping[str, Any]] | None, holders: Holders, grace: float, dry_run: bool,
+              now: float, environ: Environments | None = None, stopper: _reap.Stopper | None = None
+              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The sweep's unowned report items split into those it keeps reporting and the stop rows of those it stopped
     (or, in a dry run, would stop). A kept item tied to a session says why in `session` ({id, gone, why, kept}); a
     stop that failed keeps its item too, and its row says so. Then the old SessionEnd records go."""
-    kept: List[Dict[str, Any]] = []
-    rows: List[Dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     if items:
         wanted = {pid: proc.cmd for item in items for pid in as_list(item.get("tree"))
                   if (proc := table.get(int(pid))) is not None}
@@ -283,9 +284,9 @@ def stop_gone(store: Store, items: List[Dict[str, Any]], table: _procs.Table,
     return kept, rows
 
 
-def _stop_one(store: Store, item: Dict[str, Any], envs: Mapping[int, Environment], table: _procs.Table,
-              registry: Optional[Sequence[Mapping[str, Any]]], holders: Holders, grace: float, dry_run: bool,
-              stopper: _reap.Stopper) -> Optional[Dict[str, Any]]:
+def _stop_one(store: Store, item: dict[str, Any], envs: Mapping[int, Environment], table: _procs.Table,
+              registry: Sequence[Mapping[str, Any]] | None, holders: Holders, grace: float, dry_run: bool,
+              stopper: _reap.Stopper) -> dict[str, Any] | None:
     """Stop one report item when its session is certainly gone and nothing holds it: its stop row, or None when it
     stays report-only (its `session` then says why, when it is tied to one)."""
     session, unsure = link(item, envs)
@@ -295,7 +296,7 @@ def _stop_one(store: Store, item: Dict[str, Any], envs: Mapping[int, Environment
         return None
     tops = [p for p in (table.get(pid) for pid in tops_of(item)) if p is not None]
     is_gone, why = gone(session, tops, envs, table, registry, store)
-    verdict: Dict[str, Any] = {"id": session, "gone": is_gone, "why": why}
+    verdict: dict[str, Any] = {"id": session, "gone": is_gone, "why": why}
     item["session"] = verdict
     if not is_gone:
         return None
@@ -312,7 +313,7 @@ def _stop_one(store: Store, item: Dict[str, Any], envs: Mapping[int, Environment
         verdict["kept"] = refused
         return None
     reason = f"its Claude Code session {session} is gone: {why}"
-    row: Dict[str, Any] = {"pid": item["pid"], "start": item["start"], "cmd": item["cmd"], "cwd": item.get("cwd"),
+    row: dict[str, Any] = {"pid": item["pid"], "start": item["start"], "cmd": item["cmd"], "cwd": item.get("cwd"),
                            "session": session, "reason": reason, "pids": [p.pid for p in signalled],
                            "result": "would-stop"}
     if dry_run:
@@ -331,8 +332,8 @@ def _stop_one(store: Store, item: Dict[str, Any], envs: Mapping[int, Environment
     return row
 
 
-def text(rows: Sequence[Mapping[str, Any]], dry_run: bool) -> List[str]:
-    lines: List[str] = []
+def text(rows: Sequence[Mapping[str, Any]], dry_run: bool) -> list[str]:
+    lines: list[str] = []
     for row in rows:
         verb = "would stop" if dry_run else "stopped" if row.get("result") in _reap.STOPPED else "failed to stop"
         lines.append(f"{verb} unowned pid {row.get('pid')} ({row.get('reason')}) -> {row.get('result')} (pids "

@@ -46,6 +46,7 @@ then removed with a warning.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import fnmatch
 import json
@@ -54,7 +55,7 @@ from pathlib import Path
 import re
 import stat
 import time
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, NamedTuple
 
 from . import procs as _procs
 from . import safety as _safety
@@ -77,21 +78,21 @@ class Evidence:
     `override`, a reason that lifts every work guard. `lifted` collects the work guards an override lifted, for the
     stop event."""
 
-    def __init__(self, bases: Sequence[str] = (), disposable: Sequence[str] = (), override: Optional[str] = None):
+    def __init__(self, bases: Sequence[str] = (), disposable: Sequence[str] = (), override: str | None = None):
         self.bases = tuple(str(b) for b in bases if b)
         self.disposable = tuple(str(d) for d in disposable if d)
         self.override = override or None
-        self.lifted: List[str] = []
+        self.lifted: list[str] = []
 
     @classmethod
-    def of(cls, given: Any) -> "Evidence":
+    def of(cls, given: Any) -> Evidence:
         if isinstance(given, Evidence):
             return given
         data = as_dict(given)
         return cls([str(b) for b in as_list(data.get("bases"))], [str(d) for d in as_list(data.get("disposable"))],
                    str(data["override"]) if data.get("override") else None)
 
-    def as_dict(self) -> Dict[str, Any]:
+    def as_dict(self) -> dict[str, Any]:
         return {"bases": list(self.bases), "disposable": list(self.disposable), "override": self.override}
 
 
@@ -99,7 +100,7 @@ NONE = Evidence()
 
 
 def git(where: str, *args: str, timeout: float = RESOURCE_TIMEOUT, both: bool = False,
-        env: Optional[Mapping[str, str]] = None, stdin: Optional[str] = None) -> Tuple[Optional[int], str]:
+        env: Mapping[str, str] | None = None, stdin: str | None = None) -> tuple[int | None, str]:
     """`git -C where ARGS` without a shell: (exit code, stdout; with `both` stdout and stderr), code None when git
     could not run or timed out; on a failure its stderr."""
     ran = run(["git", "--no-optional-locks", "-C", where, *args], timeout=timeout, env=env, stdin=stdin)
@@ -108,21 +109,21 @@ def git(where: str, *args: str, timeout: float = RESOURCE_TIMEOUT, both: bool = 
     return ran.code, ran.out + ran.err if both else ran.out
 
 
-def common_dir(path: str) -> Optional[str]:
+def common_dir(path: str) -> str | None:
     code, out = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
     return os.path.realpath(out.strip()) if code == 0 and out.strip() else None
 
 
-def listing(repo: str) -> Optional[List[Dict[str, Any]]]:
+def listing(repo: str) -> list[dict[str, Any]] | None:
     """`git worktree list --porcelain` of the repository at `repo` (any of its worktrees or its common dir), each
     {path (resolved), listed (as git has it), head, branch, bare, detached, locked, prunable, main}; None when git
     cannot list it."""
     code, out = git(repo, "worktree", "list", "--porcelain")
     if code != 0:
         return None
-    found: List[Dict[str, Any]] = []
+    found: list[dict[str, Any]] = []
     for block in out.strip().split("\n\n"):
-        item: Dict[str, Any] = {"locked": None, "prunable": None, "branch": None, "bare": False, "detached": False}
+        item: dict[str, Any] = {"locked": None, "prunable": None, "branch": None, "bare": False, "detached": False}
         for line in block.splitlines():
             word, _, value = line.partition(" ")
             if word == "worktree":
@@ -142,7 +143,7 @@ def listing(repo: str) -> Optional[List[Dict[str, Any]]]:
     return found
 
 
-def bases(repo: str, extra: Sequence[str] = ()) -> List[str]:
+def bases(repo: str, extra: Sequence[str] = ()) -> list[str]:
     """The refs a worktree's work must be in: origin's default and dev branches, or without an origin the local main,
     master or dev, and the requester's `extra` refs or commits that name a commit here."""
     found = default_bases(repo)
@@ -153,12 +154,12 @@ def bases(repo: str, extra: Sequence[str] = ()) -> List[str]:
     return found
 
 
-def default_bases(repo: str) -> List[str]:
+def default_bases(repo: str) -> list[str]:
     code, out = git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/", "refs/heads/")
-    refs: Set[str] = set(out.split()) if code == 0 else set()
+    refs: set[str] = set(out.split()) if code == 0 else set()
     if not any(ref.startswith("refs/remotes/origin/") for ref in refs):
         return [ref for ref in LOCAL_BASES if ref in refs]
-    found: List[str] = []
+    found: list[str] = []
     for name in BASES:
         target = name
         if name.endswith("/HEAD"):  # origin's default branch, by the ref it points to
@@ -175,7 +176,7 @@ def short(ref: str) -> str:
     return ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
 
 
-def _patch_ids(repo: str, diff_text: str) -> Optional[Set[str]]:
+def _patch_ids(repo: str, diff_text: str) -> set[str] | None:
     if not diff_text.strip():
         return set()
     code, out = git(repo, "patch-id", "--stable", stdin=diff_text)
@@ -246,14 +247,14 @@ def activity(path: str) -> float:
     code, out = git(path, "rev-parse", "--absolute-git-dir")
     gitdir = out.strip() if code == 0 else ""
     candidates = [path] + ([os.path.join(gitdir, n) for n in ("HEAD", "index", "logs/HEAD")] if gitdir else [])
-    times: List[float] = []
+    times: list[float] = []
     for candidate in candidates:
         with contextlib.suppress(OSError):
             times.append(os.stat(candidate).st_mtime)
     return max(times, default=time.time())
 
 
-def nested(path: str) -> Optional[str]:
+def nested(path: str) -> str | None:
     """The first Git repository or worktree below the worktree's top (ignored folders included)."""
     for folder, directories, files in os.walk(path):
         if folder == path:
@@ -264,7 +265,7 @@ def nested(path: str) -> Optional[str]:
     return None
 
 
-def ignored(path: str, extra: Sequence[str] = ()) -> Optional[List[str]]:
+def ignored(path: str, extra: Sequence[str] = ()) -> list[str] | None:
     """Ignored paths that are not disposable build output (DISPOSABLE and the requester's `extra` patterns, each
     matched against every path component); None when git cannot say."""
     # --ignored=matching: the paths an ignore pattern names (desktop/node_modules/), not the folder that holds only
@@ -277,7 +278,7 @@ def ignored(path: str, extra: Sequence[str] = ()) -> Optional[List[str]]:
             and not any(fnmatch.fnmatchcase(part, p) for part in line[3:].rstrip("/").split("/") for p in patterns)]
 
 
-def submodules(path: str) -> Optional[List[str]]:
+def submodules(path: str) -> list[str] | None:
     """The submodules (gitlinks) in the worktree's index: `git worktree remove` refuses a worktree with any, and its
     --force would delete their checkouts. None when git cannot say."""
     code, out = git(path, "ls-files", "--stage")
@@ -286,7 +287,7 @@ def submodules(path: str) -> Optional[List[str]]:
     return [line.split("\t", 1)[-1] for line in out.splitlines() if line.startswith("160000 ")]
 
 
-def dead_agent_lock(lock: Optional[str]) -> bool:
+def dead_agent_lock(lock: str | None) -> bool:
     """A `claude agent ... (pid N)` lock whose process no longer runs (Lanefather's gc rule): it holds nothing."""
     pid = _safety.agent_lock_pid(lock or "")
     if pid is None:
@@ -324,8 +325,8 @@ def _setuid_binary(cmd: str) -> bool:
         return False
 
 
-def inside(path: str, table: Optional[_procs.Table], cwds: Optional[Mapping[int, str]],
-           exclude: Sequence[int] = ()) -> Optional[List[str]]:
+def inside(path: str, table: _procs.Table | None, cwds: Mapping[int, str] | None,
+           exclude: Sequence[int] = ()) -> list[str] | None:
     """The processes working in the worktree or naming it in their command, and this user's processes whose working
     directory is unknown (one that started after lsof read them, or one lsof could not read); None when that cannot
     be told at all. `exclude`: processes that do not count (an ending owner's own)."""
@@ -333,16 +334,16 @@ def inside(path: str, table: Optional[_procs.Table], cwds: Optional[Mapping[int,
     return None if split is None else split[0] + split[1]
 
 
-def users(path: str, table: Optional[_procs.Table], cwds: Optional[Mapping[int, str]],
-          exclude: Sequence[int] = ()) -> Optional[Tuple[List[str], List[str]]]:
+def users(path: str, table: _procs.Table | None, cwds: Mapping[int, str] | None,
+          exclude: Sequence[int] = ()) -> tuple[list[str], list[str]] | None:
     """`inside` in two parts: (the processes seen working inside, this user's processes whose working directory is
     unknown); None when that cannot be told at all."""
     if table is None or cwds is None:
         return None
     prefix = path.rstrip("/") + "/"
     me = os.getuid()
-    found: List[str] = []
-    unknown: List[_procs.Proc] = []
+    found: list[str] = []
+    unknown: list[_procs.Proc] = []
     for proc in table.procs.values():
         if proc.pid in exclude or proc.pid == os.getpid():
             continue
@@ -352,7 +353,7 @@ def users(path: str, table: Optional[_procs.Table], cwds: Optional[Mapping[int, 
             found.append(f"pid {proc.pid} ({proc.cmd[:80]})")
         elif cwd is None and proc.uid == me and not zombie(proc) and not _setuid_binary(proc.cmd):
             unknown.append(proc)
-    unseen: List[str] = []
+    unseen: list[str] = []
     if unknown:  # those that ended between ps and lsof do not count; one that still runs unseen does
         try:
             running = _procs.identities([p.pid for p in unknown])
@@ -365,10 +366,10 @@ def users(path: str, table: Optional[_procs.Table], cwds: Optional[Mapping[int, 
 
 class Lanes(NamedTuple):
     """Worktrees of Lanefather lanes that are not done; `known` False when Lanefather's registry cannot be read."""
-    paths: List[str]
+    paths: list[str]
     known: bool
 
-    def holds(self, path: str) -> Optional[str]:
+    def holds(self, path: str) -> str | None:
         if path in self.paths:
             return "a Lanefather lane that is not done names it"
         if not self.known and "/.claude/worktrees/" in path + "/":
@@ -376,7 +377,7 @@ class Lanes(NamedTuple):
         return None
 
 
-def lane_worktrees(root: Optional[str] = None) -> Lanes:
+def lane_worktrees(root: str | None = None) -> Lanes:
     """Worktrees of Lanefather lanes that are not done: the lane records (`*.json` with `worktree` and `status`) in
     every state directory Lanefather's project registry names (`$LANEFATHER_REGISTRY`, else projects.json in its
     state folder: `$SPAWNFATHER_LANEFATHER_STATE`, default ~/.local/state/lanefather), and in that folder's lanes/ and
@@ -387,7 +388,7 @@ def lane_worktrees(root: Optional[str] = None) -> Lanes:
     if not base.is_dir():
         return Lanes([], True)
     registry = Path(os.path.expanduser(os.environ.get("LANEFATHER_REGISTRY") or str(base / "projects.json")))
-    directories: List[Path] = [base / "lanes", *base.glob("*/lanes")]
+    directories: list[Path] = [base / "lanes", *base.glob("*/lanes")]
     known = True
     try:
         data = as_dict(json.loads(registry.read_text()))
@@ -400,7 +401,7 @@ def lane_worktrees(root: Optional[str] = None) -> Lanes:
                 directories.append(Path(os.path.expanduser(state)))
     except (OSError, ValueError):
         known = False
-    found: List[str] = []
+    found: list[str] = []
     for directory in dict.fromkeys(directories):
         for record in directory.glob("*.json"):
             try:
@@ -413,7 +414,7 @@ def lane_worktrees(root: Optional[str] = None) -> Lanes:
     return Lanes(found, known)
 
 
-def keep_file(path: str) -> Optional[str]:
+def keep_file(path: str) -> str | None:
     """What a `.keep` says, when there is one (of any kind, readable or not)."""
     keep = os.path.join(path, ".keep")
     if not os.path.lexists(keep):
@@ -424,25 +425,25 @@ def keep_file(path: str) -> Optional[str]:
         return ".keep (unreadable)"
 
 
-def refusal(item: Mapping[str, Any], repo: str, table: Optional[_procs.Table], cwds: Optional[Mapping[int, str]],
-            entries: Sequence[Mapping[str, Any]], idle: Optional[float] = None, now: Optional[float] = None,
-            lanes: Optional[Lanes] = None, exclude: Sequence[int] = (), evidence: Evidence = NONE) -> Optional[str]:
+def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds: Mapping[int, str] | None,
+            entries: Sequence[Mapping[str, Any]], idle: float | None = None, now: float | None = None,
+            lanes: Lanes | None = None, exclude: Sequence[int] = (), evidence: Evidence = NONE) -> str | None:
     """Why this worktree (a `listing` item) must be kept, or None when it may be removed. `idle`: the sweep's
     unowned worktrees must also be idle that long; `lanes`: worktrees of live Lanefather lanes; `exclude`: processes
     that do not count as using it; `evidence`: the requester's bases, disposable patterns and override. The cheap
     checks come first; with an override every work guard that holds is recorded in `evidence.lifted` instead."""
     path = str(item.get("path"))
     branch = str(item.get("branch") or "")
-    lifted: List[str] = []
-    found: Dict[str, Tuple[List[str], List[str]]] = {}
+    lifted: list[str] = []
+    found: dict[str, tuple[list[str], list[str]]] = {}
 
-    def git_status() -> Optional[str]:
+    def git_status() -> str | None:
         code, out = git(path, "status", "--porcelain")
         if code != 0:
             return f"git status failed: {out.strip()[:200]}"
         return "uncommitted or untracked changes" if out.strip() else None
 
-    def ignored_files() -> Optional[str]:
+    def ignored_files() -> str | None:
         held = ignored(path, evidence.disposable)
         if held is None:
             return "its ignored files cannot be listed"
@@ -451,7 +452,7 @@ def refusal(item: Mapping[str, Any], repo: str, table: Optional[_procs.Table], c
             return f"ignored files: {', '.join(held[:3])}{more} (not disposable build output)"
         return None
 
-    def merged_into_base() -> Optional[str]:
+    def merged_into_base() -> str | None:
         targets = bases(repo, evidence.bases)
         if not targets:
             return ("no base to compare with (no origin/HEAD, origin/main, origin/master, origin/dev, "
@@ -460,27 +461,27 @@ def refusal(item: Mapping[str, Any], repo: str, table: Optional[_procs.Table], c
             return f"commits not in {' or '.join(short(t) for t in targets)}"
         return None
 
-    def quiet() -> Optional[str]:
+    def quiet() -> str | None:
         if idle is None:
             return None
         since = max(0.0, (time.time() if now is None else now) - activity(path))
         return f"active {since / 3600:.1f} h ago (under {idle / 3600:.0f} h)" if since < idle else None
 
-    def lock() -> Optional[str]:
+    def lock() -> str | None:
         held = item.get("locked")
         if not held or dead_agent_lock(str(held)):
             return None
         return f"locked: {held}"
 
-    def other_worktree() -> Optional[str]:
+    def other_worktree() -> str | None:
         other = next((str(e.get("path")) for e in entries if str(e.get("path")).startswith(path + "/")), None)
         return f"it holds the worktree {other}" if other else None
 
-    def repository() -> Optional[str]:
+    def repository() -> str | None:
         nested_at = nested(path)
         return f"it holds a Git repository at {nested_at}" if nested_at else None
 
-    def submodule() -> Optional[str]:
+    def submodule() -> str | None:
         held = submodules(path)
         if held is None:
             return "its submodules cannot be listed"
@@ -489,19 +490,19 @@ def refusal(item: Mapping[str, Any], repo: str, table: Optional[_procs.Table], c
                     "refuses them, and forcing it would lose their checkouts; remove it by hand")
         return None
 
-    def processes() -> Optional[str]:
+    def processes() -> str | None:
         split = users(path, table, cwds, exclude)
         if split is None:
             return "whether a process works inside it cannot be told"
         found["users"] = split
         return f"in use by {'; '.join(split[1][:3])}" if split[1] else None
 
-    def in_use() -> Optional[str]:
+    def in_use() -> str | None:
         split = found.get("users", ([], []))
         return f"in use by {'; '.join(split[0][:3])}" if split[0] else None
 
     here = os.path.realpath(os.getcwd())
-    checks: List[Tuple[bool, Callable[[], Optional[str]]]] = [
+    checks: list[tuple[bool, Callable[[], str | None]]] = [
         (True, lambda: "the main worktree" if item.get("main") or item.get("bare") else None),
         (True, lambda: "missing or a symbolic link" if os.path.islink(str(item.get("listed") or path))
          or os.path.islink(path) or not os.path.isdir(path) else None),
@@ -532,8 +533,8 @@ def refusal(item: Mapping[str, Any], repo: str, table: Optional[_procs.Table], c
     return None
 
 
-def branch_tip(repo: str, branch: Optional[str], entries: Sequence[Mapping[str, Any]], path: str,
-               extra: Sequence[str] = ()) -> Optional[Tuple[str, str]]:
+def branch_tip(repo: str, branch: str | None, entries: Sequence[Mapping[str, Any]], path: str,
+               extra: Sequence[str] = ()) -> tuple[str, str] | None:
     """(the branch, its tip) when it may go with the worktree: not protected, no other worktree on it, and that tip
     merged into the base. The deletion names that tip, so a branch that moved since is left alone."""
     if not branch or branch in PROTECTED or branch.startswith("integrate/"):
@@ -548,8 +549,8 @@ def branch_tip(repo: str, branch: Optional[str], entries: Sequence[Mapping[str, 
     return branch, sha
 
 
-def plan(resource: Mapping[str, Any], idle: Optional[float] = None, now: Optional[float] = None,
-         lanes: Optional[Lanes] = None, exclude: Sequence[int] = (), evidence: Evidence = NONE) -> List[List[str]]:
+def plan(resource: Mapping[str, Any], idle: float | None = None, now: float | None = None,
+         lanes: Lanes | None = None, exclude: Sequence[int] = (), evidence: Evidence = NONE) -> list[list[str]]:
     """The one guarded removal of a worktree, for an owned entry's stop (resources.Worktree), the sweep's unowned
     ones and a requester's one-shot removal (`reap --worktree`) alike: everything read again now (the git listing,
     the repository's identity, the process table, the working directories), then the steps to run; Refused, saying
@@ -568,12 +569,12 @@ def plan(resource: Mapping[str, Any], idle: Optional[float] = None, now: Optiona
                   lanes, exclude, evidence)
     if why:
         raise Refused(f"kept: {why}")
-    steps: List[List[str]] = []
+    steps: list[list[str]] = []
     locked = item.get("locked")
     if locked and dead_agent_lock(str(locked)):
         steps.append(["git", "-C", repo, "worktree", "unlock", path])
         locked = None
-    force: List[str] = []
+    force: list[str] = []
     forced = ("uncommitted", "locked:", "in use by", "git status")
     if evidence.override and any(w.startswith(forced) for w in evidence.lifted):
         force = ["--force", "--force"] if locked else ["--force"]
@@ -584,25 +585,25 @@ def plan(resource: Mapping[str, Any], idle: Optional[float] = None, now: Optiona
     return steps
 
 
-def size(path: str) -> Optional[int]:
+def size(path: str) -> int | None:
     """Bytes the worktree takes (du), None when du cannot say in time."""
     ran = run(["du", "-sk", path], timeout=RESOURCE_TIMEOUT)
     words = ran.out.split()
     return int(words[0]) * 1024 if ran.code == 0 and words and words[0].isdigit() else None
 
 
-def repositories() -> List[str]:
+def repositories() -> list[str]:
     """The repositories whose worktrees the sweep looks at: `$SPAWNFATHER_REPOS` (or legacy `$JUNKFATHER_REPOS`;
     colon-separated; empty: none), else every folder in the home folder that holds a `.git` directory (a main
     checkout)."""
     if "SPAWNFATHER_REPOS" in os.environ:
-        given: Optional[str] = os.environ["SPAWNFATHER_REPOS"]
+        given: str | None = os.environ["SPAWNFATHER_REPOS"]
     else:
         given = os.environ.get("JUNKFATHER_REPOS")
     if given is not None:
         return [os.path.realpath(os.path.expanduser(p)) for p in given.split(":") if p]
     home = Path.home()
-    found: List[str] = []
+    found: list[str] = []
     with contextlib.suppress(OSError):
         for child in sorted(home.iterdir()):
             if not child.name.startswith(".") and (child / ".git").is_dir():

@@ -32,7 +32,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, NamedTuple
 
 from . import defaults
 from .errors import Refused, refuse
@@ -62,7 +62,7 @@ class Knob(NamedTuple):
     description: str
 
 
-KNOBS: Tuple[Knob, ...] = (
+KNOBS: tuple[Knob, ...] = (
     Knob("own.default_ttl", "own", "Default TTL", defaults.TTL, defaults.TTL_MIN, defaults.TTL_MAX, 300, False,
          "How long own, own-resource and adopt keep what they start when the command gives no --ttl."),
     Knob("own.background_ttl", "own", "Background command TTL", defaults.BACKGROUND_TTL, defaults.TTL_MIN,
@@ -94,11 +94,11 @@ ENVIRONMENT = (
 )
 
 
-def path(root: Optional[Path] = None) -> Path:
+def path(root: Path | None = None) -> Path:
     return (root or state_dir()) / FILE
 
 
-def _raw(root: Optional[Path] = None) -> bytes:
+def _raw(root: Path | None = None) -> bytes:
     try:
         return path(root).read_bytes()
     except OSError:
@@ -127,7 +127,7 @@ def parse(knob: Knob, text: str) -> float:
     return number(seconds)
 
 
-def _stored(raw: bytes) -> Dict[str, Any]:
+def _stored(raw: bytes) -> dict[str, Any]:
     """The saved mapping as the file holds it (keys this release does not know kept); SettingError (read-only)
     for a file that cannot be read as Spawnfather's settings, which is then never overwritten."""
     if not raw.strip():
@@ -145,10 +145,10 @@ def _stored(raw: bytes) -> Dict[str, Any]:
     return dict(as_dict(found.get("settings")))
 
 
-_warned: List[str] = []  # the files this process has said once it cannot read
+_warned: list[str] = []  # the files this process has said once it cannot read
 
 
-def _warn_once(root: Optional[Path], problem: str) -> None:
+def _warn_once(root: Path | None, problem: str) -> None:
     """Say on stderr, once per process and file, that saved settings are not applied (value() callers only: the
     defaults would otherwise replace a person's longer grace or TTL without a word)."""
     where = str(path(root))
@@ -162,7 +162,7 @@ def forget_warnings() -> None:
     _warned.clear()
 
 
-def saved(root: Optional[Path] = None, raw: Optional[bytes] = None, warn: bool = False) -> Dict[str, float]:
+def saved(root: Path | None = None, raw: bytes | None = None, warn: bool = False) -> dict[str, float]:
     """The valid saved values; an unreadable file or value counts as unset (with `warn`, said once on stderr)."""
     try:
         stored = _stored(_raw(root) if raw is None else raw)
@@ -170,7 +170,7 @@ def saved(root: Optional[Path] = None, raw: Optional[bytes] = None, warn: bool =
         if warn:
             _warn_once(root, str(error).replace(f"{FILE} ", "", 1))
         return {}
-    found: Dict[str, float] = {}
+    found: dict[str, float] = {}
     for key, item in stored.items():
         knob = BY_KEY.get(key)
         if knob is not None and isinstance(item, (int, float)) and not isinstance(item, bool):
@@ -182,13 +182,13 @@ def saved(root: Optional[Path] = None, raw: Optional[bytes] = None, warn: bool =
     return found
 
 
-def value(key: str, root: Optional[Path] = None) -> float:
+def value(key: str, root: Path | None = None) -> float:
     """The value of a setting now: the saved one, else its default. `root` is the state directory (default
     $SPAWNFATHER_STATE). Read on every call, at the point of use."""
     return saved(root, warn=True).get(key, BY_KEY[key].default)
 
 
-def _writable(root: Path) -> Optional[str]:
+def _writable(root: Path) -> str | None:
     """Why the settings cannot be saved here, or None."""
     try:
         _stored(_raw(root))
@@ -200,7 +200,7 @@ def _writable(root: Path) -> Optional[str]:
     return None if os.access(folder, os.W_OK) else f"{folder} is not writable"
 
 
-def _row(knob: Knob, values: Dict[str, float], rev: str, writable: bool) -> Dict[str, Any]:
+def _row(knob: Knob, values: dict[str, float], rev: str, writable: bool) -> dict[str, Any]:
     shown = number(values.get(knob.key, knob.default))
     return {"key": knob.key, "label": knob.label, "type": "duration", "value": shown,
             "default": number(knob.default), "min": number(knob.least), "max": number(knob.most),
@@ -208,10 +208,10 @@ def _row(knob: Knob, values: Dict[str, float], rev: str, writable: bool) -> Dict
             "writable": writable, "revision": rev, "description": knob.description}
 
 
-def _environment_rows(root: Path) -> List[Dict[str, Any]]:
+def _environment_rows(root: Path) -> list[dict[str, Any]]:
     from .owner import registry_dir
     shown = {"SPAWNFATHER_STATE": str(root), "SPAWNFATHER_CLAUDE_SESSIONS": str(registry_dir())}
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for name, legacy, label, description in ENVIRONMENT:
         primary_val = os.environ.get(name)
         legacy_val = os.environ.get(legacy)
@@ -224,13 +224,13 @@ def _environment_rows(root: Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def document(root: Optional[Path] = None) -> Dict[str, Any]:
+def document(root: Path | None = None) -> dict[str, Any]:
     root = root or state_dir()
     raw = _raw(root)
     rev = revision(raw)
     values = saved(root, raw)
     reason = _writable(root)
-    sections: List[Dict[str, Any]] = [
+    sections: list[dict[str, Any]] = [
         {"id": ident, "title": title,
          "settings": [_row(knob, values, rev, reason is None) for knob in KNOBS if knob.section == ident]}
         for ident, title in SECTIONS]
@@ -256,7 +256,7 @@ def preview(knob: Knob, new: float) -> str:
     return f"a reap without --grace waits {number(new)} s between SIGTERM and SIGKILL"
 
 
-def knob_for(key: Optional[str]) -> Knob:
+def knob_for(key: str | None) -> Knob:
     env_names = {var for name, legacy, _, _ in ENVIRONMENT for var in (name, legacy)}
     if key and key.startswith("env.") and key[4:] in env_names:
         raise SettingError(f"{key} is set in the environment ({key[4:]}), not saved here; it is read-only",
@@ -267,7 +267,7 @@ def knob_for(key: Optional[str]) -> Knob:
     return knob
 
 
-def write(store: Store, change: Dict[str, Optional[float]], expected: Optional[str]) -> None:
+def write(store: Store, change: dict[str, float | None], expected: str | None) -> None:
     """Apply `change` (None removes a key) under the state lock; refused when `expected` is stale."""
     reason = _writable(store.root)
     if reason is not None:
@@ -286,7 +286,7 @@ def write(store: Store, change: Dict[str, Optional[float]], expected: Optional[s
         write_atomic(path(store.root), {"v": VERSION, "settings": dict(sorted(values.items()))})
 
 
-def reply(found: Dict[str, Any], as_json: bool, code: int = 0) -> int:
+def reply(found: dict[str, Any], as_json: bool, code: int = 0) -> int:
     """The reply on stdout (JSON, or text for people); a refusal also says why on stderr the way docs/cli.md asks."""
     if found.get("error"):
         refuse(Refused(found["error"], code), "settings")
@@ -305,8 +305,8 @@ def reply(found: Dict[str, Any], as_json: bool, code: int = 0) -> int:
     return code
 
 
-def command(store: Store, action: Optional[str], key: Optional[str], text: Optional[str], everything: bool,
-            expected: Optional[str], as_json: bool) -> int:
+def command(store: Store, action: str | None, key: str | None, text: str | None, everything: bool,
+            expected: str | None, as_json: bool) -> int:
     """`spawnfather settings ...` (cli.py parses, this decides)."""
     try:
         if action is None:

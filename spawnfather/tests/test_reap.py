@@ -6,7 +6,7 @@ import os
 import signal
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 import unittest
 
 from support import ROOT, Case, as_entry, proc, table
@@ -18,8 +18,8 @@ A = "Thu Nov 12 10:00:00 2026"
 B = "Thu Nov 12 11:30:00 2026"
 
 
-def entry(pid: Optional[int] = 100, start: str = A, cmd: str = "node server.js", group: bool = True,
-          known: Optional[List[List[Any]]] = None) -> Entry:
+def entry(pid: int | None = 100, start: str = A, cmd: str = "node server.js", group: bool = True,
+          known: list[list[Any]] | None = None) -> Entry:
     return as_entry({"id": "jtest", "state": "running", "pid": pid, "pgid": pid, "start": start, "seen": cmd,
                      "group": group, "known": known or [], "argv": cmd.split(), "expires": 0, "keep": "owner",
                      "owner": {}})
@@ -80,7 +80,7 @@ class MembersTests(unittest.TestCase):
 class StopTests(unittest.TestCase):
     def test_term_then_kill_only_to_unchanged_identities(self):
         alive = {100: A, 101: A, 102: A}
-        sent: List[Tuple[int, int]] = []
+        sent: list[tuple[int, int]] = []
 
         def kill(pid: int, sig: int) -> None:
             sent.append((pid, sig))
@@ -145,7 +145,7 @@ class ReviewFixTests(Case):
         self.assertEqual([100, 101, 106], [p.pid for p in found])
 
     def test_an_unreadable_process_table_fails_the_stop_and_keeps_the_entry(self):
-        def look(_pids: List[int]) -> Dict[int, Tuple[str, str]]:
+        def look(_pids: list[int]) -> dict[int, tuple[str, str]]:
             raise procs.ProcError("ps did not answer")
         result = reap.stop([proc(100)], 1.0, look=look, kill=no_signal)
         self.assertEqual("failed", result["result"])
@@ -239,7 +239,8 @@ class CommandFactorTests(Case):
         record = entry(pid=100, known=[[102, A], [103, A]])
         record["known_seen"] = [[102, A, "node worker.js"], [103, A, "esbuild --service"]]
         reused = table(proc(102, pgid=100, cmd="node worker.js --inspect"), proc(103, pgid=100, cmd="/bin/zsh -l"))
-        self.assertEqual(("known", [102]), (lambda f: (f[1], [p.pid for p in f[0]]))(reap.members(record, reused)))
+        found, how = reap.members(record, reused)
+        self.assertEqual(("known", [102]), (how, [p.pid for p in found]))
         self.assertEqual([102, 103], [p.pid for p in reap.members(record, reused, force=True)[0]])
 
     def test_an_entry_without_known_seen_keeps_pid_and_start_only(self):
@@ -254,7 +255,7 @@ class CommandFactorTests(Case):
         self.assertEqual(("leader", [100]), (how, [p.pid for p in found]))
 
     def test_stop_signals_no_pid_whose_command_changed_since_it_was_read(self):
-        sent: List[Tuple[int, int]] = []
+        sent: list[tuple[int, int]] = []
         result = reap.stop([proc(100, cmd="node server.js"), proc(101, cmd="node worker.js")], grace=0,
                            look=lambda pids: {100: (A, "/bin/zsh"), 101: (A, "node worker.js --x")},
                            kill=lambda pid, sig: sent.append((pid, sig)), now=iter(range(100)).__next__,
@@ -281,8 +282,8 @@ class CommandFactorTests(Case):
         launch.Supervisor(self.store, "jtest", child, quiet=True, catcher=Quiet()).refresh(None)
         now = self.loaded("jtest")
         self.assertEqual([[child.pid, now["start"], "sleep 600"]], now["known_seen"])
-        self.assertEqual(([child.pid], "leader"),
-                         (lambda f: ([p.pid for p in f[0]], f[1]))(reap.members(as_entry(now), procs.Table.read())))
+        found, how = reap.members(as_entry(now), procs.Table.read())
+        self.assertEqual(([child.pid], "leader"), ([p.pid for p in found], how))
 
     def test_reap_pid_force_refuses_a_listed_pid_whose_command_changed(self):
         import json
@@ -323,14 +324,14 @@ class LifecycleHandoffRaceTests(Case):
                 self.make_process()
                 selected, _ = reap.select(self.store, [], "s1", agent, None, lifecycle=lifecycle)
                 self.assertEqual(["jtest"], [e["id"] for e in selected])
-                stopped: List[Any] = []
+                stopped: list[Any] = []
 
                 def hand_before_mark() -> procs.Table:
                     self.assertIsNotNone(entry_module.handed(self.store, "jtest", {"kind": "claude", "session": "s2"}))
                     return table(proc(100, cmd="node server.js"))
 
-                def stopper(targets: List[procs.Proc], _grace: float,
-                            calls: List[Any] = stopped) -> Dict[str, Any]:
+                def stopper(targets: list[procs.Proc], _grace: float,
+                            calls: list[Any] = stopped) -> dict[str, Any]:
                     calls.append(targets)
                     return {"result": "stopped"}
 
@@ -343,7 +344,9 @@ class LifecycleHandoffRaceTests(Case):
 
     def test_a_handoff_before_the_mark_skips_resource_reap_for_both_lifecycle_events(self):
         from unittest import mock
-        from spawnfather import entry as entry_module, resources
+
+        from spawnfather import entry as entry_module
+        from spawnfather import resources
         real = entry_module.begin_reap
 
         def hand_then_mark(store: Any, entry_id: str, reason: str, *args: Any, **kwargs: Any) -> Any:
@@ -368,10 +371,10 @@ class LifecycleHandoffRaceTests(Case):
         for lifecycle, agent in ((reap.Lifecycle.SUBAGENT_STOP, "a1"), (reap.Lifecycle.SESSION_END, None)):
             with self.subTest(lifecycle=lifecycle.value):
                 self.make_process()
-                handed_while_reaping: List[Any] = []
+                handed_while_reaping: list[Any] = []
 
-                def stopper(targets: List[procs.Proc], _grace: float,
-                            calls: List[Any] = handed_while_reaping) -> Dict[str, Any]:
+                def stopper(targets: list[procs.Proc], _grace: float,
+                            calls: list[Any] = handed_while_reaping) -> dict[str, Any]:
                     calls.append(entry_module.handed(self.store, "jtest", {"kind": "claude", "session": "s2"}))
                     return {"result": "stopped", "signalled": [p.pid for p in targets], "left": []}
 
@@ -384,14 +387,16 @@ class LifecycleHandoffRaceTests(Case):
 
     def test_a_matching_resource_owner_still_reaps_and_a_mark_before_handoff_refuses_the_handoff(self):
         from unittest import mock
-        from spawnfather import entry as entry_module, resources
+
+        from spawnfather import entry as entry_module
+        from spawnfather import resources
         for lifecycle, agent in ((reap.Lifecycle.SUBAGENT_STOP, "a1"), (reap.Lifecycle.SESSION_END, None)):
             with self.subTest(lifecycle=lifecycle.value):
                 self.make_resource()
-                handed_while_reaping: List[Any] = []
+                handed_while_reaping: list[Any] = []
 
                 def stop(_resource: Any, _grace: float, _alive: Any,
-                         calls: List[Any] = handed_while_reaping) -> Dict[str, Any]:
+                         calls: list[Any] = handed_while_reaping) -> dict[str, Any]:
                     calls.append(entry_module.handed(self.store, "jres", {"kind": "claude", "session": "s2"}))
                     return {"result": "stopped", "steps": []}
 
@@ -407,18 +412,18 @@ class LifecycleHandoffRaceTests(Case):
         for lifecycle, agent in ((reap.Lifecycle.SUBAGENT_STOP, "a1"), (reap.Lifecycle.SESSION_END, None)):
             with self.subTest(lifecycle=lifecycle.value):
                 self.make_process()  # expires 0: due, so `allowed` alone would still hold after the handoff
-                stopped: List[Any] = []
-                reads: List[int] = []
+                stopped: list[Any] = []
+                reads: list[int] = []
 
-                def hand_before_mark(calls: List[int] = reads) -> procs.Table:
+                def hand_before_mark(calls: list[int] = reads) -> procs.Table:
                     if not calls:  # the first read, between selection and the mark
                         self.assertIsNotNone(entry_module.handed(self.store, "jtest",
                                                                  {"kind": "claude", "session": "s2"}))
                     calls.append(1)
                     return table(proc(100, cmd="node server.js"))
 
-                def stopper(targets: List[procs.Proc], _grace: float,
-                            calls: List[Any] = stopped) -> Dict[str, Any]:
+                def stopper(targets: list[procs.Proc], _grace: float,
+                            calls: list[Any] = stopped) -> dict[str, Any]:
                     calls.append(targets)
                     return {"result": "stopped"}
 
@@ -471,14 +476,14 @@ class LifecycleHandoffRaceTests(Case):
 
 
 class SelectorGuardTests(unittest.TestCase):
-    def make(self, *, session: str = "s1", agent: Optional[str] = None, lane: Optional[str] = None,
-             keep: str = "owner", expires: float = 100.0, auto: Optional[str] = None) -> Entry:
-        owner: Dict[str, Any] = {"kind": "claude", "session": session}
+    def make(self, *, session: str = "s1", agent: str | None = None, lane: str | None = None,
+             keep: str = "owner", expires: float = 100.0, auto: str | None = None) -> Entry:
+        owner: dict[str, Any] = {"kind": "claude", "session": session}
         if agent is not None:
             owner["agent"] = agent
         if lane is not None:
             owner["lane"] = lane
-        record: Dict[str, Any] = {"id": "jguard", "state": "running", "owner": owner, "keep": keep,
+        record: dict[str, Any] = {"id": "jguard", "state": "running", "owner": owner, "keep": keep,
                                   "expires": expires}
         if auto is not None:
             record["auto"] = auto
@@ -526,7 +531,7 @@ class FailureStreakTests(Case):
         mine = procs.Table.read().get(child.pid)
         assert mine is not None
         self.store.save(entry(pid=child.pid, start=mine.start, cmd=mine.cmd))
-        def failing(targets: List[procs.Proc], grace: float) -> Dict[str, Any]:
+        def failing(targets: list[procs.Proc], grace: float) -> dict[str, Any]:
             return {"result": "failed", "signalled": [], "left": [t.pid for t in targets], "error": "ps did not answer"}
 
         first = reap.reap(self.store, "jtest", "ttl expired", stopper=failing)
@@ -539,6 +544,7 @@ class FailureStreakTests(Case):
 
     def test_resource_reap_honors_report_failure_parity(self):
         from unittest import mock
+
         from spawnfather import resources
         self.store.save(as_entry({
             "v": 1, "id": "jres", "state": "running", "mode": "resource", "group": False,
@@ -546,7 +552,7 @@ class FailureStreakTests(Case):
             "resource": {"kind": "command", "id": "x", "alive": ["true"], "stop": ["false"]},
             "argv": [], "cwd": "/", "created": 1.0, "ttl": 60.0, "expires": 50.0,
             "pid": None, "pgid": None, "start": None, "seen": None, "known": [], "handed": []}))
-        failing: Dict[str, Any] = {"result": "failed", "steps": [], "error": "stop refused"}
+        failing: dict[str, Any] = {"result": "failed", "steps": [], "error": "stop refused"}
         with mock.patch.object(resources, "stop", return_value=failing):
             first = reap.reap(self.store, "jres", "ttl expired", table=table(proc(os.getpid())))
             again = reap.reap(self.store, "jres", "ttl expired", table=table(proc(os.getpid())),
@@ -619,13 +625,15 @@ class BeginReapSkipReasonTests(Case):
     reload, uniformly for process and resource entries, and passes the already-read table into `begin_reap`."""
 
     def test_lock_time_skip_reasons_distinguish_exit_reaper_expiry_owner_and_guard_without_reload(self):
-        from typing import Callable
+        from collections.abc import Callable
         from unittest import mock
-        from spawnfather import entry as entry_module, resources
+
+        from spawnfather import entry as entry_module
+        from spawnfather import resources
         from spawnfather.state import Store
 
-        cases: List[Tuple[str, Callable[[Store, str], Any], Optional[entry_module.Guard], Optional[reap.Lifecycle],
-                          Optional[str], str]] = [
+        cases: list[tuple[str, Callable[[Store, str], Any], entry_module.Guard | None, reap.Lifecycle | None,
+                          str | None, str]] = [
             ("already exited", lambda s, i: s.update(i, lambda e: e.update(state="exited", exit=0)),
              None, None, None, "reap"),
             ("already gone", lambda s, i: entry_module.gone(s, i),
@@ -662,19 +670,19 @@ class BeginReapSkipReasonTests(Case):
                     self.store.save(record)
                     here = table(proc(100, cmd="node server.js"), proc(os.getpid(), cmd="python3"))
                     after_begin = [False]
-                    post_loads: List[str] = []
-                    seen_tables: List[Optional[procs.Table]] = []
+                    post_loads: list[str] = []
+                    seen_tables: list[procs.Table | None] = []
 
-                    def load_spy(ident: str, flag: List[bool] = after_begin,
-                                 seen: List[str] = post_loads) -> Optional[Entry]:
+                    def load_spy(ident: str, flag: list[bool] = after_begin,
+                                 seen: list[str] = post_loads) -> Entry | None:
                         if flag[0]:
                             seen.append(ident)
                         return real_load(ident)
 
                     def mutate_then_begin(store: Any, ident: str, why_arg: str,
-                                          passed_table: Optional[procs.Table] = None, *args: Any,
-                                          mutate: Any = change, flag: List[bool] = after_begin,
-                                          tables: List[Optional[procs.Table]] = seen_tables, **kwargs: Any) -> Any:
+                                          passed_table: procs.Table | None = None, *args: Any,
+                                          mutate: Any = change, flag: list[bool] = after_begin,
+                                          tables: list[procs.Table | None] = seen_tables, **kwargs: Any) -> Any:
                         tables.append(passed_table)
                         mutate(store, ident)
                         outcome = real_begin(store, ident, why_arg, passed_table, *args, **kwargs)

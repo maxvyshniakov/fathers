@@ -19,9 +19,10 @@ working directory is in it, or its command names it). `--stop-inside` stops the 
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Any
 
 from . import procs as _procs
 from .resources import Refused
@@ -35,7 +36,7 @@ def _within(path: str, other: str) -> bool:
     return path == other or path.startswith(other.rstrip("/") + "/")
 
 
-def holds_repository(path: str) -> Optional[str]:
+def holds_repository(path: str) -> str | None:
     """The first Git repository or worktree (a `.git` file or folder) in the folder, the folder itself included."""
     for folder, directories, files in os.walk(path):
         if ".git" in directories or ".git" in files:
@@ -43,7 +44,7 @@ def holds_repository(path: str) -> Optional[str]:
     return None
 
 
-def integrity_refusal(path: str) -> Optional[str]:
+def integrity_refusal(path: str) -> str | None:
     """Why this folder may never be removed, or None (the cheap guards first, then the walk for repositories)."""
     if os.path.islink(path):
         return "a symbolic link"
@@ -65,7 +66,7 @@ def integrity_refusal(path: str) -> Optional[str]:
     return None
 
 
-def plan(resource: Mapping[str, Any], exclude: Sequence[int] = (), evidence: Evidence = NONE) -> List[List[str]]:
+def plan(resource: Mapping[str, Any], exclude: Sequence[int] = (), evidence: Evidence = NONE) -> list[list[str]]:
     """The one guarded removal of a folder: every guard read again now, then the step to run (`rm -rf -- PATH`);
     Refused, saying which guard keeps it, otherwise."""
     path = str(resource.get("id"))
@@ -78,7 +79,7 @@ def plan(resource: Mapping[str, Any], exclude: Sequence[int] = (), evidence: Evi
     seen, unknown = split
     if unknown:
         raise Refused(f"kept: in use by {'; '.join(unknown[:3])}")
-    lifted: List[str] = []
+    lifted: list[str] = []
     if seen:
         why = f"in use by {'; '.join(seen[:3])}"
         if not evidence.override:

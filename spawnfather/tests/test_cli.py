@@ -7,7 +7,7 @@ import contextlib
 import io
 import json
 import re
-from typing import Any, Dict, List, cast
+from typing import Any, cast
 import unittest
 import unittest.mock
 
@@ -19,8 +19,8 @@ from spawnfather.state import Store
 
 class DispatchTests(unittest.TestCase):
     def test_every_command_has_a_handler(self):
-        actions: List[argparse.Action] = vars(cli.parser())["_actions"]  # argparse has no public list of them
-        choices = next(cast(Dict[str, Any], a.choices) for a in actions if a.nargs == argparse.PARSER)
+        actions: list[argparse.Action] = vars(cli.parser())["_actions"]  # argparse has no public list of them
+        choices = next(cast(dict[str, Any], a.choices) for a in actions if a.nargs == argparse.PARSER)
         self.assertEqual(sorted(choices), sorted(cli.COMMANDS))
 
 

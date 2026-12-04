@@ -2,6 +2,8 @@
 tables, and one real daemon that launchd adopted, reaped with its entry."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -39,9 +41,9 @@ class BrowserCase(Case):
         os.environ["SPAWNFATHER_AGENT_BROWSER"] = str(self.dir)
         self.now = time.time()
 
-    def session(self, name: str, age: float = 2 * DAY, daemon: Optional[int] = None,
-                suffixes: Tuple[str, ...] = (".config", ".target", ".engine")) -> List[Path]:
-        made: List[Path] = []
+    def session(self, name: str, age: float = 2 * DAY, daemon: int | None = None,
+                suffixes: tuple[str, ...] = (".config", ".target", ".engine")) -> list[Path]:
+        made: list[Path] = []
         for suffix in suffixes + ((".pid", ".stream", ".version") if daemon is not None else ()):
             path = self.dir / f"{name}{suffix}"
             path.write_text(str(daemon) if suffix == ".pid" else "x" * 10)
@@ -49,15 +51,15 @@ class BrowserCase(Case):
             made.append(path)
         return made
 
-    def survey(self, here: procs.Table, held: Optional[Dict[int, List[str]]] = None,
+    def survey(self, here: procs.Table, held: dict[int, list[str]] | None = None,
                lsof_fails: bool = False) -> browser.Survey:
-        def reader(pids: Sequence[int]) -> Optional[Dict[int, List[str]]]:
+        def reader(pids: Sequence[int]) -> dict[int, list[str]] | None:
             return None if lsof_fails else (held or {})
         return browser.Survey(here, self.dir, socket_reader=reader)
 
 
 class LeftoverTests(BrowserCase):
-    def clean(self, survey: browser.Survey, fresh: Optional[procs.Table] = None) -> Dict[str, Any]:
+    def clean(self, survey: browser.Survey, fresh: procs.Table | None = None) -> dict[str, Any]:
         """browser.clean, its second read of the process table being `fresh` (else the survey's own table)."""
         return browser.clean(survey, self.now, dry_run=False, reader=lambda: fresh or survey.table)
 
@@ -233,10 +235,8 @@ class RealDaemonTests(BrowserCase):
         return pid
 
     def kill_quietly(self, pid: int) -> None:
-        try:
+        with contextlib.suppress(OSError):
             os.kill(pid, 9)
-        except OSError:
-            pass
 
     def test_a_detached_daemon_is_reaped_with_the_entry_whose_process_started_it(self):
         entry = self.own_detached(self.env, "--ttl", "1h")
@@ -274,7 +274,7 @@ class RealDaemonTests(BrowserCase):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 # Reap immediately on first wait so watch_session returns cleanly after adopting
                 reap.reap(self_store, self_store.entries()[0]["id"], "session-end", grace=2)
                 return []
@@ -427,8 +427,8 @@ class ForegroundOwnershipTests(BrowserCase):
             return current
 
         clock = FakeClock(wall=self.now)
-        listed_snapshots: List[Dict[str, Any]] = []
-        listed_texts: List[str] = []
+        listed_snapshots: list[dict[str, Any]] = []
+        listed_texts: list[str] = []
         test_store = self.store
 
         class ScriptedEyes:
@@ -437,7 +437,7 @@ class ForegroundOwnershipTests(BrowserCase):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 if not listed_snapshots:
                     with mock.patch.object(procs, "read_or_none", return_value=tables[1]):
                         snap = dashboard.listing(test_store)
@@ -496,7 +496,7 @@ class ForegroundOwnershipTests(BrowserCase):
         # 2. Human-started daemon existed before PreToolUse (in pre_existing_pids and older start time)
         human = proc(300, cmd=DAEMON, start=OLD)
         self.session("human", age=300, daemon=300)
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         browser.observe_pre_tool_use(
             {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
              "tool_input": {"command": "agent-browser --session human snapshot"}},
@@ -528,7 +528,7 @@ class ForegroundOwnershipTests(BrowserCase):
         self.session("idle-test", age=0, daemon=200)
         clock = FakeClock(wall=self.now)
         here = table(daemon)
-        reap_calls: List[Tuple[str, float]] = []
+        reap_calls: list[tuple[str, float]] = []
         touched = {"done": False}
         test_now = self.now
         test_store = self.store
@@ -540,7 +540,7 @@ class ForegroundOwnershipTests(BrowserCase):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 clock.advance(timeout)
                 if not touched["done"] and clock.wall() >= test_now + 900.0:
                     touched["done"] = True
@@ -554,7 +554,7 @@ class ForegroundOwnershipTests(BrowserCase):
                     )
                 return []
 
-        def fake_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> Dict[str, Any]:
+        def fake_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> dict[str, Any]:
             reap_calls.append((reason, clock.wall() - self.now))
             return {"id": entry_id, "result": "stopped", "reason": reason, "pids": [200], "how": "leader"}
 
@@ -590,8 +590,8 @@ class ForegroundOwnershipTests(BrowserCase):
         self.store.save(entry)
 
         # Case 1: close stops everything cleanly without calling stopper
-        closed_cmds: List[List[str]] = []
-        stopper_called: List[List[int]] = []
+        closed_cmds: list[list[str]] = []
+        stopper_called: list[list[int]] = []
 
         def fake_close(cur: Any, tbl: Any, targets: Any, grace: float = 10.0) -> bool:
             closed_cmds.append([cur["browser_session"]])
@@ -645,7 +645,7 @@ class ForegroundOwnershipTests(BrowserCase):
         # Case 3: close_session itself refuses when NAME.pid names a different PID
         self.session("s-mismatch", age=0, daemon=999)
         entry3 = as_entry({**entry, "id": "jclose3", "state": "running", "browser_session": "s-mismatch"})
-        invoked: List[List[str]] = []
+        invoked: list[list[str]] = []
         self.assertFalse(
             browser.close_session(entry3, table(daemon), [daemon], runner=lambda argv, timeout: invoked.append(argv))
         )
@@ -660,7 +660,7 @@ class ForegroundOwnershipTests(BrowserCase):
             "browser_dir": str(self.dir), "keep": "session", "owner": {"kind": "claude", "session": "s1"},
             "created": self.now, "ttl": 1800.0, "expires": self.now + 1800.0, "argv": [DAEMON],
         }
-        invoked: List[List[str]] = []
+        invoked: list[list[str]] = []
 
         with mock.patch.dict(os.environ, {"SPAWNFATHER_AGENT_BROWSER_BIN": "/fake/agent-browser"}):
             # Missing NAME.pid -> False
@@ -716,7 +716,7 @@ class ForegroundOwnershipTests(BrowserCase):
         self.store.save(old_entry)
 
         # 1. close && open spawns browser-watch with old daemon PID 200 in --pre-existing
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         browser.observe_pre_tool_use(
             {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
              "tool_input": {"command": "agent-browser --session pinprobe close && "
@@ -758,7 +758,7 @@ class ForegroundOwnershipTests(BrowserCase):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 clock.advance(min(timeout, 5.0))
                 return [("exit", 205)]
 
@@ -787,7 +787,7 @@ class ForegroundOwnershipTests(BrowserCase):
         daemon = proc(206, ppid=1, pgid=206, start=NEWER, cmd=DAEMON)
         self.session("codex-s", age=0, daemon=206)
 
-        spawned: List[List[str]] = []
+        spawned: list[list[str]] = []
         browser.observe_pre_tool_use(
             {"hook_event_name": "PreToolUse", "session_id": "t-codex", "tool_name": "shell",
              "tool_input": {"command": ["bash", "-lc", "agent-browser --session codex-s open https://x"]}},
@@ -815,7 +815,7 @@ class ForegroundOwnershipTests(BrowserCase):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 clock.advance(min(timeout, 5.0))
                 return [("exit", 206)]
 
@@ -843,9 +843,9 @@ class ForegroundOwnershipTests(BrowserCase):
         daemon2 = proc(207, ppid=1, pgid=207, start=NEWER, cmd=DAEMON)
         self.session("raced-s", age=0, daemon=207)
         leftovers.record_end(self.store, "s-raced", "logout", now=self.now)
-        reaped_reasons: List[str] = []
+        reaped_reasons: list[str] = []
 
-        def fake_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> Dict[str, Any]:
+        def fake_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> dict[str, Any]:
             reaped_reasons.append(reason)
             return {"id": entry_id, "result": "stopped", "reason": reason, "pids": [207], "how": "leader"}
 
@@ -867,10 +867,10 @@ class ForegroundOwnershipTests(BrowserCase):
         daemon3 = proc(208, ppid=1, pgid=208, start=NEWER, cmd=DAEMON)
         self.session("resumed-s", age=0, daemon=208)
         leftovers.record_end(self.store, "s-resumed", "prompt_input_exit", now=self.now - 1000.0)
-        resumed_reaped: List[str] = []
+        resumed_reaped: list[str] = []
         resumed_reads = [table(proc(5), daemon3), table(proc(5))]
 
-        def resumed_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> Dict[str, Any]:
+        def resumed_reaper(store: Any, entry_id: str, reason: str, **kwargs: Any) -> dict[str, Any]:
             resumed_reaped.append(reason)
             return {"id": entry_id, "result": "stopped", "reason": reason, "pids": [208], "how": "leader"}
 
@@ -880,7 +880,7 @@ class ForegroundOwnershipTests(BrowserCase):
             def add(self, pid: int) -> bool:
                 return True
 
-            def wait(self, timeout: float) -> List[Tuple[str, int]]:
+            def wait(self, timeout: float) -> list[tuple[str, int]]:
                 clock.advance(min(timeout, 5.0))
                 return [("exit", 208)]
 

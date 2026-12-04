@@ -36,6 +36,8 @@ See README.md for how agents launch through it and docs/reference.md for the rul
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Mapping
+import contextlib
 import json
 import math
 import os
@@ -44,32 +46,29 @@ import shlex
 import sys
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional
+from typing import Any, NoReturn
 
 from fathers_common.cli import UsageParser, format_top_help
 
-from . import __version__
+from . import __version__, defaults, errors
 from . import background as _background
 from . import browser as _browser
 from . import changelog as _changelog
 from . import dashboard as _dashboard
-from . import defaults
 from . import entry as _entry
-from . import errors
 from . import events as _events
 from . import hook as _hook
 from . import launch as _launch
 from . import owner as _owner
 from . import procs as _procs
-from . import release as _release
 from . import reap as _reap
+from . import release as _release
 from . import resources as _resources
 from . import settings as _settings
 from . import sweep as _sweep
 from .errors import NOT_FOUND, REFUSED, Refused, Usage
 from .state import Store
 from .text import duration, seconds
-
 
 HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("own & manage", (
@@ -286,10 +285,10 @@ def parser() -> Parser:
     return top
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     """Parse, dispatch through COMMANDS and turn every refusal into docs/cli.md's one line and exit code."""
     words = list(sys.argv[1:] if argv is None else argv)
-    command: Optional[str] = None
+    command: str | None = None
     try:
         if words and not words[0].startswith("-") and words[0] not in COMMANDS:
             raise Usage(f"unknown command {words[0]!r}")
@@ -306,13 +305,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return handler(Store(), args)
     except Refused as error:
         return errors.refuse(error, command)
-    except Exception as error:  # noqa: BLE001 - one line on the terminal, the traceback in the log (docs/cli.md)
+    except Exception as error:
         logged(words)
         errors.say(f"internal error: {type(error).__name__}: {error}")
         return errors.FAILED
 
 
-def logged(words: List[str]) -> None:
+def logged(words: list[str]) -> None:
     """The traceback of the exception being handled, appended to logs/spawnfather.log; never raises."""
     try:
         logs = Store().logs_dir
@@ -355,7 +354,7 @@ def own_command(store: Store, args: argparse.Namespace) -> int:
                                   args.quiet)
 
 
-def lane_of_option(text: str, option: str, command: str) -> Dict[str, Any]:
+def lane_of_option(text: str, option: str, command: str) -> dict[str, Any]:
     """The lane owner `--owner`/`--to` names; a usage error for anything else."""
     try:
         return _owner.lane_owner(text)
@@ -503,7 +502,7 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
         if args.agent or args.lifecycle is not None or args.if_owner_dead:
             raise Usage("--owner lane:... takes no --agent or --lifecycle")
         lane_of_option(args.owner, "--owner", "reap")
-    lifecycle: Optional[_reap.Lifecycle] = args.lifecycle
+    lifecycle: _reap.Lifecycle | None = args.lifecycle
     if lifecycle is not None and (args.via != "hook" or not args.owner
                                   or bool(args.agent) != (lifecycle == _reap.Lifecycle.SUBAGENT_STOP)):
         raise Usage("--lifecycle requires the hook owner selector for that event")
@@ -540,10 +539,8 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
         selected = _owner.dead_entries(selected, liveness_table)
         if selected and not args.dry_run and args.owner:
             from . import leftovers as _leftovers
-            try:
+            with contextlib.suppress(OSError):
                 _leftovers.record_end(store, args.owner, "other")
-            except OSError:
-                pass
     held = _reap.lane_worktrees(selected, _owner.lane_owner(args.owner)) if lane_owner else None
     allowed = _reap.selector_guard(owner=args.owner, agent=args.agent, lane=args.lane,
                                    lifecycle=lifecycle, expired=args.expired, held=held)
@@ -558,7 +555,7 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
     return report(results, args)
 
 
-def report(results: List[Dict[str, Any]], args: argparse.Namespace) -> int:
+def report(results: list[dict[str, Any]], args: argparse.Namespace) -> int:
     """The results; exit 1 when a reap failed, else 6 when an --id named no entry."""
     failed = [r for r in results if r["result"] == "failed"]
     missing = [r for r in results if r["result"] == "unknown"]
@@ -594,7 +591,7 @@ def hand_command(store: Store, args: argparse.Namespace) -> int:
     if args.id:
         open_entry(store, args.id)
     if _owner.is_lane_owner(args.to):
-        target: Optional[Dict[str, Any]] = lane_of_option(args.to, "--to", "hand")
+        target: dict[str, Any] | None = lane_of_option(args.to, "--to", "hand")
         warning = ""
     else:
         target, warning = _owner.hand_target(args.to, os.environ, _procs.read_or_none(), os.getcwd())
@@ -611,7 +608,7 @@ def hand_command(store: Store, args: argparse.Namespace) -> int:
                and (not args.kind or (e.get("resource") or {}).get("kind") == args.kind)]
     else:
         ids = [args.id]
-    handed: List[str] = []
+    handed: list[str] = []
     for entry_id in ids:
         moved = _entry.handed(store, entry_id, target)
         if moved is None:
@@ -704,7 +701,7 @@ def browser_watch_command(store: Store, args: argparse.Namespace) -> int:
     )
 
 
-COMMANDS: Dict[str, Callable[[Store, argparse.Namespace], int]] = {
+COMMANDS: dict[str, Callable[[Store, argparse.Namespace], int]] = {
     "own": own_command, "own-resource": own_resource_command, "adopt": adopt_command, "list": list_command,
     "status": status_command, "capabilities": capabilities_command, "changelog": changelog_command,
     "reap": reap_command, "hand": hand_command, "extend": extend_command, "sweep": sweep_command,

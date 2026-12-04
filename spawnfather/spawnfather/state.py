@@ -12,13 +12,14 @@ detached commands and an append-only event log, all under one directory.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import fcntl
 import json
 import os
 from pathlib import Path
 import secrets
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from fathers_common.atomic import atomic_write
 
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 VERSION = 1
 
 
-def env_value(primary: str, legacy: str, environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+def env_value(primary: str, legacy: str, environ: Mapping[str, str] | None = None) -> str | None:
     """Return `primary` from `environ` (`os.environ` by default) if present, else `legacy` if present, else None."""
     source = os.environ if environ is None else environ
     if primary in source:
@@ -59,24 +60,24 @@ def read_json(path: Path) -> Any:
         return None
 
 
-def as_dict(value: Any) -> Dict[str, Any]:
+def as_dict(value: Any) -> dict[str, Any]:
     """A JSON object as read (its values unchecked), or {} for anything else."""
-    return cast(Dict[str, Any], value) if isinstance(value, dict) else {}
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
 
 
-def as_list(value: Any) -> List[Any]:
+def as_list(value: Any) -> list[Any]:
     """A JSON array as read (its items unchecked), or [] for anything else."""
-    return cast(List[Any], value) if isinstance(value, list) else []
+    return cast(list[Any], value) if isinstance(value, list) else []
 
 
-def entry_of(data: Any) -> Optional[Entry]:
+def entry_of(data: Any) -> Entry | None:
     """A JSON object read from an entry file as an Entry; anything else is not one. Its values are as the file
     holds them: readers check what they rely on, as they always did."""
     return cast("Entry", data) if isinstance(data, dict) else None
 
 
 class Store:
-    def __init__(self, root: Optional[Path] = None):
+    def __init__(self, root: Path | None = None):
         self.root = root or state_dir()
         self.entries_dir = self.root / "entries"
         self.claims_dir = self.root / "claims"
@@ -102,7 +103,7 @@ class Store:
             raise ValueError(f"not an entry id: {entry_id!r}")
         return self.entries_dir / f"{entry_id}.json"
 
-    def load(self, entry_id: str) -> Optional[Entry]:
+    def load(self, entry_id: str) -> Entry | None:
         try:
             data = read_json(self.path(entry_id))
         except ValueError:
@@ -112,8 +113,8 @@ class Store:
     def save(self, entry: Entry) -> None:
         write_atomic(self.path(entry["id"]), entry)
 
-    def entries(self) -> List[Entry]:
-        found: List[Entry] = []
+    def entries(self) -> list[Entry]:
+        found: list[Entry] = []
         try:
             names = sorted(os.listdir(self.entries_dir))
         except OSError:
@@ -125,7 +126,7 @@ class Store:
                     found.append(cast("Entry", data))
         return sorted(found, key=lambda e: e.get("created") or 0)
 
-    def update(self, entry_id: str, change: Callable[["Entry"], Optional[bool]]) -> Optional[Entry]:
+    def update(self, entry_id: str, change: Callable[[Entry], bool | None]) -> Entry | None:
         """Read, change and write one entry under the lock; `change` returning False writes nothing."""
         with self.lock():
             entry = self.load(entry_id)

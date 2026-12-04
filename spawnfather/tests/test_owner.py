@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 import time
-from typing import Dict, Optional
+from typing import Any, ClassVar
 import unittest
 
 from support import ROOT, Case, proc, table
@@ -18,7 +18,7 @@ UTC = time.strftime(procs.LSTART, time.gmtime(procs.started_at(START) or 0))
 
 
 class AliveTests(unittest.TestCase):
-    claude = {"kind": "claude", "session": "s1", "pid": 500, "pid_start": START}
+    claude: ClassVar[dict[str, Any]] = {"kind": "claude", "session": "s1", "pid": 500, "pid_start": START}
 
     def test_the_recorded_session_process_lives(self):
         self.assertTrue(owner.alive(self.claude, table(proc(500, start=START)), sessions=[]))
@@ -77,7 +77,7 @@ class DetectTests(unittest.TestCase):
         self.assertEqual(("shell", None, 300), (found["kind"], found["session"], found["pid"]))
 
     def test_claude_session_without_claude_pid_checks_nearest_once_on_hit_and_miss(self):
-        from typing import Callable, List
+        from collections.abc import Callable
         from unittest import mock
 
         hit_table = table(proc(500, cmd="/Users/x/.local/share/claude/versions/2.1.322"),
@@ -90,10 +90,10 @@ class DetectTests(unittest.TestCase):
             ("miss without CLAUDE_PID", miss_table, {"CLAUDE_CODE_SESSION_ID": "s1"}, None),
             ("miss with stale CLAUDE_PID", miss_table, {"CLAUDE_CODE_SESSION_ID": "s1", "CLAUDE_PID": "999"}, None),
         ):
-            calls: List[int] = []
+            calls: list[int] = []
 
-            def spy(tbl: Optional[procs.Table], pid: int, test: Callable[[str], bool],
-                    seen: List[int] = calls) -> Optional[procs.Proc]:
+            def spy(tbl: procs.Table | None, pid: int, test: Callable[[str], bool],
+                    seen: list[int] = calls) -> procs.Proc | None:
                 seen.append(pid)
                 return real_nearest(tbl, pid, test)
 
@@ -104,7 +104,7 @@ class DetectTests(unittest.TestCase):
 
 
 class ClaimTests(Case):
-    def claim(self, agent: Optional[str], command: str, at: float, tool: str) -> None:
+    def claim(self, agent: str | None, command: str, at: float, tool: str) -> None:
         owner.write_claim(self.store, {"session_id": "s1", "agent_id": agent, "tool_use_id": tool,
                                        "tool_input": {"command": command}}, now=at)
 
@@ -174,7 +174,11 @@ class ResolveTests(Case):
     """owner.resolve: the overrides and the claim on top of detect, for own, own-resource and adopt."""
 
     CLAUDE = table(proc(500, cmd="/Users/x/.local/share/claude/versions/2.1.322"))
-    ENV = {"CLAUDE_CODE_SESSION_ID": "s1", "CLAUDE_PID": "500", "SPAWNFATHER_LANE_RECORDS": "/nonexistent"}
+    ENV: ClassVar[dict[str, str]] = {
+        "CLAUDE_CODE_SESSION_ID": "s1",
+        "CLAUDE_PID": "500",
+        "SPAWNFATHER_LANE_RECORDS": "/nonexistent",
+    }
 
     def claim(self, agent: str, command: str) -> None:
         owner.write_claim(self.store, {"session_id": "s1", "agent_id": agent, "agent_type": "Explore",
@@ -273,7 +277,7 @@ class LaneOfTests(Case):
     def test_released_lane_is_detected_as_live_while_done_is_ignored(self):
         records = self.tmp / "lanes"
         records.mkdir()
-        trees: Dict[str, Path] = {}
+        trees: dict[str, Path] = {}
         for status in ("planned", "active", "landed", "released", "done"):
             tree = self.tmp / f"wt-{status}"
             tree.mkdir()

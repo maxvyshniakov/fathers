@@ -10,12 +10,12 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any
 import unittest
 
+import eventcheck
 from support import ROOT, Case
 
-import eventcheck
 from spawnfather import resources, sweep, worktrees
 
 DAY = 86400.0
@@ -61,10 +61,10 @@ class WorktreeCase(Case):
         self.git(where, "commit", "-q", "-m", name)
         return self.git(where, "rev-parse", "HEAD").strip()
 
-    def listed(self) -> List[str]:
+    def listed(self) -> list[str]:
         return [i["path"] for i in worktrees.listing(str(self.repo)) or []]
 
-    def branches(self) -> List[str]:
+    def branches(self) -> list[str]:
         return self.git(self.repo, "branch", "--format=%(refname:short)").split()
 
     def refusal(self, path: Path, **options: Any) -> Any:
@@ -74,11 +74,11 @@ class WorktreeCase(Case):
         return worktrees.refusal(item, str(self.repo), procs.Table.read(), procs.working_dirs_or_none(os.getuid()),
                                  items, **options)
 
-    def events(self) -> List[Dict[str, Any]]:
+    def events(self) -> list[dict[str, Any]]:
         path = self.state / "events.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def own(self, path: Path, env: "Dict[str, str] | None" = None) -> Dict[str, Any]:
+    def own(self, path: Path, env: dict[str, str] | None = None) -> dict[str, Any]:
         result = self.cli("own-resource", "--kind", "worktree", "--id", str(path), "--ttl", "1h", env=env)
         self.assertEqual(0, result.returncode, result.stderr)
         (entry,) = [e for e in self.store.entries() if e.get("state") == "running"]
@@ -253,6 +253,7 @@ class MoreGuardTests(WorktreeCase):
     def test_a_setuid_binary_with_unknown_cwd_does_not_refuse_removal(self):
         import stat
         from unittest import mock
+
         from spawnfather import procs
         path = self.worktree("setuid", "setuid")
         me = os.getuid()
@@ -628,7 +629,7 @@ class SweepTests(WorktreeCase):
         super().setUp()
         os.environ["SPAWNFATHER_REPOS"] = str(self.repo)
 
-    def run_sweep(self, dry_run: bool = False) -> Dict[str, Any]:
+    def run_sweep(self, dry_run: bool = False) -> dict[str, Any]:
         from spawnfather import procs
         table, cwds = procs.Table.read(), procs.working_dirs_or_none(os.getuid())
         return sweep.sweep(self.store, dry_run=dry_run, table=table, cwds=cwds, sessions=[])

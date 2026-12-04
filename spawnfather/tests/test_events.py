@@ -6,9 +6,9 @@ import os
 import stat
 import unittest
 
+import eventcheck
 from support import Case
 
-import eventcheck
 from spawnfather import events
 
 

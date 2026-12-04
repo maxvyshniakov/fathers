@@ -13,9 +13,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # support.py, beside this folder
 
-from support import Case  # noqa: E402
+from support import Case
 
-from spawnfather import resources  # noqa: E402
+from spawnfather import resources
 
 BUDGET = 10.0  # seconds: either of these takes well under one when nothing else runs
 

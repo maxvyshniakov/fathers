@@ -2,6 +2,7 @@
 hand-over, TTL expiry, orphans by a fake session registry, adopt, and the report-only path for unowned processes."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any
 
 from support import ROOT, Case, plain
 
@@ -17,10 +18,8 @@ from spawnfather import procs
 
 
 def killpg(pgid: int) -> None:
-    try:
+    with contextlib.suppress(OSError):
         os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
 
 
 class OwnTests(Case):
@@ -72,11 +71,11 @@ class HookTests(Case):
         self.claude = self.fake_claude("s1")
         self.session_env = self.claude_env("s1", self.claude)
 
-    def own_as(self, agent: Optional[str], *options: str, argv: "tuple[str, ...]" = ("sleep", "600")
-               ) -> Dict[str, Any]:
+    def own_as(self, agent: str | None, *options: str, argv: tuple[str, ...] = ("sleep", "600")
+               ) -> dict[str, Any]:
         """What a subagent's Bash call does: the PreToolUse hook writes its claim, then the command runs."""
         command = "spawnfather own --detach " + " ".join(options) + " -- " + " ".join(argv)
-        fields: Dict[str, Any] = {"agent_id": agent} if agent else {}
+        fields: dict[str, Any] = {"agent_id": agent} if agent else {}
         self.hook("PreToolUse", "s1", tool_name="Bash", tool_input={"command": command},
                   tool_use_id=f"toolu_{time.time_ns()}", **fields)
         return self.own_detached(self.session_env, *options, argv=argv)

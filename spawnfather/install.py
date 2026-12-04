@@ -29,6 +29,7 @@ and leaves `old -> new` as a symbolic link so live old helpers share the migrate
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import fcntl
 import json
 import os
@@ -39,7 +40,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
+from typing import Any, cast
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parent
@@ -118,7 +119,7 @@ EVENTS = ("SubagentStop", "SessionEnd", "Stop")
 ALLOW_RE = re.compile(r"\ABash\((.+)\s+background:\*\)\Z")
 
 
-def _home(env: Optional[Mapping[str, str]] = None) -> Path:
+def _home(env: Mapping[str, str] | None = None) -> Path:
     source = os.environ if env is None else env
     configured = source.get("HOME")
     return Path(configured).expanduser() if configured else Path.home()
@@ -145,7 +146,7 @@ def write_atomic(path: Path, text: str, mode: int) -> None:
 
 # State & config migration
 
-def resolve_state_paths(env: Optional[Mapping[str, str]] = None) -> Tuple[Optional[Path], Path]:
+def resolve_state_paths(env: Mapping[str, str] | None = None) -> tuple[Path | None, Path]:
     """Return `(old_state, new_state)` for migration. When only `SPAWNFATHER_STATE` is set, `old_state` is None so an
     isolated state override never pulls default `~/.local/state/junkfather` into a custom directory."""
     source = os.environ if env is None else env
@@ -161,7 +162,7 @@ def resolve_state_paths(env: Optional[Mapping[str, str]] = None) -> Tuple[Option
     return base / "junkfather", base / "spawnfather"
 
 
-def resolve_config_paths(env: Optional[Mapping[str, str]] = None) -> Tuple[Optional[Path], Path]:
+def resolve_config_paths(env: Mapping[str, str] | None = None) -> tuple[Path | None, Path]:
     """Return `(old_config, new_config)` for `~/.config/{junkfather,spawnfather}` (or `$XDG_CONFIG_HOME`)."""
     source = os.environ if env is None else env
     home = _home(source)
@@ -179,7 +180,7 @@ def _same_resolved(left: Path, right: Path) -> bool:
     return left.resolve() == right.resolve()
 
 
-def _check_state_conflict(old_state: Optional[Path], new_state: Path) -> None:
+def _check_state_conflict(old_state: Path | None, new_state: Path) -> None:
     if old_state is None or (not old_state.exists() and not old_state.is_symlink()):
         return
     if old_state.is_symlink():
@@ -216,7 +217,7 @@ def _identical_single_settings(old_config: Path, new_config: Path) -> bool:
     return old_file.is_file() and new_file.is_file() and old_file.read_bytes() == new_file.read_bytes()
 
 
-def _check_config_conflict(old_config: Optional[Path], new_config: Path) -> None:
+def _check_config_conflict(old_config: Path | None, new_config: Path) -> None:
     if old_config is None or (not old_config.exists() and not old_config.is_symlink()):
         return
     if old_config.is_symlink():
@@ -236,14 +237,17 @@ def _check_config_conflict(old_config: Optional[Path], new_config: Path) -> None
     if new_config.exists():
         if not new_config.is_dir():
             raise InstallError(f"cannot migrate config: {new_config} is not a directory")
-        if not _same_resolved(old_config, new_config) and _dir_nonempty(new_config):
-            if not _identical_single_settings(old_config, new_config):
-                raise InstallError(
-                    f"cannot migrate config: both {old_config} and {new_config} exist and {new_config} is not empty"
-                )
+        if (
+            not _same_resolved(old_config, new_config)
+            and _dir_nonempty(new_config)
+            and not _identical_single_settings(old_config, new_config)
+        ):
+            raise InstallError(
+                f"cannot migrate config: both {old_config} and {new_config} exist and {new_config} is not empty"
+            )
 
 
-def check_migration_conflicts(env: Optional[Mapping[str, str]] = None) -> None:
+def check_migration_conflicts(env: Mapping[str, str] | None = None) -> None:
     """Validate state and config migration paths before any install mutation happens."""
     old_state, new_state = resolve_state_paths(env)
     _check_state_conflict(old_state, new_state)
@@ -263,10 +267,10 @@ def _link_old_to_new(old_path: Path, new_path: Path) -> None:
 
 
 def migrate_state_dir(
-    old_state: Optional[Path] = None,
-    new_state: Optional[Path] = None,
+    old_state: Path | None = None,
+    new_state: Path | None = None,
     *,
-    env: Optional[Mapping[str, str]] = None,
+    env: Mapping[str, str] | None = None,
 ) -> Path:
     """Move `old_state` (`junkfather`) to `new_state` (`spawnfather`) under the store flock and leave `old_state` as a
     symlink to `new_state` so live older helpers share the migrated store without recreating a split directory."""
@@ -314,10 +318,10 @@ def migrate_state_dir(
 
 
 def migrate_config_dir(
-    old_config: Optional[Path] = None,
-    new_config: Optional[Path] = None,
+    old_config: Path | None = None,
+    new_config: Path | None = None,
     *,
-    env: Optional[Mapping[str, str]] = None,
+    env: Mapping[str, str] | None = None,
 ) -> Path:
     """Migrate `~/.config/junkfather` (or `$XDG_CONFIG_HOME/junkfather`) to `spawnfather` idempotently."""
     if old_config is None and new_config is None:
@@ -356,7 +360,7 @@ def migrate_config_dir(
 
 # Release staging & launchers
 
-def install(share: Path, bin_dir: Path, python: str, *, built: Optional[str] = None) -> Path:
+def install(share: Path, bin_dir: Path, python: str, *, built: str | None = None) -> Path:
     head = built or commit()
     release_name = f"{version()}-{head[:12]}"
 
@@ -424,7 +428,7 @@ install_launchd = launchd
 
 # Mastack & Claude Code hook registration
 
-def _match_hook_command(raw: Any) -> Tuple[Optional[str], Optional[str]]:
+def _match_hook_command(raw: Any) -> tuple[str | None, str | None]:
     """Classify `raw` if it is an exact Spawnfather/Junkfather hook command: returns `('hook' | 'direct', binary_path)`
     or `(None, None)` for any unrelated command."""
     if not isinstance(raw, str):
@@ -478,19 +482,19 @@ def mastack(command: Path, *, enable_rewriter: bool = False) -> bool:
         raise InstallError(f"{path} is not JSON: {error}") from None
     if not isinstance(data, dict):
         raise InstallError(f"{path} is not a JSON object")
-    root_obj = cast(Dict[str, Any], data)
+    root_obj = cast(dict[str, Any], data)
     found = root_obj.setdefault("lifecycle", {})
     if not isinstance(found, dict):
         raise InstallError(f"`lifecycle` in {path} is not an object")
-    lifecycle = cast(Dict[str, Any], found)
+    lifecycle = cast(dict[str, Any], found)
     hook = HOOK.format(command=shlex.quote(str(command)))
 
     for event in EVENTS:
         found_entries = lifecycle.setdefault(event, [])
         if not isinstance(found_entries, list):
             raise InstallError(f"`lifecycle.{event}` in {path} is not a list")
-        raw_entries = cast(List[Any], found_entries)
-        updated_event: List[Any] = []
+        raw_entries = cast(list[Any], found_entries)
+        updated_event: list[Any] = []
         placed = False
         for item in raw_entries:
             kind, _ = _match_hook_command(item)
@@ -507,24 +511,24 @@ def mastack(command: Path, *, enable_rewriter: bool = False) -> bool:
     found_observers = lifecycle.setdefault("PreToolUse", [])
     if not isinstance(found_observers, list):
         raise InstallError(f"`lifecycle.PreToolUse` in {path} is not a list")
-    observers = cast(List[Any], found_observers)
-    observer: Dict[str, Any] = {"command": hook, "contains": ["spawnfather", "junkfather", "agent-browser"]}
+    observers = cast(list[Any], found_observers)
+    observer: dict[str, Any] = {"command": hook, "contains": ["spawnfather", "junkfather", "agent-browser"]}
     had_observer = False
     had_rewriter = False
-    old_binaries: List[str] = []
-    old_replaces: List[str] = []
-    cleaned_pre: List[Any] = []
+    old_binaries: list[str] = []
+    old_replaces: list[str] = []
+    cleaned_pre: list[Any] = []
 
     for item in observers:
         if isinstance(item, dict):
-            entry_dict = cast(Dict[str, Any], item)
+            entry_dict = cast(dict[str, Any], item)
             kind, old_bin = _match_hook_command(entry_dict.get("command"))
             if kind is not None:
                 if old_bin:
                     old_binaries.append(old_bin)
                 if entry_dict.get("rewrite"):
                     had_rewriter = True
-                    for rep in cast(List[Any], entry_dict.get("replaces") or []):
+                    for rep in cast(list[Any], entry_dict.get("replaces") or []):
                         if isinstance(rep, str):
                             old_replaces.append(rep)
                     continue
@@ -549,7 +553,7 @@ def mastack(command: Path, *, enable_rewriter: bool = False) -> bool:
                 ]
             )
         )
-        rewriter: Dict[str, Any] = {
+        rewriter: dict[str, Any] = {
             "command": hook,
             "background": True,
             "rewrite": True,
@@ -571,11 +575,11 @@ install_mastack_hooks = mastack
 
 
 def _rewrite_claude_event_list(
-    groups: List[Any],
+    groups: list[Any],
     command: Path,
     *,
     ensure_present: bool,
-    matcher: Optional[str] = None,
+    matcher: str | None = None,
 ) -> bool:
     """Rewrite exact old `junkfather`/`spawnfather` command hooks inside a Claude `settings.json` event list.
     Returns True if at least one hook for our tool is present after rewriting."""
@@ -587,16 +591,16 @@ def _rewrite_claude_event_list(
     for group in groups:
         if not isinstance(group, dict):
             continue
-        group_dict = cast(Dict[str, Any], group)
+        group_dict = cast(dict[str, Any], group)
         # Support both nested `{"matcher": ..., "hooks": [{"type": "command", "command": ...}]}` and flat command dicts
         nested = group_dict.get("hooks")
         if isinstance(nested, list):
-            nested_list = cast(List[Any], nested)
-            new_nested: List[Any] = []
+            nested_list = cast(list[Any], nested)
+            new_nested: list[Any] = []
             seen_in_group: set[str] = set()
             for item in nested_list:
                 if isinstance(item, dict):
-                    item_dict = cast(Dict[str, Any], item)
+                    item_dict = cast(dict[str, Any], item)
                     kind, _ = _match_hook_command(item_dict.get("command"))
                     if kind is not None:
                         replacement = direct if kind == "direct" else hook
@@ -614,7 +618,7 @@ def _rewrite_claude_event_list(
                 found_any = True
 
     if ensure_present and not found_any:
-        new_group: Dict[str, Any] = {"hooks": [{"type": "command", "command": hook}]}
+        new_group: dict[str, Any] = {"hooks": [{"type": "command", "command": hook}]}
         if matcher is not None:
             new_group["matcher"] = matcher
         groups.append(new_group)
@@ -639,43 +643,43 @@ def claude_hooks(command: Path, *, enable_rewriter: bool = False) -> Path:
             raise InstallError(f"{target} is not JSON: {error}") from None
         if not isinstance(raw, dict):
             raise InstallError(f"{target} is not a JSON object")
-        data = cast(Dict[str, Any], raw)
+        data = cast(dict[str, Any], raw)
     else:
         data = {}
 
     hooks_obj = data.setdefault("hooks", {})
     if not isinstance(hooks_obj, dict):
         raise InstallError(f"`hooks` in {target} is not an object")
-    hooks = cast(Dict[str, Any], hooks_obj)
+    hooks = cast(dict[str, Any], hooks_obj)
 
     for event in EVENTS:
         event_list = hooks.setdefault(event, [])
         if not isinstance(event_list, list):
             raise InstallError(f"`hooks.{event}` in {target} is not a list")
-        _rewrite_claude_event_list(cast(List[Any], event_list), command, ensure_present=True)
+        _rewrite_claude_event_list(cast(list[Any], event_list), command, ensure_present=True)
 
     pre_list = hooks.get("PreToolUse")
     if isinstance(pre_list, list):
         _rewrite_claude_event_list(
-            cast(List[Any], pre_list),
+            cast(list[Any], pre_list),
             command,
             ensure_present=enable_rewriter,
             matcher="Bash",
         )
     elif enable_rewriter:
-        created_pre: List[Any] = []
+        created_pre: list[Any] = []
         _rewrite_claude_event_list(created_pre, command, ensure_present=True, matcher="Bash")
         hooks["PreToolUse"] = created_pre
 
     permissions = data.get("permissions")
     rule = allow_rule(command)
     if isinstance(permissions, dict):
-        perm_dict = cast(Dict[str, Any], permissions)
+        perm_dict = cast(dict[str, Any], permissions)
         allow_list = perm_dict.get("allow")
         if isinstance(allow_list, list):
-            rewritten_allow: List[Any] = []
+            rewritten_allow: list[Any] = []
             placed_rule = False
-            for entry in cast(List[Any], allow_list):
+            for entry in cast(list[Any], allow_list):
                 if _is_our_allow_rule(entry):
                     if not placed_rule:
                         rewritten_allow.append(rule)
