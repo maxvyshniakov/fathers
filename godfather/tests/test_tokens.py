@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 from helpers import ROOT, logged, rows_of
 
@@ -26,6 +27,7 @@ from godfather.layout import Rect
 from godfather.tui import Canvas
 from godfather.views import details as _details
 from godfather.views import events as _events_view
+from godfather.views import overlays as _overlays
 from godfather.views import pages as _pages
 
 NOW = dt.datetime(2026, 12, 4, 10, 0, 0, tzinfo=dt.UTC)
@@ -103,6 +105,11 @@ class AdapterDecodeTests(unittest.TestCase):
         self.assertIsNotNone(_tokenfather.unsupported({"v": 1, "dashboard": {"v": 1}}))
         self.assertIsNotNone(_tokenfather.unsupported(tokenfather_caps(versions=[2])))
         self.assertIsNotNone(_tokenfather.unsupported(tokenfather_caps(versions=[True])))
+        for bad_argv in ([], [True], [123], [""], ["status", ""], ["status", None]):
+            with self.subTest(argv=bad_argv):
+                caps = tokenfather_caps()
+                caps["dashboard"]["snapshot"]["argv"] = bad_argv
+                self.assertEqual("no status snapshot; update tokenfather", _tokenfather.unsupported(caps))
 
     def test_decode_rejects_invalid_shapes_and_booleans(self) -> None:
         bad_payloads: list[Any] = [
@@ -392,6 +399,13 @@ class ViewsAndEventsTests(unittest.TestCase):
         row_idx = next(i for i, line in enumerate(full_lines) if "tokn collected" in line)
         self.assertEqual("source-token", full_canvas.cells[row_idx][full_lines[row_idx].index("tokn collected")][1])
 
+        # Narrow TOKENS LOG keeps active text filter visible ahead of today_summary
+        narrow = Canvas(57, 10)
+        _events_view.draw_events(narrow, Rect(0, 0, 10, 57), model, NOW, events.Filter("tokenfather", "zzz"),
+                                 tokens=tokens)
+        narrow_top = narrow.render(False).splitlines()[0]
+        self.assertIn('"zzz"', narrow_top)
+
     def test_whats_new_merges_tokenfather_and_omits_when_absent(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="godfather-tokn-news-")
         self.addCleanup(tmp.cleanup)
@@ -420,6 +434,30 @@ class ViewsAndEventsTests(unittest.TestCase):
         present_news = news.load("# GF\n\n## 0.1.0 - 2026-11-12\n\n### Added\n\n- hi.\n", stale=False, runner=runner)
         self.assertIn("tokenfather", overlay_text.filters(present_news))
         self.assertTrue(any(item.tool == "tokenfather" and item.text == "status --json." for item in present_news.items))
+
+    def test_whats_new_five_tools_shows_filter_bar_and_hit_targets(self) -> None:
+        found = news.News(
+            tuple(news.Installed(tool, "0.1.0", "ok") for tool in news.TOOLS),
+            tuple(news.Item(tool, "0.1.0", "2026-12-04", "Added", f"{tool} entry.") for tool in news.TOOLS),
+        )
+        wide = Canvas(156, 43)
+        _overlays.draw_changelog(wide, 0, 0, found, {})
+        wide_view = wide.help_view
+        self.assertIsInstance(wide_view, overlay_text.OverlayView)
+        assert isinstance(wide_view, overlay_text.OverlayView)
+        top_border = wide.render(False).splitlines()[wide_view.y]
+        self.assertIn("Tokenfather", top_border)
+        self.assertEqual(6, len(wide.filter_hits))
+
+        # Narrow terminal falls back to compact labels while preserving all 6 clickable filter tabs
+        narrow = Canvas(80, 24)
+        _overlays.draw_changelog(narrow, 0, 0, found, {})
+        narrow_view = narrow.help_view
+        self.assertIsInstance(narrow_view, overlay_text.OverlayView)
+        assert isinstance(narrow_view, overlay_text.OverlayView)
+        narrow_border = narrow.render(False).splitlines()[narrow_view.y]
+        self.assertIn("Token", narrow_border)
+        self.assertEqual(6, len(narrow.filter_hits))
 
 
 class EndToEndFixtureTests(unittest.TestCase):
@@ -463,6 +501,15 @@ class EndToEndFixtureTests(unittest.TestCase):
         )
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GODFATHER_", "NO_COLOR"))}
         env.update(GODFATHER_FIXTURES=str(root), PYTHONPATH=str(ROOT / "src"), TZ="UTC")
+
+        # Screen.load() follows tokenfather events and exposes TOKENS LOG / FULL LOG tokn rows
+        with mock.patch.dict(os.environ, {"GODFATHER_FIXTURES": str(root)}), app.Screen() as screen:
+            model, err = screen.load()
+            self.assertIsNone(err)
+            assert model is not None
+            self.assertIn(("tokenfather", "tokn"), model.get("sources") or [])
+            self.assertIn("tokenfather", events.views(model))
+            self.assertTrue(any(row["source"] == "tokenfather" for row in model.get("events") or []))
 
         # godfather --once --page lanes shows the `tokens` row in LANE DETAILS
         lanes_out = subprocess.run(

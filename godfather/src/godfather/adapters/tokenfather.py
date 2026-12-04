@@ -33,10 +33,13 @@ def unsupported(capabilities: dict[str, Any]) -> Optional[str]:
     ):
         return "no dashboard contract; update tokenfather"
     snapshot: Any = block.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return "no status snapshot; update tokenfather"
+    argv: Any = cast(dict[str, Any], snapshot).get("argv")
     if (
-        not isinstance(snapshot, dict)
-        or not isinstance(cast(dict[str, Any], snapshot).get("argv"), list)
-        or not cast(dict[str, Any], snapshot)["argv"]
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(arg, str) and arg for arg in cast(list[Any], argv))
     ):
         return "no status snapshot; update tokenfather"
     versions: Any = cast(dict[str, Any], snapshot).get("versions")

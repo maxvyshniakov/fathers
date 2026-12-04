@@ -68,20 +68,20 @@ def source_style(tag: str) -> str:
 
 
 def filter_note(model: Model, found: Filter, tokens: Optional[Mapping[str, Any]] = None) -> list[Part]:
-    """The top border's note after the title: why there are no events, today's Tokenfather rollup on TOKENS LOG,
-    `raw`, and the text filter (`"710"`)."""
+    """The top border's note after the title: why there are no events, `raw`, the text filter (`"710"`), and today's
+    Tokenfather rollup on TOKENS LOG."""
     parts: list[Part] = []
     if model.get("events_note"):
         parts.append((str(model["events_note"]), "warn"))
+    words = (["every event"] if found.raw else []) + ([f'"{found.text}"'] if found.text else [])
+    if words:
+        parts += [(" · ", "dim")] if parts else []
+        parts.append((" · ".join(words), "text"))
     if view_of(model, found) == "tokenfather":
         summary = _tokenfather.today_summary(tokens)
         if summary:
             parts += [(" · ", "dim")] if parts else []
             parts.append((summary, "dim"))
-    words = (["every event"] if found.raw else []) + ([f'"{found.text}"'] if found.text else [])
-    if words:
-        parts += [(" · ", "dim")] if parts else []
-        parts.append((" · ".join(words), "text"))
     return parts
 
 

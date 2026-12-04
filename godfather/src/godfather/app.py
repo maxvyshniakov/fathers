@@ -208,8 +208,6 @@ class Screen:
         found: list[tuple[str, str]] = []
         runner = self.runner
         for name in _sources.TOOLS:
-            if name not in _settings_model.ORDER:
-                continue
             client = self.clients.get(name)
             if client is None:
                 continue
