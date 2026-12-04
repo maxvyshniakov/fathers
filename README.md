@@ -36,12 +36,20 @@ Each responsibility has one owner (fathers#171); the others ask it rather than k
 ```sh
 git clone https://github.com/maxvyshniakov/fathers.git
 cd fathers
+python3 install.py all             # idempotently install or upgrade every package whose shipping inputs changed
 python3 install.py slotfather      # or lanefather, spawnfather, tokenfather, godfather; arguments after the name go to its installer
 ```
 
 `python3 install.py PACKAGE` runs `PACKAGE/install.py`, which copies only that package into an immutable release and
 swaps its command in one rename, so running commands keep their release. Each package's README has its options; a CI
 runner installs Slotfather alone (`python3 slotfather/install.py --user runner --bin /usr/local/bin`).
+
+`python3 install.py all` skips packages already up to date at `HEAD` and upgrades only those whose shipping inputs
+changed (`--installed-only` limits upgrades to tools already present in `--bin`). Add `--sync` to fast-forward a clean
+`main` checkout from `origin/main` first, `--systemd-user --enable` on Linux to install a periodic user timer
+(`--print-systemd` previews the unit files), or `--deploy HOST` to update remote hosts over SSH. On a Lanefather-managed
+checkout, `lanefather promote --ship --install [--deploy HOST]` runs `[[promote.install]]` and `[[promote.deploy]]`
+from [`.lanefather.toml`](.lanefather.toml).
 
 ## Layout
 

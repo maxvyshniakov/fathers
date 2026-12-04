@@ -63,10 +63,20 @@
 
 ## Install, deploy, restart
 
-- A push installs nothing. `python3 install.py <package>` from a clean checkout of `dev` (or `main`) installs one
-  package; its README has the options (Spawnfather `--launchd --mastack`). Check it with
-  the command's version (`slotfather version`, `lanefather --version`, `spawnfather version`,
-  `tokenfather --version`, `godfather --version`). Running commands keep the release they started from.
+- A plain `git push` installs nothing. `python3 install.py all` from a clean checkout of `dev` (or `main`)
+  idempotently installs or upgrades every package whose shipping inputs changed (`--installed-only` upgrades only tools
+  already present in `--bin`, `--expect <sha>` verifies `HEAD` and every target release match `<sha>`).
+- `python3 install.py <package>` installs one package; its README has the options (Spawnfather `--launchd --mastack`).
+  Check installed releases with each command's version (`slotfather version`, `lanefather --version`,
+  `spawnfather version`, `tokenfather --version`, `godfather --version`). Running commands keep the release they
+  started from.
+- Automated sync and promote:
+  - `lanefather promote --ship --install [--deploy HOST]` runs `[[promote.install]]` (`python3 install.py all --expect {sha}`)
+    and `[[promote.deploy]]` (`python3 install.py all --deploy {host} --expect {sha}`) from
+    [`.lanefather.toml`](../../.lanefather.toml).
+  - `python3 install.py all --sync [--installed-only]` fast-forwards a clean `main` checkout from `origin/main` under
+    `~/.local/state/fathers-sync.lock` and upgrades changed packages; `--systemd-user [--enable] [--interval 15m]`
+    installs the `fathers-sync.service` / `fathers-sync.timer` user units (`--print-systemd` previews them).
 
 ## Report
 

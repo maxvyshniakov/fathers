@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -992,6 +993,21 @@ class RepositoryRuleTests(unittest.TestCase):
         text = (ROOT / ".lanefather.toml").read_text()
         self.assertIn(f'slot_env = "{verify.SLOT_ENV}"', text)
         self.assertIn('verify = "tools/lane-check"', text)
+
+    def test_lanefather_config_wires_promote_install_and_deploy_steps(self) -> None:
+        data = tomllib.loads((ROOT / ".lanefather.toml").read_text(encoding="utf-8"))
+        self.assertNotIn("install", data)
+        promote = data.get("promote")
+        self.assertIsInstance(promote, dict)
+        assert isinstance(promote, dict)
+        self.assertEqual(
+            [{"name": "install", "argv": ["python3", "install.py", "all", "--expect", "{sha}"]}],
+            promote.get("install"),
+        )
+        self.assertEqual(
+            [{"name": "deploy", "argv": ["python3", "install.py", "all", "--deploy", "{host}", "--expect", "{sha}"]}],
+            promote.get("deploy"),
+        )
 
     def test_the_packages_carry_one_check_py(self) -> None:
         reference = (ROOT / "slotfather/tools/check.py").read_bytes()
