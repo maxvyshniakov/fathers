@@ -28,14 +28,14 @@ class SettingsCase(Case):
 
 
 class SchemaTests(SettingsCase):
-    def test_the_schema_lists_the_four_settings_at_their_defaults(self):
+    def test_the_schema_lists_the_five_settings_at_their_defaults(self):
         found = self.settings()
         self.assertEqual((1, "spawnfather", True, None),
                          (found["v"], found["tool"], found["writable"], found["reason"]))
         self.assertEqual(["own", "sweep", "reap", "environment"], [s["id"] for s in found["sections"]])
         rows = self.rows(found)
-        expected = {"own.default_ttl": (7200, 60), "own.background_ttl": (7200, 60), "sweep.interval": (3600, 60),
-                    "reap.grace": (10, 1)}
+        expected = {"own.default_ttl": (7200, 60), "own.background_ttl": (7200, 60), "own.browser_ttl": (1800, 60),
+                    "sweep.interval": (3600, 60), "reap.grace": (10, 1)}
         for key, (default, least) in expected.items():
             row = rows[key]
             self.assertEqual(("duration", default, default, "default", True, "s", least),
@@ -191,6 +191,12 @@ class ChangeTests(SettingsCase):
     def test_a_sweep_interval_change_says_the_agent_needs_a_reload(self):
         checked = self.settings("check", "sweep.interval", "30m")
         self.assertIn("install.py --launchd", checked["preview"])
+
+    def test_browser_ttl_check_returns_its_preview(self):
+        checked = self.settings("check", "own.browser_ttl", "45m")
+        self.assertEqual((True, None), (checked["ok"], checked["error"]))
+        self.assertIn("agent-browser", checked["preview"])
+        self.assertIn("45m", checked["preview"])
 
 
 class SavedValuesTests(SettingsCase):

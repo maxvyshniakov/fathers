@@ -508,7 +508,7 @@ def mastack(command: Path, *, enable_rewriter: bool = False) -> bool:
     if not isinstance(found_observers, list):
         raise InstallError(f"`lifecycle.PreToolUse` in {path} is not a list")
     observers = cast(List[Any], found_observers)
-    observer: Dict[str, Any] = {"command": hook, "contains": ["spawnfather", "junkfather"]}
+    observer: Dict[str, Any] = {"command": hook, "contains": ["spawnfather", "junkfather", "agent-browser"]}
     had_observer = False
     had_rewriter = False
     old_binaries: List[str] = []

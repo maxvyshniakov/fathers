@@ -320,6 +320,22 @@ def _process_target(store: Store, entry: Entry, reason: str, grace: float, force
         results: List[str] = []
         cur_table = table
         targets, how = targets_of(store, current, cur_table, force=force, protect_background=protect_background)
+        if targets and current.get("browser_session"):
+            before_pids = [p.pid for p in targets]
+            if _browser.close_session(current, cur_table, targets, grace=grace):
+                pids += [p for p in before_pids if p not in pids]
+                try:
+                    cur_table = reader()
+                except _procs.ProcError as error:
+                    outcome = {"result": "failed", "signalled": [], "left": pids, "error": str(error)}
+                    results.append("failed")
+                    targets = []
+                else:
+                    targets, _ = targets_of(store, current, cur_table, force=force,
+                                            protect_background=protect_background)
+                    remaining_pids = {p.pid for p in targets}
+                    if any(pid not in remaining_pids for pid in before_pids):
+                        results.append("stopped")
         for round_ in range(ROUNDS):
             if round_:
                 try:

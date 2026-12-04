@@ -1,5 +1,5 @@
 """Spawnfather's settings, for Godfather's Settings section and anyone else (godfather/SPEC.md, Settings contract):
-four tunables of defaults.py that a person may change, kept in `settings.json` in the state directory.
+five tunables of defaults.py that a person may change, kept in `settings.json` in the state directory.
 
   spawnfather settings [--json]                                  the schema and the current values
   spawnfather settings check KEY VALUE [--json]                  validate without saving: {"ok", "error", "preview"}
@@ -8,6 +8,7 @@ four tunables of defaults.py that a person may change, kept in `settings.json` i
 
   own.default_ttl   the TTL of `own`, `own-resource` and `adopt` without --ttl
   own.background_ttl  the TTL of a background Bash call's shell, which the PreToolUse hook owns (background.py)
+  own.browser_ttl   the idle TTL of a foreground agent-browser daemon, which the PreToolUse hook owns (browser.py)
   sweep.interval    the launchd sweep agent's interval (`sweep --plist` without --interval); the loaded agent keeps
                     its interval until it is reloaded (install.py --launchd)
   reap.grace        between SIGTERM and SIGKILL when `reap` has no --grace, for the sweep and the supervisor too
@@ -68,6 +69,10 @@ KNOBS: Tuple[Knob, ...] = (
          defaults.TTL_MAX, 300, False,
          "How long an agent's background Bash command may run before it is stopped, unless its agent stops "
          "first."),
+    Knob("own.browser_ttl", "own", "Browser daemon idle TTL", defaults.BROWSER_IDLE_TTL, defaults.TTL_MIN,
+         defaults.TTL_MAX, 300, False,
+         "How long an agent's foreground agent-browser daemon stays alive without another command naming its "
+         "session."),
     Knob("sweep.interval", "sweep", "Sweep every", defaults.SWEEP_INTERVAL, defaults.SWEEP_INTERVAL_MIN,
          defaults.SWEEP_INTERVAL_MAX, 300, True,
          "The hourly sweep agent's interval; the loaded agent takes a new one when reinstalled "
@@ -241,6 +246,10 @@ def document(root: Optional[Path] = None) -> Dict[str, Any]:
 def preview(knob: Knob, new: float) -> str:
     if knob.key == "own.default_ttl":
         return f"own, own-resource and adopt without --ttl keep what they start for {duration(new)}"
+    if knob.key == "own.background_ttl":
+        return f"a subagent's background Bash command may run for {duration(new)} before it is stopped"
+    if knob.key == "own.browser_ttl":
+        return f"foreground agent-browser daemons end after {duration(new)} without a command naming their session"
     if knob.key == "sweep.interval":
         return (f"sweep --plist writes an interval of {duration(new)}; the loaded sweep agent takes it when "
                 "reinstalled: python3 install.py --launchd")

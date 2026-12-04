@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -107,6 +108,9 @@ def handle(data: Dict[str, Any], store: Store, spawn: Optional[Callable[[List[st
         answer = _background.rewrite(data, store)
         if answer is not None:
             (emit or _background.answer)(answer)
+        elif command is not None and "agent-browser" in command:
+            from . import browser as _browser
+            _browser.observe_pre_tool_use(data, store, spawn=spawn)
         return None
     if event == _reap.Lifecycle.SESSION_END:
         if _is_terminal_session_end(data):
@@ -128,9 +132,16 @@ def _owner_command(data: Dict[str, Any]) -> Optional[str]:
     if data.get("tool_name") not in ("Bash", "shell", "local_shell", "exec_command"):
         return None
     command = as_dict(data.get("tool_input")).get("command")
+    if isinstance(command, str):
+        return command
     if isinstance(command, list):
-        command = " ".join(str(word) for word in as_list(command))
-    return command if isinstance(command, str) else None
+        words: List[str] = []
+        for word in as_list(command):
+            if not isinstance(word, str):
+                return None
+            words.append(word)
+        return shlex.join(words)
+    return None
 
 
 def detached(argv: List[str]) -> None:

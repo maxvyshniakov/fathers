@@ -106,7 +106,8 @@ class ConventionTests(Case):
         self.assertNotIn("SUPPRESS", shown)
         self.assertNotIn("supervise", shown)
         self.assertNotRegex(shown, r"\n  background\b", "the line the hook writes before a background command")
-        for command in [c for c in cli.COMMANDS if c not in ("supervise", "background")]:
+        self.assertNotRegex(shown, r"\n  browser-watch\b", "internal foreground agent-browser watcher")
+        for command in [c for c in cli.COMMANDS if c not in ("supervise", "background", "browser-watch")]:
             self.assertRegex(shown, rf"\n  {re.escape(command)}\b", command)
 
     def test_own_help_explains_keep_for_session_and_lane_handoff(self):

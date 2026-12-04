@@ -19,7 +19,8 @@ An entry is one owned process group, `entries/<id>.json` under `$SPAWNFATHER_STA
 | `keep` | For explicit ownership, `owner` cleans up at the subagent's stop and `session` survives subagent stops and transient `SessionEnd` events (such as `reason: "other"` between turns in a T3 Code thread) until a terminal session end or `--ttl`. For a long-lived server that should outlive the session and its TTL, hand it to a lane with `spawnfather hand ID --to lane:PROJECT/ID`. Auto-owned background shells carry `owner` and survive subagent turns. |
 | `owner` | `{kind: claude\|codex\|shell, session, agent, agent_type, pid, pid_start, lane}` |
 | `handed` | each hand-over: `{at, from, to}` |
-| `auto` | `background`: a background Bash call's shell, owned by the PreToolUse hook's rewrite (Background Bash calls); absent otherwise |
+| `auto` | `background`: a background Bash call's shell, owned by the PreToolUse hook's rewrite (Background Bash calls); `browser`: a foreground `agent-browser` daemon owned by the PreToolUse observer (Foreground `agent-browser` daemons); absent otherwise |
+| `browser_session`, `browser_dir` | for `auto: "browser"` entries: the `agent-browser` session name and session directory (`~/.agent-browser` or `$SPAWNFATHER_AGENT_BROWSER`) |
 | `supervisor`, `log` | the supervising process (`pid`, `start`) and, detached, the output file |
 | `state` | `starting`, `running`, `reaping`, then `exited` (code in `exit`), `reaped` (`end: {reason, result, how, pids}`), `gone` (ended unseen) or `failed` |
 
@@ -43,9 +44,9 @@ characters. An event follows the change it describes; one that cannot be written
 | Kind | Subject | When; details |
 | --- | --- | --- |
 | `entry.owned` | entry | the command started; `argv`, `cwd`, `ttl`, `keep`, `mode`, `pgid`, `log` |
-| `entry.adopted` | entry | `cmd`, `ttl`, `keep`, `pgid`, `group`; a background call's shell also `auto: "background"`, `tool_use_id` |
+| `entry.adopted` | entry | `cmd`, `ttl`, `keep`, `pgid`, `group`; a background call's shell also `auto: "background"`, `tool_use_id`; a foreground `agent-browser` daemon also `auto: "browser"`, `browser_session` |
 | `entry.exited` | entry | the leader exited and nothing of it remains; `exit` |
-| `entry.gone` | entry | the sweep found an owned process entry with nothing left; `how`, plus `exit` if known and safe log metadata (`log`, `log_size`, `log_mtime`) when its log file is readable (bounded `log_tail` goes only into local `sweep --json` and `sweep.json`, never `events.jsonl`) |
+| `entry.gone` | entry | the sweep or supervisor (`via: "supervisor"`) found an owned process entry with nothing left; `how`, plus `exit` if known and safe log metadata (`log`, `log_size`, `log_mtime`) when its log file is readable (bounded `log_tail` goes only into local `sweep --json` and `sweep.json`, never `events.jsonl`) |
 | `entry.extended` | entry | `ttl`, `expires` |
 | `entry.handed` | entry | `from`, `to` (kind, session, agent, lane) |
 | `entry.reaped` | entry | `reason`, `result`, `how`, `signals` (`TERM`, `KILL`), `pids` |
@@ -73,8 +74,9 @@ A command run with `GODFATHER_ACTOR` set carries `via: "godfather"`.
   [{pid, start, cmd, cwd, root, why, age, alive}] from the last sweep, unowned_resources: [{kind, id, name, why},
   and for a worktree also repo, branch, age, size] from the last sweep, sweep: {time, result}, cpu, errors}`; `cpu`
   is the last sweep's CPU report (Sweep), `null` before one wrote it. Version 2 adds `cpu` to version 1 and changes
-  nothing else. Each row also names its owner's kind (`owner_kind`: `claude`, `codex`, `shell` or `lane`) and
-  `lane_project`, a lane owner's project (fathers#171; added within version 2). A resource entry's row has
+  nothing else. Each row also names its owner's kind (`owner_kind`: `claude`, `codex`, `shell` or `lane`),
+  `lane_project` for a lane owner (fathers#171; added within version 2), and `browser_session` for an
+  `auto: "browser"` foreground `agent-browser` entry (fathers#276). A resource entry's row has
   `resource: {kind, id, name}` and
   `processes: null`. It changes nothing.
 - `spawnfather changelog --json [--since VERSION]`: the installed release's CHANGELOG.md for Godfather's what's new
@@ -103,6 +105,7 @@ spawnfather settings reset (KEY | --all) [--revision R] [--json]
 | --- | --- | --- | --- |
 | `own.default_ttl` | 7200 s | 60 s to 7 days | `own`, `own-resource`, `adopt` without `--ttl` |
 | `own.background_ttl` | 7200 s | 60 s to 7 days | a background Bash call's shell, owned by the hook (Background Bash calls) |
+| `own.browser_ttl` | 1800 s | 60 s to 7 days | a foreground `agent-browser` daemon's idle TTL, refreshed on each command naming that session (Foreground `agent-browser` daemons) |
 | `sweep.interval` | 3600 s | 60 s to 1 day, whole seconds | `sweep --plist` without `--interval`; the loaded agent keeps its interval until `install.py --launchd` reloads it |
 | `reap.grace` | 10 s | 1 to 600 s | `reap` without `--grace`, the sweep, the supervisor's TTL reap |
 
@@ -290,6 +293,7 @@ Codex one when the registry never named it) and ends at its TTL or when swept as
 | Event | spawnfather does |
 | --- | --- |
 | `PreToolUse` (Bash, command names spawnfather) | writes a claim |
+| `PreToolUse` (Bash, foreground `agent-browser` call) | touches the idle TTL of an already-owned browser session, or detaches a watcher to adopt the newly started daemon (Foreground `agent-browser` daemons) |
 | `PreToolUse` (Bash, `run_in_background`, not one explicit `spawnfather own`/`own-resource`/`adopt`) | writes a claim and answers with the command rewritten to own its shell (Background Bash calls) |
 | `SubagentStop` | reaps the subagent's explicitly owned entries with `keep: owner`. Auto-owned background calls survive the turn. |
 | `SessionEnd` | for a terminal reason (`prompt_input_exit`, `clear`, `logout`, `bypass_permissions_disabled`, or an omitted reason), records that the session ended (`ended/<session>.json`: one proof the sweep takes that a session is gone) and reaps the session's entries (handed ones belong to their new session); for `other` (used both by T3 Code between turns and by CLI signal/`-p` exits), schedules a detached reap that checks owner liveness after a short delay and reaps (and records the session ended) only once the owning session process is confirmed gone; transient reasons such as `resume` leave the session and its entries alive |
@@ -354,6 +358,31 @@ gone. An explicit `reap` can still stop the entry.
   Checked against Claude Code 2.1.322 (`claude -p` in a scratch project): the rewritten call ran with its output
   unchanged where `echo` and `sleep` were allowed, and `touch` after the line was refused as it is in a foreground
   call. Mastack's checks judge the agent's command first; a call they deny is never rewritten.
+
+### Foreground `agent-browser` daemons
+
+An `agent-browser` daemon started by a plain foreground Bash call (`agent-browser --session pinprobe open ...`)
+detaches and is adopted by launchd, so it has no owning shell (fathers#276). `install.py --mastack` includes
+`"agent-browser"` in the `PreToolUse` observer's `contains` list, and `spawnfather hook` observes foreground calls
+without blocking or writing to stdout:
+
+- **Parsing**: tokenizes the Bash command, unwraps `env`/`command`/`nohup`/`exec`/`time`/`timeout`/`npx`/`bunx` and
+  `sh`/`bash`/`zsh -c`, matches `agent-browser` in command position only, and resolves the session name with precedence
+  `--session` > inline/exported `AGENT_BROWSER_SESSION` > environment > `"default"` (ignoring `-s`/`--selector`,
+  `--session-name`, dynamic `$VAR` values, meta subcommands like `session list`/`doctor`/`--help`, and explicit
+  `spawnfather own -- ...` calls).
+- **Discovery and ownership**: if an active `auto: "browser"` entry already owns `(browser_dir, session)`, an active
+  command (not `close`) refreshes its `expires` to `now + ttl` without writing an `entry.extended` event. Otherwise, if
+  no unowned daemon already runs for that session, the hook detaches `spawnfather browser-watch` with a pre-call
+  snapshot; the watcher polls for a newly started daemon matching that session (`pid` not pre-existing, started no
+  earlier than `before - 1s`) and records an `adopted` entry (`auto: "browser"`, `keep: "session"`,
+  `browser_session: NAME`, `label: "agent-browser NAME"`, `ttl: own.browser_ttl`, default 30 m) with the calling
+  session (and subagent, surviving `SubagentStop`). If no daemon starts, the watcher exits cleanly with no entry.
+- **Reaping and human-daemon safety**: `list --json` and `status --json` include `browser_session` on these rows, and
+  `list` prints `[agent-browser NAME]`. At `SessionEnd` or after the idle TTL passes, `reap` verifies the recorded
+  daemon is still alive and `NAME.pid` has not moved to another PID, runs `agent-browser --session NAME close` first,
+  and then signals any remaining verified group/descendant processes. Human-started daemons (pre-existing before
+  `PreToolUse` or reusing `--session NAME` after the agent's daemon exited) are never adopted or closed.
 
 ## Sweep
 

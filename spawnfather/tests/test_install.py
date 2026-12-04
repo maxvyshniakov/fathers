@@ -368,7 +368,7 @@ class InstallOptionTests(Case):
         self.assertEqual(
             [
                 {"command": "other pre-hook"},
-                {"command": hook, "contains": ["spawnfather", "junkfather"]},
+                {"command": hook, "contains": ["spawnfather", "junkfather", "agent-browser"]},
             ],
             data["lifecycle"]["PreToolUse"],
             "disabled background rewriter stays disabled (#176): no rewrite:true entry was inserted",
@@ -393,7 +393,7 @@ class InstallOptionTests(Case):
         self.assertTrue(self.install_module.mastack(self.command))
         migrated = json.loads(real.read_text())["lifecycle"]["PreToolUse"]
         self.assertEqual(2, len(migrated))
-        self.assertEqual({"command": hook, "contains": ["spawnfather", "junkfather"]}, migrated[0])
+        self.assertEqual({"command": hook, "contains": ["spawnfather", "junkfather", "agent-browser"]}, migrated[0])
         self.assertEqual(hook, migrated[1]["command"])
         self.assertTrue(migrated[1]["rewrite"] and migrated[1]["background"])
         self.assertEqual([f"Bash({self.command} background:*)"], migrated[1]["allow"])

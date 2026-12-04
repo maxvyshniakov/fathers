@@ -36,6 +36,12 @@ Copy this into an agent brief:
 >   call survives turn ends. Session end reaps it, and its watcher, the Stop hook or the sweep reaps it after its
 >   TTL passes (`own.background_ttl`, 2 h by default). A main-session call has no TTL (unless given one with
 >   `extend`) and is reaped at session end.
+> - Foreground `agent-browser` calls are also owned automatically through the `PreToolUse` observer: a daemon
+>   started by a foreground call is recorded for the calling session (and subagent, with `keep: session`), shown in
+>   `spawnfather list` as `[agent-browser <session>]`, extended whenever another command names that session, and
+>   reaped at `SessionEnd` or after its idle TTL (`own.browser_ttl`, 30 m by default) via
+>   `agent-browser --session <name> close` followed by verified signals. Pre-existing human-started daemons are
+>   never touched.
 >
 > Something that outlives the command that made it (a booted simulator, a `docker run -d` container, a
 > `tailscale serve --bg` route, a Safari Technology Preview opened with `open -g`, a git worktree): put `--kind`
@@ -70,7 +76,7 @@ Copy this into an agent brief:
 | `sweep [--dry-run] [--json] [--quiet]` | reaps expired and orphaned entries, reports unowned agent processes (stopping those of a Claude Code session that is certainly gone) and unowned simulators, containers, serve routes and worktrees |
 | `sweep --plist` | the hourly launchd agent |
 | `hook` | the Claude Code / Codex lifecycle hook (JSON on stdin) |
-| `settings [--json]`, `settings check\|set KEY VALUE`, `settings reset KEY\|--all` | the default TTL, the background-call TTL, the sweep interval and the reap grace, for people and [Godfather](../godfather)'s Settings ([reference](docs/reference.md#settings)) |
+| `settings [--json]`, `settings check\|set KEY VALUE`, `settings reset KEY\|--all` | the default TTL, the background-call TTL, the browser daemon idle TTL, the sweep interval and the reap grace, for people and [Godfather](../godfather)'s Settings ([reference](docs/reference.md#settings)) |
 | `status --json`, `capabilities --json` | the snapshot and capabilities for [Godfather](../godfather)'s dashboard |
 
 The owner is the Claude Code session (`CLAUDE_CODE_SESSION_ID`, its process `CLAUDE_PID`), the subagent that ran

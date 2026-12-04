@@ -42,6 +42,7 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
                            SPAWNFATHER_SCRATCH_ROOTS=str(root / "scratch"), SPAWNFATHER_REPOS="",
                            SPAWNFATHER_SLOTFATHER=str(root / "no-slotfather"),
                            SPAWNFATHER_AGENT_BROWSER=str(root / "no-agent-browser"),
+                           SPAWNFATHER_AGENT_BROWSER_BIN="",
                            SPAWNFATHER_LANEFATHER_STATE=str(root / "no-lanefather"), PYTHONPATH=str(PACKAGE),
                            PYTHONDONTWRITEBYTECODE="1", NO_COLOR="1")
         return cliconvention.Tool(tool.name, tool.argv, tool.commands, environment, str(root))
