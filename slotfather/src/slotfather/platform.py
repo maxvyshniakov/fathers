@@ -324,6 +324,16 @@ def classify_macos_memory(
                 f"memory pressure holding (short) until swap used < {stepdown_swap_pct:g}% of RAM "
                 f"(currently {swap_used_pct:.0f}%)"
             )
+        if (
+            level is not None
+            and level > _config.MAX_PRESSURE_LEVEL
+            and swap_used_pct is not None
+            and swap_used_pct >= clear_swap_pct
+        ):
+            return "short", (
+                f"memory pressure holding (short) at level {level:.0f} until swap used < {clear_swap_pct:g}% of RAM "
+                f"(currently {swap_used_pct:.0f}%)"
+            )
 
     if raw_kind == "warning":
         return raw_kind, raw_reason

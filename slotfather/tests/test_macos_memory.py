@@ -172,6 +172,61 @@ class MacosMemoryGuardTests(unittest.TestCase):
                 state_mod.write_memory_hold(root, kind, why, now=t0 + 50)
                 self.assertFalse((root / "memory_hold.json").exists())
 
+    def test_compound_level_and_swap_hysteresis_deadband(self) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SLOTFATHER_")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            # Latched short at level=2 with swap just under 50% (16380 / 32768 ~= 49.99%) stays short
+            kind, why = platform.classify_macos_memory(
+                level=2.0,
+                free_pct=35,
+                swap_used=16380.0,
+                total_ram_mb=32768.0,
+                latched_level="short",
+            )
+            self.assertEqual("short", kind)
+            self.assertIn("holding (short) at level 2 until swap used < 40%", why or "")
+
+            # At level=2 and swap at 40% boundary, still holds short
+            kind, why = platform.classify_macos_memory(
+                level=2.0,
+                free_pct=35,
+                swap_used=13108.0,
+                total_ram_mb=32768.0,
+                latched_level="short",
+            )
+            self.assertEqual("short", kind)
+
+            # Dropping swap below 40% while still at level=2 steps down to warning
+            kind, why = platform.classify_macos_memory(
+                level=2.0,
+                free_pct=35,
+                swap_used=12779.0,
+                total_ram_mb=32768.0,
+                latched_level="short",
+            )
+            self.assertEqual(("warning", "memory pressure level 2 (warning)"), (kind, why))
+
+            # Dropping level back to 1 while swap is in [40%, 55%) steps down to warning (clear deadband)
+            kind, why = platform.classify_macos_memory(
+                level=1.0,
+                free_pct=35,
+                swap_used=16380.0,
+                total_ram_mb=32768.0,
+                latched_level="short",
+            )
+            self.assertEqual("warning", kind)
+            self.assertIn("holding until swap used < 40%", why or "")
+
+            # Once level=1 and swap < 40%, clears to normal
+            kind, why = platform.classify_macos_memory(
+                level=1.0,
+                free_pct=35,
+                swap_used=12779.0,
+                total_ram_mb=32768.0,
+                latched_level="short",
+            )
+            self.assertEqual(("normal", None), (kind, why))
+
     def test_sysctl_uses_ctypes_with_zero_subprocesses_and_falls_back_on_oserror(self) -> None:
         if sys.platform == "darwin":
             with mock.patch("subprocess.run", side_effect=AssertionError("subprocess should not run")):

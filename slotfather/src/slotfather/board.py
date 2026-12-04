@@ -449,7 +449,7 @@ def dashboard_model(
         unleased_cpu = sum(cpu for pid, (cpu, _, _) in own.items() if pid not in leased_pids) / 100.0
     machine, averages = _config.cores(), _platform.loads()
     adm = admission if admission is not None else look.admission(
-        host=_queue.live_host(averages=averages, cores=machine, unleased_cpu=unleased_cpu)
+        host=_queue.live_host(directory=directory, averages=averages, cores=machine, unleased_cpu=unleased_cpu)
     )
 
     def est_memory_of(entry: dict[str, Any]) -> tuple[float, str]:
