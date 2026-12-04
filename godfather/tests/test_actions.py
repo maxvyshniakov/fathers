@@ -27,7 +27,8 @@ from test_lanes import STRAYLIGHT, decoded as lanes_decoded, request
 from test_procs import PROCS, PageTests, decoded as procs_decoded
 from test_state import entry
 
-from godfather import actions, app, eventcheck, reducer, sources, state as state_module
+import eventcheck
+from godfather import actions, app, reducer, sources, state as state_module
 from godfather.adapters import lanefather, slotfather as slotfather_adapter, spawnfather
 from godfather.layout import Rect
 from godfather.model import Dashboard, Lane, Processes, ProcessTableRow
@@ -601,8 +602,6 @@ class StandInTests(unittest.TestCase):
         self.assertEqual(["ask-yield", "300", "--start", START], line["argv"])
         self.assertTrue(line["GODFATHER_ACTOR"].startswith("godfather/"))
         events = [json.loads(text) for text in (case.fake.root / "events.jsonl").read_text().splitlines()]
-        from godfather import eventcheck
-
         for emitted in events:
             self.assertEqual([], eventcheck.validate(emitted, strict=True), emitted)
         asked = [event for event in events if event["kind"] == "lease.yield_asked"]

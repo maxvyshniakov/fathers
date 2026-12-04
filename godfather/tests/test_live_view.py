@@ -235,6 +235,7 @@ class VersionTests(LiveCase):
                             ignore=shutil.ignore_patterns("__pycache__"))
             shutil.copytree(ROOT / "src" / "fathers_common", folder / "fathers_common",
                             ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copyfile(ROOT.parent / "common" / "eventcheck.py", folder / "eventcheck.py")
             shutil.copyfile(ROOT / "CHANGELOG.md", folder / "godfather" / "CHANGELOG.md")
             (folder / "godfather" / "version.json").write_text(json.dumps(
                 {"v": 1, "commit": commit, "dirty": False, "source_sha256": digest}))

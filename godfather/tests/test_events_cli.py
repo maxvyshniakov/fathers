@@ -57,7 +57,12 @@ class EventsCommandTests(unittest.TestCase):
 
     def environ(self) -> dict[str, str]:
         keep = {key: value for key, value in os.environ.items() if not key.startswith(("GODFATHER_", "NO_COLOR"))}
-        return dict(keep, GODFATHER_FIXTURES=str(self.root), PYTHONPATH=str(ROOT / "src"), TZ="UTC")
+        return dict(
+            keep,
+            GODFATHER_FIXTURES=str(self.root),
+            PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{ROOT.parent / 'common'}",
+            TZ="UTC",
+        )
 
     def run_events(self, *argv: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-m", "godfather", "events", *argv], capture_output=True, text=True,

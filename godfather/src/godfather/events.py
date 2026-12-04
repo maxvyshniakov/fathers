@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping, Optional, cast
 
-from . import eventcheck as _eventcheck
+import eventcheck as _eventcheck
 
 SCHEMA = 1  # the event schema version this Godfather reads
 START_EVENTS, START_BYTES = 600, 256 * 1024  # what a source's log gives on start, whichever is less

@@ -500,7 +500,11 @@ class EndToEndFixtureTests(unittest.TestCase):
             encoding="utf-8",
         )
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GODFATHER_", "NO_COLOR"))}
-        env.update(GODFATHER_FIXTURES=str(root), PYTHONPATH=str(ROOT / "src"), TZ="UTC")
+        env.update(
+            GODFATHER_FIXTURES=str(root),
+            PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{ROOT.parent / 'common'}",
+            TZ="UTC",
+        )
 
         # Screen.load() follows tokenfather events and exposes TOKENS LOG / FULL LOG tokn rows
         with mock.patch.dict(os.environ, {"GODFATHER_FIXTURES": str(root)}), app.Screen() as screen:

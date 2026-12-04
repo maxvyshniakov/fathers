@@ -378,7 +378,12 @@ class PageTests(Case):
 class OnceTests(unittest.TestCase):
     def test_once_draws_the_spawns_page_and_accepts_processes_alias(self) -> None:
         env = {key: value for key, value in os.environ.items() if not key.startswith(("GODFATHER_", "SLOTFATHER_"))}
-        env.update(GODFATHER_FIXTURES=str(PROCS), PYTHONPATH=str(ROOT / "src"), TZ="UTC", NO_COLOR="1")
+        env.update(
+            GODFATHER_FIXTURES=str(PROCS),
+            PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{ROOT.parent / 'common'}",
+            TZ="UTC",
+            NO_COLOR="1",
+        )
         spawns_out = subprocess.run([sys.executable, "-m", "godfather", "--once", "--page", "spawns", "--width", "156",
                                      "--height", "43"], capture_output=True, text=True, env=env, timeout=60)
         alias_out = subprocess.run([sys.executable, "-m", "godfather", "--once", "--page", "processes", "--width",

@@ -10,8 +10,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
 
-import cliconvention  # pyright: ignore[reportMissingImports]
-from cliconvention import Command  # pyright: ignore[reportMissingImports]
+import cliconvention
+from cliconvention import Command
 
 PACKAGE = Path(__file__).resolve().parents[1]
 
@@ -29,7 +29,7 @@ TOOL = cliconvention.Tool(
 EXPECTED: dict[str, str] = {}
 
 
-class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):  # pyright: ignore[reportUntypedBaseClass]
+class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
     def prepare(self, tool: cliconvention.Tool) -> cliconvention.Tool:
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)

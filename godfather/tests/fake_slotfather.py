@@ -21,11 +21,12 @@ import sys
 import time
 from typing import Any, cast
 
-_SRC = str(Path(__file__).resolve().parents[1] / "src")
-if _SRC not in sys.path:
-    sys.path.insert(0, _SRC)
+_ROOT = Path(__file__).resolve().parents[1]
+for _extra in (_ROOT.parent / "common", _ROOT / "src"):
+    if _extra.is_dir() and str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
 
-from godfather import eventcheck  # noqa: E402
+import eventcheck  # noqa: E402
 
 CORES_PER_SLOT, AUTO_GIB_PER_SLOT, CAPACITY_PER_CORE = 3, 4.0, 4
 # From the default row of the real `slotfather settings --json` in an isolated queue. Per-read fields belong below.

@@ -12,7 +12,8 @@
   "extraPaths": [
     "src",
     "tests",
-    "../common"
+    "../common",
+    "../tools"
   ],
   "pythonVersion": "3.11",
   "typeCheckingMode": "strict"

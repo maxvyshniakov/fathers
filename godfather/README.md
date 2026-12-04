@@ -64,8 +64,8 @@ import:
 python3 common/eventcheck.py --strict ~/.local/state/slotfather/events.jsonl
 ```
 
-Godfather reads the logs with a packaged copy of that validator (`src/godfather/eventcheck.py`, kept byte for byte
-the same by `tests/test_events.py`), because an installed command cannot import from the repository.
+Godfather imports `common/eventcheck.py` directly in a checkout and vendors it into its staged release at install time,
+so an installed command validates logs with no dependency on the repository.
 
 ## Develop
 

@@ -14,4 +14,4 @@ target-version = "py311"
 include = ["spawnfather", "tests", "install.py", "tools"]
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
-extraPaths = ["../common"]  # eventcheck: common/eventcheck.py
+extraPaths = ["../common", "../tools"]  # eventcheck: common/eventcheck.py; package_check: tools/package_check.py

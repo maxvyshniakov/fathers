@@ -229,7 +229,12 @@ def files_digest(root: Path, files: Sequence[Path]) -> str:
     for path in files:
         if not path.is_file():
             raise InstallError(f"source file missing: {path}")
-        name = str(path.relative_to(root)).encode("utf-8")
+        rel = (
+            path.relative_to(root).as_posix()
+            if path.is_relative_to(root)
+            else Path(os.path.relpath(path, root)).as_posix()
+        )
+        name = rel.encode("utf-8")
         payload = path.read_bytes()
         digest.update(len(name).to_bytes(8, "big") + name)
         digest.update(len(payload).to_bytes(8, "big") + payload)

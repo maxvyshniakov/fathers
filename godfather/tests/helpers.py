@@ -13,7 +13,9 @@ from typing import Any, Iterator
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+for _extra in (ROOT.parent / "common", ROOT / "src"):
+    if _extra.is_dir() and str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
 FAKE = ROOT / "tests" / "fake_slotfather.py"
 
 

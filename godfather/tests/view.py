@@ -9,9 +9,10 @@ import sys
 from types import ModuleType
 from typing import Any
 
-_SRC = str(Path(__file__).resolve().parents[1] / "src")
-if _SRC not in sys.path:
-    sys.path.insert(0, _SRC)
+_ROOT = Path(__file__).resolve().parents[1]
+for _extra in (_ROOT.parent / "common", _ROOT / "src"):
+    if _extra.is_dir() and str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
 
 NAMES = ("godfather.views.overview", "godfather.views.queue", "godfather.views.details", "godfather.views.events",
          "godfather.views.machine", "godfather.views.overlays", "godfather.overlay_text", "godfather.views.common",

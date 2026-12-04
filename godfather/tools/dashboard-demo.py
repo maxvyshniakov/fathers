@@ -26,7 +26,9 @@ if TYPE_CHECKING:
     from godfather.model import Dashboard
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+for _extra in (ROOT.parent / "common", ROOT / "src"):
+    if _extra.is_dir() and str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
 FIXTURE = ROOT / "tools/fixtures/navigation.json"
 METRICS = ROOT / "tools/fixtures/metrics.json"
 CHART_HISTORY = ROOT / "tools/fixtures/chart-history.json"
