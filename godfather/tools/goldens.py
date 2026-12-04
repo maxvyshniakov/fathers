@@ -32,7 +32,9 @@ from typing import Any, Iterable, Iterator, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+for _extra in (ROOT.parent / "common", ROOT / "src"):
+    if _extra.is_dir() and str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
 SCENE = ROOT / "tests" / "fixtures" / "scene"
 EXPECTED = ROOT / "tests" / "fixtures" / "expected"  # the scene with expected runs, outliers and trends (fathers#108)
 LOCKS = ROOT / "tests" / "fixtures" / "slot-locks"  # Slotfather's lock and head reservation log (fathers#162)

@@ -3,7 +3,9 @@ old Pythons; a running dashboard can tell a newer install (↻)."""
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,8 @@ class InstallTests(unittest.TestCase):
                      "version.json", "CHANGELOG.md"):
             self.assertTrue((release / "godfather" / name).is_file(), name)
         self.assertTrue((release / "fathers_common" / "errors.py").is_file())
+        self.assertEqual((ROOT.parent / "common" / "eventcheck.py").read_bytes(),
+                         (release / "eventcheck.py").read_bytes())
         self.assertFalse(any(release.rglob("__pycache__")))
         result = subprocess.run([str(entry), "--version"], capture_output=True, text=True,
                                 env={"PATH": "/usr/bin:/bin", "HOME": str(self.home)})
@@ -74,7 +78,8 @@ class InstallTests(unittest.TestCase):
 
     def test_a_changed_release_with_the_same_identity_is_refused(self) -> None:
         release = self.install()
-        for target in (release / "godfather" / "tui.py", release / "fathers_common" / "errors.py"):
+        for target in (release / "godfather" / "tui.py", release / "fathers_common" / "errors.py",
+                       release / "eventcheck.py"):
             original = target.read_bytes()
             target.write_text("tampered")
             try:
@@ -129,6 +134,65 @@ class InstallTests(unittest.TestCase):
                                 text=True, env={"PATH": "/usr/bin:/bin", "HOME": str(self.home)})
         self.assertEqual(2, result.returncode)
         self.assertIn("--bin takes an absolute directory", result.stderr)
+
+    def test_installed_events_validates_after_checkout_is_deleted(self) -> None:
+        checkout = self.home / "checkout"
+        pkg = checkout / "godfather"
+        common = checkout / "common"
+        shutil.copytree(ROOT / "src", pkg / "src", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(ROOT / "install.py", pkg / "install.py")
+        shutil.copyfile(ROOT / "CHANGELOG.md", pkg / "CHANGELOG.md")
+        if (ROOT / "LICENSE").is_file():
+            shutil.copyfile(ROOT / "LICENSE", pkg / "LICENSE")
+        common.mkdir(parents=True)
+        shutil.copyfile(ROOT.parent / "common" / "eventcheck.py", common / "eventcheck.py")
+
+        self.tool.install(self.home, pkg, sys.executable)
+        shutil.rmtree(checkout)
+
+        fixtures = self.home / "fixtures"
+        (fixtures / "slotfather").mkdir(parents=True)
+        (fixtures / "host.json").write_text(json.dumps({"host": "mbp"}))
+        (fixtures / "slotfather" / "replies.json").write_text(json.dumps({
+            "capabilities --json": {
+                "code": 0,
+                "json": {
+                    "v": 1,
+                    "tool": "slotfather",
+                    "version": "0.9.0",
+                    "dashboard": {
+                        "v": 1,
+                        "tag": "slot",
+                        "snapshot": {"argv": ["status", "--json"], "versions": [1]},
+                        "events": {"path": "/fixture/slotfather/events.jsonl", "versions": [1]},
+                    },
+                },
+            },
+        }))
+        valid_event = json.dumps({
+            "v": 1,
+            "time": "2026-11-12T02:24:10.000Z",
+            "host": "mbp",
+            "source": "slotfather",
+            "kind": "lease.granted",
+            "subject": {"type": "request", "id": "r1"},
+            "actor": {"type": "tool"},
+            "details": {"waited": 0},
+        }) + "\n"
+        invalid_event = json.dumps({"v": 1, "kind": "bad"}) + "\n"
+        (fixtures / "slotfather" / "events.jsonl").write_text(valid_event + invalid_event)
+
+        entry = self.home / ".local/bin/godfather"
+        result = subprocess.run(
+            [str(entry), "events"],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.home), "GODFATHER_FIXTURES": str(fixtures), "TZ": "UTC"},
+            timeout=30,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("lease.granted", result.stdout)
+        self.assertNotIn("bad", result.stdout)
 
 
 if __name__ == "__main__":

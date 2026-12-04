@@ -92,7 +92,7 @@ COMMON_PACKAGE_INPUTS = tuple(
 def _package_inputs(name: str, kind: str) -> tuple[str, ...]:
     base = (f"{name}/", "common/", *RUNNER_INPUTS, f".github/workflows/{name}.yml")
     if kind == "lint":
-        return (*base, "tools/ruff.toml")
+        return (*base, "tools/ruff.toml", "tools/package_check.py")
     if name == "slotfather":
         return (*base, "spawnfather/spawnfather/")
     if name == "lanefather":

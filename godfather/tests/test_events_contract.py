@@ -50,7 +50,8 @@ class EventsContractTests(unittest.TestCase):
                             SLOTFATHER_DIR=str(self.tmp / "slot"), SLOTFATHER_LEGACY_DIRS="", SLOTFATHER_CORES="12",
                             SLOTFATHER_MEMORY_GIB="64", SPAWNFATHER_STATE=str(self.tmp / "spawn"),
                             LANEFATHER_EVENTS=str(self.tmp / "lane" / "events.jsonl"),
-                            XDG_CONFIG_HOME=str(self.tmp / "config"), PYTHONPATH=str(ROOT / "src"))
+                            XDG_CONFIG_HOME=str(self.tmp / "config"),
+                            PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{ROOT.parent / 'common'}")
         self.tools = {tool: wrapper(self.tmp / "bin", tool) for tool in ("slotfather", "lanefather", "spawnfather")}
         for tool, path in self.tools.items():
             if path is None or self.log(tool) is None:

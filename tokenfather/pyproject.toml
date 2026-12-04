@@ -14,4 +14,4 @@ target-version = "py311"
 include = ["tokenfather", "tests", "install.py", "tools"]
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
-extraPaths = ["../common"]  # eventcheck, cliconvention: common/
+extraPaths = ["../common", "../tools"]  # eventcheck, cliconvention: common/; package_check: tools/package_check.py

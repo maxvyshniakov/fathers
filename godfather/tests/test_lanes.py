@@ -303,7 +303,12 @@ class LinkTests(Case):
 class OnceTests(unittest.TestCase):
     def run_once(self, *argv: str) -> subprocess.CompletedProcess[str]:
         env = {key: value for key, value in os.environ.items() if not key.startswith(("GODFATHER_", "SLOTFATHER_"))}
-        env.update(GODFATHER_FIXTURES=str(LANES), PYTHONPATH=str(ROOT / "src"), TZ="UTC", NO_COLOR="1")
+        env.update(
+            GODFATHER_FIXTURES=str(LANES),
+            PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{ROOT.parent / 'common'}",
+            TZ="UTC",
+            NO_COLOR="1",
+        )
         return subprocess.run([sys.executable, "-m", "godfather", "--once", *argv], capture_output=True, text=True,
                               env=env, timeout=60)
 

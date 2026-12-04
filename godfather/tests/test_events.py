@@ -192,12 +192,16 @@ class FeedTests(unittest.TestCase):
 
 
 class ValidatorCopyTests(unittest.TestCase):
-    def test_the_packaged_validator_is_the_shared_one_unchanged(self) -> None:
+    def test_the_validator_is_imported_from_common_without_a_committed_copy(self) -> None:
         shared = ROOT.parent / "common" / "eventcheck.py"
         if not shared.is_file():
             self.skipTest("outside the fathers repository")
-        self.assertEqual(shared.read_bytes(), (ROOT / "src" / "godfather" / "eventcheck.py").read_bytes(),
-                         "copy common/eventcheck.py to src/godfather/eventcheck.py")
+        self.assertFalse((ROOT / "src" / "godfather" / "eventcheck.py").exists(),
+                         "do not commit a duplicate src/godfather/eventcheck.py; vendor common/eventcheck.py on install")
+        loaded = getattr(events._eventcheck, "__file__", None)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(shared.resolve(), Path(loaded).resolve())
 
 
 if __name__ == "__main__":

@@ -260,7 +260,7 @@ Godfather is one Python package, standard library only, Python 3.11+, installed 
   column sharing, scrollbars, overlays (help, changelog, Settings, confirmation, action menu, text field), the footer
   and hint dropping, key reading with the kitty keyboard protocol and layout table, mouse (SGR 1000/1006), full-screen
   setup and restore, the background loader. It knows nothing about any tool.
-- **Layers** (fathers#141): data (keys, theme, version, eventcheck, sources, events, news, entries, adapters, text,
+- **Layers** (fathers#141): data (keys, theme, version, sources, events, news, entries, adapters, text,
   actions, model, settings_schema) → layout (layout, overlay_text, settings_model, settings_layout, state, reducer) →
   views (tui, widgets, views) → app. A
   module imports only its own layer or one below, so the reducer reads no view and no canvas: what EVENTS shows
@@ -277,7 +277,8 @@ Godfather is one Python package, standard library only, Python 3.11+, installed 
   settings client and the action runner. All tool I/O is here; everything else reads `ToolState`.
 - **events**: the schema version, the tail reader (inode and offset, rotation to `.1`, partial last lines), the
   merged feed and per-source formatters that turn a kind and its details into the event and detail columns.
-- **eventcheck**: the validator, one file with no imports outside the standard library, meant to be vendored.
+- **eventcheck**: the validator (`common/eventcheck.py`), one standalone file with no imports outside the standard
+  library, imported from `common/` in a checkout and vendored into the staged release at install time.
 - **adapters**: one per tool; each checks the snapshot versions it supports, turns a snapshot into the typed model
   of `model` (fathers#142: checked once, there; unknown keys ignored, a missing required one the source's notice)
   and computes its border summary and its side of the joins; `adapters.settings` is every tool's `settings` CLI.
@@ -294,7 +295,6 @@ Every module under `src/godfather/`, as built (`tests/test_spec.py` holds this t
 | `app` | The command line, the live loop around the state, and the screen's data (`Screen`). |
 | `actions` | Which actions a row offers, their argv, and the re-check against a fresh snapshot. |
 | `entries` | The queue's entries as the screen tells them apart: identity and holder colours. |
-| `eventcheck` | The event schema's validator, `common/eventcheck.py` byte for byte. |
 | `events` | The tools' event logs followed, merged and worded; the capability reader. |
 | `keys` | Hotkeys on any keyboard layout; the kitty keyboard protocol. |
 | `layout` | Where every panel goes, from its declared sizes; the one scroll clamp. |

@@ -55,9 +55,15 @@ def interpreter(python: str | None = None) -> str:
     return resolve_interpreter(python, MIN_PYTHON, tool="godfather", allow_venv=False, allow_explicit_venv=False)
 
 
+def eventcheck_source(root: Path) -> Path:
+    """The shared standalone event validator vendored into the staged release at install time."""
+    return root.parent / "common" / "eventcheck.py"
+
+
 def source_files(root: Path) -> list[Path]:
-    """The runtime payload: the package's modules, `fathers_common`, and what ships beside them."""
+    """The runtime payload: the package's modules, `fathers_common`, `eventcheck.py`, and what ships beside them."""
     files = [root / name for name in SOURCES if (root / name).is_file() or name == "install.py"]
+    files.append(eventcheck_source(root))
     for sub in ("godfather", "fathers_common"):
         package = root / "src" / sub
         if package.is_dir():
@@ -72,9 +78,9 @@ def source_digest(root: Path) -> str:
 def source_identity(root: Path) -> dict[str, Any]:
     """The commit and whether the runtime files differ from it, with the digest of the exact bytes installed."""
     status_paths: list[str] = [*SOURCES, "src"]
-    common_source = root.parent / "common" / "fathers_common"
-    if common_source.exists():
-        status_paths.append(str(common_source))
+    for common_path in (root.parent / "common" / "fathers_common", eventcheck_source(root)):
+        if common_path.exists():
+            status_paths.append(str(common_path))
     return git_source_identity(root, source_files(root), status_paths)
 
 
@@ -91,6 +97,7 @@ def install_package(home: Path, root: Path, bin_dir: Path | None = None) -> Path
         copy_python_tree(root / "src/godfather", pending / "godfather")
         if (root / "src/fathers_common").is_dir():
             copy_python_tree(root / "src/fathers_common", pending / "fathers_common")
+        shutil.copyfile(eventcheck_source(root), pending / "eventcheck.py")
         (pending / "godfather" / "version.json").write_text(json.dumps(identity, sort_keys=True) + "\n")
         for name in ("CHANGELOG.md", "LICENSE"):
             if (root / name).is_file():

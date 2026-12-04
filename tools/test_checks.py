@@ -75,6 +75,7 @@ class SelectionTests(unittest.TestCase):
     def test_shared_rules_select_every_lint_gate(self) -> None:
         lint = {f"{name} lint" for name in checks.PACKAGES}
         self.assertEqual(lint | ALWAYS, self.selected("tools/ruff.toml"))
+        self.assertEqual(lint | ALWAYS, self.selected("tools/package_check.py"))
 
     def test_a_workflow_selects_its_package(self) -> None:
         self.assertEqual(package("slotfather") | ALWAYS, self.selected(".github/workflows/slotfather.yml"))
@@ -994,6 +995,8 @@ class RepositoryRuleTests(unittest.TestCase):
 
     def test_the_packages_carry_one_check_py(self) -> None:
         reference = (ROOT / "slotfather/tools/check.py").read_bytes()
+        self.assertLessEqual(len(reference.splitlines()), 15)
+        self.assertIn(b"package_check", reference)
         for name in checks.PACKAGES:
             with self.subTest(package=name):
                 self.assertEqual(reference, (ROOT / name / "tools/check.py").read_bytes())

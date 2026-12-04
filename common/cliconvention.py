@@ -170,9 +170,10 @@ def json_check(tool: Tool, done: Run) -> list[str]:
         return [*problems, f"stdout is not one JSON object: {done.stdout[:80]!r}"]
     if not isinstance(reply, dict):
         return [*problems, "stdout is not one JSON object"]
-    version = reply.get("v")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    obj = cast(dict[str, object], reply)
+    version = obj.get("v")
     if isinstance(version, bool) or not isinstance(version, int):
-        problems.append(f"the reply has no integer 'v' (it has {sorted(reply)[:8]})")  # pyright: ignore[reportUnknownArgumentType]
+        problems.append(f"the reply has no integer 'v' (it has {sorted(obj)[:8]})")
     return problems
 
 
@@ -252,7 +253,7 @@ def method_name(case_id: str) -> str:
     return "test_" + re.sub(r"[^0-9a-z]+", "_", case_id.lower()).strip("_")
 
 
-class Conformance(unittest.TestCase):
+class ConformanceTestCase(unittest.TestCase):
     """The base of the class `conformance` builds; override `prepare` to give each case its environment."""
 
     TOOL: Tool
@@ -266,7 +267,10 @@ class Conformance(unittest.TestCase):
             self.fail(f"{self.TOOL.name} {' '.join(case.argv)}: " + "; ".join(found) + " (docs/cli.md)")
 
 
-def conformance(tool: Tool, expected: Mapping[str, str] | None = None) -> type[Conformance]:
+Conformance = ConformanceTestCase
+
+
+def conformance(tool: Tool, expected: Mapping[str, str] | None = None) -> type[ConformanceTestCase]:
     """A TestCase class with one test per case of `tool`; `expected` maps each case it fails today to its ticket."""
     listed: dict[str, str] = dict(expected or {})
     found = cases(tool)
@@ -278,8 +282,8 @@ def conformance(tool: Tool, expected: Mapping[str, str] | None = None) -> type[C
             raise ValueError(f"expected failure {case_id!r} names no ticket")
     namespace: dict[str, object] = {"TOOL": tool, "__doc__": f"{tool.name} against docs/cli.md."}
     for case in found:
-        def test(self: Conformance, case: Case = case) -> None:
+        def test(self: ConformanceTestCase, case: Case = case) -> None:
             self.conform(case)
         test.__doc__ = case.id + (f" (expected to fail until {listed[case.id]})" if case.id in listed else "")
         namespace[method_name(case.id)] = unittest.expectedFailure(test) if case.id in listed else test
-    return type(f"{tool.name.capitalize()}Conformance", (Conformance,), namespace)
+    return type(f"{tool.name.capitalize()}Conformance", (ConformanceTestCase,), namespace)
