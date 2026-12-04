@@ -57,9 +57,8 @@
 - Only on an explicit release request, per package: move `## Unreleased` under `## x.y.z - YYYY-MM-DD` in its
   `CHANGELOG.md` and set the version in `pyproject.toml` and in its version source (Slotfather and Godfather
   `src/<package>/version.py`, Spawnfather `spawnfather/__init__.py`, Lanefather `lanefather/__init__.py`,
-  Tokenfather `tokenfather/__init__.py`). The package's
-  `tests/test_changelog.py` checks both. A release is that commit on `main`; nothing goes to a registry and there are
-  no tags.
+  Tokenfather `tokenfather/__init__.py`). `common/tests/test_changelog.py` checks both across all five packages. A
+  release is that commit on `main`; nothing goes to a registry and there are no tags.
 - Format and version rules: each package's publishing page or README (linked from its `AGENTS.md`).
 
 ## Install, deploy, restart

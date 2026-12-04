@@ -63,8 +63,9 @@ The installed commands use only Python's standard library (3.11+: each package's
 
 ## Pins
 
-- Ruff 0.14.3 and Pyright 1.1.407 in each package's `requirements-dev.txt`: every package's type-baseline budget is
-  now retired (removed in Slotfather in fathers#264; empty or absent elsewhere). Move all five pins together.
+- Ruff 0.14.3 and Pyright 1.1.407 in each package's and `common/`'s `requirements-dev.txt`: every package's
+  type-baseline budget is now retired (removed in Slotfather in fathers#264; empty or absent elsewhere). Move all six
+  pins together.
 - uv 0.13.5 in the Lanefather and Spawnfather workflows, which run the pinned tools through uv.
 
 ## Review

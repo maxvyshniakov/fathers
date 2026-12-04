@@ -69,9 +69,13 @@ Under `~/.local/state/tokenfather/` (or `TOKENFATHER_STATE` / `--state-dir`):
 - `cursors.json`: `v: 1` per-transcript read state (`inode`, `size`, byte `offset`, `provider`, and adapter state).
 - `daily/YYYY-MM-DD.jsonl`: `v: 1` normalized `RequestRecord` rows per UTC day, deduplicated by
   `(provider, request_id)`.
+- `collect.lock`: advisory `flock` serializing concurrent `collect` runs.
+
+Event log (default `~/.local/state/tokenfather/events.jsonl`, overridden only by `TOKENFATHER_EVENTS` — independent of
+`TOKENFATHER_STATE` / `--state-dir`):
+
 - `events.jsonl`: `v: 1` append-only event log in the shared fathers schema (`usage.collected`, `usage.daily`), rotated
   at 4 MiB.
-- `collect.lock`: advisory `flock` serializing concurrent `collect` runs.
 
 ## Docs
 
