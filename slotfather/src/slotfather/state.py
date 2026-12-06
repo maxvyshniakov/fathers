@@ -416,7 +416,7 @@ def over_cores_facts(item: Mapping[str, Any]) -> dict[str, Any] | None:
     sustained = held_wall >= _config.OVER_CORES_MIN_SECONDS and mean >= limit
     if not (burst or sustained):
         return None
-    over_seconds = round(over_s if over_samples > 0 and over_s > 0 else held_wall, 1)
+    over_seconds = round(max(over_s, held_wall) if sustained else over_s, 1)
     return {
         "count": int(item["count"]),
         "held": held,

@@ -302,6 +302,66 @@ class PlanTests(unittest.TestCase):
                     self.assertEqual(stop_action, found[pid]["action"], (pid, found[pid]))
                     self.assertNotIn("spawnfather_entry", found[pid])
 
+    def test_spawnfather_non_leader_adopt_does_not_spare_foreign_process_group(self):
+        procs = [
+            SHELL,
+            proc(205, 1, "tail -f /tmp/owned.log", age=36000.0, pgid=50),
+            proc(207, 205, "tail -f /tmp/owned-child.log", age=36000.0, pgid=50),
+            proc(206, 1, "tail -f /tmp/leaked.log", age=36000.0, pgid=50),
+            proc(208, 1, "tail -f /tmp/group-false-leader.log", age=36000.0, pgid=208),
+            proc(209, 1, "tail -f /tmp/group-false-sibling.log", age=36000.0, pgid=208),
+        ]
+        spawned = [
+            {"id": "sf-adopt", "state": "running", "mode": "adopted", "pid": 205, "pgid": 50, "processes": 2},
+            {"id": "sf-nogroup", "state": "running", "mode": "adopted", "pid": 208, "pgid": 208, "group": False,
+             "processes": 1},
+        ]
+        found = plan(snap(procs), live=True, spawned=spawned)
+        self.assertEqual("spared", found[205]["action"])
+        self.assertEqual("sf-adopt", found[205]["spawnfather_entry"])
+        self.assertEqual("stop", found[206]["action"])
+        self.assertNotIn("spawnfather_entry", found[206])
+        self.assertEqual("spared", found[208]["action"])
+        self.assertEqual("stop", found[209]["action"])
+        self.assertNotIn("spawnfather_entry", found[209])
+
+    def test_spawnfather_real_listing_shape_rejects_recycled_pids_and_unverifiable_null_processes(self):
+        procs = [
+            SHELL,
+            # Recycled detached leader: entry age=36000s, process started 10s ago (age=10s) -> NOT spared
+            proc(600, 1, "tail -f /tmp/recycled-detached.log", age=10.0, pgid=600),
+            proc(601, 1, "tail -f /tmp/recycled-detached-member.log", age=10.0, pgid=600),
+            # Recycled adopted leader: entry age=36000s, process started 10s ago -> NOT spared
+            proc(610, 1, "tail -f /tmp/recycled-adopted.log", age=10.0, pgid=610),
+            # Legitimate detached entry (no `started`, only `at` + `age`): started at NOW - 36000 -> spared
+            proc(620, 1, "tail -f /tmp/live-detached.log", age=36000.0, pgid=620),
+            # Legitimate adopted entry: started before creation (age=40000s > entry age=36000s) -> spared
+            proc(630, 1, "tail -f /tmp/live-adopted.log", age=40000.0, pgid=630),
+            # Spawnfather ps failed (processes=None) and no start/age bounds -> NOT spared
+            proc(640, 1, "tail -f /tmp/null-procs.log", age=36000.0, pgid=640),
+        ]
+        spawned = [
+            {"id": "sf-recycled-det", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 600, "pgid": 600, "processes": 1, "argv": ["node", "server.js"]},
+            {"id": "sf-recycled-adp", "state": "running", "mode": "adopted", "at": NOW, "age": 36000.0,
+             "pid": 610, "pgid": 610, "processes": 1},
+            {"id": "sf-live-det", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 620, "pgid": 620, "processes": 1, "argv": ["tail", "-f", "/tmp/live-detached.log"]},
+            {"id": "sf-live-adp", "state": "running", "mode": "adopted", "at": NOW, "age": 36000.0,
+             "pid": 630, "pgid": 630, "processes": 1},
+            {"id": "sf-null-procs", "state": "running", "mode": "detached",
+             "pid": 640, "pgid": 640, "processes": None},
+        ]
+        found = plan(snap(procs), live=True, spawned=spawned)
+        for pid in (600, 601, 610, 640):
+            if pid in found:
+                self.assertEqual("stop", found[pid]["action"], (pid, found[pid]))
+                self.assertNotIn("spawnfather_entry", found[pid])
+        self.assertEqual("spared", found[620]["action"])
+        self.assertEqual("sf-live-det", found[620]["spawnfather_entry"])
+        self.assertEqual("spared", found[630]["action"])
+        self.assertEqual("sf-live-adp", found[630]["spawnfather_entry"])
+
 
 class SessionTests(unittest.TestCase):
     CLAUDE = ("/Users/m/Library/Application Support/Claude/claude-code/2.1/x/claude.app/Contents/MacOS/claude "

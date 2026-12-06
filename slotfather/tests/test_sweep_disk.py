@@ -481,6 +481,21 @@ class SweepSettingsBytesTests(FakeCLICase):
         self.assertEqual(80.0, saved["disk_free_gb"])
         self.assertNotIn("docker_anonymous_age", saved, "unchanged disk defaults stay omitted")
 
+    def test_spawnfather_entries_derives_created_from_listing_at_and_age(self) -> None:
+        payload = json.dumps({
+            "v": 1,
+            "at": NOW,
+            "entries": [
+                {"id": "sf-1", "state": "running", "mode": "detached", "age": 3600.0, "pid": 600, "pgid": 600,
+                 "processes": 1},
+            ],
+        })
+        fake = subprocess.CompletedProcess(["spawnfather", "list", "--json"], 0, stdout=payload, stderr="")
+        entries = sf_disk.spawnfather_entries(run=lambda *_args, **_kw: fake)
+        self.assertEqual(1, len(entries))
+        self.assertEqual(NOW - 3600.0, entries[0]["created"])
+        self.assertEqual(NOW, entries[0]["at"])
+
 
 if __name__ == "__main__":
     unittest.main()

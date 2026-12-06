@@ -94,8 +94,14 @@ def usage_of(items: list[dict[str, Any]]) -> dict[str, Any]:
     wall = sum(wall_of(i) or 0.0 for i in counted)
     slot_wall = sum((wall_of(i) or 0.0) * (int(i.get("count") or 1)) for i in counted)
     per_lease = [float(i["cpu"]) / (wall_of(i) or 1.0) for i in counted]
-    peaks = [float(i["cores_peak"]) for i in counted
-             if _is_number(i.get("cores_peak")) and math.isfinite(float(i["cores_peak"]))]
+    peaks: list[float] = []
+    for item, mean_cores in zip(counted, per_lease, strict=True):
+        raw_peak = item.get("cores_peak")
+        if isinstance(raw_peak, (int, float)) and not isinstance(raw_peak, bool) and math.isfinite(float(raw_peak)):
+            peak_val = float(raw_peak)
+            peaks.append(max(peak_val, mean_cores) if math.isfinite(mean_cores) else peak_val)
+        elif math.isfinite(mean_cores):
+            peaks.append(mean_cores)
     over_cores_runs = sum(_state.over_cores_facts(i) is not None for i in items)
     exit_nonzero = sum(i.get("outcome") == "released" and i.get("status") not in (0, None) for i in items)
     reaped_held = sum(

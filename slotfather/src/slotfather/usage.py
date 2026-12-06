@@ -49,6 +49,7 @@ class TreeUsage:
         self.root_gone = False  # set once wait4 has reaped the command: its pid may then be another process
         # (pid, start) -> [own CPU seconds at the last sample, attached]
         self.members: dict[tuple[int, str], list[Any]] = {}
+        self.parents: dict[tuple[int, str], int] = {}  # (pid, start) -> ppid at the last sample
         self.checked: set[tuple[int, str]] = set()  # (pid, start) of adopter children already considered
         self._adopters_checked: dict[tuple[int, str], bool] = {}  # (pid, start) -> whether Linux systemd --user
         self.detached_gone = 0.0
@@ -103,6 +104,7 @@ class TreeUsage:
             row = table.get(key[0])
             if row is None or row[1] != key[1]:
                 cpu, attached = self.members.pop(key)
+                self.parents.pop(key, None)
                 if not attached:
                     self.detached_gone += cpu
         children = _lineage.children_of(_lineage.parents_of(table))
@@ -125,6 +127,7 @@ class TreeUsage:
             if key not in self.members:
                 self.processes += 1
             self.members[key] = [row[4], pid in attached]
+            self.parents[key] = int(row[0])
             resident += row[3]
         if self.last is not None:
             self.rss_area += self.last[1] * (moment - self.last[0])
@@ -167,8 +170,9 @@ class Watch(threading.Thread):
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self._last_children: dict[tuple[int, str], float] = {}
-        self._detached_keys: set[tuple[int, str]] = set()
-        self._detached_children_gone: float = 0.0
+        self._last_total: dict[tuple[int, str], float] = {}
+        self._parent_keys: dict[tuple[int, str], tuple[int, str] | None] = {}
+        self._roots_gone: float = 0.0
         self._prev_moment: float | None = None
         self._high_water: float = 0.0
         self.cores_peak: float = 0.0
@@ -208,28 +212,39 @@ class Watch(threading.Thread):
             moment = float(usage.last[0])
             known = cast(dict[tuple[int, str], list[Any]], usage.members)
             members = {key: float(value[0]) for key, value in known.items()}
-            attached = {key: bool(value[1]) for key, value in known.items()}
-            detached_gone = float(usage.detached_gone)
-        for key in list(self._last_children):
-            if key not in members:
-                gone = self._last_children.pop(key)
-                if key in self._detached_keys:
-                    self._detached_children_gone += gone
-                self._detached_keys.discard(key)
-        for key, is_attached in attached.items():
-            if is_attached:
-                self._detached_keys.discard(key)
-            else:
-                self._detached_keys.add(key)
-        for key in members:  # what each process's reaped children used: workers born and gone between looks
+            parents = dict(cast(dict[tuple[int, str], int], getattr(usage, "parents", {})))
+        gone_keys = [key for key in self._last_total if key not in members]
+        for key in gone_keys:
+            last_total = self._last_total.pop(key)
+            self._last_children.pop(key, None)
+            seen_anc: set[tuple[int, str]] = {key}
+            ancestor = self._parent_keys.get(key)
+            has_live_ancestor = False
+            while ancestor is not None and ancestor not in seen_anc:
+                if ancestor in members:
+                    has_live_ancestor = True
+                    break
+                seen_anc.add(ancestor)
+                ancestor = self._parent_keys.get(ancestor)
+            if not has_live_ancestor:
+                self._roots_gone += last_total
+        for key in gone_keys:
+            self._parent_keys.pop(key, None)
+        pid_to_key = {key[0]: key for key in members}
+        for key in members:
+            ppid = parents.get(key)
+            self._parent_keys[key] = pid_to_key.get(ppid) if ppid is not None else None
+        # Add each process's reaped children CPU: workers born and gone between looks.
+        for key, own in list(members.items()):
             children = _platform.children_cpu(key[0])
             if children is not None:
                 self._last_children[key] = max(self._last_children.get(key, 0.0), children)
             else:
                 children = self._last_children.get(key)
-            if children is not None:
-                members[key] += children
-        cumulative = detached_gone + self._detached_children_gone + sum(members.values())
+            total = own + (children if children is not None else 0.0)
+            members[key] = total
+            self._last_total[key] = total
+        cumulative = self._roots_gone + sum(members.values())
         with self.lock:
             if self._prev_moment is None:
                 self._prev_moment = moment

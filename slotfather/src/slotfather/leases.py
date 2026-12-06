@@ -593,12 +593,13 @@ def release(path: Path, count: int, status: int | None, usage: dict[str, Any] | 
             from . import runtype as _runtype
             needed = _runtype.slots_for(over_facts["peak"], cores_val / cap_val, cap_val)
         suffix = f" or ask -n {needed} (--cores auto)" if needed > over_facts["count"] else ""
-        print(
-            f"slot: warning: {label} used peak {over_facts['peak']:.1f} cores "
-            f"(mean {over_facts['mean']:.1f}, over {held_str}-core budget for {dur_str}) "
-            f"on {over_facts['count']} slot(s); cap concurrency to $SLOTFATHER_LEASE_CORES{suffix}",
-            file=sys.stderr, flush=True,
-        )
+        with contextlib.suppress(OSError):
+            print(
+                f"slot: warning: {label} used peak {over_facts['peak']:.1f} cores "
+                f"(mean {over_facts['mean']:.1f}, over {held_str}-core budget for {dur_str}) "
+                f"on {over_facts['count']} slot(s); cap concurrency to $SLOTFATHER_LEASE_CORES{suffix}",
+                file=sys.stderr, flush=True,
+            )
     if item is not None and item.get("run_key"):
         from . import runtype as _runtype
         _runtype.after_release(directory, item)  # outliers and trends, outside the queue lock

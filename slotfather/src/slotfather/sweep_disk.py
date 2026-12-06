@@ -23,6 +23,7 @@ import contextlib
 import datetime
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -179,7 +180,14 @@ def spawnfather_entries(run: Run = subprocess.run) -> list[dict[str, Any]]:
         return []
     if not isinstance(parsed, dict):
         return []
-    raw_entries = cast(dict[str, Any], parsed).get("entries")
+    parsed_dict = cast(dict[str, Any], parsed)
+    raw_at = parsed_dict.get("at")
+    listing_at: float | None = None
+    if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool):
+        at_val = float(raw_at)
+        if math.isfinite(at_val):
+            listing_at = at_val
+    raw_entries = parsed_dict.get("entries")
     if not isinstance(raw_entries, list):
         return []
     active: list[dict[str, Any]] = []
@@ -192,6 +200,24 @@ def spawnfather_entries(run: Run = subprocess.run) -> list[dict[str, Any]]:
             continue
         entry_id = entry.get("id")
         if isinstance(entry_id, str) and entry_id:
+            if listing_at is not None:
+                raw_created = entry.get("created")
+                has_created = (
+                    isinstance(raw_created, (int, float))
+                    and not isinstance(raw_created, bool)
+                    and math.isfinite(float(raw_created))
+                )
+                raw_age = entry.get("age")
+                if (
+                    not has_created
+                    and isinstance(raw_age, (int, float))
+                    and not isinstance(raw_age, bool)
+                ):
+                    age_val = float(raw_age)
+                    if math.isfinite(age_val) and age_val >= 0:
+                        entry = {**entry, "created": listing_at - age_val}
+                if "at" not in entry:
+                    entry = {**entry, "at": listing_at}
             active.append(entry)
     return active
 

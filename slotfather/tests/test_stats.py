@@ -198,8 +198,20 @@ class StatsTests(SlotCase):
         self.assertEqual(0, by_label["old"]["over_cores_runs"])
         self.assertEqual(9.4, by_label["burst"]["cores_peak"])
         self.assertEqual(1, by_label["burst"]["over_cores_runs"])
+        self.assertEqual(6.0, by_label["sustained"]["cores_peak"])
         self.assertEqual(1, by_label["sustained"]["over_cores_runs"])
         self.assertIn("over-cores runs: 2 of 3 measured, peak 9.4 cores", self.stats())
+
+        # Mixed history without burst: overall cores_peak uses pre-#260 sustained mean (6.0), never < cores (4.0)
+        self.write("history.jsonl", [
+            v2("ok", "make test", 1, 0, 20, 40.0, cores_peak=2.5),
+            v2("sustained", "npx playwright test", 1, 0, 20, 120.0),
+        ])
+        mixed = json.loads(self.stats("--json"))
+        self.assertEqual(6.0, mixed["overall"]["cores_peak"])
+        mixed_by_label = {g["label"]: g for g in mixed["groups"]}
+        self.assertEqual(6.0, mixed_by_label["sustained"]["cores_peak"])
+        self.assertIn("over-cores runs: 1 of 2 measured, peak 6.0 cores", self.stats())
 
 
 class KindTests(unittest.TestCase):

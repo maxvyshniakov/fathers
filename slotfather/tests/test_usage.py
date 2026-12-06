@@ -366,6 +366,37 @@ class WatchTests(unittest.TestCase):
             self.assertNotIn("cores_peak", plain)
             self.assertNotIn("over_cores_s", plain)
 
+    def test_watch_does_not_double_count_sampled_child_reaped_by_detached_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            usage = sf_usage.TreeUsage(100, SINCE, uid=UID)
+            watch = sf_usage.Watch(usage, directory, entry=None, over_limit=4.5)
+            # Detached parent 200 (ppid=1) has sampled child 201 (ppid=200, cpu=5.0) and grandchild 202 (cpu=2.0)
+            usage.members[(200, lstart(0))] = [1.0, False]
+            usage.members[(201, lstart(0))] = [5.0, False]
+            usage.members[(202, lstart(0))] = [2.0, False]
+            tables = [
+                (SINCE + 0.0, {100: row(HOLDER, 0.0), 200: row(1, 1.0), 201: row(200, 5.0), 202: row(201, 2.0)}),
+                # Both 202 and 201 exit and are reaped into 200's children_cpu=7.0; zero new CPU work
+                (SINCE + 3.0, {100: row(HOLDER, 0.0), 200: row(1, 1.0)}),
+            ]
+            children_seq: list[dict[int, float | None]] = [
+                {100: 0.0, 200: 0.0, 201: 0.0, 202: 0.0},
+                {100: 0.0, 200: 7.0},
+            ]
+            idx = 0
+
+            def fake_children(pid: int) -> float | None:
+                return children_seq[idx].get(pid)
+
+            with mock.patch.object(sf_platform, "children_cpu", side_effect=fake_children):
+                for i, (moment, table) in enumerate(tables):
+                    idx = i
+                    usage.observe(moment, table)
+                    watch.record_idle()
+            self.assertEqual(0.0, watch.cores_peak)
+            self.assertEqual(0, watch.over_cores_samples)
+
     def test_watch_single_sample_blip_does_not_accumulate_sustained_over_cores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = pathlib.Path(tmp)

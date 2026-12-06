@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 from typing import Any
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
 import eventcheck
@@ -64,6 +65,11 @@ class CoreArithmeticTests(unittest.TestCase):
         # Sustained: mean 6.0 (>= 4.5 limit) over 10s, even without over_cores_samples
         sustained = sf_state.over_cores_facts(line("s-1", 1, 60.0, wall=10.0))
         self.assertEqual({"count": 1, "held": 3.0, "mean": 6.0, "peak": 6.0, "over_seconds": 10.0}, sustained)
+        # Sustained + short 1-sample blip: over_seconds uses held_wall (10.0), not sub-5s over_cores_s (0.8)
+        sustained_blip = sf_state.over_cores_facts(line(
+            "s-2", 1, 60.0, wall=10.0, cores_peak=8.0, over_cores_s=0.8, over_cores_samples=1,
+        ))
+        self.assertEqual({"count": 1, "held": 3.0, "mean": 6.0, "peak": 8.0, "over_seconds": 10.0}, sustained_blip)
         # 1-sample blip or < 5s stays silent
         self.assertIsNone(sf_state.over_cores_facts(line(
             "blip", 1, 100.0, wall=100.0, cores_peak=8.0, over_cores_s=6.0, over_cores_samples=1,
@@ -254,6 +260,37 @@ class CoreWeightTests(SlotCase):
         )
         queue_log = (self.state / "queue.log").read_text()
         self.assertEqual(2, queue_log.count(" over-cores: "))
+
+    def test_release_suppresses_broken_pipe_on_stderr_and_still_runs_after_release(self):
+        (self.state / "queue").mkdir(parents=True, exist_ok=True)
+        pid = os.getpid()
+        path = self.state / "queue" / f"0000000002-{pid}.json"
+        entry = sf_entry.new_request(
+            pid, "start", 1, "broken-stderr", "cargo test", "/work", "2026-12-06T00:00:00Z", "normal", "id-broken",
+        )
+        entry["run_key"] = "test · cargo"
+        sf_entry.to_held(entry, "2026-12-06T00:00:01Z", 1_800_000_000.0)
+        sf_state.write(path, entry)
+
+        class BrokenStderr(io.StringIO):
+            def flush(self) -> None:
+                raise BrokenPipeError("broken pipe")
+
+        called: list[str] = []
+
+        def record_after(_directory: Any, item: dict[str, Any]) -> None:
+            called.append(str(item.get("label")))
+
+        old_env = dict(os.environ)
+        try:
+            os.environ.update(self.env)
+            with contextlib.redirect_stderr(BrokenStderr()), \
+                    mock.patch("slotfather.runtype.after_release", side_effect=record_after):
+                sf_leases.release(path, 1, 0, {"cpu": 60.0, "wall": 10.0, "cores_peak": 6.0}, held=True)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertEqual(["broken-stderr"], called)
 
 
 if __name__ == "__main__":

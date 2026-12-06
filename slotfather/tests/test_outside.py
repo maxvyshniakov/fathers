@@ -290,6 +290,41 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual({800: "spawnfather sf-1", 801: "spawnfather"}, by_pid)
         self.assertEqual({800: "spawnfather sf-1", 801: "spawnfather"}, by_group)
 
+    def test_spawn_owners_skips_foreign_pgid_resource_zero_procs_and_recycled_pids(self) -> None:
+        procs = table(
+            proc(1, 0, "/sbin/launchd"),
+            proc(205, 1, "node owned.js", 60.0, pgid=50),
+            proc(206, 1, "node foreign.js", 60.0, pgid=50),
+            proc(600, 1, "node recycled.js", 60.0, pgid=600),
+            proc(700, 1, "node resource.js", 60.0, pgid=700),
+            proc(800, 1, "node gone.js", 60.0, pgid=800),
+            proc(900, 1, "node null-procs.js", 60.0, pgid=900),
+        )
+        entries: Any = [
+            {"id": "adopt-nonleader", "state": "running", "mode": "adopted", "pid": 205, "pgid": 50, "processes": 1},
+            {"id": "res-only", "state": "running", "mode": "resource", "pid": 700, "pgid": 700, "processes": 1},
+            {"id": "zero-procs", "state": "running", "mode": "detached", "pid": 800, "pgid": 800, "processes": 0},
+            {"id": "null-procs", "state": "running", "mode": "detached", "pid": 900, "pgid": 900, "processes": None},
+            {"id": "recycled", "state": "running", "mode": "detached", "at": SINCE + 36000.0, "age": 36000.0,
+             "pid": 600, "pgid": 600, "processes": 1},
+        ]
+        # Without procs: non-leader adopt keeps pid only (no foreign pgid=50); resource, zero, null-procs skipped
+        by_pid, by_group = sf_outside.spawn_owners(entries)
+        self.assertEqual({205: "spawnfather adopt-nonleader", 600: "spawnfather recycled"}, by_pid)
+        self.assertEqual({600: "spawnfather recycled"}, by_group)
+        # With procs: recycled pid 600 (started at SINCE+5, entry created 35900s earlier) is also rejected
+        entries_recycled: Any = [
+            {"id": "adopt-nonleader", "state": "running", "mode": "adopted", "pid": 205, "pgid": 50, "processes": 1},
+            {"id": "res-only", "state": "running", "mode": "resource", "pid": 700, "pgid": 700, "processes": 1},
+            {"id": "zero-procs", "state": "running", "mode": "detached", "pid": 800, "pgid": 800, "processes": 0},
+            {"id": "null-procs", "state": "running", "mode": "detached", "pid": 900, "pgid": 900, "processes": None},
+            {"id": "recycled", "state": "running", "mode": "detached", "at": SINCE + 100.0, "age": 36000.0,
+             "pid": 600, "pgid": 600, "processes": 1},
+        ]
+        by_pid2, by_group2 = sf_outside.spawn_owners(entries_recycled, procs, moment=SINCE + 100.0)
+        self.assertEqual({205: "spawnfather adopt-nonleader"}, by_pid2)
+        self.assertEqual({}, by_group2)
+
 
 class SpawnfatherTests(unittest.TestCase):
     def test_a_holder_asks_spawnfather_at_most_once_a_minute(self) -> None:
