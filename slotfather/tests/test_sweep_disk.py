@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -300,6 +301,37 @@ class ScratchCachesAndLowDiskTests(FakeCLICase):
         self.assertFalse(s_remove.exists(), "eligible scratchpad session removed")
         for kept in (s_young, s_small, s_proc, s_sf):
             self.assertTrue(kept.exists(), f"{kept} must remain untouched")
+
+    def test_spawnfather_entries_honors_env_isolation_states_and_failures(self) -> None:
+        # Install a real fake spawnfather on PATH; $SLOTFATHER_SPAWNFATHER pointing elsewhere must NOT fall back.
+        sf_payload = {"v": 1, "entries": [
+            {"id": "sf-run", "state": "running"},
+            {"id": "sf-start", "state": "starting"},
+            {"id": "sf-reap", "state": "reaping"},
+            {"id": "sf-done", "state": "reaped"},
+            {"id": "", "state": "running"},
+        ]}
+        write_cli(self.bin_dir, "spawnfather", f"print({json.dumps(json.dumps(sf_payload))})\n")
+        with mock.patch.dict(os.environ, {"SLOTFATHER_SPAWNFATHER": str(self.tmp / "missing-sf")}):
+            self.assertEqual([], sf_disk.spawnfather_entries())
+        # Without SLOTFATHER_SPAWNFATHER, PATH spawnfather is consulted and keeps running/starting/reaping.
+        found = sf_disk.spawnfather_entries()
+        self.assertEqual(["sf-run", "sf-start", "sf-reap"], [e["id"] for e in found])
+        # Bad JSON and TimeoutExpired return [].
+        calls: list[dict[str, Any]] = []
+
+        def fake_bad_json(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append({"argv": argv, **kwargs})
+            return subprocess.CompletedProcess(argv, 0, "{bad json", "")
+
+        self.assertEqual([], sf_disk.spawnfather_entries(run=fake_bad_json))
+        self.assertEqual(subprocess.DEVNULL, calls[0]["stdin"])
+        self.assertEqual(5.0, calls[0]["timeout"])
+
+        def fake_timeout(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        self.assertEqual([], sf_disk.spawnfather_entries(run=fake_timeout))
 
     def test_package_caches_report_above_threshold_and_prune_uv_and_brew_below_threshold(self) -> None:
         cache_home = Path(os.environ["SLOTFATHER_SWEEP_CACHE_HOME"])

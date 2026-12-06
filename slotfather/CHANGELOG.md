@@ -6,6 +6,11 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `slotfather sweep` consults running Spawnfather entries (`spawnfather list --json`, honoring
+  `$SLOTFATHER_SPAWNFATHER` once per sweep) during planning and spares their leader PID, process group (`pgid`), and
+  descendants across `removed`, `orphan`, and `dev-server` in both dry-run and `--live` sweeps (`action: "spared"`,
+  `spawnfather_entry`, and reason naming the entry id; `stops_by: null` when nothing needs reaping) (fathers#31).
+
 - Post-release `over-cores` warning, structured event, and burst accounting (fathers#260): `usage.Watch` tracks
   monotonic peak and over-budget CPU rates (`cores_peak`, `over_cores_s`, `over_cores_samples`) from its existing
   process-tree samples with zero extra `ps`/`libproc` calls; when a released, non-session, partial-capacity lease
