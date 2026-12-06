@@ -31,7 +31,7 @@ from typing import Any, cast
 
 from .config import Config
 from .errors import LaneError
-from .gitops import git
+from .gitops import git, normalize_tmpdir
 
 ROLE_TIMEOUT = 15
 REVIEW_TIMEOUT = 30 * 60
@@ -864,7 +864,7 @@ def _role(project: Config, family: str | None, evidence: dict[str, Any]) -> Role
         return None
     command, models = found
     argv = [command, "review", *(["--implementer-family", family] if family else []), "--json"]
-    env = dict(os.environ, MASTACK_MODELS=str(models))
+    env = normalize_tmpdir(dict(os.environ, MASTACK_MODELS=str(models)))
     try:
         done = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=ROLE_TIMEOUT,
                               stdin=subprocess.DEVNULL)

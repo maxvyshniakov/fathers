@@ -26,7 +26,7 @@ import uuid
 from . import config, history, host, journal, plan, settings, slots, state, worktrees
 from . import results as result_store
 from .errors import LaneError
-from .gitops import git
+from .gitops import git, normalize_tmpdir
 from .state import Record
 
 Rows = list[dict[str, Any]]
@@ -340,8 +340,8 @@ def verify_env(label: str, phase: str, *, project: config.Config = config.DEFAUL
     metadata naming the phase, the priority's source and what the caller adds (lane, check, sha)."""
     priority, source = slots.phase_priority(phase, project=project)
     tags: dict[str, Any] = {"phase": phase, **slots.priority_meta(priority, source), **meta}
-    return dict(os.environ, **slots.queue_environment(label, priority, project=project,
-                                                      ticket=ticket, min_jobs=min_jobs, **tags))
+    return normalize_tmpdir(dict(os.environ, **slots.queue_environment(label, priority, project=project,
+                                                                       ticket=ticket, min_jobs=min_jobs, **tags)))
 
 
 def report_jobs(report: dict[str, Any] | None) -> int | None:
@@ -973,15 +973,20 @@ def run_smoke(
     label: str,
     slots_override: int | None,
     toolchain: Any,
+    lane_plan: dict[str, Any] | None = None,
 ) -> SmokeTuple:
     """Run a post-merge smoke's suites (land's, or recheck's) in its checkout: (the jobs decision, suite results,
     check results, triage, the verified-tree stamp, green or red)."""
     if not suites:
         decision: dict[str, Any] = {"jobs": 0, "reason": "nothing to run"}
         return decision, [], {}, None, stamp_result("", False), "green"
-    decision = host.given_jobs(slots_override, "--slots") if slots_override else host.post_merge_jobs(
-        host.host(store.project)
-    )
+    if slots_override:
+        decision = host.given_jobs(slots_override, "--slots")
+    else:
+        min_slots, min_for = plan.required_min_slots(
+            lane_plan or {}, selected, suites, project=store.project,
+        )
+        decision = host.post_merge_jobs(host.host(store.project), minimum=min_slots, min_for=min_for)
     slots.warn_outer_lease("land", decision["jobs"], prog=store.prog)
     ids = None if selected is None else [c for s in suites for c in selected[s]]
     selection = Selection.checks(ids) if ids is not None else Selection.suites(suites)

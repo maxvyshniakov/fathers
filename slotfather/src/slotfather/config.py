@@ -250,6 +250,10 @@ class SlotError(Exception):
     pass
 
 
+class SlotNotFound(SlotError):
+    """The named request, session or pid does not exist (exit 6, docs/cli.md)."""
+
+
 class SlotTimeout(SlotError):
     pass
 

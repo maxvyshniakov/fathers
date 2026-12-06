@@ -26,10 +26,11 @@ from fathers_common.reviews import (
 
 from . import config, review_record, state
 from .errors import LaneError
-from .gitops import git, main_checkout, worktree_list
+from .gitops import git, git_ok, main_checkout, normalize_tmpdir, worktree_list
 
 GATE_WORKTREE = "batch-gate"
 SMOKE_WORKTREE = "smoke"
+BUN_INSTALL_TIMEOUT = 120
 
 
 def worktrees_root_from_main(main: str, project: config.Config | None = None) -> Path:
@@ -39,6 +40,92 @@ def worktrees_root_from_main(main: str, project: config.Config | None = None) ->
 
 def worktrees_root(common: str, project: config.Config | None = None) -> Path:
     return worktrees_root_from_main(main_checkout(common), project)
+
+
+def ensure_claude_excluded(common: str, worktree_path: str | Path) -> bool:
+    """When `worktree_path` lives under `<main>/.claude/worktrees/`, ensure `.claude/worktrees/` is listed in
+    `<common>/info/exclude` (unless already ignored by Git) so `git status` and publish checks do not report
+    managed worktrees as untracked without hiding `.claude/` files outside `worktrees/`."""
+    main = Path(os.path.realpath(main_checkout(common)))
+    claude_worktrees = main / ".claude" / "worktrees"
+    try:
+        Path(os.path.realpath(worktree_path)).relative_to(claude_worktrees)
+    except ValueError:
+        return False
+    if git_ok(str(main), "check-ignore", "-q", ".claude/worktrees/"):
+        return False
+    exclude = Path(common) / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    entries = {line.strip() for line in existing.splitlines() if line.strip() and not line.lstrip().startswith("#")}
+    if entries & {".claude/worktrees/", ".claude/worktrees", "/.claude/worktrees/", "/.claude/worktrees"}:
+        return False
+    prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+    with open(exclude, "a", encoding="utf-8") as handle:
+        handle.write(f"{prefix}.claude/worktrees/\n")
+    return True
+
+
+def sync_bun_lock(
+    worktree: str,
+    old_rev: str | None,
+    new_rev: str,
+    *,
+    bun_cmd: str | None = None,
+    timeout: float = BUN_INSTALL_TIMEOUT,
+) -> str:
+    """When `bun.lock` changed between `old_rev` and `new_rev` in `worktree` and `node_modules/` exists there,
+    run `bun install --frozen-lockfile` (or warn if `bun` is absent, fails, or times out) so subsequent builds do not
+    fail on stale `node_modules`. All messages go to stderr so `--json` stdout stays clean. Returns `"skipped"`,
+    `"installed"`, or `"warned"`."""
+    if not old_rev or old_rev == new_rev:
+        return "skipped"
+    wt = Path(worktree)
+    if not (wt / "bun.lock").is_file() or not (wt / "node_modules").is_dir():
+        return "skipped"
+    changed = git(
+        worktree, "-c", "core.quotePath=false", "diff", "--name-only", f"{old_rev}..{new_rev}", "--", "bun.lock",
+        check=False,
+    )
+    if not changed:
+        return "skipped"
+    bun = bun_cmd or shutil.which("bun")
+    if not bun:
+        print(
+            f"lane: warning: bun.lock changed in {worktree} and node_modules exists, but bun is not on PATH; "
+            "run 'bun install --frozen-lockfile' before building",
+            file=sys.stderr,
+            flush=True,
+        )
+        return "warned"
+    try:
+        result = subprocess.run(
+            [bun, "install", "--frozen-lockfile"],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            env=normalize_tmpdir(),
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(
+            f"lane: warning: bun.lock changed in {worktree}, but 'bun install --frozen-lockfile' failed: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return "warned"
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()[:3]
+        summary = " | ".join(detail) if detail else f"exit {result.returncode}"
+        print(
+            f"lane: warning: bun.lock changed in {worktree}, but 'bun install --frozen-lockfile' failed "
+            f"(exit {result.returncode}): {summary}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return "warned"
+    print(f"lane: bun.lock changed in {worktree}; ran bun install --frozen-lockfile", file=sys.stderr, flush=True)
+    return "installed"
 
 
 def linked_worktree_paths(worktree: Any) -> set[str]:
@@ -102,10 +189,13 @@ def smoke_checkout(common: str, merge: str, project: config.Config = config.DEFA
         index += 1
     try:
         if path in listed:
+            prev_head = git(path, "rev-parse", "HEAD", check=False) or None
             git(path, "checkout", "-q", "--force", "--detach", merge)
             # Untracked files an earlier smoke left; ignored build output stays warm.
             git(path, "clean", "-fdq")
+            sync_bun_lock(path, prev_head, merge)
         else:
+            ensure_claude_excluded(common, path)
             git(main, "worktree", "add", "-q", "--detach", path, merge)
         yield path
     finally:
@@ -119,10 +209,13 @@ def gate_worktree(common: str, sha: str, project: config.Config = config.DEFAULT
     path = os.path.realpath(worktrees_root(common, project) / GATE_WORKTREE)
     if path in {w["path"] for w in worktree_list(main)}:
         # The gate worktree belongs to promote: reset whatever a previous run left in tracked files.
+        prev_head = git(path, "rev-parse", "HEAD", check=False) or None
         git(path, "checkout", "-q", "--force", "--detach", sha)
+        sync_bun_lock(path, prev_head, sha)
     elif os.path.exists(path):
         raise LaneError(f"{path} exists but is not a worktree of {main}; move it aside")
     else:
+        ensure_claude_excluded(common, path)
         git(main, "worktree", "add", "-q", "--detach", path, sha)
     return path
 

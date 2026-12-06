@@ -15,6 +15,7 @@ of starting it. Mastack's `role` command, beside the models file, chooses the re
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -43,6 +44,7 @@ from . import (
     postmerge,
     receipts,
     review_class,
+    review_gate,
     review_record,
     review_recover,
     reviewer,
@@ -51,8 +53,8 @@ from . import (
     state,
     worktrees,
 )
-from .errors import LaneError
-from .gitops import common_dir, current_branch, dirty, git, git_ok, main_checkout
+from .errors import LaneError, LaneUsageError
+from .gitops import common_dir, current_branch, dirty, git, git_ok, main_checkout, normalize_tmpdir
 from .state import Record
 from .verify import terminable
 
@@ -115,7 +117,10 @@ def valid_fix_parents(record: Record, store: state.Store) -> Iterator[str]:
 
 
 def review_exemption(record: Record, store: state.Store | None = None) -> str | None:
-    ex = review_class.exemption(record, store)
+    effective_cls: str | None = None
+    if not isinstance(record.get("landed"), dict) and review_class.declared_class(record) in ("none", "evidence"):
+        effective_cls = _effective_lane_review_class(record, store)
+    ex = review_class.exemption(record, store, effective_class=effective_cls)
     return ex.message if ex is not None else None
 
 
@@ -617,7 +622,9 @@ def self_argv(project: config.Config = config.DEFAULT) -> list[str]:
 def self_env(**extra: str) -> dict[str, str]:
     package_parent = str(Path(__file__).resolve().parent.parent)
     python_path = os.environ.get("PYTHONPATH")
-    return dict(os.environ, PYTHONPATH=package_parent + (os.pathsep + python_path if python_path else ""), **extra)
+    return normalize_tmpdir(
+        dict(os.environ, PYTHONPATH=package_parent + (os.pathsep + python_path if python_path else ""), **extra)
+    )
 
 
 def spawn_review(
@@ -991,7 +998,7 @@ def _effective_lane_review_class(record: Record, store: state.Store | None = Non
                     if review_class.CLASS_RANK[declared] >= review_class.CLASS_RANK[req.min_class]
                     else req.min_class
                 )
-        except LaneError:
+        except (LaneError, KeyError):
             pass
     return declared
 
@@ -1024,27 +1031,29 @@ def recorded_verdict(args: Any) -> RecordedVerdict:
     raw_ref: str | None = getattr(args, "ref", None)
     raw_note: str | None = getattr(args, "note", None)
     if verdict is not None and verdict not in RECORD_VERDICTS:
-        raise LaneError(f"--verdict {verdict!r}: use {' or '.join(RECORD_VERDICTS)}")
+        raise LaneUsageError(f"--verdict {verdict!r}: use {' or '.join(RECORD_VERDICTS)}")
     ref = raw_ref.strip() if raw_ref is not None else None
     if ref is not None and (not ref or len(ref) > MAX_REF or any(not c.isprintable() for c in ref)):
-        raise LaneError(f"--ref: give one printable line of at most {MAX_REF} characters (a URL or thread link)")
+        raise LaneUsageError(f"--ref: give one printable line of at most {MAX_REF} characters (a URL or thread link)")
     note = raw_note.strip() if raw_note is not None else None
     if note is not None and (not note or len(note) > MAX_NOTE):
-        raise LaneError(f"--note: give a non-blank summary of at most {MAX_NOTE} characters")
+        raise LaneUsageError(f"--note: give a non-blank summary of at most {MAX_NOTE} characters")
     if note is not None and any(not c.isprintable() for c in note.splitlines()[0]):
-        raise LaneError("--note: first line must contain only printable characters")
+        raise LaneUsageError("--note: first line must contain only printable characters")
     record_file: Any = getattr(args, "record", None)
     if record_file is True and verdict is None:
-        raise LaneError("--record without a report FILE requires --verdict approve|changes_requested")
+        raise LaneUsageError("--record without a report FILE requires --verdict approve|changes_requested")
     if record_file is True and verdict == "changes_requested" and note is None:
-        raise LaneError("--verdict changes_requested without a report FILE requires --note <the requested changes>")
+        raise LaneUsageError(
+            "--verdict changes_requested without a report FILE requires --note <the requested changes>"
+        )
     return RecordedVerdict(verdict, ref, note)
 
 
 def _external_meta(alias: str, project: config.Config) -> dict[str, Any]:
     cleaned_alias = alias.strip()
     if not cleaned_alias or cleaned_alias.lower() == "both":
-        raise LaneError("--record requires a concrete --reviewer <alias> (not blank or 'both')")
+        raise LaneUsageError("--record requires a concrete --reviewer <alias> (not blank or 'both')")
     resolved = reviewer.resolve_reviewer(cleaned_alias, project)
     if resolved is not None:
         return {
@@ -1056,8 +1065,10 @@ def _external_meta(alias: str, project: config.Config) -> dict[str, Any]:
             "options": resolved.options,
         }
     if not EXTERNAL_REVIEWER.fullmatch(cleaned_alias):
-        raise LaneError(f"--reviewer {cleaned_alias!r}: an external reviewer's name is letters, digits and . _ + - "
-                        "(at most 64), such as claude-fable-5-2")
+        raise LaneUsageError(
+            f"--reviewer {cleaned_alias!r}: an external reviewer's name is letters, digits and . _ + - "
+            "(at most 64), such as claude-fable-5-2"
+        )
     return {
         "reviewer": cleaned_alias,
         "model": cleaned_alias,
@@ -1098,7 +1109,7 @@ def _read_external_report(
     meta = _external_meta(alias, project)
     if report_path is True or not report_path:
         if given.verdict is None:
-            raise LaneError("--record without a report FILE requires --verdict approve|changes_requested")
+            raise LaneUsageError("--record without a report FILE requires --verdict approve|changes_requested")
         text, findings = _verdict_report(given, meta, tip=expected_tip, tree=expected_tree)
         return text, findings, meta
     path = Path(report_path)
@@ -1291,7 +1302,7 @@ def audit_lane(args: Any, store: state.Store) -> int:
     if record_file:
         alias = getattr(args, "reviewer", None)
         if not alias:
-            raise LaneError("--record requires --reviewer <alias>")
+            raise LaneUsageError("--record requires --reviewer <alias>")
         tree = git(main, "rev-parse", tip + "^{tree}")
         completed = _record_external_review(
             store, label, fields, base=base, tip=tip, tree=tree,
@@ -1381,7 +1392,7 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     fathers#256). Bound to the lane's tip and tree like a review lanefather ran: a later commit makes it stale."""
     alias = getattr(args, "reviewer", None)
     if not alias or not str(alias).strip():
-        raise LaneError("--record requires --reviewer <alias>")
+        raise LaneUsageError("--record requires --reviewer <alias>")
     _external_meta(str(alias), store.project)
     given = recorded_verdict(args)
     record = store.load(args.id)
@@ -1483,7 +1494,81 @@ def record_lane_review(args: Any, store: state.Store) -> int:
     return 0
 
 
+def _review_json_payload(
+    lane_id: str,
+    rev: review_record.ReviewRecord,
+    *,
+    prog: str = "lanefather",
+    exempt_reason: str | None = None,
+) -> dict[str, Any]:
+    """Version-1 JSON summary for `lanefather review <id> [--show] --json`."""
+    raw = rev.raw or {}
+    verdict = rev.verdict
+    _status_word, summary_text = rev.summary(prog=prog)
+    verdict_name = type(verdict).__name__.lower()
+    allows_promote = rev.allows_promote
+    if isinstance(verdict, review_record.Absent):
+        if exempt_reason:
+            status = "exempt"
+            verdict_name = "exempt"
+            summary_text = f"exempt ({exempt_reason})"
+            allows_promote = True
+        else:
+            status = "none"
+    elif isinstance(verdict, review_record.Exempt):
+        status = "exempt"
+    elif isinstance(verdict, review_record.Running):
+        status = "running"
+    elif isinstance(verdict, review_record.Died):
+        status = "died"
+    elif isinstance(verdict, review_record.Failed):
+        status = "failed"
+    elif isinstance(verdict, review_record.PartialEvidence):
+        status = "partial_evidence"
+    elif isinstance(verdict, review_record.PartialPanel):
+        status = "partial_panel"
+    elif isinstance(verdict, review_record.Stale):
+        status = "stale"
+    else:
+        status = "finished"
+    payload: dict[str, Any] = {
+        "v": 1,
+        "lane": lane_id,
+        "status": status,
+        "verdict": verdict_name,
+        "summary": summary_text,
+        "allows_promote": allows_promote,
+        "findings": list(rev.findings),
+    }
+    for key in ("model", "reviewer", "output"):
+        value = raw.get(key)
+        if isinstance(value, str) and value:
+            payload[key] = value
+    return payload
+
+
+def show_review(args: Any, store: state.Store) -> int:
+    """`lanefather review <id> --show [--json]`: read-only display of existing review; never launches a run."""
+    as_json = getattr(args, "json", False) is True
+    record = store.load(args.id)
+    existing = review_record.ReviewRecord.load(store, args.id, record=record)
+    if as_json:
+        exempt = review_exemption(record, store) if isinstance(existing.verdict, review_record.Absent) else None
+        print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog, exempt_reason=exempt)))
+        return 0
+    if isinstance(existing.verdict, review_record.Absent):
+        exempt = review_exemption(record, store)
+        if exempt:
+            print(f"Review of {args.id}: exempt ({exempt})")
+        else:
+            print(f"Review of {args.id}: none (run {store.prog} review {args.id} to start one)")
+        return 0
+    print("\n".join(review_lines(existing, record=record, prog=store.prog)))
+    return 0
+
+
 def review_lane(args: Any, store: state.Store) -> int:
+    as_json = getattr(args, "json", False) is True
     record = store.load(args.id)
     existing = review_record.ReviewRecord.load(store, args.id, record=record)
     verdict = existing.verdict
@@ -1493,7 +1578,10 @@ def review_lane(args: Any, store: state.Store) -> int:
                 isinstance(verdict.delta, review_record.Running) and verdict.delta.pid != os.getpid()
             )
             if delta_elsewhere and not args.force_reason:
-                print("\n".join(review_lines(existing, record=record, prog=store.prog)))
+                if as_json:
+                    print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+                else:
+                    print("\n".join(review_lines(existing, record=record, prog=store.prog)))
                 return 0
             if not args.force_reason:
                 if not _can_delta_review(record, verdict.reviewed_tip, verdict.landed_tip):
@@ -1502,27 +1590,36 @@ def review_lane(args: Any, store: state.Store) -> int:
                         f"ancestor of landed tip {verdict.landed_tip[:10]}; run {store.prog} review {args.id} "
                         "--force-reason <why> to review the whole lane again"
                     )
-                completed = perform_delta_review(
-                    store,
-                    record,
-                    verdict.reviewed_tip,
-                    verdict.landed_tip,
-                    reviewers=asked_reviewers(args, store.project),
-                )
-                print("\n".join(review_lines(completed, record=record, prog=store.prog)))
+                with state.quiet_stdout() if as_json else contextlib.nullcontext():
+                    completed = perform_delta_review(
+                        store,
+                        record,
+                        verdict.reviewed_tip,
+                        verdict.landed_tip,
+                        reviewers=asked_reviewers(args, store.project),
+                    )
+                if as_json:
+                    print(json.dumps(_review_json_payload(args.id, completed, prog=store.prog)))
+                else:
+                    print("\n".join(review_lines(completed, record=record, prog=store.prog)))
                 if isinstance(completed.verdict, review_record.PartialPanel):
-                    print(f"Lane {args.id}: {completed.summary()[1]}")
+                    if not as_json:
+                        print(f"Lane {args.id}: {completed.summary()[1]}")
                     return 1
                 if not isinstance(completed.verdict, (review_record.Unmarked, review_record.Complete)):
                     return 1
                 if completed.allows_promote:
-                    done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
+                    with state.quiet_stdout() if as_json else contextlib.nullcontext():
+                        done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
                 return 0
         elif not args.force_reason:
-            print("\n".join(review_lines(existing, record=record, prog=store.prog)))
-            print(
-                f"Lane {args.id}'s pre-land review is stale (--force-reason reviews again, logged)"
-            )
+            if as_json:
+                print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+            else:
+                print("\n".join(review_lines(existing, record=record, prog=store.prog)))
+                print(
+                    f"Lane {args.id}'s pre-land review is stale (--force-reason reviews again, logged)"
+                )
             return 0
     # The background run land started finds its own pid in the receipt.
     elsewhere = isinstance(verdict, review_record.Running) and verdict.pid != os.getpid()
@@ -1535,6 +1632,9 @@ def review_lane(args: Any, store: state.Store) -> int:
         or elsewhere
     )
     if has_existing and not args.force_reason:
+        if as_json:
+            print(json.dumps(_review_json_payload(args.id, existing, prog=store.prog)))
+            return 1 if incomplete_panel else 0
         print("\n".join(review_lines(existing, record=record, prog=store.prog)))
         if incomplete_panel:
             print(f"Lane {args.id}: {existing.summary()[1]}")
@@ -1556,7 +1656,11 @@ def review_lane(args: Any, store: state.Store) -> int:
     exempt = review_exemption(record, store)
     if exempt and not args.force_reason:
         start_lane_review(store, record)
-        print(f"Review of {args.id}: exempt ({exempt})")
+        if as_json:
+            reloaded = review_record.ReviewRecord.load(store, args.id, record=record)
+            print(json.dumps(_review_json_payload(args.id, reloaded, prog=store.prog)))
+        else:
+            print(f"Review of {args.id}: exempt ({exempt})")
         return 0
     tip, base = review_range(record)
     if is_pre_land and tip == base:
@@ -1573,35 +1677,41 @@ def review_lane(args: Any, store: state.Store) -> int:
         )
     # The accepted scope as the reviewer reads it, once for every panel member; the receipt keeps what was read.
     resolved = scope.resolve(record, base, store.project)
-    completed = perform_review(
-        store,
-        args.id,
-        _lane_review_fields(
-            record,
-            scope=[scope.receipt_entry(entry) for entry in resolved],
-            scope_complete=scope.complete(resolved),
-            **({"pre_land": True} if is_pre_land else {}),
-        ),
-        main_checkout(record["common_dir"]),
-        base,
-        tip,
-        scope.prompt_text(resolved),
-        family=implementer_family(store, args.id),
-        reviewers=chosen_reviewers,
-        force=bool(args.force_reason),
-        project_override=project_override,
-        record=record,
-    )
+    with state.quiet_stdout() if as_json else contextlib.nullcontext():
+        completed = perform_review(
+            store,
+            args.id,
+            _lane_review_fields(
+                record,
+                scope=[scope.receipt_entry(entry) for entry in resolved],
+                scope_complete=scope.complete(resolved),
+                **({"pre_land": True} if is_pre_land else {}),
+            ),
+            main_checkout(record["common_dir"]),
+            base,
+            tip,
+            scope.prompt_text(resolved),
+            family=implementer_family(store, args.id),
+            reviewers=chosen_reviewers,
+            force=bool(args.force_reason),
+            project_override=project_override,
+            record=record,
+        )
     if record.get("pre_land_fix"):
         record = store.update(args.id, lambda latest: latest.pop("pre_land_fix", None) is not None)
-    print("\n".join(review_lines(completed, record=record, prog=store.prog)))
+    if as_json:
+        print(json.dumps(_review_json_payload(args.id, completed, prog=store.prog)))
+    else:
+        print("\n".join(review_lines(completed, record=record, prog=store.prog)))
     if isinstance(completed.verdict, review_record.PartialPanel):
-        print(f"Lane {args.id}: {completed.summary()[1]}")
+        if not as_json:
+            print(f"Lane {args.id}: {completed.summary()[1]}")
         return 1
     if not isinstance(completed.verdict, (review_record.Unmarked, review_record.Complete)):
         return 1
     if completed.allows_promote:
-        done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
+        with state.quiet_stdout() if as_json else contextlib.nullcontext():
+            done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
     return 0
 
 
@@ -1845,9 +1955,10 @@ AREA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,44}$")
 AREA_LABEL_COLOR = "1D76DB"
 
 
-def _validate_area_name(name: str, *, context: str) -> str:
+def _validate_area_name(name: str, *, context: str, usage: bool = False) -> str:
     if not AREA_NAME_RE.fullmatch(name) or name in (".", ".."):
-        raise LaneError(
+        exc_type = LaneUsageError if usage else LaneError
+        raise exc_type(
             f"{context}: invalid area name {name!r} "
             "(1-45 chars of letters, digits, '.', '_' or '-', starting with a letter or digit)"
         )
@@ -2185,7 +2296,7 @@ def _run_overall_target(
     if record_file:
         alias = getattr(args, "reviewer", None)
         if not alias:
-            raise LaneError("--record requires --reviewer <alias>")
+            raise LaneUsageError("--record requires --reviewer <alias>")
         main = main_checkout(common)
         tree = git(main, "rev-parse", sha + "^{tree}")
         completed = _record_external_review(
@@ -2255,7 +2366,7 @@ def overall_review(args: Any, store: state.Store) -> int:
     areas_file = getattr(args, "areas", None)
     areas = _load_areas(areas_file) if areas_file else []
     raw_area_flag = getattr(args, "area", None)
-    area_flag = _validate_area_name(raw_area_flag, context="--area") if raw_area_flag else None
+    area_flag = _validate_area_name(raw_area_flag, context="--area", usage=True) if raw_area_flag else None
 
     if args.mark:
         label = _resolve_overall_mark_label(store, sha, covered_ids, paths=path_globs, area=area_flag)
@@ -2459,6 +2570,7 @@ def recover_lane_review(args: Any, store: state.Store) -> int:
 
 
 def review(args: Any, store: state.Store) -> int:
+    is_show = bool(getattr(args, "show", False))
     record_file = getattr(args, "record", None)
     is_audit = bool(getattr(args, "audit", False))
     is_recover = bool(getattr(args, "recover", False))
@@ -2471,51 +2583,72 @@ def review(args: Any, store: state.Store) -> int:
     areas_file = getattr(args, "areas", None)
     area_flag = getattr(args, "area", None)
     if not record_file and any(getattr(args, flag, None) is not None for flag in ("verdict", "ref", "note")):
-        raise LaneError("--verdict, --ref and --note go with --record")
+        raise LaneUsageError("--verdict, --ref and --note go with --record")
     if (recover_sources or recover_target or recover_range) and not is_recover:
-        raise LaneError("--source, --target and --reviewed-range go with --recover")
+        raise LaneUsageError("--source, --target and --reviewed-range go with --recover")
     if has_lanes and not args.overall:
-        raise LaneError("--lanes goes with --overall <sha>")
+        raise LaneUsageError("--lanes goes with --overall <sha>")
     if has_paths and not args.overall:
-        raise LaneError("--paths goes with --overall <sha>")
+        raise LaneUsageError("--paths goes with --overall <sha>")
     if areas_file and not args.overall:
-        raise LaneError("--areas goes with --overall <sha>")
+        raise LaneUsageError("--areas goes with --overall <sha>")
     if area_flag and not args.overall:
-        raise LaneError("--area goes with --overall <sha>")
+        raise LaneUsageError("--area goes with --overall <sha>")
     if has_paths and areas_file:
-        raise LaneError("--paths and --areas do not combine")
+        raise LaneUsageError("--paths and --areas do not combine")
     if area_flag and (has_paths or areas_file or has_lanes):
-        raise LaneError("--area does not combine with --paths, --areas or --lanes")
+        raise LaneUsageError("--area does not combine with --paths, --areas or --lanes")
     if (has_paths or areas_file) and has_lanes:
-        raise LaneError("--lanes does not combine with --paths or --areas")
+        raise LaneUsageError("--lanes does not combine with --paths or --areas")
+    as_json = bool(getattr(args, "json", False))
+    if as_json and (
+        args.overall
+        or args.mark
+        or record_file
+        or getattr(args, "compare", False)
+        or args.fix_lane
+        or is_recover
+        or is_audit
+    ):
+        raise LaneUsageError("--json is only supported for `review <id>` and `review <id> --show`")
     if args.overall:
         if args.id:
-            raise LaneError("--overall does not take a lane id")
-        if getattr(args, "compare", False) or args.fix_lane or is_audit or is_recover:
-            raise LaneError("--overall does not combine with --compare, --fix-lane, --audit or --recover")
+            raise LaneUsageError("--overall does not take a lane id")
+        if is_show or getattr(args, "compare", False) or args.fix_lane or is_audit or is_recover:
+            raise LaneUsageError("--overall does not combine with --show, --compare, --fix-lane, --audit or --recover")
         if areas_file and record_file:
-            raise LaneError("--areas does not combine with --record")
+            raise LaneUsageError("--areas does not combine with --record")
         if areas_file and args.mark:
-            raise LaneError("--areas does not combine with --mark")
+            raise LaneUsageError("--areas does not combine with --mark")
         if area_flag and record_file:
-            raise LaneError("--area does not combine with --record")
+            raise LaneUsageError("--area does not combine with --record")
         if record_file and args.mark:
-            raise LaneError("--record does not combine with --mark")
+            raise LaneUsageError("--record does not combine with --mark")
         return overall_review(args, store)
     if not args.id:
-        raise LaneError("give a lane id, or --overall <sha> --since <base>")
+        raise LaneUsageError("give a lane id, or --overall <sha> --since <base>")
+    if is_show:
+        if (
+            args.mark or getattr(args, "compare", False) or args.fix_lane or record_file
+            or is_audit or is_recover or reviewer_flag or getattr(args, "force_reason", None)
+        ):
+            raise LaneUsageError(
+                "--show is read-only and does not combine with --mark, --compare, --fix-lane, "
+                "--record, --recover, --audit, --reviewer or --force-reason"
+            )
+        return show_review(args, store)
     if is_recover and (
         args.mark or getattr(args, "compare", False) or args.fix_lane or record_file or is_audit or reviewer_flag
     ):
-        raise LaneError(
+        raise LaneUsageError(
             "--recover does not combine with --mark, --compare, --fix-lane, --record, --audit or --reviewer"
         )
     if is_audit and (args.mark or getattr(args, "compare", False) or args.fix_lane):
-        raise LaneError("--audit does not combine with --mark, --compare or --fix-lane")
+        raise LaneUsageError("--audit does not combine with --mark, --compare or --fix-lane")
     if record_file and (args.mark or getattr(args, "compare", False) or args.fix_lane):
-        raise LaneError("--record does not combine with --mark, --compare or --fix-lane")
+        raise LaneUsageError("--record does not combine with --mark, --compare or --fix-lane")
     if reviewer_flag and not record_file and (args.mark or getattr(args, "compare", False) or args.fix_lane):
-        raise LaneError("--reviewer chooses who reviews; it does not combine with --mark, --compare or --fix-lane")
+        raise LaneUsageError("--reviewer chooses who reviews; it does not combine with --mark, --compare or --fix-lane")
     if is_recover:
         return recover_lane_review(args, store)
     if is_audit:
@@ -2748,10 +2881,19 @@ def pre_land_review_problem(
 
 
 def landing_findings(record: Record, store: state.Store) -> tuple[list[LaneFinding], list[LaneFinding]]:
-    """The open findings of other lanes here. A valid parent cannot hold the fix that will resolve its findings."""
+    """The open findings of other unshipped lanes here. A valid parent cannot hold the fix that will resolve its
+    findings, and lanes already shipped to `origin/main` are excluded."""
     parents = set(valid_fix_parents(record, store))
     blocks = store.project.review_blocks
-    other = (r for r in store.lanes() if r.get("common_dir") == record["common_dir"] and r["id"] != record["id"])
+    common = record["common_dir"]
+    cwd = main_checkout(common) if isinstance(common, str) and os.path.isdir(common) else None
+    shipped = review_gate.shipped_ref(cwd, store.project) if cwd else None
+    other = (
+        r for r in store.lanes()
+        if r.get("common_dir") == common
+        and r["id"] != record["id"]
+        and not (cwd and shipped and review_gate.is_shipped(cwd, r, shipped))
+    )
     held: list[LaneFinding] = []
     reported: list[LaneFinding] = []
     for lane, findings in review_record.ReviewRecord.unmarked(store, other):

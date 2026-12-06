@@ -5,7 +5,7 @@ import json
 import os
 from typing import Any, cast
 
-from . import journal, review_class, review_record, scope, state
+from . import config, journal, review_class, review_record, scope, state
 from .errors import LaneError
 from .gitops import common_dir, git, git_ok, main_checkout
 from .state import Record
@@ -138,8 +138,34 @@ def _lane_effective_class(record: Record) -> str | None:
     return review_class.declared_class(record)
 
 
+def shipped_ref(cwd: str, project: config.Config = config.DEFAULT, remote: str = "origin") -> str | None:
+    """The remote tip of the final promoted branch (e.g. `origin/main`), or None when absent."""
+    if not project.promoted:
+        return None
+    branch = project.promoted[-1]
+    return (
+        git(cwd, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}^{{commit}}", check=False)
+        or None
+    )
+
+
+def is_shipped(cwd: str, record: Record, shipped: str | None) -> bool:
+    """True when `record` has a landed merge commit that is already an ancestor of `shipped` (`origin/main`)."""
+    if not shipped:
+        return False
+    raw_landed: Any = record.get("landed")
+    if not isinstance(raw_landed, dict):
+        return False
+    merge = cast(dict[str, Any], raw_landed).get("merge")
+    if not isinstance(merge, str) or not merge:
+        return False
+    return git_ok(cwd, "merge-base", "--is-ancestor", merge, shipped)
+
+
+
 def _collect_audit_alerts(store: state.Store, common: str) -> list[dict[str, Any]]:
-    """Collect unmarked P0/P1 audit findings across all landed lanes of `common` (fathers#252)."""
+    """Collect unmarked P0/P1 audit findings across landed lanes of `common` (fathers#252)."""
+    common = os.path.realpath(common)
     alerts: list[dict[str, Any]] = []
     seen: set[tuple[str, Any]] = set()
     for record in store.lanes():
@@ -192,12 +218,16 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
     promote and a publish read them (#570, fathers#109, fathers#252):
     {v, sha, since, blocks, unfinished, blocking, reported, unknown, exempt_lanes, audit_alerts}."""
     promoted = store.project.promoted
+    common = os.path.realpath(common)
     base = (since or git(cwd, "rev-parse", "--verify", "--quiet", f"refs/heads/{promoted[0]}^{{commit}}", check=False)
             or None)
+    shipped = None if since is not None else shipped_ref(cwd, store.project)
     blocks = store.project.review_blocks
-    report: dict[str, Any] = {"v": 1, "sha": sha, "since": base, "blocks": list(blocks), "unfinished": [],
-                              "blocking": [], "reported": [], "unknown": [],
-                              "exempt_lanes": [], "audit_alerts": _collect_audit_alerts(store, common)}
+    report: dict[str, Any] = {
+        "v": 1, "sha": sha, "since": base, "blocks": list(blocks), "unfinished": [],
+        "blocking": [], "reported": [], "unknown": [],
+        "exempt_lanes": [], "audit_alerts": _collect_audit_alerts(store, common),
+    }
     batches = _batch_coverages(store, cwd, sha)
     reported_batches: set[str] = set()
     known = 0
@@ -213,6 +243,8 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
         if base and git_ok(cwd, "merge-base", "--is-ancestor", merge, base):
             continue
         known += 1
+        if shipped and git_ok(cwd, "merge-base", "--is-ancestor", merge, shipped):
+            continue
         lane_id = str(record["id"])
         ticket_ref = scope.display_ticket(record["ticket"])
         raw_prev = landed_info.get("previous")
@@ -363,6 +395,11 @@ def findings(args: Any, store: state.Store) -> int:
     cwd = os.getcwd()
     sha = git(cwd, "rev-parse", "--verify", "--quiet", args.sha + "^{commit}", check=False)
     if not sha:
+        if state.ID.match(args.sha) and state.read_json(store.record_path(args.sha)) is not None:
+            raise LaneError(
+                f"findings: {args.sha} is a lane id, not a commit; "
+                f"run `{store.prog} review {args.sha} --show` to inspect a lane's review"
+            )
         raise LaneError(f"findings: {args.sha} is not a commit here")
     since = None
     if args.since:

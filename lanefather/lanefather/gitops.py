@@ -8,16 +8,40 @@ from typing import Any
 from . import config
 from .errors import LaneError
 
+MAX_TMPDIR_BYTES = 60
+
+
+def normalize_tmpdir(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of `env` (defaulting to `os.environ`) with `TMPDIR=/tmp` when `TMPDIR` exceeds 60 bytes,
+    preventing Unix domain socket path-length failures in subprocesses."""
+    result = dict(os.environ if env is None else env)
+    tmpdir = result.get("TMPDIR", "")
+    if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES:
+        result["TMPDIR"] = "/tmp"
+    return result
+
+
+def normalize_process_tmpdir() -> None:
+    """Normalize `os.environ["TMPDIR"]` in-place when it exceeds 60 bytes so every child subprocess inherits it."""
+    tmpdir = os.environ.get("TMPDIR", "")
+    if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES:
+        os.environ["TMPDIR"] = "/tmp"
+
+
+def _git_env() -> dict[str, str] | None:
+    tmpdir = os.environ.get("TMPDIR", "")
+    return normalize_tmpdir() if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES else None
+
 
 def git(cwd: Any, *args: str, check: bool = True) -> str:
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=_git_env())
     if check and result.returncode:
         raise LaneError(f"git {' '.join(args)} in {cwd}: {result.stderr.strip()}")
     return result.stdout.strip()
 
 
 def git_ok(cwd: Any, *args: str) -> bool:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True).returncode == 0
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, env=_git_env()).returncode == 0
 
 
 def common_dir(cwd: Any) -> str:

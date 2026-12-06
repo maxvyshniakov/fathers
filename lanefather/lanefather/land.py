@@ -511,11 +511,13 @@ def merge(
                             f"{conflicts or merged.stdout + merged.stderr}")
         merge_sha = git(integration, "rev-parse", "HEAD")
         keep_flag = bool(keep or record.get("keep"))
-        return _finish_land_transition(
+        landed = _finish_land_transition(
             store, lane_id, merge_sha=merge_sha, previous=previous, tip=tip, tree=tree,
             integration=integration, onto=onto, keep=keep_flag, new_overrides=new_overrides, receipt=receipt,
             pre_land_overridden=bool(pre_land_problem), partial=partial, remaining=remaining,
         )
+    worktrees.sync_bun_lock(integration, previous, merge_sha)
+    return landed
 
 
 def post_merge(store: state.Store, landed: Landed, slots: int | None) -> Smoke:
@@ -623,7 +625,8 @@ def post_merge(store: state.Store, landed: Landed, slots: int | None) -> Smoke:
                         else f"suites {', '.join(suites)} to run" if rows is None and suites else "nothing to run")
                 print(f"lane: post-merge plan for {lane_id} prepared ({kind}): {left}", flush=True)
                 decision, results, check_results, triaged, stamp, status = run_smoke(
-                    store, record, checkout, suites, selected, f"post-merge-{lane_id}", slots, toolchain
+                    store, record, checkout, suites, selected, f"post-merge-{lane_id}", slots, toolchain,
+                    lane_plan=merged_plan,
                 )
                 jobs = decision["jobs"]
         info = host(store.project)

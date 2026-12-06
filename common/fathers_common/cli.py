@@ -3,18 +3,44 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+import difflib
 import sys
 from typing import Any, NoReturn, TypeVar, cast, overload
 
 
 _Namespace = TypeVar("_Namespace")
 
+SUGGEST_CUTOFF = 0.8
+
+
+def suggest_word(
+    word: str,
+    candidates: Iterable[str],
+    *,
+    hints: Mapping[str, str] | None = None,
+    cutoff: float = SUGGEST_CUTOFF,
+) -> str | None:
+    """Return a curated hint or high-confidence close match for `word` among `candidates`, else None."""
+    pool = list(candidates)
+    if hints is not None:
+        hint = hints.get(word)
+        if hint and hint in pool:
+            return hint
+    matches = difflib.get_close_matches(word, pool, n=1, cutoff=cutoff)
+    return matches[0] if matches else None
+
+
+def format_did_you_mean(suggestion: str | None, *, quote: Callable[[str], str] = repr) -> str:
+    """Format a trailing '(did you mean ...?)' suffix, or empty string when there is no suggestion."""
+    return f" (did you mean {quote(suggestion)}?)" if suggestion else ""
+
 
 class UsageParser(argparse.ArgumentParser):
     """Name an unknown option even when argparse fails before returning its unconsumed arguments."""
 
     def __init__(self, *args: Any, parent: UsageParser | None = None, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
         self._parent = parent
         self._arguments: list[str] = []

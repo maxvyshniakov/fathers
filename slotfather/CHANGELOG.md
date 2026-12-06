@@ -168,6 +168,8 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Changed
 
+- `slotfather reprioritize <unknown-id>` now exits 6 (`SlotNotFound`, single-line stderr without `--help` pointer)
+  instead of exit 2, matching `docs/cli.md`.
 - `slotfather --help` now uses the shared compact, grouped layout (`leases`, `inspect`, `configure & maintain`,
   ≤ 80 columns).
 - The minimum supported Python version is now 3.11 (fathers#218).
