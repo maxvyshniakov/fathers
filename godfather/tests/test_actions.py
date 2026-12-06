@@ -728,11 +728,15 @@ class SlotfatherContractTests(unittest.TestCase):
                 found.append(int(parts[2]))
         return found
 
-    @staticmethod
-    def _is_hold_process(pid: int) -> bool:
-        found = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, timeout=5)
-        return found.returncode == 0 and 'echo "start $1' in found.stdout
+    def _is_hold_process(self, pid: int) -> bool:
+        if pid <= 1:
+            return False
+        try:
+            found = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return found.returncode == 0 and 'echo "start $1' in found.stdout and str(self.release) in found.stdout
 
     def stop_all(self) -> None:
         """Release every HOLD loop, stop slotfather run gracefully so it reaps its child session, and
@@ -755,10 +759,28 @@ class SlotfatherContractTests(unittest.TestCase):
                 with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: exited unreaped leader
                     os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+        killed: list[int] = []
         for pid in self.hold_pids():
             if self._is_hold_process(pid):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(pid, signal.SIGKILL)
+                killed.append(pid)
+        if killed:
+            reap_deadline = time.monotonic() + 5.0
+            while killed and time.monotonic() < reap_deadline:
+                still_alive: list[int] = []
+                for pid in killed:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    except PermissionError:
+                        continue
+                    still_alive.append(pid)
+                if not still_alive:
+                    break
+                killed = still_alive
+                time.sleep(0.02)
 
     def slotfather(self, *argv: str) -> subprocess.CompletedProcess[str]:
         found = subprocess.run([str(self.tool), *argv], capture_output=True, text=True, env=self.env,
@@ -771,8 +793,8 @@ class SlotfatherContractTests(unittest.TestCase):
         self.labels.append(label)
         self.processes.append(subprocess.Popen(
             [str(self.tool), "run", "-n", str(count), "--label", label, *options, "--", "sh", "-c", HOLD, "work",
-             label], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True))
+             label, str(self.release)], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True))
 
     def entries(self) -> dict[str, dict[str, Any]]:
         return {item["label"]: item for item in json.loads(self.slotfather("status", "--json").stdout)["entries"]}
@@ -850,12 +872,31 @@ class SlotfatherContractTests(unittest.TestCase):
         pids = self.hold_pids()
         self.assertTrue(pids, "expected at least one started HOLD shell PID")
         for pid in pids:
-            os.kill(pid, 0)  # alive before teardown
+            self.assertTrue(self._is_hold_process(pid), f"expected live HOLD process {pid} scoped to this test")
         self.stop_all()
         for process in self.processes:
             self.assertIsNotNone(process.poll())
         for pid in pids:
             self.assertFalse(self._is_hold_process(pid), f"HOLD process {pid} survived stop_all()")
+
+    def test_stop_all_kills_and_waits_for_orphaned_ppid1_hold_process(self) -> None:
+        """fathers#285: SIGKILL fallback reaps an orphaned PPID=1 HOLD group before stop_all() returns."""
+        self.request("orphan", 1)
+        self.wait_for(lambda: "start orphan " in self.started_log.read_text(), "orphan to start")
+        pids = self.hold_pids()
+        self.assertEqual(1, len(pids))
+        hold_pid = pids[0]
+        self.assertTrue(self._is_hold_process(hold_pid))
+        # Remove release dir and SIGKILL slotfather run so the HOLD shell is genuinely orphaned to PPID=1.
+        shutil.rmtree(self.release)
+        for process in self.processes:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        self.assertTrue(self._is_hold_process(hold_pid), "HOLD shell should still be running as PPID=1 orphan")
+        self.stop_all()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(hold_pid, 0)
 
 
 if __name__ == "__main__":

@@ -267,6 +267,37 @@ class OverCoresFormattingTests(unittest.TestCase):
         self.assertIsNone(found.slot_detail)
         self.assertEqual((("over cores", "warn"),), found.detail)
 
+        # Negative/zero core counts and sub-second over_seconds are omitted rather than rendered as '-1.0' / '0s'.
+        neg = self.make_event("lease.over_cores", {
+            "count": 1,
+            "cores_held": -3.0,
+            "cores_mean": -1.0,
+            "cores_peak": -1.0,
+            "over_seconds": 0.4,
+        })
+        found_neg = events.shown(neg)
+        self.assertIsNone(found_neg.slot_detail)
+        self.assertEqual((("over cores", "warn"),), found_neg.detail)
+
+        # Non-finite floats across other formatters never raise ValueError/OverflowError.
+        for source, kind, details in (
+            ("slotfather", "lease.granted", {"count": 1, "waited": float("nan")}),
+            ("slotfather", "lease.released", {"count": 1, "exit": 0, "ran": float("inf")}),
+            ("lanefather", "lane.done", {"freed_mb": float("nan")}),
+            ("spawnfather", "entry.owned", {"ttl": float("inf")}),
+            ("tokenfather", "usage.daily", {
+                "requests": 1, "weighted_units": float("nan"), "cache_read_pct": float("inf"),
+            }),
+        ):
+            raw = {
+                "v": 1, "time": "2026-11-12T02:00:10.000Z", "host": HOST, "source": source, "kind": kind,
+                "subject": {"type": "request", "id": "r1", "label": "x"},
+                "actor": {"type": "process", "pid": 1}, "details": details, "level": "info",
+            }
+            when = events.parse_time(raw["time"])
+            assert when is not None
+            self.assertIsNotNone(events.shown(events.Event(source, 10, when, raw, json.dumps(raw))))
+
     def test_runs_preserves_released_run_row_alongside_over_cores(self) -> None:
         granted = self.make_event("lease.granted", {"count": 1, "waited": 0}, second=10)
         released = self.make_event("lease.released", {"count": 1, "exit": 0, "ran": 60.0}, second=20)
