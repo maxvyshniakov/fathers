@@ -139,6 +139,26 @@ class FrictionContractTests(unittest.TestCase):
         self.assertEqual(parsed["detail"], "Misused action")
         self.assertEqual(parsed["why"], "lanefather review lane-b@111122223333 (P2, reviewer -)")
 
+        # Out-of-repo absolute paths, '.', '..', and parent traversals normalize to None
+        outside = self.tmp / "other-checkout" / "src" / "Card.tsx"
+        for bad_file in (str(outside), "../outside.tsx", ".", "..", "src/../../outside.tsx"):
+            j = self.tmp / f"friction-bad-{abs(hash(bad_file))}.jsonl"
+            friction.log_review_findings(
+                [{"category": "package-misuse", "package": "@s/k", "title": "Bad path", "file": bad_file, "severity": "P2"}],
+                label="lane-bad", tip="9999888877776666", main=str(self.repo),
+                reviewer_name="carbon", store=self.store, env={"FRICTION_JOURNAL": str(j)},
+            )
+            row = json.loads(j.read_text(encoding="utf-8").splitlines()[0])
+            self.assertIsNone(row["file"], f"expected None for {bad_file!r}")
+        # Absolute path with main=None also normalizes to None
+        j_nomain = self.tmp / "friction-nomain.jsonl"
+        friction.log_review_findings(
+            [{"category": "package-misuse", "package": "@s/k", "title": "No main", "file": str(abs_file), "severity": "P2"}],
+            label="lane-bad", tip="9999888877776666", main=None,
+            reviewer_name="carbon", store=self.store, env={"FRICTION_JOURNAL": str(j_nomain)},
+        )
+        self.assertIsNone(json.loads(j_nomain.read_text(encoding="utf-8").splitlines()[0])["file"])
+
     def test_filters_invalid_findings_and_handles_idempotency_and_cross_lane_stability(self) -> None:
         findings = [
             {"category": "correctness", "package": "@s/k", "title": "Not package-misuse", "severity": "P1"},

@@ -801,7 +801,7 @@ class ReviewFrictionLoggingTests(LaneCase):
         rows = self._journal_events(journal_file)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["package"], "@scope/ui-kit")
-        self.assertIsNone(rows[0]["component"])
+        self.assertEqual(rows[0]["component"], "Button")
         self.assertEqual(rows[0]["kind"], "review-finding")
         self.assertEqual(rows[0]["rule"], "package-misuse")
         self.assertEqual(rows[0]["source"], "lanefather")
@@ -898,6 +898,32 @@ class ReviewFrictionLoggingTests(LaneCase):
             os.environ.update(saved_env)
         rows3 = self._journal_events(journal_file)
         self.assertEqual([r["package"] for r in rows3], ["@scope/ui-kit", "@scope/theme", "@scope/delta-kit"])
+
+    def test_record_part4_summary_and_empty_title_with_distinct_detail_log_all_events(self) -> None:
+        journal_file = self.tmp / "friction" / "events.jsonl"
+        self.env["FRICTION_JOURNAL"] = str(journal_file)
+        worktree = self.created("p4", "lib/**")
+        self.commit(worktree, {"lib/api.txt": "foo\npart4\n"})
+        self.lane("check", "p4")
+        report = self.tmp / "part4.md"
+        report.write_text(
+            "Blind review.\n\n```json\n"
+            '{"findings": [\n'
+            '  {"id": "F1", "severity": "P1", "file": "lib/api.txt", "line": 2, '
+            '"summary": "Calls deprecated helper A", "category": "package-misuse", '
+            '"package": "@scope/ui-kit", "component": "Dialog"},\n'
+            '  {"id": "F2", "severity": "P2", "file": "lib/api.txt", "line": 3, '
+            '"title": "", "detail": "Reaches into internal data-slot attribute", '
+            '"category": "package-misuse", "package": "@scope/ui-kit"}\n'
+            "]}\n```\n"
+        )
+        self.lane("review", "p4", "--record", str(report), "--reviewer", "carbon")
+        rows = self._journal_events(journal_file)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["component"], "Dialog")
+        self.assertEqual(rows[0]["detail"], "Calls deprecated helper A")
+        self.assertEqual(rows[1]["detail"], "Reaches into internal data-slot attribute")
+        self.assertNotEqual(rows[0]["fingerprint"], rows[1]["fingerprint"])
 
 
 if __name__ == "__main__":

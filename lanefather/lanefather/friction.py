@@ -95,18 +95,28 @@ def _target_path(store: state.Store, env: Mapping[str, str]) -> Path | None:
 def _normalize_file(raw: Any, main: str | None) -> str | None:
     if not isinstance(raw, str):
         return None
-    cleaned = raw.strip()
+    cleaned = raw.strip().replace("\\", "/")
     if not cleaned:
         return None
-    if main and os.path.isabs(cleaned):
+    if os.path.isabs(cleaned):
+        if not main:
+            return None
         try:
             rel = Path(os.path.realpath(cleaned)).relative_to(Path(os.path.realpath(main))).as_posix()
-            return rel or None
         except ValueError:
-            pass
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned or None
+            return None
+        return None if rel in ("", ".") else rel
+    parts: list[str] = []
+    for part in cleaned.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(part)
+    return "/".join(parts) or None
 
 
 def _fingerprint(project: str, package: str, rel_file: str | None, title: str) -> str:
@@ -201,7 +211,7 @@ def log_review_findings(
             raw_sev = item.get("severity")
             sev = raw_sev.strip() if isinstance(raw_sev, str) and raw_sev.strip() else "?"
             rel_file = _normalize_file(item.get("file"), main)
-            fp = _fingerprint(project, package, rel_file, title)
+            fp = _fingerprint(project, package, rel_file, title or detail_body)
             dedupe_key = (project, package, fp, run_tag)
             if dedupe_key in seen:
                 continue
