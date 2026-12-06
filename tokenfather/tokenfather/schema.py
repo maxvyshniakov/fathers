@@ -41,6 +41,20 @@ WAIT_SHELL_RE = re.compile(r"(?:^|[;&|]\s*)(?:sleep\b|until\b|while\s+.*sleep\b)
 SMALL_READ_SHELL_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:sed\s+-n\b|grep\b|rg\b|head\b|tail\b|wc\b|ls\b|cat\b|awk\b)", re.MULTILINE
 )
+TASK_ROLE_RE = re.compile(r"^[ \t]*Role:[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})\b", re.IGNORECASE | re.MULTILINE)
+
+
+def extract_task_role(text: str) -> str:
+    """Parse a canonical `Role: <role>` header from the first user message, or return ''."""
+    if not text:
+        return ""
+    match = TASK_ROLE_RE.search(text)
+    if not match:
+        return ""
+    role = match.group(1).lower()
+    if role == "sub-agent":
+        return "subagent"
+    return role
 
 
 def as_dict(value: Any) -> dict[str, Any] | None:
@@ -234,6 +248,11 @@ class RequestRecord:
     cache_miss_reason: str = ""
     lane_id: str = ""
     lane_project: str = ""
+    task_role: str = ""
+    truncation_spill_reads: int = 0
+    same_path_rewrites: int = 0
+    failed_command_streaks: int = 0
+    headless_ui_calls: int = 0
 
     @property
     def context_tokens(self) -> int:
@@ -270,6 +289,11 @@ class RequestRecord:
             "cache_miss_reason": self.cache_miss_reason,
             "lane_id": self.lane_id,
             "lane_project": self.lane_project,
+            "task_role": self.task_role,
+            "truncation_spill_reads": self.truncation_spill_reads,
+            "same_path_rewrites": self.same_path_rewrites,
+            "failed_command_streaks": self.failed_command_streaks,
+            "headless_ui_calls": self.headless_ui_calls,
         }
 
     @classmethod
@@ -320,4 +344,9 @@ class RequestRecord:
             cache_miss_reason=_opt_str(data, "cache_miss_reason"),
             lane_id=_opt_str(data, "lane_id"),
             lane_project=_opt_str(data, "lane_project"),
+            task_role=_opt_str(data, "task_role"),
+            truncation_spill_reads=_opt_nonneg_int(data, "truncation_spill_reads"),
+            same_path_rewrites=_opt_nonneg_int(data, "same_path_rewrites"),
+            failed_command_streaks=_opt_nonneg_int(data, "failed_command_streaks"),
+            headless_ui_calls=_opt_nonneg_int(data, "headless_ui_calls"),
         )

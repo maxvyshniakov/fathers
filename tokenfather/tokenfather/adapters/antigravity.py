@@ -23,7 +23,9 @@ from ..schema import (
     as_list,
     classify_tools,
     detect_cache_miss,
+    extract_task_role,
     format_timestamp,
+    nonneg_int,
     parse_timestamp,
 )
 
@@ -33,6 +35,9 @@ WORKTREE_HEADER_RE = re.compile(r"(?:^|\n)\s*Worktree:\s*(/\S+)")
 GIT_C_RE = re.compile(r"""git\s+-C\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 CD_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 WORKTREE_PATH_RE = re.compile(r"^(.+/\.claude/worktrees/[^/]+)(?:/.*)?$")
+SPILL_OUTPUT_RE = re.compile(r"/\.system_generated/steps/[^/]+/output\.txt$")
+COMMAND_EXIT_RE = re.compile(r"(?:^|\n)Command exited with code (\d+)\.")
+FAILED_CMD_STREAK_THRESHOLD = 3
 SUBAGENT_HEADER_RE = re.compile(
     r"(?:^|\n)\s*(?:"
     r"you are (?:running as )?(?:a |an |the )?(?:[\w-]+\s+){0,3}?sub-?agent\b"
@@ -150,6 +155,14 @@ def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
 
 def _as_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _is_true_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
 
 
 def _unwrap_str(value: Any) -> str:
@@ -409,6 +422,15 @@ class AntigravityAdapter:
             if "subagent" in meta_role or "sub-agent" in meta_role:
                 agent_role = "subagent"
         agent_type = str(cursor.get("agent_type") or meta.get("agent_type") or "antigravity")
+        raw_task_role = cursor.get("task_role")
+        task_role = raw_task_role if isinstance(raw_task_role, str) else ""
+        raw_first_user = cursor.get("first_user_seen")
+        first_user_seen = raw_first_user if isinstance(raw_first_user, bool) else bool(task_role)
+        raw_written = as_list(cursor.get("written_paths")) or []
+        written_order: list[str] = [p for p in raw_written if isinstance(p, str) and p]
+        written_paths: set[str] = set(written_order)
+        failed_cmd_streak = nonneg_int(cursor.get("failed_cmd_streak")) or 0
+        pending_failed_streaks = nonneg_int(cursor.get("pending_failed_cmd_streaks")) or 0
         compacted = bool(cursor.get("compacted", False))
         prefix_mutated = bool(cursor.get("prefix_mutated", False))
 
@@ -463,6 +485,27 @@ class AntigravityAdapter:
                         cwd = extracted_ws
                     if t3_info is None and SUBAGENT_HEADER_RE.search(content):
                         agent_role = "subagent"
+                    if step_type == "USER_INPUT" and not first_user_seen and content.strip():
+                        first_user_seen = True
+                        parsed_role = extract_task_role(content)
+                        if parsed_role:
+                            task_role = parsed_role
+                continue
+
+            if step_type == "GENERIC":
+                content = obj.get("content")
+                if isinstance(content, str):
+                    exit_match = COMMAND_EXIT_RE.search(content)
+                    if exit_match:
+                        if exit_match.group(1) != "0":
+                            failed_cmd_streak += 1
+                            if failed_cmd_streak == FAILED_CMD_STREAK_THRESHOLD:
+                                if records:
+                                    records[-1].failed_command_streaks += 1
+                                else:
+                                    pending_failed_streaks += 1
+                        else:
+                            failed_cmd_streak = 0
                 continue
 
             if step_type in ("COMPACT", "COMPACTED"):
@@ -517,18 +560,37 @@ class AntigravityAdapter:
             tools: list[str] = []
             shell_cmds: list[str] = []
             inferred_cwd = ""
+            truncation_spill_reads = 0
+            same_path_rewrites = 0
+            headless_ui_calls = 0
             if raw_calls is not None:
                 for raw_call in raw_calls:
                     call = as_dict(raw_call)
                     if call is None:
                         continue
-                    name = str(call.get("name") or "")
+                    raw_name = call.get("name")
+                    name = raw_name if isinstance(raw_name, str) else ""
                     if not name:
                         continue
                     tools.append(name)
+                    if name == "update_steps" and agent_role == "subagent":
+                        headless_ui_calls += 1
                     args = _unwrap_tool_args(call.get("args"))
                     if args is None:
                         continue
+                    if name == "read_file":
+                        read_path = args.get("Path")
+                        if isinstance(read_path, str) and SPILL_OUTPUT_RE.search(read_path.strip()):
+                            truncation_spill_reads += 1
+                    elif name == "write_file":
+                        write_path = args.get("Path")
+                        if isinstance(write_path, str) and write_path.strip():
+                            norm_write_path = write_path.strip()
+                            if norm_write_path in written_paths and _is_true_flag(args.get("Overwrite")):
+                                same_path_rewrites += 1
+                            if norm_write_path not in written_paths:
+                                written_paths.add(norm_write_path)
+                                written_order.append(norm_write_path)
                     cmd = args.get("CommandLine") or args.get("command") or ""
                     if isinstance(cmd, str) and cmd:
                         shell_cmds.append(cmd)
@@ -574,6 +636,9 @@ class AntigravityAdapter:
             prefix_mutated = False
             is_wait, is_small_read = classify_tools(tools, shell_cmds)
 
+            turn_failed_streaks = pending_failed_streaks
+            pending_failed_streaks = 0
+
             records.append(RequestRecord(
                 provider=self.name,
                 request_id=req_id,
@@ -600,6 +665,11 @@ class AntigravityAdapter:
                 gap_seconds=gap_seconds,
                 cache_miss=miss,
                 cache_miss_reason=reason,
+                task_role=task_role,
+                truncation_spill_reads=truncation_spill_reads,
+                same_path_rewrites=same_path_rewrites,
+                failed_command_streaks=turn_failed_streaks,
+                headless_ui_calls=headless_ui_calls,
             ))
 
             prev_time = moment
@@ -621,4 +691,9 @@ class AntigravityAdapter:
         cursor["session_id"] = session_id
         cursor["agent_role"] = agent_role
         cursor["agent_type"] = agent_type
+        cursor["task_role"] = task_role
+        cursor["first_user_seen"] = first_user_seen
+        cursor["written_paths"] = written_order[-500:]
+        cursor["failed_cmd_streak"] = failed_cmd_streak
+        cursor["pending_failed_cmd_streaks"] = pending_failed_streaks
         return records

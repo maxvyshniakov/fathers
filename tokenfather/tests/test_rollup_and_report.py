@@ -530,6 +530,11 @@ class RollupAndReportTests(unittest.TestCase):
                 "cache_read_tokens": -5,
                 "cache_miss": "yes",
                 "tools": [123, "Edit"],
+                "task_role": 999,
+                "truncation_spill_reads": True,
+                "same_path_rewrites": -1,
+                "failed_command_streaks": "3",
+                "headless_ui_calls": True,
             }),
         ]
         day_path = daily_dir / "2026-11-16.jsonl"
@@ -556,6 +561,11 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertEqual(0, valid_rec.cache_read_tokens)
         self.assertFalse(valid_rec.cache_miss)
         self.assertEqual(["Edit"], valid_rec.tools)
+        self.assertEqual("", valid_rec.task_role)
+        self.assertEqual(0, valid_rec.truncation_spill_reads)
+        self.assertEqual(0, valid_rec.same_path_rewrites)
+        self.assertEqual(0, valid_rec.failed_command_streaks)
+        self.assertEqual(0, valid_rec.headless_ui_calls)
 
         status_res = self._run_cli("status", "--state-dir", str(self.state), "--json")
         self.assertEqual(0, status_res.returncode, status_res.stderr)
@@ -573,6 +583,88 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertNotIn(123, rebuilt_ids)
         self.assertNotIn("bad3", rebuilt_ids)
         self.assertNotIn("bad4", rebuilt_ids)
+
+    def test_report_by_role_breakdown_waste_counters_and_top_sessions(self) -> None:
+        from tokenfather.schema import RequestRecord
+
+        pricing = load_pricing(self.tmp / "missing-models.toml")
+        recs = [
+            # Specify session (2 turns, 1 rewrite turn costing 20k output tokens, 2 spills, 1 fail streak, 1 headless).
+            RequestRecord(
+                provider="antigravity", request_id="r1", time="2026-12-06T10:00:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="sess-spec-1", agent_id="conv-1",
+                agent_role="subagent", task_role="specify", agent_type="antigravity", transcript_path="",
+                model="gemini-4-neon-medium", effort="medium",
+                input_tokens=10_000, output_tokens=5_000, cache_read_tokens=20_000, cache_write_tokens=0,
+                truncation_spill_reads=2, same_path_rewrites=0, failed_command_streaks=0, headless_ui_calls=1,
+            ),
+            RequestRecord(
+                provider="antigravity", request_id="r2", time="2026-12-06T10:01:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="sess-spec-1", agent_id="conv-1",
+                agent_role="subagent", task_role="specify", agent_type="antigravity", transcript_path="",
+                model="gemini-4-neon-medium", effort="medium",
+                input_tokens=5_000, output_tokens=20_000, cache_read_tokens=25_000, cache_write_tokens=0,
+                truncation_spill_reads=0, same_path_rewrites=2, failed_command_streaks=1, headless_ui_calls=0,
+            ),
+            # Review session (1 turn, different model+effort).
+            RequestRecord(
+                provider="antigravity", request_id="r3", time="2026-12-06T10:05:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="sess-rev-1", agent_id="conv-2",
+                agent_role="subagent", task_role="review", agent_type="antigravity", transcript_path="",
+                model="gemini-4-neon-high", effort="high",
+                input_tokens=8_000, output_tokens=3_000, cache_read_tokens=10_000, cache_write_tokens=0,
+            ),
+            # Legacy record without task_role falls back to agent_role ("main").
+            RequestRecord.from_dict({
+                "provider": "antigravity", "request_id": "r4", "time": "2026-12-06T10:10:00Z", "day": "2026-12-06",
+                "host": "h", "project": "/repo/fathers", "session_id": "sess-main-1", "agent_id": "conv-3",
+                "agent_role": "main", "agent_type": "antigravity", "model": "gemini-4-neon-medium", "effort": "medium",
+                "input_tokens": 2_000, "output_tokens": 500, "cache_read_tokens": 5_000, "cache_write_tokens": 0,
+            }),
+        ]
+        rep = build_report(recs, pricing)
+
+        # by_role separates specify, review, and fallback main with output_tokens, sessions, and by_model_effort.
+        self.assertEqual(["main", "review", "specify"], sorted(rep["by_role"]))
+        spec = rep["by_role"]["specify"]
+        self.assertEqual(2, spec["requests"])
+        self.assertEqual(1, spec["sessions"])
+        self.assertEqual(25_000, spec["output_tokens"])
+        self.assertIn("gemini-4-neon-medium:medium", spec["by_model_effort"])
+        self.assertEqual(25_000, spec["by_model_effort"]["gemini-4-neon-medium:medium"]["output_tokens"])
+        self.assertEqual(2, spec["by_model_effort"]["gemini-4-neon-medium:medium"]["requests"])
+
+        rev = rep["by_role"]["review"]
+        self.assertEqual(1, rev["sessions"])
+        self.assertEqual(3_000, rev["output_tokens"])
+        self.assertIn("gemini-4-neon-high:high", rev["by_model_effort"])
+
+        main_role = rep["by_role"]["main"]
+        self.assertEqual(1, main_role["sessions"])
+        self.assertEqual(500, main_role["output_tokens"])
+
+        # turn_patterns surfaces all 4 waste detectors + rewrite output-token cost.
+        tp = rep["turn_patterns"]
+        self.assertEqual(2, tp["truncation_spill_reads"])
+        self.assertEqual(2, tp["same_path_rewrites"])
+        self.assertEqual(20_000, tp["same_path_rewrite_output_tokens"])
+        self.assertEqual(1, tp["consecutive_failed_commands"])
+        self.assertEqual(1, tp["headless_update_steps"])
+
+        # top_sessions ranks highest-cost session first with required fields.
+        top = rep["top_sessions"]
+        self.assertEqual(3, len(top))
+        self.assertEqual("sess-spec-1", top[0]["session_id"])
+        self.assertEqual("specify", top[0]["role"])
+        self.assertEqual("gemini-4-neon-medium:medium", top[0]["model_effort"])
+        self.assertEqual(2, top[0]["turns"])
+        self.assertEqual(25_000, top[0]["output_tokens"])
+        self.assertGreater(top[0]["weighted_units"], top[1]["weighted_units"])
+
+        rendered = format_report(rep)
+        self.assertIn("specify:", rendered)
+        self.assertIn("Top sessions:", rendered)
+        self.assertIn("sess-spec-1", rendered)
 
 
 if __name__ == "__main__":

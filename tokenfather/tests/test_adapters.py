@@ -435,6 +435,218 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual({"tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.py"}}]}, loaded[2])
         self.assertNotIn("tool_output", loaded[2])
 
+    def test_antigravity_role_header_and_waste_detectors(self) -> None:
+        logs_dir = (
+            self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "abc" / "brain" / "conv-waste"
+            / ".system_generated" / "logs"
+        )
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        full_transcript = logs_dir / "transcript_full.jsonl"
+
+        spill_path = (
+            "/Users/test/.t3/userdata/providers/antigravity/abc/brain/conv-waste/"
+            ".system_generated/steps/12/output.txt"
+        )
+        target_file = "/Users/test/fathers/tokenfather/spec.md"
+
+        # First USER_INPUT is truncated in transcript.jsonl; full content has Role: specify and subagent header.
+        compact_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T10:00:00Z",
+                "truncated_fields": ["content"], "content": "Act as a sub-agent...",
+            }),
+            # Turn 1: initial write_file + spill read + headless update_steps + first failing command.
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 10_000, "cache_read_tokens": 0, "output_tokens": 4_000,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": json.dumps(target_file), "Overwrite": "true"}},
+                    {"name": "read_file", "args": {"Path": json.dumps(spill_path)}},
+                    {"name": "update_steps", "args": {"steps": "[]"}},
+                    {"name": "run_command", "args": {"CommandLine": "\"false\""}},
+                ],
+            }),
+            json.dumps({
+                "step_index": 2, "type": "GENERIC", "created_at": "2026-12-06T10:00:06Z",
+                "content": "Created At: 2026-12-06T10:00:05Z\nCommand exited with code 1.\n",
+            }),
+            # Turn 2: repeated overwrite of the SAME path + 2nd and 3rd failing commands -> streak of 3!
+            json.dumps({
+                "step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:00:10Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 2_000, "cache_read_tokens": 10_000,
+                "output_tokens": 18_000,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": json.dumps(target_file), "Overwrite": "true"}},
+                    {"name": "run_command", "args": {"CommandLine": "\"false\""}},
+                    {"name": "run_command", "args": {"CommandLine": "\"false\""}},
+                ],
+            }),
+            json.dumps({
+                "step_index": 4, "type": "GENERIC", "created_at": "2026-12-06T10:00:11Z",
+                "content": "Command exited with code 127.\n",
+            }),
+            json.dumps({
+                "step_index": 5, "type": "GENERIC", "created_at": "2026-12-06T10:00:12Z",
+                "content": "Command exited with code 2.\n",
+            }),
+            # A 4th failure in the same streak must NOT double-count the streak.
+            json.dumps({
+                "step_index": 6, "type": "GENERIC", "created_at": "2026-12-06T10:00:13Z",
+                "content": "Command exited with code 1.\n",
+            }),
+            # Subsequent USER_INPUT with a different Role: must NOT overwrite the first user message's role.
+            json.dumps({
+                "step_index": 7, "type": "USER_INPUT", "created_at": "2026-12-06T10:00:14Z",
+                "content": "Role: critique\nPlease follow up.",
+            }),
+            # Turn 3: command succeeds (resets streak), second spill read.
+            json.dumps({
+                "step_index": 8, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:00:15Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 12_000,
+                "output_tokens": 500,
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": json.dumps(spill_path)}},
+                    {"name": "run_command", "args": {"CommandLine": "\"true\""}},
+                ],
+            }),
+            json.dumps({
+                "step_index": 9, "type": "GENERIC", "created_at": "2026-12-06T10:00:16Z",
+                "content": "Command exited with code 0.\n",
+            }),
+        ]
+        full_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T10:00:00Z",
+                "content": "Act as a sub-agent.\nRole: specify (3-ticket batch)\nWorktree: /Users/test/fathers\n",
+            }),
+        ]
+        transcript.write_text("\n".join(compact_lines) + "\n", encoding="utf-8")
+        full_transcript.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+
+        adapter = AntigravityAdapter()
+        cursor: dict[str, object] = {}
+        recs = adapter.parse_lines(transcript, compact_lines, cursor, "testhost")
+        self.assertEqual(3, len(recs))
+
+        # Role attribution: agent_role stays "subagent", task_role is "specify" across all turns.
+        for rec in recs:
+            self.assertEqual("subagent", rec.agent_role)
+            self.assertEqual("specify", rec.task_role)
+
+        # Turn 1: initial write is NOT a same-path rewrite; 1 spill read; 1 headless_ui_calls; 0 streaks.
+        self.assertEqual(0, recs[0].same_path_rewrites)
+        self.assertEqual(1, recs[0].truncation_spill_reads)
+        self.assertEqual(1, recs[0].headless_ui_calls)
+        self.assertEqual(0, recs[0].failed_command_streaks)
+
+        # Turn 2: repeated overwrite of target_file -> 1 rewrite; 3rd consecutive failure -> 1 streak.
+        self.assertEqual(1, recs[1].same_path_rewrites)
+        self.assertEqual(0, recs[1].truncation_spill_reads)
+        self.assertEqual(0, recs[1].headless_ui_calls)
+        self.assertEqual(1, recs[1].failed_command_streaks)
+
+        # Turn 3: still "specify", 1 spill read, 0 streaks.
+        self.assertEqual(1, recs[2].truncation_spill_reads)
+        self.assertEqual(0, recs[2].failed_command_streaks)
+
+        # Main session calling update_steps must NOT count as headless_ui_calls.
+        main_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T11:00:00Z",
+                "content": "Help me debug this.",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T11:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 5_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [{"name": "update_steps", "args": {"steps": "[]"}}],
+            }),
+        ]
+        main_recs = adapter.parse_lines(self.tmp / "main-transcript.jsonl", main_lines, {}, "testhost")
+        self.assertEqual("main", main_recs[0].agent_role)
+        self.assertEqual("", main_recs[0].task_role)
+        self.assertEqual(0, main_recs[0].headless_ui_calls)
+
+        # Incremental batching + malformed cursor resilience:
+        # 1. Cross-batch rewrite & cross-batch 3rd failing command streak carry via cursor.
+        inc_path = self.tmp / "inc-waste.jsonl"
+        inc_cursor: dict[str, object] = {
+            "task_role": 123,
+            "first_user_seen": "yes",
+            "written_paths": [123, "", target_file],
+            "failed_cmd_streak": True,
+            "pending_failed_cmd_streaks": -5,
+        }
+        inc_b1 = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T12:00:00Z",
+                "content": "Role: audit\nCheck metrics.",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T12:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 2_000, "cache_read_tokens": 0, "output_tokens": 300,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": json.dumps(target_file), "Overwrite": True}},
+                ],
+            }),
+            json.dumps({"step_index": 2, "type": "GENERIC", "content": "Command exited with code 1.\n"}),
+            json.dumps({"step_index": 3, "type": "GENERIC", "content": "Command exited with code 1.\n"}),
+        ]
+        inc_b2 = [
+            # 3rd consecutive failure arrives in batch 2 before the next PLANNER_RESPONSE -> pending streak attached.
+            json.dumps({"step_index": 4, "type": "GENERIC", "content": "Command exited with code 1.\n"}),
+            json.dumps({
+                "step_index": 5, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T12:00:20Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 2_000,
+                "cache_read_tokens": 2_000, "output_tokens": 400,
+                "tool_calls": [],
+            }),
+        ]
+        r_b1 = adapter.parse_lines(inc_path, inc_b1, inc_cursor, "testhost")
+        r_b2 = adapter.parse_lines(inc_path, inc_b2, inc_cursor, "testhost")
+        self.assertEqual("audit", r_b1[0].task_role)
+        self.assertEqual(1, r_b1[0].same_path_rewrites)
+        self.assertEqual(0, r_b1[0].failed_command_streaks)
+        self.assertEqual("audit", r_b2[0].task_role)
+        self.assertEqual(1, r_b2[0].failed_command_streaks)
+
+    def test_claude_code_and_codex_parse_role_header_from_first_user_message(self) -> None:
+        cc_path = self.tmp / "cc-role.jsonl"
+        cc_lines = [
+            json.dumps({
+                "type": "user", "sessionId": "cc-r1", "cwd": "/proj",
+                "timestamp": "2026-12-06T10:00:00.000Z",
+                "message": {"role": "user", "content": "Role: review (blind cross-review)\nInspect diff."},
+            }),
+            json.dumps({
+                "type": "assistant", "sessionId": "cc-r1", "cwd": "/proj",
+                "timestamp": "2026-12-06T10:00:05.000Z",
+                "message": {
+                    "id": "m1", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 50,
+                              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                    "content": [],
+                },
+            }),
+        ]
+        cc_recs = ClaudeCodeAdapter().parse_lines(cc_path, cc_lines, {}, "testhost")
+        self.assertEqual(1, len(cc_recs))
+        self.assertEqual("review", cc_recs[0].task_role)
+
+        cx_path = self.tmp / "rollout-role.jsonl"
+        cx_lines = [
+            json.dumps({"timestamp": "2026-12-06T10:00:00.000Z", "type": "session_meta",
+                        "payload": {"session_id": "cx-r1", "cwd": "/proj"}}),
+            json.dumps({"timestamp": "2026-12-06T10:00:01.000Z", "type": "event_msg",
+                        "payload": {"type": "user_message", "message": "Role: implement\nBuild feature."}}),
+            json.dumps({"timestamp": "2026-12-06T10:00:05.000Z", "type": "token_usage_record",
+                        "payload": {"response_id": "r1",
+                                    "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50}}}),
+        ]
+        cx_recs = CodexAdapter().parse_lines(cx_path, cx_lines, {}, "testhost")
+        self.assertEqual(1, len(cx_recs))
+        self.assertEqual("implement", cx_recs[0].task_role)
+
 
 if __name__ == "__main__":
     unittest.main()
