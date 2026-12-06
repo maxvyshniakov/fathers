@@ -13,6 +13,7 @@ from ..schema import (
     as_list,
     classify_tools,
     detect_cache_miss,
+    extract_task_role,
     format_timestamp,
     parse_timestamp,
 )
@@ -20,6 +21,21 @@ from ..schema import (
 
 def _as_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _extract_user_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    blocks = as_list(content)
+    if blocks is None:
+        return ""
+    parts: list[str] = []
+    for raw_block in blocks:
+        block = as_dict(raw_block)
+        if block is not None and block.get("type") == "text" and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+    return "\n".join(parts)
 
 
 def _read_subagent_meta(path: Path) -> dict[str, Any]:
@@ -69,6 +85,14 @@ class ClaudeCodeAdapter:
         compacted = bool(cursor.get("compacted", False))
         cwd = str(cursor.get("cwd") or "")
         session_id = str(cursor.get("session_id") or (path.parent.parent.name if is_subagent else path.stem))
+        raw_task_role = cursor.get("task_role")
+        task_role = raw_task_role if isinstance(raw_task_role, str) else ""
+        raw_first_user = cursor.get("first_user_seen")
+        first_user_seen = (
+            raw_first_user
+            if isinstance(raw_first_user, bool)
+            else bool(task_role or seen_ids or parse_timestamp(prev_time_str) is not None)
+        )
 
         # Claude Code writes one line per content block with the same message.id and streaming usage updates.
         # Group lines in this batch by message.id so each model request is counted once with its latest/max
@@ -98,6 +122,19 @@ class ClaudeCodeAdapter:
                 continue
             if rec_type == "compacted":
                 compacted = True
+                continue
+
+            if rec_type == "user" and not first_user_seen:
+                if obj.get("isMeta") is True:
+                    continue
+                user_msg = as_dict(obj.get("message"))
+                if user_msg is not None:
+                    user_text = _extract_user_text(user_msg)
+                    if user_text.strip():
+                        first_user_seen = True
+                        parsed_role = extract_task_role(user_text)
+                        if parsed_role:
+                            task_role = parsed_role
                 continue
 
             if rec_type != "assistant":
@@ -275,6 +312,7 @@ class ClaudeCodeAdapter:
                 gap_seconds=gap_seconds,
                 cache_miss=miss,
                 cache_miss_reason=reason,
+                task_role=task_role,
             ))
 
             last_entry = {
@@ -305,4 +343,6 @@ class ClaudeCodeAdapter:
         cursor["compacted"] = compacted
         cursor["cwd"] = cwd
         cursor["session_id"] = session_id
+        cursor["task_role"] = task_role
+        cursor["first_user_seen"] = first_user_seen
         return records

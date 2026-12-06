@@ -59,9 +59,12 @@ def build_report(
     by_model_effort: dict[str, dict[str, Any]] = {}
     by_role: dict[str, dict[str, Any]] = {}
     role_contexts: dict[str, list[int]] = {}
+    role_sessions: dict[str, set[tuple[str, str, str]]] = {}
     by_day: dict[str, dict[str, Any]] = {}
     by_week: dict[str, dict[str, Any]] = {}
     by_lane: dict[tuple[str, str], dict[str, Any]] = {}
+    by_session: dict[tuple[str, str, str], dict[str, Any]] = {}
+    session_agents: dict[tuple[str, str], set[str]] = {}
 
     miss_count = 0
     miss_weighted = 0.0
@@ -78,6 +81,11 @@ def build_report(
     wait_turns = 0
     wait_by_tool: dict[str, int] = {}
     small_read_turns = 0
+    truncation_spill_reads = 0
+    same_path_rewrites = 0
+    same_path_rewrite_output_tokens = 0
+    consecutive_failed_commands = 0
+    headless_update_steps = 0
 
     for rec in records:
         comp = pricing.weighted_components(rec)
@@ -116,11 +124,57 @@ def build_report(
         me["weighted_units"] += comp["total"]
         me["output_tokens"] += rec.output_tokens
 
-        # By role (main vs subagent)
-        role_bucket = by_role.setdefault(rec.agent_role, {"requests": 0, "weighted_units": 0.0})
+        # By role (parsed Role: header when present, else main vs subagent)
+        effective_role = rec.task_role or rec.agent_role
+        role_bucket = by_role.setdefault(effective_role, {
+            "requests": 0,
+            "weighted_units": 0.0,
+            "output_tokens": 0,
+            "by_model_effort": {},
+        })
         role_bucket["requests"] += 1
         role_bucket["weighted_units"] += comp["total"]
-        role_contexts.setdefault(rec.agent_role, []).append(ctx)
+        role_bucket["output_tokens"] += rec.output_tokens
+        role_me: dict[str, dict[str, Any]] = role_bucket["by_model_effort"]
+        role_me_row = role_me.setdefault(me_key, {
+            "requests": 0,
+            "weighted_units": 0.0,
+            "output_tokens": 0,
+        })
+        role_me_row["requests"] += 1
+        role_me_row["weighted_units"] += comp["total"]
+        role_me_row["output_tokens"] += rec.output_tokens
+        role_contexts.setdefault(effective_role, []).append(ctx)
+        if rec.session_id or rec.agent_id:
+            run_key = (rec.provider, rec.session_id, rec.agent_id)
+            role_sessions.setdefault(effective_role, set()).add(run_key)
+            if rec.session_id and rec.agent_id:
+                session_agents.setdefault((rec.provider, rec.session_id), set()).add(rec.agent_id)
+
+            # By session (for top_sessions summary)
+            sess_row = by_session.setdefault(run_key, {
+                "session_id": rec.session_id,
+                "agent_id": rec.agent_id,
+                "provider": rec.provider,
+                "role": effective_role,
+                "has_task_role": bool(rec.task_role),
+                "turns": 0,
+                "output_tokens": 0,
+                "weighted_units": 0.0,
+                "me_wu": {},
+                "lane_counts": {},
+            })
+            sess_row["turns"] += 1
+            sess_row["output_tokens"] += rec.output_tokens
+            sess_row["weighted_units"] += comp["total"]
+            if rec.task_role and not sess_row["has_task_role"]:
+                sess_row["role"] = rec.task_role
+                sess_row["has_task_role"] = True
+            me_wu: dict[str, float] = sess_row["me_wu"]
+            me_wu[me_key] = me_wu.get(me_key, 0.0) + comp["total"]
+            if rec.lane_id:
+                lc: dict[str, int] = sess_row["lane_counts"]
+                lc[rec.lane_id] = lc.get(rec.lane_id, 0) + 1
 
         # By day and week
         day_bucket = by_day.setdefault(rec.day, {"requests": 0, "weighted_units": 0.0, "lanes": set()})
@@ -153,7 +207,7 @@ def build_report(
             lane_row["requests"] += 1
             lane_row["weighted_units"] += comp["total"]
             tbr: dict[str, int] = lane_row["turns_by_role"]
-            tbr[rec.agent_role] = tbr.get(rec.agent_role, 0) + 1
+            tbr[effective_role] = tbr.get(effective_role, 0) + 1
             lane_row["providers"].add(rec.provider)
         else:
             unattributed_requests += 1
@@ -170,7 +224,7 @@ def build_report(
             miss_weighted += comp["total"]
             reason = rec.cache_miss_reason or "unknown"
             miss_by_reason[reason] = miss_by_reason.get(reason, 0) + 1
-            miss_by_role[rec.agent_role] = miss_by_role.get(rec.agent_role, 0) + 1
+            miss_by_role[effective_role] = miss_by_role.get(effective_role, 0) + 1
             if reason == "unknown":
                 unknown_miss_wu += comp["total"]
 
@@ -181,6 +235,12 @@ def build_report(
                 wait_by_tool[tool] = wait_by_tool.get(tool, 0) + 1
         elif rec.is_small_read_turn:
             small_read_turns += 1
+        truncation_spill_reads += rec.truncation_spill_reads
+        if rec.same_path_rewrites > 0:
+            same_path_rewrites += rec.same_path_rewrites
+            same_path_rewrite_output_tokens += rec.output_tokens
+        consecutive_failed_commands += rec.failed_command_streaks
+        headless_update_steps += rec.headless_ui_calls
 
     # Finalize shares, percentiles, and JSON-serializable sets.
     for prov in by_provider.values():
@@ -195,8 +255,47 @@ def build_report(
         ctxs = role_contexts.get(role_name, [])
         rb["share_pct"] = _pct(rb["weighted_units"], w_total)
         rb["weighted_units"] = round(rb["weighted_units"], 2)
+        rb["sessions"] = len(role_sessions.get(role_name, set()))
         rb["median_context"] = _percentile(ctxs, 0.5)
         rb["p90_context"] = _percentile(ctxs, 0.9)
+        role_me_out: dict[str, dict[str, Any]] = {}
+        for me_name, me_vals in sorted(rb["by_model_effort"].items()):
+            role_me_out[me_name] = {
+                "requests": me_vals["requests"],
+                "weighted_units": round(me_vals["weighted_units"], 2),
+                "output_tokens": me_vals["output_tokens"],
+            }
+        rb["by_model_effort"] = role_me_out
+
+    def _display_session_id(row: dict[str, Any]) -> str:
+        sid = str(row["session_id"])
+        aid = str(row["agent_id"])
+        if not sid:
+            return aid
+        agents = session_agents.get((str(row["provider"]), sid), set())
+        if len(agents) > 1 and aid and aid != sid:
+            return f"{sid}/{aid}"
+        return sid
+
+    top_sessions: list[dict[str, Any]] = []
+    for row in sorted(
+        by_session.values(),
+        key=lambda item: (-item["weighted_units"], -item["output_tokens"], _display_session_id(item)),
+    )[:5]:
+        me_wu_map: dict[str, float] = row["me_wu"]
+        primary_me = max(me_wu_map.items(), key=lambda kv: (kv[1], kv[0]))[0] if me_wu_map else "unknown:default"
+        lc_map: dict[str, int] = row["lane_counts"]
+        primary_lane = max(lc_map.items(), key=lambda kv: (kv[1], kv[0]))[0] if lc_map else ""
+        top_sessions.append({
+            "session_id": _display_session_id(row),
+            "provider": row["provider"],
+            "role": row["role"],
+            "model_effort": primary_me,
+            "turns": row["turns"],
+            "output_tokens": row["output_tokens"],
+            "weighted_units": round(row["weighted_units"], 2),
+            "lane_id": primary_lane,
+        })
 
     days_out: dict[str, dict[str, Any]] = {}
     for day in sorted(by_day):
@@ -311,7 +410,13 @@ def build_report(
             "waiting_by_tool": dict(sorted(wait_by_tool.items())),
             "small_read_turns": small_read_turns,
             "small_read_pct": _pct(small_read_turns, total_requests),
+            "truncation_spill_reads": truncation_spill_reads,
+            "same_path_rewrites": same_path_rewrites,
+            "same_path_rewrite_output_tokens": same_path_rewrite_output_tokens,
+            "consecutive_failed_commands": consecutive_failed_commands,
+            "headless_update_steps": headless_update_steps,
         },
+        "top_sessions": top_sessions,
         "health": {
             "ok": not health_warnings,
             "unattributed_requests": unattributed_requests,
@@ -347,7 +452,9 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append("Roles:")
         for role, row in report["by_role"].items():
             lines.append(
-                f"  {role}: {row['requests']} reqs, {row['share_pct']}%, "
+                f"  {role}: {row['requests']} reqs, {row['sessions']} sess, "
+                f"{row['weighted_units']:,.1f} WU ({row['share_pct']}%), "
+                f"out {row['output_tokens']:,}, "
                 f"median {row['median_context']:,} / p90 {row['p90_context']:,}"
             )
     misses = report["cache_misses"]
@@ -358,8 +465,20 @@ def format_report(report: dict[str, Any]) -> str:
     tp = report["turn_patterns"]
     lines.append(
         f"Turn patterns: waiting {tp['waiting_turns']} ({tp['waiting_pct']}%), "
-        f"small_read {tp['small_read_turns']} ({tp['small_read_pct']}%)"
+        f"small_read {tp['small_read_turns']} ({tp['small_read_pct']}%), "
+        f"spills {tp['truncation_spill_reads']}, "
+        f"rewrites {tp['same_path_rewrites']} ({tp['same_path_rewrite_output_tokens']:,} out), "
+        f"fail_streaks {tp['consecutive_failed_commands']}, "
+        f"headless_steps {tp['headless_update_steps']}"
     )
+    top_sessions: list[dict[str, Any]] = report.get("top_sessions") or []
+    if top_sessions:
+        lines.append("Top sessions:")
+        for sess in top_sessions:
+            lines.append(
+                f"  {sess['session_id']}: {sess['role']}, {sess['model_effort']}, "
+                f"{sess['turns']} turns, {sess['output_tokens']:,} out, {sess['weighted_units']:,.1f} WU"
+            )
     landed = report["per_landed_lane"]
     if landed["count"]:
         lines.append(

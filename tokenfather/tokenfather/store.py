@@ -32,6 +32,17 @@ class CollectSummary:
     by_provider: dict[str, int]
 
 
+def _should_replace_daily_row(prev: dict[str, Any], rec: RequestRecord) -> bool:
+    prev_out = nonneg_int(prev.get("output_tokens")) or 0
+    prev_tools = as_list(prev.get("tools")) or []
+    prev_streaks = nonneg_int(prev.get("failed_command_streaks")) or 0
+    return (
+        rec.output_tokens > prev_out
+        or len(rec.tools) > len(prev_tools)
+        or rec.failed_command_streaks > prev_streaks
+    )
+
+
 class RollupStore:
     """Manages cursors.json and daily/YYYY-MM-DD.jsonl under the tokenfather state directory."""
 
@@ -76,29 +87,31 @@ class RollupStore:
         payload = {"v": 1, "files": cursors}
         atomic_write(self.cursors_path, json.dumps(payload, indent=2, sort_keys=True) + "\n", mode=0o600)
 
-    def _read_new_lines(self, path: Path, cursor: dict[str, Any]) -> tuple[list[str], int, int, int]:
+    def _read_new_lines(self, path: Path, cursor: dict[str, Any]) -> tuple[list[str], int, int, int, bool]:
         st = path.stat()
         inode = int(st.st_ino)
         size = int(st.st_size)
         prev_inode = nonneg_int(cursor.get("inode"))
         raw_offset = nonneg_int(cursor.get("offset"))
         prev_offset = raw_offset if raw_offset is not None else 0
+        reset = False
         if prev_inode is None or prev_inode != inode or size < prev_offset:
             # File was replaced, truncated, or had an invalid cursor: re-read from start.
             prev_offset = 0
+            reset = bool(cursor)
         if size == prev_offset:
-            return [], inode, size, prev_offset
+            return [], inode, size, prev_offset, reset
         with open(path, "rb") as handle:
             handle.seek(prev_offset)
             chunk = handle.read()
         # Only advance offset through the last complete newline so a partially written line is retried next time.
         last_nl = chunk.rfind(b"\n")
         if last_nl == -1:
-            return [], inode, size, prev_offset
+            return [], inode, size, prev_offset, reset
         complete = chunk[: last_nl + 1]
         new_offset = prev_offset + len(complete)
         lines = complete.decode("utf-8", errors="replace").splitlines()
-        return lines, inode, size, new_offset
+        return lines, inode, size, new_offset, reset
 
     def _append_daily(self, records: list[RequestRecord]) -> list[str]:
         if not records:
@@ -143,11 +156,7 @@ class RollupStore:
                     changed = True
                 else:
                     idx = key_to_idx[k]
-                    prev = rows[idx]
-                    raw_out = prev.get("output_tokens")
-                    prev_out = raw_out if isinstance(raw_out, int) and not isinstance(raw_out, bool) else 0
-                    prev_tools = as_list(prev.get("tools")) or []
-                    if rec.output_tokens > prev_out or len(rec.tools) > len(prev_tools):
+                    if _should_replace_daily_row(rows[idx], rec):
                         rows[idx] = rec.to_dict()
                         changed = True
             if not changed:
@@ -165,14 +174,8 @@ class RollupStore:
             day_map = by_day.setdefault(rec.day, {})
             key = (rec.provider, rec.request_id)
             prev = day_map.get(key)
-            if prev is None:
+            if prev is None or _should_replace_daily_row(prev, rec):
                 day_map[key] = rec.to_dict()
-            else:
-                raw_out = prev.get("output_tokens")
-                prev_out = raw_out if isinstance(raw_out, int) and not isinstance(raw_out, bool) else 0
-                prev_tools = as_list(prev.get("tools")) or []
-                if rec.output_tokens > prev_out or len(rec.tools) > len(prev_tools):
-                    day_map[key] = rec.to_dict()
 
         updated_days: list[str] = []
         for day, day_map in sorted(by_day.items()):
@@ -253,10 +256,18 @@ class RollupStore:
                         key = str(path)
                         cursor = cursors.get(key, {})
                         try:
-                            lines, inode, size, new_offset = self._read_new_lines(path, cursor)
+                            lines, inode, size, new_offset, reset = self._read_new_lines(path, cursor)
                         except OSError:
                             continue
+                        if reset:
+                            cursor = {}
                         if not lines:
+                            if reset:
+                                cursor["inode"] = inode
+                                cursor["size"] = size
+                                cursor["offset"] = new_offset
+                                cursor["provider"] = adapter.name
+                                cursors[key] = cursor
                             continue
                         files_updated += 1
                         new_records = adapter.parse_lines(path, lines, cursor, host)
