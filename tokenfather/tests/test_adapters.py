@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 from tokenfather.adapters.antigravity import AntigravityAdapter
 from tokenfather.adapters.claude_code import ClaudeCodeAdapter
@@ -819,6 +821,205 @@ class AdapterFixtureTests(unittest.TestCase):
         ]
         cx_recs = CodexAdapter().parse_lines(self.tmp / "cx-legacy.jsonl", cx_lines, cx_cursor, "testhost")
         self.assertEqual("", cx_recs[0].task_role)
+
+    def test_claude_code_t3_delegated_subagent_via_sqlite_and_header_fallback(self) -> None:
+        db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                    provider_thread_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    provider TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p1", "/Users/test/fathers"))
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("thread:delegated-task:cc-sub-1", "p1", json.dumps({"lineage": {"relationshipToParent": "subagent"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("thread:delegated-task:cc-sub-2", "p1", json.dumps({"lineage": {"relationshipToParent": "subagent"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("thread-cc-main", "p1", json.dumps({"lineage": {"relationshipToParent": None}})),
+            )
+            # Matches ticket contract (provider='claude-code') and live T3 schema (provider='claudeAgent').
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-cc-1",
+                    "thread:delegated-task:cc-sub-1",
+                    "claude-code",
+                    json.dumps({"nativeThreadRef": {"driver": "claude-code", "nativeId": "70ffb942-0001"}}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-cc-2",
+                    "thread:delegated-task:cc-sub-2",
+                    "claudeAgent",
+                    json.dumps({"nativeThreadRef": {"driver": "claudeAgent", "nativeId": "41d50f1a-0002"}}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-cc-main",
+                    "thread-cc-main",
+                    "claude-code",
+                    json.dumps({"nativeThreadRef": {"driver": "claude-code", "nativeId": "main-uuid-0003"}}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        proj_dir = self.tmp / ".claude" / "projects" / "-Users-test-fathers"
+        proj_dir.mkdir(parents=True)
+
+        # 1. T3 SQLite (provider='claude-code', is_subagent=True) on top-level <uuid>.jsonl:
+        #    marks agent_role="subagent", applies 5m subagent TTL (not 60m main TTL), and uses "short" fallback bucket.
+        sub1_path = proj_dir / "70ffb942-0001.jsonl"
+        sub1_lines = [
+            json.dumps({
+                "type": "user", "sessionId": "70ffb942-0001", "cwd": "/Users/test/fathers",
+                "timestamp": "2026-12-06T10:00:00.000Z",
+                "message": {
+                    "role": "user",
+                    "content": "[T3 Code: this message came through T3 Code's tools]\n\nDo the work.",
+                },
+            }),
+            json.dumps({
+                "type": "assistant", "sessionId": "70ffb942-0001", "cwd": "/Users/test/fathers",
+                "timestamp": "2026-12-06T10:00:05.000Z",
+                "message": {
+                    "id": "m1", "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 100, "output_tokens": 200,
+                        "cache_read_input_tokens": 0, "cache_creation_input_tokens": 45_000,
+                    },
+                    "content": [],
+                },
+            }),
+            # Turn 2 after 400s (> 5m subagent TTL, < 60m main TTL): rewrites 42K of 45K -> wake_after_ttl.
+            json.dumps({
+                "type": "assistant", "sessionId": "70ffb942-0001", "cwd": "/Users/test/fathers",
+                "timestamp": "2026-12-06T10:06:45.000Z",
+                "message": {
+                    "id": "m2", "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 50, "output_tokens": 150,
+                        "cache_read_input_tokens": 3_000, "cache_creation_input_tokens": 42_000,
+                    },
+                    "content": [],
+                },
+            }),
+        ]
+        adapter = ClaudeCodeAdapter()
+        recs1 = adapter.parse_lines(sub1_path, sub1_lines, {}, "testhost")
+        self.assertEqual(2, len(recs1))
+        self.assertEqual("subagent", recs1[0].agent_role)
+        self.assertEqual("subagent", recs1[0].agent_type)
+        self.assertEqual({"short": 45_000}, recs1[0].cache_write_ttl_buckets)
+        self.assertEqual("subagent", recs1[1].agent_role)
+        self.assertTrue(recs1[1].cache_miss)
+        self.assertEqual("wake_after_ttl", recs1[1].cache_miss_reason)
+
+        # 2. T3 SQLite with live provider='claudeAgent' also classifies as subagent, even on a legacy cursor.
+        sub2_path = proj_dir / "41d50f1a-0002.jsonl"
+        legacy_cursor: dict[str, object] = {"seen_ids": ["m0"], "prev_time": "2026-12-06T09:59:00.000Z"}
+        recs2 = adapter.parse_lines(sub2_path, [sub1_lines[1]], legacy_cursor, "testhost")
+        self.assertEqual(1, len(recs2))
+        self.assertEqual("subagent", recs2[0].agent_role)
+
+        # 3. T3 SQLite authoritative is_subagent=False overrides stale cursor and explicit header.
+        main_path = proj_dir / "main-uuid-0003.jsonl"
+        header_lines = [
+            json.dumps({
+                "type": "user", "sessionId": "main-uuid-0003", "cwd": "/Users/test/fathers",
+                "timestamp": "2026-12-06T10:00:00.000Z",
+                "message": {
+                    "role": "user",
+                    "content": "[T3 Code: ...]\n\nAct as the implementation sub-agent for this task.",
+                },
+            }),
+            sub1_lines[1],
+        ]
+        recs_main = adapter.parse_lines(main_path, header_lines, {"agent_role": "subagent"}, "testhost")
+        self.assertEqual("main", recs_main[0].agent_role)
+        self.assertEqual("main", recs_main[0].agent_type)
+
+        # 4. Native */subagents/*.jsonl precedence beats T3 SQLite even if T3 reports is_subagent=False.
+        native_dir = proj_dir / "sess-parent" / "subagents"
+        native_dir.mkdir(parents=True)
+        native_path = native_dir / "main-uuid-0003.jsonl"
+        (native_dir / "main-uuid-0003.meta.json").write_text(json.dumps({"agentType": "Explore"}), encoding="utf-8")
+        recs_native = adapter.parse_lines(native_path, [sub1_lines[1]], {}, "testhost")
+        self.assertEqual("subagent", recs_native[0].agent_role)
+        self.assertEqual("Explore", recs_native[0].agent_type)
+
+        # 5. Missing/corrupt T3 SQLite fails open: SUBAGENT_HEADER_RE classifies first user message and persists
+        #    across incremental batches, while incidental mentions and malformed/legacy cursors stay "main".
+        corrupt_db = self.tmp / "corrupt-t3.sqlite"
+        corrupt_db.write_text("not-sqlite", encoding="utf-8")
+        fail_open_adapter = ClaudeCodeAdapter(t3_db_path=corrupt_db)
+
+        fallback_path = proj_dir / "no-t3-sub-0004.jsonl"
+        inc_cursor: dict[str, object] = {"agent_role": 123}
+        r_b1 = fail_open_adapter.parse_lines(fallback_path, header_lines, inc_cursor, "testhost")
+        r_b2 = fail_open_adapter.parse_lines(fallback_path, [sub1_lines[2]], inc_cursor, "testhost")
+        self.assertEqual("subagent", r_b1[0].agent_role)
+        self.assertEqual("subagent", r_b2[0].agent_role)
+        self.assertEqual("subagent", inc_cursor["agent_role"])
+
+        # Incidental mention of "subagent" stays "main".
+        incidental_lines = [
+            json.dumps({
+                "type": "user", "sessionId": "incidental-1", "cwd": "/Users/test/fathers",
+                "timestamp": "2026-12-06T10:00:00.000Z",
+                "message": {"role": "user", "content": "Please check why the subagent failed yesterday."},
+            }),
+            sub1_lines[1],
+        ]
+        r_inc = fail_open_adapter.parse_lines(proj_dir / "incidental-1.jsonl", incidental_lines, {}, "testhost")
+        self.assertEqual("main", r_inc[0].agent_role)
+
+        # Legacy mid-session cursor without T3 SQLite does not flip agent_role on a later user message.
+        leg_no_t3: dict[str, object] = {"seen_ids": ["m0"], "prev_time": "2026-12-06T09:59:00.000Z"}
+        r_leg = fail_open_adapter.parse_lines(proj_dir / "legacy-no-t3.jsonl", header_lines, leg_no_t3, "testhost")
+        self.assertEqual("main", r_leg[0].agent_role)
+
+        # Mocked T3 index lookup directly on adapter also works cleanly.
+        from tokenfather.adapters.t3 import T3ThreadInfo
+
+        fake_index = mock.Mock()
+        fake_index.lookup.return_value = T3ThreadInfo(
+            thread_id="thread:delegated-task:mocked",
+            workspace="/Users/test/fathers",
+            is_subagent=True,
+        )
+        with mock.patch.object(fail_open_adapter, "_get_t3_index", return_value=fake_index):
+            r_mock = fail_open_adapter.parse_lines(
+                proj_dir / "mocked-uuid.jsonl", [sub1_lines[0], sub1_lines[1]], {}, "testhost",
+            )
+            self.assertEqual("subagent", r_mock[0].agent_role)
 
 
 if __name__ == "__main__":
