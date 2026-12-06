@@ -8,6 +8,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- Finished reviews (`review`, delta review, and `review --record`) now append `package-misuse` findings naming a
+  package to the agent-friction journal (`$FRICTION_JOURNAL` or `$XDG_STATE_HOME/friction/events.jsonl` per
+  `friction-contract.json` v1), fail-open and deduplicated per `label@tip` (fathers#111).
+
 - `lanefather gc` now discovers and collects merged worktrees under `~/.t3/worktrees` (or `$T3_HOME/worktrees`) and
   optional `[gc] roots` (with `t3-*` and `t3/*` in default `[gc] dirs`/`branches`, NUL-delimited
   `git worktree list --porcelain -z`, realpath-safe symlink detection, and manual-checkout sparing) (fathers#278).
