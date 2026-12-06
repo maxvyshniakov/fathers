@@ -280,6 +280,8 @@ class _AdviseReplyBase(TypedDict):
     memory_expected_mb: float
     memory_short: str | None
     memory_level: str
+    memory_free_pct: int | None
+    swap_used_mb: float | None
     load_block: str | None
     memory_budget_block: str | None
     group_cap_block: str | None

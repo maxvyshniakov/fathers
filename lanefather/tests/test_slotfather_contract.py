@@ -47,6 +47,8 @@ class SlotfatherFixtureContractTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         base_env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("SLOTFATHER_", "LANEFATHER_", "FAKE_SLOTFATHER_", "FIXTURE_"))}
+        memory_file = self.tmp / "memory"
+        memory_file.write_text("8000 1 60 1024 65536\n")
         self.real_env = {
             **base_env,
             "SLOTFATHER_DIR": str(self.tmp / "real-state"),
@@ -54,6 +56,7 @@ class SlotfatherFixtureContractTests(unittest.TestCase):
             "SLOTFATHER_CORES": "12",
             "SLOTFATHER_MEMORY_GIB": "64",
             "SLOTFATHER_LOADAVG": "0.0 0.0 0.0",
+            "SLOTFATHER_MEMORY_FILE": str(memory_file),
             "XDG_CONFIG_HOME": str(self.tmp / "config"),
         }
         self.fake_env = {

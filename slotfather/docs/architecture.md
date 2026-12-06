@@ -76,6 +76,7 @@ A pinned installation shares one user's directory even when a service changes `H
 | `history.jsonl[.1]` | Current record version 2. Unversioned version-1 history remains readable. |
 | `machine.jsonl[.1]` | Current record version 2, which adds `outside` (fathers#239); version-1 lines remain readable. Unavailable facts remain unavailable. |
 | `estimates.json` | Disposable cache version 2. Rebuilt when its version or history stamp changes. |
+| `memory_hold.json` | Hysteresis latch for macOS memory-pressure recovery (fathers#277): 300 s-expiring atomic JSON written under `.lock`, read-only in `status` and `advise`, and ignored by older clients. |
 | `sweep.json`, `sweep.jsonl[.1]` | Cleanup settings and version-1 results. Cleanup never owns lease admission. |
 
 Every client that looks at the queue grants for all of it by its own order, so during an upgrade the queue

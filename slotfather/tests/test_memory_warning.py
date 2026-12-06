@@ -94,10 +94,25 @@ class GateTests(unittest.TestCase):
         self.assertEqual([("lone", 1, True)], [(s.entry["label"], s.count, s.pressed) for s in res2.started])
         self.assertEqual([("ranged-2", WARNING)], [(e["label"], b.reason) for e, b in res2.gated])
 
-        # Idle machine still grants the full range count on its first request under warning.
+        # Idle machine clamps ranged requests under warning to max(min_count, min(count, 2)).
         idle_res = self.outcome([ranged_1], [], 4, ("warning", "w"))
-        self.assertEqual([("ranged-1", 3, True)], [(s.entry["label"], s.count, s.pressed) for s in idle_res.started])
+        self.assertEqual([("ranged-1", 2, True)], [(s.entry["label"], s.count, s.pressed) for s in idle_res.started])
         self.assertEqual([], idle_res.gated)
+
+        # Idle machine clamps ranged requests under short to max(min_count, 1) and holds any 2nd waiter.
+        ranged_idle = w("ranged-idle", 1, min_count=1, max_count=4)
+        short_idle = self.outcome([ranged_idle, lone], [], 4, ("short", "swap high"))
+        self.assertEqual(
+            [("ranged-idle", 1, True)],
+            [(s.entry["label"], s.count, s.pressed) for s in short_idle.started],
+        )
+        self.assertEqual([("lone", "swap high")], [(e["label"], b.reason) for e, b in short_idle.gated])
+        ranged_min2 = w("ranged-min2", 2, min_count=2, max_count=4)
+        short_min2 = self.outcome([ranged_min2], [], 4, ("short", "swap high"))
+        self.assertEqual(
+            [("ranged-min2", 2, True)],
+            [(s.entry["label"], s.count, s.pressed) for s in short_min2.started],
+        )
 
         # Pressed lease already running blocks -n 1-3 too.
         pressed_res = self.outcome([ranged_1], [h("r", 1, **{sf_entry.PRESSED: True})], 4, ("warning", "w"))
@@ -398,6 +413,55 @@ class GrantTests(SlotCase):
                              clear=True):
             self.assertEqual(WARNING, sf_leases.grant(self.state, sf_process.processes()))
         self.assertEqual(("held", "waiting"), (self.state_of(first), self.state_of(second)))
+
+    def test_advise_caps_jobs_and_reports_free_pct_and_swap_used_under_pressure(self) -> None:
+        # 5-token seam: free_swap level free_pct swap_used_mb total_ram_mb
+        # Warning: free_pct=20% (< 25%) -> jobs capped to 2 (from 4)
+        self.memory.write_text("4000 1 20 8192 32768\n")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            warn_adv = sf_query.advise(maximum=4)
+        self.assertEqual("warning", warn_adv["memory_level"])
+        self.assertEqual(2, warn_adv["jobs"])
+        self.assertEqual(20, warn_adv["memory_free_pct"])
+        self.assertEqual(8192.0, warn_adv["swap_used_mb"])
+        self.assertFalse((self.state / "memory_hold.json").exists(), "advise must stay read-only")
+
+        # Short: swap_used=22528 MB (>= 65% of 32768 MB) -> jobs capped to 1
+        self.memory.write_text("4000 1 40 22528 32768\n")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            short_adv = sf_query.advise(maximum=4)
+        self.assertEqual("short", short_adv["memory_level"])
+        self.assertEqual(1, short_adv["jobs"])
+        self.assertEqual(40, short_adv["memory_free_pct"])
+        self.assertEqual(22528.0, short_adv["swap_used_mb"])
+        self.assertIn("swap used", short_adv["memory_short"] or "")
+
+    def test_grant_persists_hysteresis_latch_and_status_reads_it_readonly(self) -> None:
+        self.entry("running", 1, "held")
+        waiter = self.entry("waiter", 1)
+        # Trigger short via swap >= 65% of 32 GiB
+        reason = self.grant("4000 1 40 22528 32768")
+        self.assertIn("swap used", reason or "")
+        self.assertEqual("waiting", self.state_of(waiter))
+        hold_path = self.state / "memory_hold.json"
+        self.assertTrue(hold_path.exists())
+        self.assertEqual("short", json.loads(hold_path.read_text())["level"])
+
+        # Swap drops to 58% (19005 MB): hysteresis keeps short, status reads it without mutating
+        self.memory.write_text("4000 1 40 19005 32768\n")
+        mtime_before = hold_path.stat().st_mtime_ns
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            snap = sf_query.status_json(self.state)
+            adv = sf_query.advise(maximum=4)
+        self.assertEqual(mtime_before, hold_path.stat().st_mtime_ns)
+        w_item = next(e for e in snap["entries"] if e["label"] == "waiter")
+        self.assertIn("holding (short)", w_item["memory_wait"] or "")
+        self.assertEqual(("short", 1), (adv["memory_level"], adv["jobs"]))
+
+        # Clear deadband (free_pct=40% >= 30%, swap=10 GiB < 40%) -> waiter starts and latch clears
+        self.assertIsNone(self.grant("4000 1 40 10240 32768"))
+        self.assertEqual("held", self.state_of(waiter))
+        self.assertFalse(hold_path.exists())
 
 
 if __name__ == "__main__":

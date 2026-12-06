@@ -295,7 +295,8 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(set(), sf_process.carrying([1, 2], "/lease"))
         with self.assertRaises(sf_config.SlotError):
             sf_process.usage_table()
-        self.assertIsNone(sf_platform.sysctl("kern.memorystatus_level"))
+        with mock.patch("ctypes.CDLL", side_effect=OSError("fallback to subprocess")):
+            self.assertIsNone(sf_platform.sysctl("kern.memorystatus_level"))
 
     def test_the_sampler_thread_leaves_signals_to_the_holder(self) -> None:
         masks: list[set[int]] = []
