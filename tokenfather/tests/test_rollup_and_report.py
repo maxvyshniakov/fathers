@@ -530,6 +530,11 @@ class RollupAndReportTests(unittest.TestCase):
                 "cache_read_tokens": -5,
                 "cache_miss": "yes",
                 "tools": [123, "Edit"],
+                "task_role": 999,
+                "truncation_spill_reads": True,
+                "same_path_rewrites": -1,
+                "failed_command_streaks": "3",
+                "headless_ui_calls": True,
             }),
         ]
         day_path = daily_dir / "2026-11-16.jsonl"
@@ -556,6 +561,11 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertEqual(0, valid_rec.cache_read_tokens)
         self.assertFalse(valid_rec.cache_miss)
         self.assertEqual(["Edit"], valid_rec.tools)
+        self.assertEqual("", valid_rec.task_role)
+        self.assertEqual(0, valid_rec.truncation_spill_reads)
+        self.assertEqual(0, valid_rec.same_path_rewrites)
+        self.assertEqual(0, valid_rec.failed_command_streaks)
+        self.assertEqual(0, valid_rec.headless_ui_calls)
 
         status_res = self._run_cli("status", "--state-dir", str(self.state), "--json")
         self.assertEqual(0, status_res.returncode, status_res.stderr)
@@ -573,6 +583,220 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertNotIn(123, rebuilt_ids)
         self.assertNotIn("bad3", rebuilt_ids)
         self.assertNotIn("bad4", rebuilt_ids)
+
+    def test_report_by_role_breakdown_waste_counters_and_top_sessions(self) -> None:
+        from tokenfather.schema import RequestRecord
+
+        pricing = load_pricing(self.tmp / "missing-models.toml")
+        recs = [
+            # Specify session (2 turns, 1 rewrite turn costing 20k output tokens, 2 spills, 1 fail streak, 1 headless).
+            RequestRecord(
+                provider="antigravity", request_id="r1", time="2026-12-06T10:00:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="sess-spec-1", agent_id="conv-1",
+                agent_role="subagent", task_role="specify", agent_type="antigravity", transcript_path="",
+                model="gemini-4-neon-medium", effort="medium",
+                input_tokens=10_000, output_tokens=5_000, cache_read_tokens=20_000, cache_write_tokens=0,
+                truncation_spill_reads=2, same_path_rewrites=0, failed_command_streaks=0, headless_ui_calls=1,
+            ),
+            RequestRecord(
+                provider="antigravity", request_id="r2", time="2026-12-06T10:01:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="sess-spec-1", agent_id="conv-1",
+                agent_role="subagent", task_role="specify", agent_type="antigravity", transcript_path="",
+                model="gemini-4-neon-medium", effort="medium",
+                input_tokens=5_000, output_tokens=20_000, cache_read_tokens=25_000, cache_write_tokens=0,
+                truncation_spill_reads=0, same_path_rewrites=2, failed_command_streaks=1, headless_ui_calls=0,
+            ),
+            # Review session (1 turn, different model+effort).
+            RequestRecord(
+                provider="antigravity", request_id="r3", time="2026-12-06T10:05:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="sess-rev-1", agent_id="conv-2",
+                agent_role="subagent", task_role="review", agent_type="antigravity", transcript_path="",
+                model="gemini-4-neon-high", effort="high",
+                input_tokens=8_000, output_tokens=3_000, cache_read_tokens=10_000, cache_write_tokens=0,
+            ),
+            # Legacy record without task_role falls back to agent_role ("main").
+            RequestRecord.from_dict({
+                "provider": "antigravity", "request_id": "r4", "time": "2026-12-06T10:10:00Z", "day": "2026-12-06",
+                "host": "h", "project": "/repo/fathers", "session_id": "sess-main-1", "agent_id": "conv-3",
+                "agent_role": "main", "agent_type": "antigravity", "model": "gemini-4-neon-medium", "effort": "medium",
+                "input_tokens": 2_000, "output_tokens": 500, "cache_read_tokens": 5_000, "cache_write_tokens": 0,
+            }),
+        ]
+        rep = build_report(recs, pricing)
+
+        # by_role separates specify, review, and fallback main with output_tokens, sessions, and by_model_effort.
+        self.assertEqual(["main", "review", "specify"], sorted(rep["by_role"]))
+        spec = rep["by_role"]["specify"]
+        self.assertEqual(2, spec["requests"])
+        self.assertEqual(1, spec["sessions"])
+        self.assertEqual(25_000, spec["output_tokens"])
+        self.assertIn("gemini-4-neon-medium:medium", spec["by_model_effort"])
+        self.assertEqual(25_000, spec["by_model_effort"]["gemini-4-neon-medium:medium"]["output_tokens"])
+        self.assertEqual(2, spec["by_model_effort"]["gemini-4-neon-medium:medium"]["requests"])
+
+        rev = rep["by_role"]["review"]
+        self.assertEqual(1, rev["sessions"])
+        self.assertEqual(3_000, rev["output_tokens"])
+        self.assertIn("gemini-4-neon-high:high", rev["by_model_effort"])
+
+        main_role = rep["by_role"]["main"]
+        self.assertEqual(1, main_role["sessions"])
+        self.assertEqual(500, main_role["output_tokens"])
+
+        # turn_patterns surfaces all 4 waste detectors + rewrite output-token cost.
+        tp = rep["turn_patterns"]
+        self.assertEqual(2, tp["truncation_spill_reads"])
+        self.assertEqual(2, tp["same_path_rewrites"])
+        self.assertEqual(20_000, tp["same_path_rewrite_output_tokens"])
+        self.assertEqual(1, tp["consecutive_failed_commands"])
+        self.assertEqual(1, tp["headless_update_steps"])
+
+        # top_sessions ranks highest-cost session first with required fields.
+        top = rep["top_sessions"]
+        self.assertEqual(3, len(top))
+        self.assertEqual("sess-spec-1", top[0]["session_id"])
+        self.assertEqual("specify", top[0]["role"])
+        self.assertEqual("gemini-4-neon-medium:medium", top[0]["model_effort"])
+        self.assertEqual(2, top[0]["turns"])
+        self.assertEqual(25_000, top[0]["output_tokens"])
+        self.assertGreater(top[0]["weighted_units"], top[1]["weighted_units"])
+
+        rendered = format_report(rep)
+        self.assertIn("specify:", rendered)
+        self.assertIn("Top sessions:", rendered)
+        self.assertIn("sess-spec-1", rendered)
+
+    def test_report_separates_claude_code_coordinator_and_subagents_sharing_session_id(self) -> None:
+        from tokenfather.schema import RequestRecord
+
+        pricing = load_pricing(self.tmp / "missing-models.toml")
+        recs = [
+            RequestRecord(
+                provider="claude-code", request_id="m1", time="2026-12-06T10:00:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="s1",
+                agent_role="main", task_role="", agent_type="main", transcript_path="",
+                model="claude-opus-5-5", effort="high",
+                input_tokens=1_000, output_tokens=10_000, cache_read_tokens=0, cache_write_tokens=0,
+            ),
+            RequestRecord(
+                provider="claude-code", request_id="m2", time="2026-12-06T10:01:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="agent-1",
+                agent_role="subagent", task_role="specify", agent_type="subagent", transcript_path="",
+                model="claude-opus-5-5", effort="medium",
+                input_tokens=1_000, output_tokens=25_000, cache_read_tokens=0, cache_write_tokens=0,
+            ),
+            RequestRecord(
+                provider="claude-code", request_id="m3", time="2026-12-06T10:02:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="agent-2",
+                agent_role="subagent", task_role="specify", agent_type="subagent", transcript_path="",
+                model="claude-opus-5-5", effort="medium",
+                input_tokens=1_000, output_tokens=20_000, cache_read_tokens=0, cache_write_tokens=0,
+            ),
+        ]
+        rep = build_report(recs, pricing)
+        self.assertEqual(2, rep["by_role"]["specify"]["sessions"])
+        self.assertEqual(1, rep["by_role"]["main"]["sessions"])
+        self.assertEqual(3, len(rep["top_sessions"]))
+        roles_by_id = {row["session_id"]: row["role"] for row in rep["top_sessions"]}
+        self.assertEqual("main", roles_by_id["s1"])
+        self.assertEqual("specify", roles_by_id["s1/agent-1"])
+        self.assertEqual("specify", roles_by_id["s1/agent-2"])
+
+    def test_incremental_collect_flushes_end_of_session_failed_command_streak(self) -> None:
+        ag_dir = (
+            self.home / ".t3" / "userdata" / "providers" / "antigravity" / "hash1"
+            / "antigravity-acp" / "brain" / "ag-end-streak" / ".system_generated" / "logs"
+        )
+        ag_dir.mkdir(parents=True)
+        ag_file = ag_dir / "transcript.jsonl"
+        batch1 = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T12:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"false\""}}],
+            }),
+            json.dumps({
+                "step_index": 2, "type": "GENERIC", "created_at": "2026-12-06T12:00:01Z",
+                "content": "Created At: 2026-12-06T12:00:00Z\nCommand exited with code 1.\n",
+            }),
+            json.dumps({
+                "step_index": 3, "type": "GENERIC", "created_at": "2026-12-06T12:00:02Z",
+                "content": "Created At: 2026-12-06T12:00:01Z\nCommand exited with code 1.\n",
+            }),
+            json.dumps({
+                "step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T12:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000,
+                "cache_read_tokens": 1_000, "output_tokens": 200,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"false\""}}],
+            }),
+        ]
+        ag_file.write_text("\n".join(batch1) + "\n", encoding="utf-8")
+
+        store = RollupStore(self.state, events_log=self.events)
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+        self.assertEqual(0, sum(r.failed_command_streaks for r in store.read_records()))
+
+        # Batch 2 appends ONLY the 3rd failing command at end of session (no subsequent PLANNER_RESPONSE).
+        with open(ag_file, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "step_index": 5, "type": "GENERIC", "created_at": "2026-12-06T12:00:06Z",
+                "content": "Created At: 2026-12-06T12:00:05Z\nCommand exited with code 1.\n",
+            }) + "\n")
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+        records = store.read_records()
+        self.assertEqual(1, sum(r.failed_command_streaks for r in records))
+
+    def test_replaced_transcript_inode_clears_stale_adapter_cursor_keys(self) -> None:
+        ag_dir = (
+            self.home / ".t3" / "userdata" / "providers" / "antigravity" / "hash1"
+            / "antigravity-acp" / "brain" / "ag-replace" / ".system_generated" / "logs"
+        )
+        ag_dir.mkdir(parents=True)
+        ag_file = ag_dir / "transcript.jsonl"
+        target_path = "/Users/test/fathers/tokenfather/demo.py"
+        old_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T10:00:00Z",
+                "content": "Role: specify\nInitial spec.",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": json.dumps(target_path), "Overwrite": "true"}},
+                ],
+            }),
+        ]
+        ag_file.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
+        store = RollupStore(self.state, events_log=self.events)
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+
+        # Replace transcript at a new inode with a different Role: and a fresh first write to target_path.
+        replacement = ag_dir / "transcript.jsonl.new"
+        new_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T11:00:00Z",
+                "content": "Role: review\nFresh session.",
+            }),
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T11:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": json.dumps(target_path), "Overwrite": "true"}},
+                ],
+            }),
+        ]
+        replacement.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        os.replace(replacement, ag_file)
+
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+        cursors = store.load_cursors()
+        cur = cursors[str(ag_file)]
+        self.assertEqual(2, cur["line_offset"])
+        self.assertEqual("review", cur["task_role"])
+        new_rec = next(r for r in store.read_records() if r.request_id == "ag-replace:step:2")
+        self.assertEqual("review", new_rec.task_role)
+        self.assertEqual(0, new_rec.same_path_rewrites)
 
 
 if __name__ == "__main__":
