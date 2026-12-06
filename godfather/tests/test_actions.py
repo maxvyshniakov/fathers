@@ -26,7 +26,7 @@ from helpers import ROOT
 
 START = "Tue Nov  4 09:00:00 2026"
 SLOTFATHER = ROOT.parent / "slotfather" / "slotfather"  # the sibling checkout: both packages at one commit
-HOLD = 'echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done'  # runs until released
+HOLD = 'echo "start $1 $$" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done'  # runs until released
 
 import eventcheck
 from test_expected import raw_item as expected_raw_item
@@ -706,6 +706,7 @@ class SlotfatherContractTests(unittest.TestCase):
                     "SLOTFATHER_AUTO_TAGS": "0", "SLOTFATHER_SPAWNFATHER": str(self.tmp / "no-spawnfather"),
                     "LOG": str(self.started_log), "RELEASE": str(self.release)}
         self.processes: list[subprocess.Popen[bytes]] = []
+        self.labels: list[str] = []
         self.addCleanup(self.stop_all)
         # nobody asks a lease to yield on their own here: only Godfather's ask-yield does
         self.slotfather("order", "--yield-after", "3600")
@@ -716,12 +717,48 @@ class SlotfatherContractTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def hold_pids(self) -> list[int]:
+        """PIDs recorded by HOLD shells started in this test (each runs in its own session/pgid)."""
+        if not self.started_log.is_file():
+            return []
+        found: list[int] = []
+        for line in self.started_log.read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] == "start" and parts[2].isdigit():
+                found.append(int(parts[2]))
+        return found
+
+    @staticmethod
+    def _is_hold_process(pid: int) -> bool:
+        found = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, timeout=5)
+        return found.returncode == 0 and 'echo "start $1' in found.stdout
+
     def stop_all(self) -> None:
-        """Each request runs in a session of its own: stopping its group stops its work too."""
+        """Release every HOLD loop, stop slotfather run gracefully so it reaps its child session, and
+        fall back to SIGKILL on both slotfather run and any surviving HOLD process groups (fathers#285)."""
+        if self.release.is_dir():
+            for label in self.labels:
+                with contextlib.suppress(OSError):
+                    (self.release / label).touch()
         for process in self.processes:
-            with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: exited unreaped leader
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            if process.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5.0
+        for process in self.processes:
+            if process.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        for process in self.processes:
+            if process.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: exited unreaped leader
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        for pid in self.hold_pids():
+            if self._is_hold_process(pid):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pid, signal.SIGKILL)
 
     def slotfather(self, *argv: str) -> subprocess.CompletedProcess[str]:
         found = subprocess.run([str(self.tool), *argv], capture_output=True, text=True, env=self.env,
@@ -731,6 +768,7 @@ class SlotfatherContractTests(unittest.TestCase):
 
     def request(self, label: str, count: int, *options: str) -> None:
         """`slotfather run -n COUNT --label LABEL OPTIONS -- work` in the background, running until released."""
+        self.labels.append(label)
         self.processes.append(subprocess.Popen(
             [str(self.tool), "run", "-n", str(count), "--label", label, *options, "--", "sh", "-c", HOLD, "work",
              label], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -805,6 +843,19 @@ class SlotfatherContractTests(unittest.TestCase):
         self.assertEqual(("godfather", "quick", True),
                          (asked["actor"]["via"], asked["details"]["for"]["label"], asked["details"]["by_hand"]))
         self.assertEqual("held", self.entries()["gate"]["state"], "the holder runs on")
+
+    def test_stop_all_releases_and_reaps_hold_processes(self) -> None:
+        """fathers#285: teardown releases and reaps HOLD shells instead of orphaning them to PPID=1."""
+        self.queued(("gate", "normal"), ("quick", "batch"))
+        pids = self.hold_pids()
+        self.assertTrue(pids, "expected at least one started HOLD shell PID")
+        for pid in pids:
+            os.kill(pid, 0)  # alive before teardown
+        self.stop_all()
+        for process in self.processes:
+            self.assertIsNotNone(process.poll())
+        for pid in pids:
+            self.assertFalse(self._is_hold_process(pid), f"HOLD process {pid} survived stop_all()")
 
 
 if __name__ == "__main__":
