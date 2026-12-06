@@ -49,6 +49,7 @@ class TreeUsage:
         self.root_gone = False  # set once wait4 has reaped the command: its pid may then be another process
         # (pid, start) -> [own CPU seconds at the last sample, attached]
         self.members: dict[tuple[int, str], list[Any]] = {}
+        self.parents: dict[tuple[int, str], int] = {}  # (pid, start) -> ppid at the last sample
         self.checked: set[tuple[int, str]] = set()  # (pid, start) of adopter children already considered
         self._adopters_checked: dict[tuple[int, str], bool] = {}  # (pid, start) -> whether Linux systemd --user
         self.detached_gone = 0.0
@@ -103,6 +104,7 @@ class TreeUsage:
             row = table.get(key[0])
             if row is None or row[1] != key[1]:
                 cpu, attached = self.members.pop(key)
+                self.parents.pop(key, None)
                 if not attached:
                     self.detached_gone += cpu
         children = _lineage.children_of(_lineage.parents_of(table))
@@ -125,6 +127,7 @@ class TreeUsage:
             if key not in self.members:
                 self.processes += 1
             self.members[key] = [row[4], pid in attached]
+            self.parents[key] = int(row[0])
             resident += row[3]
         if self.last is not None:
             self.rss_area += self.last[1] * (moment - self.last[0])
@@ -157,13 +160,25 @@ class Watch(threading.Thread):
     again each time up to SLOTFATHER_SAMPLE_MAX, and samples the machine when no holder has lately. A fault here
     never reaches the lease: the history then lacks what could not be measured."""
 
-    def __init__(self, usage: TreeUsage, directory: Path, entry: Path | None = None):
+    def __init__(self, usage: TreeUsage, directory: Path, entry: Path | None = None,
+                 over_limit: float | None = None):
         super().__init__(daemon=True, name="slotfather-watch")
         self.usage, self.directory, self.entry = usage, directory, entry
+        self.over_limit = over_limit
         self.idle = _idle.Tracker()  # since when the tree has been low (#12), recorded beside the entry
         self.most = _config.sample_max()
         self.stopped = threading.Event()
         self.lock = threading.Lock()
+        self._last_children: dict[tuple[int, str], float] = {}
+        self._last_total: dict[tuple[int, str], float] = {}
+        self._parent_keys: dict[tuple[int, str], tuple[int, str] | None] = {}
+        self._roots_gone: float = 0.0
+        self._prev_moment: float | None = None
+        self._high_water: float = 0.0
+        self.cores_peak: float = 0.0
+        self.rate_samples: int = 0
+        self.over_cores_samples: int = 0
+        self.over_cores_s: float = 0.0
 
     def observe(self) -> None:
         """One look at the tree. The ps calls run outside the lock, so finish() never waits on a slow ps for it."""
@@ -188,19 +203,65 @@ class Watch(threading.Thread):
             sample_machine(self.directory)
 
     def record_idle(self) -> None:
-        """Records since when the command's tree has been low, by the queue's saved threshold, beside the entry."""
+        """Records since when the command's tree has been low, by the queue's saved threshold, beside the entry,
+        and tracks peak / over-cores CPU rate from the same sample (fathers#260)."""
         usage = cast(Any, self.usage)
-        if self.entry is None or usage.last is None:
+        if usage.last is None or (self.entry is None and self.over_limit is None):
             return
-        threshold = float(_settings.order_settings(self.directory, environment=False)["idle_cpu"])
         with self.lock:
             moment = float(usage.last[0])
             known = cast(dict[tuple[int, str], list[Any]], usage.members)
             members = {key: float(value[0]) for key, value in known.items()}
-        for key in members:  # what each process's reaped children used: workers born and gone between looks
+            parents = dict(cast(dict[tuple[int, str], int], getattr(usage, "parents", {})))
+        gone_keys = [key for key in self._last_total if key not in members]
+        for key in gone_keys:
+            last_total = self._last_total.pop(key)
+            self._last_children.pop(key, None)
+            seen_anc: set[tuple[int, str]] = {key}
+            ancestor = self._parent_keys.get(key)
+            has_live_ancestor = False
+            while ancestor is not None and ancestor not in seen_anc:
+                if ancestor in members:
+                    has_live_ancestor = True
+                    break
+                seen_anc.add(ancestor)
+                ancestor = self._parent_keys.get(ancestor)
+            if not has_live_ancestor:
+                self._roots_gone += last_total
+        for key in gone_keys:
+            self._parent_keys.pop(key, None)
+        pid_to_key = {key[0]: key for key in members}
+        for key in members:
+            ppid = parents.get(key)
+            self._parent_keys[key] = pid_to_key.get(ppid) if ppid is not None else None
+        # Add each process's reaped children CPU: workers born and gone between looks.
+        for key, own in list(members.items()):
             children = _platform.children_cpu(key[0])
             if children is not None:
-                members[key] += children
+                self._last_children[key] = max(self._last_children.get(key, 0.0), children)
+            else:
+                children = self._last_children.get(key)
+            total = own + (children if children is not None else 0.0)
+            members[key] = total
+            self._last_total[key] = total
+        cumulative = self._roots_gone + sum(members.values())
+        with self.lock:
+            if self._prev_moment is None:
+                self._prev_moment = moment
+                self._high_water = cumulative
+            elif moment > self._prev_moment:
+                elapsed = moment - self._prev_moment
+                rate = max(0.0, cumulative - self._high_water) / elapsed
+                self._high_water = max(self._high_water, cumulative)
+                self._prev_moment = moment
+                self.cores_peak = max(self.cores_peak, rate)
+                self.rate_samples += 1
+                if self.over_limit is not None and rate >= self.over_limit:
+                    self.over_cores_samples += 1
+                    self.over_cores_s += elapsed
+        if self.entry is None:
+            return
+        threshold = float(_settings.order_settings(self.directory, environment=False)["idle_cpu"])
         since = self.idle.observe(moment, members, threshold)
         if since is not None and any(_idle.container(command)
                                      for command in _process.commands(key[0] for key in members).values()):
@@ -237,7 +298,14 @@ class Watch(threading.Thread):
             return None
         try:
             peak = _platform.ru_maxrss_kb(rusage.ru_maxrss)
-            return self.usage.result(rusage.ru_utime + rusage.ru_stime, peak, wall)
+            found = self.usage.result(rusage.ru_utime + rusage.ru_stime, peak, wall)
+            if wall > 0 or self.rate_samples > 0:
+                mean_rate = float(found["cpu"]) / wall if wall > 0 else 0.0
+                found["cores_peak"] = round(max(self.cores_peak, mean_rate), 2)
+            if self.over_limit is not None and self.over_cores_samples > 0:
+                found["over_cores_s"] = round(self.over_cores_s, 2)
+                found["over_cores_samples"] = self.over_cores_samples
+            return found
         except Exception:
             return None
         finally:

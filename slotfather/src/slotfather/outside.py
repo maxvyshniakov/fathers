@@ -25,6 +25,7 @@ from fathers_common.proc import Proc
 from . import lineage as _lineage
 from . import platform as _platform
 from . import process as _process
+from . import sweep_plan as _sweep_plan
 
 THRESHOLD = 100.0  # ps CPU percent outside leases (one core) from which a sample stores the families
 TOP = 8  # the most (family, owner) groups a sample keeps
@@ -63,25 +64,33 @@ def family(cmd: str) -> str:
     return clip(name, FAMILY_MAX) or "?"
 
 
-def spawn_owners(spawned: Sequence[Any]) -> tuple[dict[int, str], dict[int, str]]:
-    """Spawnfather entries as owners: their pids and their process groups, each -> "spawnfather LABEL"."""
+def spawn_owners(
+    spawned: Sequence[Any],
+    procs: Mapping[int, Proc] | None = None,
+    *,
+    moment: float | None = None,
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Spawnfather entries as owners: their verified pids and owned process groups, each -> "spawnfather LABEL"."""
     by_pid: dict[int, str] = {}
     by_group: dict[int, str] = {}
+    now = time.time() if (procs is not None and moment is None) else moment
     for raw in spawned:
         if not isinstance(raw, Mapping):
             continue
         entry = cast(Mapping[str, Any], raw)
+        matched_pid, matched_pgid, *_ = _sweep_plan.spawnfather_entry_match(entry, procs, moment=now)
+        if matched_pid is None and matched_pgid is None:
+            continue
         raw_label = entry.get("label")
         raw_id = entry.get("id")
         tag = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else (
             raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else ""
         )
         name = clip(f"spawnfather {tag}".strip(), OWNER_MAX)
-        pid, group = entry.get("pid"), entry.get("pgid")
-        if type(pid) is int and pid > 1:
-            by_pid.setdefault(pid, name)
-        if type(group) is int and group > 1:
-            by_group.setdefault(group, name)
+        if matched_pid is not None:
+            by_pid.setdefault(matched_pid, name)
+        if matched_pgid is not None:
+            by_group.setdefault(matched_pgid, name)
     return by_pid, by_group
 
 
@@ -176,7 +185,7 @@ def measure(procs: Mapping[int, Proc], leases: Sequence[_process.Lease], *,
     if total < threshold:
         return None
     try:
-        by_pid, by_group = spawn_owners(spawned() if spawned is not None else [])
+        by_pid, by_group = spawn_owners(spawned() if spawned is not None else [], procs)
     except Exception:
         by_pid, by_group = {}, {}
     groups: dict[tuple[str, str | None], list[float]] = {}

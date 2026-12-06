@@ -23,6 +23,7 @@ import contextlib
 import datetime
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -36,6 +37,7 @@ from .sweep_plan import Item, Snapshot, docker_time
 DOCKER_CLASSES = ("docker-anonymous", "docker-dangling-images", "docker-superseded")
 DISK_CLASSES = _config.SWEEP_DISK_CLASSES
 TIMEOUT = 15.0
+SPAWNFATHER_TIMEOUT = 5.0
 CACHE_PRUNE_TIMEOUT = 120.0
 
 Run = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -151,12 +153,20 @@ def free_disk_gb() -> float:
 
 
 def spawnfather_entries(run: Run = subprocess.run) -> list[dict[str, Any]]:
-    """Active Spawnfather entries from `spawnfather list --json` (falling back to `junkfather` during #170 transition);
-    [] if unavailable."""
+    """Active Spawnfather entries from `spawnfather list --json` (honoring $SLOTFATHER_SPAWNFATHER without PATH
+    fallback when set; falling back to `junkfather` otherwise); [] if unavailable."""
+    configured = (os.environ.get("SLOTFATHER_SPAWNFATHER") or "").strip()
+    commands: tuple[str, ...] = (configured,) if configured else ("spawnfather", "junkfather")
     result: subprocess.CompletedProcess[str] | None = None
-    for command in ("spawnfather", "junkfather"):
+    for command in commands:
         try:
-            candidate = run([command, "list", "--json"], capture_output=True, text=True, timeout=TIMEOUT)
+            candidate = run(
+                [command, "list", "--json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=SPAWNFATHER_TIMEOUT,
+            )
         except (OSError, subprocess.TimeoutExpired):
             continue
         if candidate.returncode == 0 and candidate.stdout.strip():
@@ -170,7 +180,14 @@ def spawnfather_entries(run: Run = subprocess.run) -> list[dict[str, Any]]:
         return []
     if not isinstance(parsed, dict):
         return []
-    raw_entries = cast(dict[str, Any], parsed).get("entries")
+    parsed_dict = cast(dict[str, Any], parsed)
+    raw_at = parsed_dict.get("at")
+    listing_at: float | None = None
+    if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool):
+        at_val = float(raw_at)
+        if math.isfinite(at_val):
+            listing_at = at_val
+    raw_entries = parsed_dict.get("entries")
     if not isinstance(raw_entries, list):
         return []
     active: list[dict[str, Any]] = []
@@ -179,10 +196,28 @@ def spawnfather_entries(run: Run = subprocess.run) -> list[dict[str, Any]]:
             continue
         entry = cast(dict[str, Any], raw)
         state = entry.get("state")
-        if state not in (None, "running", "starting"):
+        if state not in (None, "running", "starting", "reaping"):
             continue
         entry_id = entry.get("id")
         if isinstance(entry_id, str) and entry_id:
+            if listing_at is not None:
+                raw_created = entry.get("created")
+                has_created = (
+                    isinstance(raw_created, (int, float))
+                    and not isinstance(raw_created, bool)
+                    and math.isfinite(float(raw_created))
+                )
+                raw_age = entry.get("age")
+                if (
+                    not has_created
+                    and isinstance(raw_age, (int, float))
+                    and not isinstance(raw_age, bool)
+                ):
+                    age_val = float(raw_age)
+                    if math.isfinite(age_val) and age_val >= 0:
+                        entry = {**entry, "created": listing_at - age_val}
+                if "at" not in entry:
+                    entry = {**entry, "at": listing_at}
             active.append(entry)
     return active
 
@@ -465,14 +500,15 @@ def _scratch_process_users(session: Path, snap: Snapshot) -> list[int]:
 
 
 def sweep_claude_scratch(snap: Snapshot, settings: Mapping[str, Any], live: bool = False,
-                         run: Run = subprocess.run) -> list[Item]:
-    """Inspect and, with `live`, remove idle >2 GB Claude scratchpad sessions unused by processes or Junkfather."""
+                         run: Run = subprocess.run,
+                         spawned: Sequence[Mapping[str, Any]] | None = None) -> list[Item]:
+    """Inspect and, with `live`, remove idle >2 GB Claude scratchpad sessions unused by processes or Spawnfather."""
     root = scratch_root(snap.uid)
     if not root.is_dir():
         return []
     floor_bytes = int(float(settings["claude_scratch_gb"]) * 1_000_000_000)
     age_floor = float(settings["claude_scratch_age"])
-    jf_entries: list[dict[str, Any]] | None = None
+    jf_entries: Sequence[Mapping[str, Any]] | None = spawned
     items: list[Item] = []
     for session in sorted(p for p in root.glob("*/*") if p.is_dir() and not p.is_symlink()):
         newest = newest_mtime(session)
@@ -688,7 +724,8 @@ def sweep_low_disk(uid: int, settings: Mapping[str, Any], live: bool = False,
 
 
 def sweep_disk(snap: Snapshot, settings: Mapping[str, Any], live: bool = False,
-               only: set[int] | None = None, run: Run = subprocess.run) -> dict[str, Any]:
+               only: set[int] | None = None, run: Run = subprocess.run,
+               spawned: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Run all enabled disk hygiene classes (`only is None`) and return the structured disk report."""
     enabled = set(cast(Sequence[str], settings.get("disk_classes") or ()))
     if only is not None or not enabled:
@@ -705,7 +742,11 @@ def sweep_disk(snap: Snapshot, settings: Mapping[str, Any], live: bool = False,
             "freed_gb": 0.0,
         }
     docker_info, docker_items = run_docker_hygiene(settings, enabled, snap.moment, live=live, run=run)
-    scratch_items = sweep_claude_scratch(snap, settings, live=live, run=run) if "claude-scratch" in enabled else []
+    scratch_items = (
+        sweep_claude_scratch(snap, settings, live=live, run=run, spawned=spawned)
+        if "claude-scratch" in enabled
+        else []
+    )
     cache_items = sweep_package_caches(settings, live=live, run=run) if "package-caches" in enabled else []
     low_info, low_items = sweep_low_disk(snap.uid, settings, live=live, run=run) \
         if "low-disk" in enabled else (None, [])

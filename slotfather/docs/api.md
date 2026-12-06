@@ -262,6 +262,7 @@ operation, and nothing is written into another user's queue.
 | --- | --- | --- |
 | `lease.granted` | a request is granted, or a yielded lease again | `count`, `min_count`, `max_count`, `priority`, `waited`, `served` (when ageing moved it), `resumed`, `meta`, `session` |
 | `lease.released` | a lease ends | `count`, `exit`, `ran`, `cpu`, `rss_peak_mb`, `unknown` (only `count` and `unknown: true` when its entry was already gone) |
+| `lease.over_cores` | a released lease exceeded 1.5 times its slots' cores for at least 5 s (level warn) | `count`, `cores_held`, `cores_mean`, `cores_peak`, `over_seconds` |
 | `request.left` | a waiter gives up (`--wait`, a signal) | `count`, `gave_up_after`, `reason` |
 | `lease.reaped`, `request.reaped` | a holder that died is reaped (level warn) | `count`, `ran`, `waited`, `reason` |
 | `reap.skipped` | ps gave no process table to trust (it failed, timed out, or left out its caller), so a look that changes the queue reaped nothing; once per failure streak of a client (subject `queue`, level warn) | `reason` |

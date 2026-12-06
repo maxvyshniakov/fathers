@@ -32,7 +32,7 @@ from . import platform as _platform
 IDENTITY = "pid=,ppid=,stat=,lstart="  # processes(): the queue's identities
 USAGE = "pid=,ppid=,uid=,rss=,time=,lstart="  # usage_table(): the lease's sampler
 MEMBERS = "pid=,ppid=,uid=,tty=,stat=,lstart=,command="  # procs: identities, sessions and commands
-SWEEP = "pid=,ppid=,uid=,rss=,tty=,lstart=,command="  # the sweep's snapshot
+SWEEP = "pid=,ppid=,pgid=,uid=,rss=,tty=,lstart=,command="  # the sweep's snapshot
 CPU = "pid=,ppid=,%cpu=,rss=,comm="  # the dashboard block's CPU sample
 HELPER_SNAPSHOT = "pid=,ppid=,uid=,lstart=,command="  # macOS detached browser/XPC correlation snapshot
 OUTSIDE = "pid=,ppid=,pgid=,uid=,pcpu=,lstart=,command="  # outside_snapshot(): who uses the machine outside leases

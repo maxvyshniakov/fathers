@@ -27,7 +27,7 @@ A saved value persists across shells and process restarts in `capacity.json` und
 | Variable | Purpose |
 | --- | --- |
 | `SLOTFATHER_DIR` | Shared queue directory. |
-| `SLOTFATHER_CORES` | Core-count override for capacity and advice. |
+| `SLOTFATHER_CORES` | Host core-count override for capacity and advice (not the per-lease budget; see `SLOTFATHER_LEASE_CORES` below). |
 | `SLOTFATHER_MEMORY_GIB` | Memory-size override, in GiB, for the memory budget. |
 | `SLOTFATHER_POLICY` | `normal` (default), `background` (low QoS), or `bypass` (runs without a lease). |
 | `SLOTFATHER_MIN_FREE_SWAP_MB` | Free-swap floor; default 512 MB. Linux: ignored while swap is off. macOS: fallback only when the kernel pressure level is unavailable; free memory % (`kern.memorystatus_level`) and swap used vs RAM (`vm.swapusage` / `hw.memsize`) are checked at every pressure level (see Memory admission in [scheduling](scheduling.md#memory-admission)). |
@@ -59,4 +59,4 @@ The dashboard's colours are Godfather's: `GODFATHER_THEME`, `GODFATHER_TERMINAL_
 [its README](https://github.com/maxvyshniakov/fathers/tree/main/godfather#install-and-run) for those and the `SLOTFATHER_` names it
 still reads.
 
-A command receives `SLOTFATHER_LEASE` and `SLOTFATHER_COUNT` for its existing lease, and a yieldable lease's command `SLOTFATHER_YIELD`, the path of its yield request (see Polite preemption). Do not fabricate these values to skip queue admission.
+A command receives `SLOTFATHER_LEASE`, `SLOTFATHER_SLOTS` (`SLOTFATHER_COUNT`), and `SLOTFATHER_LEASE_CORES` (`max(1, floor(min(count, total) * cores / total))`) for its lease, and a yieldable lease's command receives `SLOTFATHER_YIELD`, the path of its yield request (see Polite preemption). Cap tool concurrency (`CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS`, `NEXTEST_TEST_THREADS`, `--maxWorkers`, `make -j`) to `SLOTFATHER_LEASE_CORES` (divided by `--jobs N` when running jobs in parallel); do not read `SLOTFATHER_CORES` as the lease budget, and do not fabricate lease variables to skip queue admission.

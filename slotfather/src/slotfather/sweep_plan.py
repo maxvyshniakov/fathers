@@ -6,14 +6,15 @@ whether a directory is there (dir_state(), the default `isdir`, replaceable per 
 belongs to (project_root()) and where temporary directories are (roots())."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import datetime
+import math
 import os
 import re
 import stat
 import sys
 import time
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 from . import lineage as _lineage
 from .lineage import program
@@ -36,6 +37,7 @@ class Proc(NamedTuple):
     start: str  # ps lstart in the C locale: with the pid, the process's identity
     started: float | None  # epoch seconds
     cmd: str
+    pgid: int = 0
 
 
 # (kind, pattern on the command line) for the orphan class; the first that matches names it.
@@ -306,9 +308,170 @@ def reaches_session(snap: Snapshot, pid: int) -> int | None:
     return None
 
 
+class _OwnedProc(Protocol):
+    @property
+    def pid(self) -> int: ...
+    @property
+    def pgid(self) -> int: ...
+    @property
+    def uid(self) -> int: ...
+    @property
+    def started(self) -> float | None: ...
+    @property
+    def cmd(self) -> str: ...
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return None
+
+
+def _entry_created(entry: Mapping[str, Any], moment: float | None) -> float | None:
+    created = _finite_float(entry.get("created"))
+    if created is not None:
+        return created
+    age = _finite_float(entry.get("age"))
+    if age is None or age < 0:
+        return None
+    at = _finite_float(entry.get("at"))
+    if at is None:
+        at = moment
+    return None if at is None else at - age
+
+
+def spawnfather_entry_match(
+    entry: Mapping[str, Any],
+    procs: Mapping[int, _OwnedProc] | None = None,
+    *,
+    uid: int | None = None,
+    moment: float | None = None,
+) -> tuple[int | None, int | None, float | None, float | None, str | None, float | None]:
+    """Validate one Spawnfather entry and resolve its owned `(pid, pgid, started, created, mode, leader_started)`.
+
+    Skips inactive states, `mode == "resource"`, non-starting entries with `processes <= 0`, and non-starting entries
+    whose `processes` is `None` (Spawnfather `ps` failed) when process identity cannot be verified. Only claims `pgid`
+    when Spawnfather owns the process group (`group` is not False and `pid is None or pgid == pid`). When `procs` is
+    given, validates leader start times against `started` (within 1.0 s) or `created` (`at - age` bounds by `mode`).
+    """
+    state = entry.get("state")
+    if state not in (None, "running", "starting", "reaping"):
+        return None, None, None, None, None, None
+    raw_mode = entry.get("mode")
+    mode = raw_mode if isinstance(raw_mode, str) else None
+    if mode == "resource":
+        return None, None, None, None, None, None
+
+    started = _finite_float(entry.get("started"))
+    created = _entry_created(entry, moment)
+    raw_procs = entry.get("processes")
+    procs_unknown = False
+    if state != "starting":
+        if isinstance(raw_procs, int) and not isinstance(raw_procs, bool):
+            if raw_procs <= 0:
+                return None, None, None, None, None, None
+        elif "processes" in entry:
+            procs_unknown = True
+            if procs is None or (started is None and created is None):
+                return None, None, None, None, None, None
+
+    raw_pid = entry.get("pid")
+    pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1 else None
+    raw_pgid = entry.get("pgid")
+    pgid = raw_pgid if isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool) and raw_pgid > 1 else None
+    owns_group = pgid is not None and entry.get("group") is not False and (pid is None or pgid == pid)
+
+    if procs is None:
+        return pid, pgid if owns_group else None, started, created, mode, None
+
+    def leader_ok(proc: _OwnedProc) -> bool:
+        if uid is not None and proc.uid != uid:
+            return False
+        if started is not None:
+            return proc.started is not None and abs(proc.started - started) <= 1.0
+        if created is not None:
+            if proc.started is None:
+                return False
+            if mode == "adopted":
+                return proc.started <= created + 2.0
+            return created - 2.0 <= proc.started <= created + 20.0
+        return True
+
+    matched_pid: int | None = None
+    leader_started: float | None = None
+    pgid_failed = False
+    if pid is not None and pid in procs:
+        proc = procs[pid]
+        if leader_ok(proc):
+            matched_pid = pid
+            leader_started = proc.started
+        else:
+            pgid_failed = True
+    elif pid is not None and procs_unknown and started is None:
+        pgid_failed = True
+
+    if (
+        owns_group
+        and not pgid_failed
+        and pgid is not None
+        and pgid in procs
+        and pgid != pid
+        and not leader_ok(procs[pgid])
+    ):
+        pgid_failed = True
+
+    matched_pgid = pgid if (owns_group and not pgid_failed) else None
+    return matched_pid, matched_pgid, started, created, mode, leader_started
+
+
+def spawnfather_owned(snap: Snapshot, spawned: Sequence[Mapping[str, Any]]) -> dict[int, str]:
+    """PIDs in `snap` owned by a running Spawnfather entry (fathers#31): pid -> entry id.
+
+    Matches leader `pid` (uid + start-time check via `started` or `created = at - age`), owned process group `pgid`
+    (only when Spawnfather owns the group: `group` is not False and `pid == pgid`), and same-user descendants of
+    matched roots. Skips resource-only entries and non-starting entries with `processes <= 0` or unverifiable
+    `processes is None`.
+    """
+    owned: dict[int, str] = {}
+    for entry in spawned:
+        entry_id = entry.get("id")
+        if not isinstance(entry_id, str) or not entry_id:
+            continue
+        matched_pid, matched_pgid, started, created, mode, leader_started = spawnfather_entry_match(
+            entry, snap.procs, uid=snap.uid, moment=snap.moment,
+        )
+        roots: list[int] = []
+        if matched_pid is not None:
+            roots.append(matched_pid)
+        if matched_pgid is not None:
+            for member in snap.procs.values():
+                if member.uid != snap.uid or member.pgid != matched_pgid:
+                    continue
+                if started is not None:
+                    if member.started is None or member.started < started - 2.0:
+                        continue
+                elif created is not None:
+                    if mode == "adopted":
+                        if leader_started is not None and (
+                            member.started is None or member.started < leader_started - 2.0
+                        ):
+                            continue
+                    elif member.started is None or member.started < created - 2.0:
+                        continue
+                roots.append(member.pid)
+        for root in roots:
+            for member_pid in snap.tree(root):
+                if member_pid in snap.procs and snap.procs[member_pid].uid == snap.uid:
+                    owned.setdefault(member_pid, entry_id)
+    return owned
+
+
 def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, str] | None = None,
          carriers: Carriers | None = None, only: set[int] | None = None, live: bool = False,
-         dev_servers: bool = False, gone_since: Mapping[str, float] | None = None) -> list[Item]:
+         dev_servers: bool = False, gone_since: Mapping[str, float] | None = None,
+         spawned: Sequence[Mapping[str, Any]] | None = None) -> list[Item]:
     """The sweep's items: each candidate process with its class, kind, tree and action (would-stop or stop, report,
     spared). `protected` maps pids in a live lease's tree to its label; `carriers(pids)` gives those of pids that
     carry a lease (pid -> label) and those whose environment cannot be read while leases are live (pid -> None:
@@ -376,12 +539,14 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
                     cwd=cwd.path if cwd else None, tree=sorted(tree),
                     rss_mb=round(sum(snap.procs[p].rss for p in tree) / 1024, 1))
         found.append(item)
-    # Leases and sessions in the tree spare the whole tree, and so does a process whose lease is unknown.
+    # Leases, Spawnfather entries, and sessions in the tree spare the whole tree, as does an unknown lease.
     pending = sorted({p for item in found for p in item["tree"] if p not in protected})
     lease_env: Mapping[int, str | None] = carriers(pending) if carriers and pending else {}
+    spawn_owned = spawnfather_owned(snap, spawned) if spawned else {}
     for item in found:
         held = next((protected.get(p) or lease_env.get(p) for p in item["tree"]
                      if p in protected or lease_env.get(p) is not None), None)
+        spawn_id = next((spawn_owned[p] for p in item["tree"] if p in spawn_owned), None)
         hidden = [p for p in item["tree"] if p not in protected and p in lease_env and lease_env[p] is None]
         session = next((p for p in item["tree"] if p != item["pid"] and (
             is_session(snap.procs[p]) or p in snap.me)), None)
@@ -391,6 +556,12 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
             item["reason"] += f"; under live session pid {above} ({os.path.basename(program(snap.procs[above].cmd))})"
         if held is not None:
             item.update(action="spared", reason=f"{item['reason']}; inside the live lease {held}")
+        elif spawn_id is not None:
+            item.update(
+                action="spared",
+                spawnfather_entry=spawn_id,
+                reason=f"{item['reason']}; inside running Spawnfather entry {spawn_id}",
+            )
         elif hidden:
             item.update(action="spared", lease_unknown=hidden,
                         reason=f"{item['reason']}; lease unknown: the environment of pid "

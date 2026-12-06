@@ -107,11 +107,13 @@ def zone(name: str) -> Iterator[None]:
 
 
 def render_slotfather_sweep_ps(rows: tuple[Row, ...]) -> str:
-    """Format `FIXTURE` as Slotfather's `ps -o pid=,ppid=,uid=,rss=,tty=,lstart=,command=` (local clock)."""
+    """Format `FIXTURE` as Slotfather's `ps -o pid=,ppid=,pgid=,uid=,rss=,tty=,lstart=,command=` (local clock)."""
     lines: list[str] = []
     for row in rows:
         lstart = proc.render(row.epoch, "local", padded=True)
-        lines.append(f"{row.pid:5d} {row.ppid:5d} {row.uid:5d} {row.rss:7d} {row.tty:8s} {lstart} {row.cmd}")
+        lines.append(
+            f"{row.pid:5d} {row.ppid:5d} {row.pid:5d} {row.uid:5d} {row.rss:7d} {row.tty:8s} {lstart} {row.cmd}"
+        )
     return "\n".join(lines) + "\n"
 
 

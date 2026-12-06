@@ -32,6 +32,7 @@ __all__ = [
     "LockEnded",
     "OrderChanged",
     "Outlier",
+    "OverCores",
     "Peer",
     "PidQuery",
     "ReapResumed",
@@ -341,6 +342,16 @@ class Released(TypedDict, total=False):
     unknown: bool
 
 
+class OverCores(TypedDict):
+    """lease.over_cores (fathers#260): a released lease spent significant time or mean CPU at or above
+    CORES_OVER * held_cores."""
+    count: int
+    cores_held: float
+    cores_mean: float
+    cores_peak: float
+    over_seconds: float
+
+
 class Left(TypedDict, total=False):
     count: int
     gave_up_after: float | None
@@ -460,7 +471,7 @@ class TruncatedDetails(TypedDict):
     truncated: bool
 
 
-Details = (Granted | Released | Left | Reaped | Reprioritized | WaitingLong | YieldAsked | Yielded | Empty
+Details = (Granted | Released | OverCores | Left | Reaped | Reprioritized | WaitingLong | YieldAsked | Yielded | Empty
            | CapacityChanged | OrderChanged | Swept | SessionRun | SessionEnded | Outlier | Trend | ReapSkipped
            | ReapResumed | HeadDropped | LockEnded)
 
@@ -483,7 +494,8 @@ class Event(_EventBase, total=False):
 
 # The event-kind table: each kind this writer emits, with the shape of its details (godfather/docs/events.md).
 KINDS: dict[str, type] = {
-    "lease.granted": Granted, "lease.released": Released, "request.left": Left, "lease.reaped": Reaped,
+    "lease.granted": Granted, "lease.released": Released, "lease.over_cores": OverCores,
+    "request.left": Left, "lease.reaped": Reaped,
     "request.reaped": Reaped, "request.reprioritized": Reprioritized, "request.waiting_long": WaitingLong,
     "lease.yield_asked": YieldAsked, "lease.yield_withdrawn": Empty, "lease.yielded": Yielded,
     "lease.lock_ended": LockEnded,

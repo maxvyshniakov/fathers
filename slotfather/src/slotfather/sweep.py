@@ -189,8 +189,11 @@ def sweep(directory: Path, live: bool = False, dev_servers: bool = False, only: 
         live = False  # settings that cannot be read stop nothing: the sweep reports what it would do
     snap = sweep_os.snapshot()
     protected, carriers = protection(*leases(directory), procs=snap.procs)
+    spawned = sweep_disk.spawnfather_entries()
     before = read_state(directory).get("gone_since", {})
-    items = sweep_plan.plan(snap, found_settings, protected, carriers, only, live, dev_servers, before)
+    items = sweep_plan.plan(
+        snap, found_settings, protected, carriers, only, live, dev_servers, before, spawned=spawned
+    )
     stops_by: str | None = None  # who stopped the trees: spawnfather, or (deprecated) slotfather itself
     deprecated: list[str] = []
     if live and any(item["action"] == "stop" for item in items):
@@ -225,7 +228,7 @@ def sweep(directory: Path, live: bool = False, dev_servers: bool = False, only: 
         if "memory" in enabled
         else {}
     )
-    disk = sweep_disk.sweep_disk(snap, found_settings, live=live, only=only)
+    disk = sweep_disk.sweep_disk(snap, found_settings, live=live, only=only, spawned=spawned)
     waits = sweep_plan.self_matching_waits(snap, only)
     counts = {c: sum(i["class"] == c for i in items) for c in PROCESS_CLASSES}
     counts["container"] = len(docker["items"])

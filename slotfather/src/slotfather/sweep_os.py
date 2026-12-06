@@ -40,7 +40,7 @@ def table() -> dict[int, Proc]:
 
 def parse_table(text: str) -> dict[int, Proc]:
     """`ps -o SWEEP` lines (local lstart) as the sweep's Procs, through the shared reader (fathers_common.proc)."""
-    return {pid: Proc(pid, proc.ppid, proc.uid, proc.rss, proc.tty, proc.start, proc.started, proc.cmd)
+    return {pid: Proc(pid, proc.ppid, proc.uid, proc.rss, proc.tty, proc.start, proc.started, proc.cmd, proc.pgid)
             for pid, proc in _proc.parse(text, _process.SWEEP, "local").items()}
 
 

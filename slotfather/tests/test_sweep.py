@@ -41,8 +41,8 @@ SETTINGS: dict[str, Any] = {**sweep.DEFAULTS, "classes": list(sweep.CLASSES)}
 
 
 def proc(pid: int, ppid: int, cmd: str, age: float = 36000.0, uid: int = UID, tty: str = "",
-         rss: int = 10240) -> Any:
-    return sweep_plan.Proc(pid, ppid, uid, rss, tty, f"start-{pid}", NOW - age, cmd)
+         rss: int = 10240, pgid: int = 0) -> Any:
+    return sweep_plan.Proc(pid, ppid, uid, rss, tty, f"start-{pid}", NOW - age, cmd, pgid)
 
 
 def snap(procs: Iterable[Any], cwds: dict[int, Any] | None = None, managed: Iterable[int] = (),
@@ -109,15 +109,15 @@ class KindTests(unittest.TestCase):
 
     def test_ps_lines_of_macos_and_procps(self):
         found = sweep_os.parse_table(
-            "  100     1   501  20480 ??       Wed Nov  4 01:00:00 2026     tail -f /x/a.output\n"
-            "  101   100     0   1024 pts/0    Wed Nov  4 01:00:01 2026 /bin/bash\n"
-            "  102   100  1000   1024 ?        Wed Nov  4 01:00:02 2026 \n"
+            "  100     1   100   501  20480 ??       Wed Nov  4 01:00:00 2026     tail -f /x/a.output\n"
+            "  101   100   100     0   1024 pts/0    Wed Nov  4 01:00:01 2026 /bin/bash\n"
+            "  102   100   102  1000   1024 ?        Wed Nov  4 01:00:02 2026 \n"
             "garbage\n")
         self.assertEqual(sweep_plan.Proc(100, 1, 501, 20480, "", "Wed Nov 4 01:00:00 2026",
-                                    sf_platform.started_at("Wed Nov 4 01:00:00 2026"), "tail -f /x/a.output"),
+                                    sf_platform.started_at("Wed Nov 4 01:00:00 2026"), "tail -f /x/a.output", 100),
                          found[100])
-        self.assertEqual(("pts/0", "/bin/bash"), (found[101].tty, found[101].cmd))
-        self.assertEqual(("", ""), (found[102].tty, found[102].cmd))
+        self.assertEqual(("pts/0", "/bin/bash", 100), (found[101].tty, found[101].cmd, found[101].pgid))
+        self.assertEqual(("", "", 102), (found[102].tty, found[102].cmd, found[102].pgid))
         self.assertEqual({100, 101, 102}, set(found))
 
 
@@ -252,6 +252,115 @@ class PlanTests(unittest.TestCase):
         found = plan(snap(procs, cwds={100: sweep_plan.Cwd(gone, True)}, gone=(gone,)))
         self.assertEqual(40, found[100]["session"])
         self.assertIn("under live session pid 40 (claude)", found[100]["reason"])
+
+    def test_spawnfather_entries_spare_pid_pgid_and_descendants_across_classes(self):
+        gone = f"{HOME}/sweep-fixture-gone"
+        procs = [
+            SHELL,
+            # Leader pid=200 (removed) + child 201
+            proc(200, 50, "node server.js", age=36000.0, pgid=200),
+            proc(201, 200, "node /w/node_modules/vitest/vitest.mjs run", age=36000.0, pgid=200),
+            # Leader 300 exited; orphaned child 301 adopted by launchd keeps pgid=300, plus its child 302
+            proc(301, 1, "node /w/node_modules/vitest/vitest.mjs run", age=36000.0, pgid=300),
+            proc(302, 301, "esbuild --service=0.25", age=36000.0, pgid=300),
+            # Dev-server owned by reaping entry (pid=400)
+            proc(400, 1, "bun run storybook dev --port 6012", age=36000.0, pgid=400),
+            # Starting entry with processes=0 still spares pid=500
+            proc(500, 1, "tail -f /tmp/start.log", age=36000.0, pgid=500),
+            # Recycled PID: started differs by 100s -> NOT spared (neither pid nor pgid=600)
+            proc(600, 1, "tail -f /tmp/recycled.log", age=10000.0, pgid=600),
+            proc(601, 1, "tail -f /tmp/recycled-member.log", age=10000.0, pgid=600),
+            # Resource-only entry -> NOT spared
+            proc(700, 1, "tail -f /tmp/resource.log", age=36000.0, pgid=700),
+            # Running entry with processes=0 -> NOT spared (recycled-PID guard)
+            proc(800, 1, "tail -f /tmp/zero-procs.log", age=36000.0, pgid=800),
+        ]
+        cwds = {200: sweep_plan.Cwd(gone, True), 201: sweep_plan.Cwd(gone, True)}
+        spawned = [
+            {"id": "sf-removed", "state": "running", "pid": 200, "pgid": 200, "started": NOW - 36000.0, "processes": 2},
+            {"id": "sf-orphan-pgid", "state": "running", "pid": 300, "pgid": 300, "started": NOW - 36000.0,
+             "processes": 2},
+            {"id": "sf-dev", "state": "reaping", "pid": 400, "pgid": 400, "started": NOW - 36000.0, "processes": 1},
+            {"id": "sf-starting", "state": "starting", "pid": 500, "pgid": 500, "started": NOW - 36000.0,
+             "processes": 0},
+            {"id": "sf-recycled", "state": "running", "pid": 600, "pgid": 600, "started": NOW - 36000.0,
+             "processes": 1},
+            {"id": "sf-resource", "state": "running", "mode": "resource", "pid": 700, "pgid": 700, "processes": 1},
+            {"id": "sf-zero", "state": "running", "pid": 800, "pgid": 800, "processes": 0},
+            {"id": "sf-bad-types", "state": "running", "pid": True, "pgid": "900", "started": False},
+        ]
+        s = snap(procs, cwds=cwds, gone=(gone,))
+        for live, stop_action in ((False, "would-stop"), (True, "stop")):
+            with self.subTest(live=live):
+                found = plan(s, live=live, dev_servers=True, spawned=spawned)
+                for pid, expected_id in ((200, "sf-removed"), (301, "sf-orphan-pgid"),
+                                         (400, "sf-dev"), (500, "sf-starting")):
+                    self.assertEqual("spared", found[pid]["action"], (pid, found[pid]))
+                    self.assertEqual(expected_id, found[pid]["spawnfather_entry"])
+                    self.assertIn(f"inside running Spawnfather entry {expected_id}", found[pid]["reason"])
+                for pid in (600, 601, 700, 800):
+                    self.assertEqual(stop_action, found[pid]["action"], (pid, found[pid]))
+                    self.assertNotIn("spawnfather_entry", found[pid])
+
+    def test_spawnfather_non_leader_adopt_does_not_spare_foreign_process_group(self):
+        procs = [
+            SHELL,
+            proc(205, 1, "tail -f /tmp/owned.log", age=36000.0, pgid=50),
+            proc(207, 205, "tail -f /tmp/owned-child.log", age=36000.0, pgid=50),
+            proc(206, 1, "tail -f /tmp/leaked.log", age=36000.0, pgid=50),
+            proc(208, 1, "tail -f /tmp/group-false-leader.log", age=36000.0, pgid=208),
+            proc(209, 1, "tail -f /tmp/group-false-sibling.log", age=36000.0, pgid=208),
+        ]
+        spawned = [
+            {"id": "sf-adopt", "state": "running", "mode": "adopted", "pid": 205, "pgid": 50, "processes": 2},
+            {"id": "sf-nogroup", "state": "running", "mode": "adopted", "pid": 208, "pgid": 208, "group": False,
+             "processes": 1},
+        ]
+        found = plan(snap(procs), live=True, spawned=spawned)
+        self.assertEqual("spared", found[205]["action"])
+        self.assertEqual("sf-adopt", found[205]["spawnfather_entry"])
+        self.assertEqual("stop", found[206]["action"])
+        self.assertNotIn("spawnfather_entry", found[206])
+        self.assertEqual("spared", found[208]["action"])
+        self.assertEqual("stop", found[209]["action"])
+        self.assertNotIn("spawnfather_entry", found[209])
+
+    def test_spawnfather_real_listing_shape_rejects_recycled_pids_and_unverifiable_null_processes(self):
+        procs = [
+            SHELL,
+            # Recycled detached leader: entry age=36000s, process started 10s ago (age=10s) -> NOT spared
+            proc(600, 1, "tail -f /tmp/recycled-detached.log", age=10.0, pgid=600),
+            proc(601, 1, "tail -f /tmp/recycled-detached-member.log", age=10.0, pgid=600),
+            # Recycled adopted leader: entry age=36000s, process started 10s ago -> NOT spared
+            proc(610, 1, "tail -f /tmp/recycled-adopted.log", age=10.0, pgid=610),
+            # Legitimate detached entry (no `started`, only `at` + `age`): started at NOW - 36000 -> spared
+            proc(620, 1, "tail -f /tmp/live-detached.log", age=36000.0, pgid=620),
+            # Legitimate adopted entry: started before creation (age=40000s > entry age=36000s) -> spared
+            proc(630, 1, "tail -f /tmp/live-adopted.log", age=40000.0, pgid=630),
+            # Spawnfather ps failed (processes=None) and no start/age bounds -> NOT spared
+            proc(640, 1, "tail -f /tmp/null-procs.log", age=36000.0, pgid=640),
+        ]
+        spawned = [
+            {"id": "sf-recycled-det", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 600, "pgid": 600, "processes": 1, "argv": ["node", "server.js"]},
+            {"id": "sf-recycled-adp", "state": "running", "mode": "adopted", "at": NOW, "age": 36000.0,
+             "pid": 610, "pgid": 610, "processes": 1},
+            {"id": "sf-live-det", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 620, "pgid": 620, "processes": 1, "argv": ["tail", "-f", "/tmp/live-detached.log"]},
+            {"id": "sf-live-adp", "state": "running", "mode": "adopted", "at": NOW, "age": 36000.0,
+             "pid": 630, "pgid": 630, "processes": 1},
+            {"id": "sf-null-procs", "state": "running", "mode": "detached",
+             "pid": 640, "pgid": 640, "processes": None},
+        ]
+        found = plan(snap(procs), live=True, spawned=spawned)
+        for pid in (600, 601, 610, 640):
+            if pid in found:
+                self.assertEqual("stop", found[pid]["action"], (pid, found[pid]))
+                self.assertNotIn("spawnfather_entry", found[pid])
+        self.assertEqual("spared", found[620]["action"])
+        self.assertEqual("sf-live-det", found[620]["spawnfather_entry"])
+        self.assertEqual("spared", found[630]["action"])
+        self.assertEqual("sf-live-adp", found[630]["spawnfather_entry"])
 
 
 class SessionTests(unittest.TestCase):
@@ -995,9 +1104,17 @@ class ForwardLiveTests(SweepCase):
         adopted = subprocess.run([self.env["SLOTFATHER_SPAWNFATHER"], "adopt", str(pid), "--ttl", "1h"],
                                  env=self.env, capture_output=True, text=True, timeout=20)
         self.assertEqual(0, adopted.returncode, adopted.stderr)
+        dry = self.report("--pid", str(pid))
+        self.assertEqual("spared", dry["items"][0]["action"], dry)
+        self.assertTrue(dry["items"][0].get("spawnfather_entry"))
+        self.assertIn("inside running Spawnfather entry ", dry["items"][0]["reason"])
+        self.assertIsNone(dry["stops_by"])
         report = self.report("--live", "--pid", str(pid))
         self.assertEqual("spared", report["items"][0]["action"], report)
-        self.assertIn("Spawnfather refused: refusing pid", report["items"][0]["reason"])
+        self.assertEqual(dry["items"][0]["spawnfather_entry"], report["items"][0]["spawnfather_entry"])
+        self.assertIn("inside running Spawnfather entry ", report["items"][0]["reason"])
+        self.assertIsNone(report["stops_by"], "spared during planning: no reap needed")
+        self.assertEqual([], report["deprecated"])
         self.assertTrue(self.alive(pid))
 
     def test_without_spawnfather_the_sweep_stops_itself_and_warns(self):

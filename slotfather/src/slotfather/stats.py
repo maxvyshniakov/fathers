@@ -23,6 +23,7 @@ from collections.abc import Iterable
 import fnmatch
 import itertools
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -93,6 +94,15 @@ def usage_of(items: list[dict[str, Any]]) -> dict[str, Any]:
     wall = sum(wall_of(i) or 0.0 for i in counted)
     slot_wall = sum((wall_of(i) or 0.0) * (int(i.get("count") or 1)) for i in counted)
     per_lease = [float(i["cpu"]) / (wall_of(i) or 1.0) for i in counted]
+    peaks: list[float] = []
+    for item, mean_cores in zip(counted, per_lease, strict=True):
+        raw_peak = item.get("cores_peak")
+        if isinstance(raw_peak, (int, float)) and not isinstance(raw_peak, bool) and math.isfinite(float(raw_peak)):
+            peak_val = float(raw_peak)
+            peaks.append(max(peak_val, mean_cores) if math.isfinite(mean_cores) else peak_val)
+        elif math.isfinite(mean_cores):
+            peaks.append(mean_cores)
+    over_cores_runs = sum(_state.over_cores_facts(i) is not None for i in items)
     exit_nonzero = sum(i.get("outcome") == "released" and i.get("status") not in (0, None) for i in items)
     reaped_held = sum(
         i.get("outcome") == "reaped" and (bool(i["was_held"]) if "was_held" in i else bool(i.get("granted")))
@@ -131,7 +141,9 @@ def usage_of(items: list[dict[str, Any]]) -> dict[str, Any]:
         "cpu_hours": round(cpu / 3600, 3),
         "cores": round(cpu / wall, 2) if wall else None,
         "cores_p90": None if not per_lease else round(percentile(per_lease, 90) or 0.0, 2),
+        "cores_peak": round(max(peaks), 2) if peaks else None,
         "cores_per_slot": round(cpu / slot_wall, 2) if slot_wall else None,
+        "over_cores_runs": over_cores_runs,
         "rss_peak_mb": max((i["rss_peak_mb"] for i in counted if isinstance(i.get("rss_peak_mb"), (int, float))),
                            default=None),
         "rss_peak_mb_p50": percentile([i.get("rss_peak_mb") for i in counted
@@ -503,6 +515,10 @@ def report(summary: dict[str, Any], top: int = 25) -> str:
             lines.append(f"  {row['family']}: {number(row['slots_p50'], 0)} slots, {number(row['cores_p50'])} "
                          f"({number(row['cores_p90'])}) of {number(row['cores_asked_p50'])} cores over "
                          f"{row['measured']} runs; -n {row['slots_needed']} would hold it")
+    over_runs = int(o.get("over_cores_runs") or 0)
+    if over_runs:
+        peak_part = f", peak {number(o.get('cores_peak'))} cores" if o.get("cores_peak") is not None else ""
+        lines.append(f"over-cores runs: {over_runs} of {o['measured']} measured{peak_part}")
     out = cast(dict[str, Any], summary.get("outside") or {})
     if out.get("samples"):  # fathers#239: who kept the cores busy outside the leases
         lines.append(f"outside leases, {out['hours']:.2f} h sampled at a core or more: {out['core_hours']:.2f} "
