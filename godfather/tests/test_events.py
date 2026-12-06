@@ -206,5 +206,119 @@ class ValidatorCopyTests(unittest.TestCase):
         self.assertEqual(shared.resolve(), Path(loaded).resolve())
 
 
+class OverCoresFormattingTests(unittest.TestCase):
+    """fathers#282: slotfather_shown() formats lease.over_cores with warn style and concise slot_detail,
+    and runs() preserves the standalone lease.released run row."""
+
+    def make_event(self, kind: str, details: dict[str, Any], second: int = 10,
+                   lease_id: str = "r1-abc", label: str = "pytest") -> events.Event:
+        raw = {
+            "v": 1,
+            "time": f"2026-11-12T02:00:{second:02d}.000Z",
+            "host": HOST,
+            "source": "slotfather",
+            "kind": kind,
+            "subject": {"type": "request", "id": "r1", "label": label, "lease_id": lease_id, "pid": 4242},
+            "actor": {"type": "process", "pid": 4242},
+            "details": details,
+            "level": "warn" if kind == "lease.over_cores" else "info",
+        }
+        when = events.parse_time(raw["time"])
+        assert when is not None
+        return events.Event("slotfather", second, when, raw, json.dumps(raw))
+
+    def test_shown_formats_lease_over_cores_with_warn_style_and_slot_detail(self) -> None:
+        event = self.make_event("lease.over_cores", {
+            "count": 1,
+            "cores_held": 3.0,
+            "cores_mean": 4.8,
+            "cores_peak": 7.2,
+            "over_seconds": 45.0,
+        })
+        found = events.shown(event)
+        self.assertEqual("over cores", found.event)
+        self.assertEqual(1, found.count)
+        self.assertFalse(found.filled)
+        self.assertEqual(("peak 7.2 > 3", "warn"), found.slot_detail)
+        self.assertEqual((("peak 7.2 > 3 cores · mean 4.8 · 45s", "warn"),), found.detail)
+
+        fractional = self.make_event("lease.over_cores", {
+            "count": 2,
+            "cores_held": 1.5,
+            "cores_mean": 2.4,
+            "cores_peak": 3.4,
+            "over_seconds": 0.0,
+        })
+        found_frac = events.shown(fractional)
+        self.assertEqual(("peak 3.4 > 1.5", "warn"), found_frac.slot_detail)
+        self.assertEqual((("peak 3.4 > 1.5 cores · mean 2.4", "warn"),), found_frac.detail)
+
+    def test_shown_rejects_malformed_or_non_finite_over_cores_fields(self) -> None:
+        malformed = self.make_event("lease.over_cores", {
+            "count": True,
+            "cores_held": "3.0",
+            "cores_mean": float("nan"),
+            "cores_peak": float("inf"),
+            "over_seconds": True,
+        })
+        found = events.shown(malformed)
+        self.assertEqual("over cores", found.event)
+        self.assertEqual(0, found.count)
+        self.assertIsNone(found.slot_detail)
+        self.assertEqual((("over cores", "warn"),), found.detail)
+
+        # Negative/zero core counts and sub-second over_seconds are omitted rather than rendered as '-1.0' / '0s'.
+        neg = self.make_event("lease.over_cores", {
+            "count": 1,
+            "cores_held": -3.0,
+            "cores_mean": -1.0,
+            "cores_peak": -1.0,
+            "over_seconds": 0.4,
+        })
+        found_neg = events.shown(neg)
+        self.assertIsNone(found_neg.slot_detail)
+        self.assertEqual((("over cores", "warn"),), found_neg.detail)
+
+        # Non-finite floats across other formatters never raise ValueError/OverflowError.
+        for source, kind, details in (
+            ("slotfather", "lease.granted", {"count": 1, "waited": float("nan")}),
+            ("slotfather", "lease.released", {"count": 1, "exit": 0, "ran": float("inf")}),
+            ("lanefather", "lane.done", {"freed_mb": float("nan")}),
+            ("spawnfather", "entry.owned", {"ttl": float("inf")}),
+            ("tokenfather", "usage.daily", {
+                "requests": 1, "weighted_units": float("nan"), "cache_read_pct": float("inf"),
+            }),
+        ):
+            raw = {
+                "v": 1, "time": "2026-11-12T02:00:10.000Z", "host": HOST, "source": source, "kind": kind,
+                "subject": {"type": "request", "id": "r1", "label": "x"},
+                "actor": {"type": "process", "pid": 1}, "details": details, "level": "info",
+            }
+            when = events.parse_time(raw["time"])
+            assert when is not None
+            self.assertIsNotNone(events.shown(events.Event(source, 10, when, raw, json.dumps(raw))))
+
+    def test_runs_preserves_released_run_row_alongside_over_cores(self) -> None:
+        granted = self.make_event("lease.granted", {"count": 1, "waited": 0}, second=10)
+        released = self.make_event("lease.released", {"count": 1, "exit": 0, "ran": 60.0}, second=20)
+        over = self.make_event("lease.over_cores", {
+            "count": 1,
+            "cores_held": 3.0,
+            "cores_mean": 4.8,
+            "cores_peak": 7.2,
+            "over_seconds": 45.0,
+        }, second=20)
+        paired = events.runs(events.rows([granted, released, over], {}))
+        self.assertEqual(["run", "lease.over_cores"], [item["kind"] for item in paired])
+        self.assertEqual("lease.released", paired[0]["ended"])
+        self.assertEqual(("peak 7.2 > 3", "warn"), paired[1]["slot_detail"])
+        self.assertEqual([("peak 7.2 > 3 cores · mean 4.8 · 45s", "warn")], paired[1]["detail"])
+
+        standalone = events.runs(events.rows([released, over], {}))
+        self.assertEqual(["run", "lease.over_cores"], [item["kind"] for item in standalone])
+        self.assertEqual("lease.released", standalone[0]["ended"])
+        self.assertEqual(("peak 7.2 > 3", "warn"), standalone[1]["slot_detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,11 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Fixed
 
+- `ClaudeCodeAdapter` now shares read-only T3 `statev2.sqlite` (`claudeAgent` / `claude-code`) and
+  `SUBAGENT_HEADER_RE` lookup with `AntigravityAdapter` via `tokenfather/adapters/t3.py`, classifying T3-delegated
+  top-level Claude Code child transcripts as `agent_role = "subagent"` (applying the 5m subagent TTL and `"short"`
+  fallback cache bucket) while preserving `*/subagents/*.jsonl` precedence for native Claude Code subagents
+  (`fathers#280`).
 - `AntigravityAdapter` now treats `t3_info.is_subagent` as authoritative when T3 knows the thread (falling back to
   explicit subagent headers only when T3 metadata is absent), streams `transcript_full.jsonl` in a single pass keeping
   only `content` and `tool_calls` for needed truncated steps, and shares review-label/checkout and agent-family
