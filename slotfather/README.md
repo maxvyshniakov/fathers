@@ -27,9 +27,13 @@ repository tasks, path claims, integration and cleanup. [Repo-Kit](https://githu
 configured checks and package releases. Slotfather works on its own; the others can use its leases for heavy phases.
 A long-lived lane is not a long-lived machine reservation.
 
-The budget is cooperative: a slot is **not a CPU or memory limit**, and unwrapped commands can still compete with
-leased work. `-n all` is exclusive among participating Slotfather jobs. The queue is local to one machine and shared
-state location; it is not a distributed scheduler or a sandbox.
+The budget is cooperative and **advisory**: a slot is **not a CPU or memory limit**, `load-gate` holds back *new*
+admissions rather than throttling running trees, and unwrapped commands can still compete with leased work. `slotfather
+run` exports `SLOTFATHER_LEASE_CORES` (not `SLOTFATHER_CORES`, which is the host override) so scripts and `--jobs N`
+runners can cap `CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS`, `NEXTEST_TEST_THREADS`, `--maxWorkers`, or `make -j`, and
+warns at release when a lease sustains or bursts far above its core budget; opt into `SLOTFATHER_POLICY=background` for
+OS background QoS. `-n all` is exclusive among participating Slotfather jobs. The queue is local to one machine and
+shared state location; it is not a distributed scheduler or a sandbox.
 
 ## Dashboard
 

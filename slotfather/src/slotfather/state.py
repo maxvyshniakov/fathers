@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -364,9 +365,17 @@ def history_items(directory: Path | None = None) -> list[dict[str, Any]]:
     return list(journal((directory or _config.state_dir()) / "history.jsonl"))
 
 
-def held_cores(item: dict[str, Any]) -> float | None:
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return None
+
+
+def held_cores(item: Mapping[str, Any]) -> float | None:
     """The cores a history line's slots held (its count times its cores over its capacity), or None for a line
-    without them, an all-slot request or a session: those ask for the machine, not for cores."""
+    without them, a 1-slot capacity, an all-slot request or a session: those ask for the machine, not for cores."""
     found: list[int] = []
     for key in ("count", "cores", "capacity"):
         value = item.get(key)
@@ -374,9 +383,47 @@ def held_cores(item: dict[str, Any]) -> float | None:
             return None
         found.append(value)
     count, cores, capacity = found
-    if item.get("session") or (capacity > 1 and count >= capacity):
+    if item.get("session") or capacity <= 1 or count >= capacity:
         return None
     return round(count * cores / capacity, 2)
+
+
+def over_cores_facts(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Over-cores facts for a released, non-session history line that spent significant time or mean CPU at or above
+    CORES_OVER * held_cores (fathers#260), or None when within budget or ineligible."""
+    if item.get("outcome") != "released":
+        return None
+    held = held_cores(item)
+    if held is None:
+        return None
+    cpu = _finite_number(item.get("cpu"))
+    if cpu is None or cpu < 0:
+        return None
+    raw_wall = _finite_number(item.get("wall"))
+    if raw_wall is None:
+        raw_wall = _finite_number(item.get("ran"))
+    yielded = _finite_number(item.get("yielded")) or 0.0
+    held_wall = max(0.0, raw_wall - yielded) if raw_wall is not None else 0.0
+    mean = cpu / held_wall if held_wall > 0 else 0.0
+    raw_peak = _finite_number(item.get("cores_peak"))
+    peak = max(raw_peak, mean) if raw_peak is not None else mean
+    limit = _config.CORES_OVER * held
+    raw_samples = item.get("over_cores_samples")
+    over_samples = raw_samples if isinstance(raw_samples, int) and not isinstance(raw_samples, bool) else 0
+    raw_over_s = _finite_number(item.get("over_cores_s"))
+    over_s = raw_over_s if raw_over_s is not None and raw_over_s >= 0 else 0.0
+    burst = over_samples >= _config.OVER_CORES_MIN_SAMPLES and over_s >= _config.OVER_CORES_MIN_SECONDS
+    sustained = held_wall >= _config.OVER_CORES_MIN_SECONDS and mean >= limit
+    if not (burst or sustained):
+        return None
+    over_seconds = round(over_s if over_samples > 0 and over_s > 0 else held_wall, 1)
+    return {
+        "count": int(item["count"]),
+        "held": held,
+        "mean": round(mean, 2),
+        "peak": round(peak, 2),
+        "over_seconds": over_seconds,
+    }
 
 
 def history_lines(limit: int, directory: Path | None = None) -> list[str]:
@@ -397,12 +444,17 @@ def history_lines(limit: int, directory: Path | None = None) -> list[str]:
         ran = "" if item.get("ran") is None else f" ran {_config.duration(item['ran'])}"
         status = "" if item.get("status") is None else f" exit {item['status']}"
         used = ""
-        if isinstance(item.get("cpu"), (int, float)):
-            wall = item.get("wall") or item.get("ran")
-            cores_used = f"{item['cpu'] / wall:.1f} cores" if wall else f"{item['cpu']:.0f} s CPU"
+        cpu = _finite_number(item.get("cpu"))
+        if cpu is not None:
+            wall = _finite_number(item.get("wall")) or _finite_number(item.get("ran"))
+            cores_used = f"{cpu / wall:.1f} cores" if wall else f"{cpu:.0f} s CPU"
             held = held_cores(item)
-            if wall and held is not None and item["cpu"] / wall >= _config.CORES_OVER * held:
+            if wall and held is not None and cpu / wall >= _config.CORES_OVER * held:
                 cores_used += f" > {round(held, 1):g} held"  # fathers#148: far more than its slots hold
+            else:
+                over = over_cores_facts(item)
+                if over is not None:
+                    cores_used += f" (peak {over['peak']:.1f} > {round(over['held'], 1):g} held)"
             used = f" used {cores_used}, {item.get('rss_peak_mb', 0):.0f} MB"
         meta = _entry.meta_of(item)
         tags = f" meta={_config.meta_text(meta)}" if meta else ""

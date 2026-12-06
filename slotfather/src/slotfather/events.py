@@ -6,11 +6,10 @@ history.jsonl stay as they are. An event that cannot be written never fails or a
 Each line is one write on a file opened with O_APPEND and mode 0600; past EVENTS_MAX bytes the log becomes
 events.jsonl.1, replacing the previous one, under an flock on events.lock beside it.
 
-Kinds: lease.granted, lease.released, request.left, lease.reaped, request.reaped, request.reprioritized,
-request.waiting_long, request.head_dropped, lease.yield_asked, lease.yield_withdrawn, lease.yielded, lease.lock_ended,
-capacity.changed, order.changed,
-process.swept, session.run_started, session.run_ended, session.ended, run.outlier, run.trend, reap.skipped,
-reap.resumed.
+Kinds: lease.granted, lease.released, lease.over_cores, request.left, lease.reaped, request.reaped,
+request.reprioritized, request.waiting_long, request.head_dropped, lease.yield_asked, lease.yield_withdrawn,
+lease.yielded, lease.lock_ended, capacity.changed, order.changed, process.swept, session.run_started,
+session.run_ended, session.ended, run.outlier, run.trend, reap.skipped, reap.resumed.
 """
 from __future__ import annotations
 
@@ -37,6 +36,7 @@ from .contract import (
     LockEnded,
     OrderChanged,
     Outlier,
+    OverCores,
     Peer,
     Reaped,
     ReapResumed,
@@ -71,6 +71,7 @@ __all__ = [
     "LockEnded",
     "OrderChanged",
     "Outlier",
+    "OverCores",
     "Peer",
     "ReapResumed",
     "ReapSkipped",
@@ -185,6 +186,11 @@ def record(directory: Path, log: str | None, kind: Literal["lease.granted"], sub
 @overload
 def record(directory: Path, log: str | None, kind: Literal["lease.released"], subject: Mapping[str, Any],
            details: Released, who: Mapping[str, Any] | None = None, level: str | None = None) -> None: ...
+
+
+@overload
+def record(directory: Path, log: str | None, kind: Literal["lease.over_cores"], subject: Mapping[str, Any],
+           details: OverCores, who: Mapping[str, Any] | None = None, level: str | None = None) -> None: ...
 
 
 @overload

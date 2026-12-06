@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any, cast
 import uuid
@@ -536,6 +537,7 @@ def release(path: Path, count: int, status: int | None, usage: dict[str, Any] | 
         from . import runtype as _runtype
         expected = _runtype.expected_of(json.loads(path.read_text()), _runtype.cached(directory))
     item = None
+    over_facts: dict[str, Any] | None = None
     with _state.locked(directory):
         entry = _state.read_entry(path)
         _state.remove_entry(path)
@@ -551,6 +553,22 @@ def release(path: Path, count: int, status: int | None, usage: dict[str, Any] | 
                                {"count": count, "exit": item.get("status"), "ran": item.get("ran"),
                                 "cpu": item.get("cpu"), "rss_peak_mb": item.get("rss_peak_mb")},
                                _events.holder(entry))
+                over_facts = _state.over_cores_facts(item)
+                if over_facts is not None:
+                    over_details: _events.OverCores = {
+                        "count": over_facts["count"],
+                        "cores_held": over_facts["held"],
+                        "cores_mean": over_facts["mean"],
+                        "cores_peak": over_facts["peak"],
+                        "over_seconds": over_facts["over_seconds"],
+                    }
+                    log_msg = (
+                        f"{entry.get('label')} (pid {entry.get('pid')}) used peak {over_facts['peak']:.1f} cores "
+                        f"(mean {over_facts['mean']:.1f}, budget {round(over_facts['held'], 1):g}) "
+                        f"for {_config.duration(over_facts['over_seconds'])} on {over_facts['count']} slot(s)"
+                    )
+                    _events.record(directory, f"over-cores: {log_msg}", "lease.over_cores",
+                                   _events.request(entry, path), over_details, _events.holder(entry), level="warn")
             else:
                 left_details: _events.Left = {"count": count, "gave_up_after": item.get("waited")}
                 if isinstance(result, (_entry.Left, _entry.Refused)):
@@ -563,6 +581,24 @@ def release(path: Path, count: int, status: int | None, usage: dict[str, Any] | 
         # Hand the slots on now: waiters look at the queue less often the longer they wait.
         with contextlib.suppress(_config.SlotError, OSError):
             grant(directory, _queue.process_table(directory))
+    if over_facts is not None and item is not None:
+        label = item.get("label") or ""
+        held_str = f"{round(over_facts['held'], 1):g}"
+        dur_str = _config.duration(over_facts["over_seconds"])
+        needed = 0
+        cores_val = item.get("cores")
+        cap_val = item.get("capacity")
+        if (isinstance(cores_val, int) and not isinstance(cores_val, bool) and cores_val > 0
+                and isinstance(cap_val, int) and not isinstance(cap_val, bool) and cap_val > 0):
+            from . import runtype as _runtype
+            needed = _runtype.slots_for(over_facts["peak"], cores_val / cap_val, cap_val)
+        suffix = f" or ask -n {needed} (--cores auto)" if needed > over_facts["count"] else ""
+        print(
+            f"slot: warning: {label} used peak {over_facts['peak']:.1f} cores "
+            f"(mean {over_facts['mean']:.1f}, over {held_str}-core budget for {dur_str}) "
+            f"on {over_facts['count']} slot(s); cap concurrency to $SLOTFATHER_LEASE_CORES{suffix}",
+            file=sys.stderr, flush=True,
+        )
     if item is not None and item.get("run_key"):
         from . import runtype as _runtype
         _runtype.after_release(directory, item)  # outliers and trends, outside the queue lock

@@ -160,6 +160,11 @@ ESTIMATE_RUNS = 20  # recent runs of a kind its estimate takes the median of
 # cores its slots hold: a one-slot browser check running three engines on a machine of 1.5 cores per slot.
 CORES_OVER = 1.5
 
+# Burst over-cores warning thresholds (fathers#260): at least this many rate samples and seconds at >= CORES_OVER * held
+# so a single-sample blip stays silent while multi-second oversubscription bursts surface at release.
+OVER_CORES_MIN_SAMPLES = 2
+OVER_CORES_MIN_SECONDS = 5.0
+
 
 ESTIMATE_BYTES = 1 << 20  # of the history's end (and of its rotated part) read for estimates
 

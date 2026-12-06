@@ -6,6 +6,15 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- Post-release `over-cores` warning, structured event, and burst accounting (fathers#260): `usage.Watch` tracks
+  monotonic peak and over-budget CPU rates (`cores_peak`, `over_cores_s`, `over_cores_samples`) from its existing
+  process-tree samples with zero extra `ps`/`libproc` calls; when a released, non-session, partial-capacity lease
+  exceeds `1.5×` its held cores for at least 2 samples and 5 s (or averages at least that over 5 s or more),
+  `leases.release()` warns on stderr (`slot: warning: ...; cap concurrency to $SLOTFATHER_LEASE_CORES`), logs
+  `over-cores:` to `queue.log`, and emits `lease.over_cores` (`level: "warn"`) to `events.jsonl`. `history` marks
+  burst-only runs `(peak P.Q > Z held)`, `stats` reports `cores_peak`, `over_cores_runs`, and `over-cores runs:`, and
+  the docs spell out the advisory caller contract around `SLOTFATHER_LEASE_CORES`.
+
 - macOS memory-pressure guard with hysteresis and adaptive `advise` / idle-queue clamping (fathers#277): reads
   `kern.memorystatus_vm_pressure_level`, `kern.memorystatus_level`, `vm.swapusage`, and `hw.memsize` directly via
   `ctypes` `sysctlbyname` (zero subprocesses, with `sysctl` fallback), evaluates free-memory % (`< 25%` warning,

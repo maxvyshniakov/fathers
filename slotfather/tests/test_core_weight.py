@@ -5,13 +5,22 @@ a label family's measured use runs far above the cores its slots hold, `advise` 
 12 cores and 4 slots: 3 cores per slot."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
+from pathlib import Path
+import sys
 from typing import Any
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+import eventcheck
 from test_lease_facts import line
 from test_slotfather import SlotCase
 
+from slotfather import entry as sf_entry
+from slotfather import leases as sf_leases
 from slotfather import query as sf_query
 from slotfather import runtype as sf_runtype
 from slotfather import state as sf_state
@@ -42,8 +51,34 @@ class CoreArithmeticTests(unittest.TestCase):
     def test_history_lines_mark_a_lease_that_used_far_more_cores_than_it_held(self):
         self.assertEqual(3.0, sf_state.held_cores(line("a-1", 1, 600)))
         self.assertIsNone(sf_state.held_cores(line("a-1", 4, 600)), "an all-slot lease asks for the machine")
+        self.assertIsNone(sf_state.held_cores(line("a-1", 1, 600, capacity=1)), "a 1-slot capacity is all-slot")
         self.assertIsNone(sf_state.held_cores(line("a-1", 1, 600, session={"name": "s"})))
         self.assertIsNone(sf_state.held_cores({"count": 1, "cpu": 600}), "an older line without cores")
+
+    def test_over_cores_facts_distinguishes_burst_sustained_blip_and_ineligible_runs(self):
+        # Burst: mean 2.5 (< 4.5 limit), but 2 samples / 6.0 s at peak 8.0
+        burst = sf_state.over_cores_facts(line(
+            "b-1", 1, 250.0, wall=100.0, cores_peak=8.0, over_cores_s=6.0, over_cores_samples=2,
+        ))
+        self.assertEqual({"count": 1, "held": 3.0, "mean": 2.5, "peak": 8.0, "over_seconds": 6.0}, burst)
+        # Sustained: mean 6.0 (>= 4.5 limit) over 10s, even without over_cores_samples
+        sustained = sf_state.over_cores_facts(line("s-1", 1, 60.0, wall=10.0))
+        self.assertEqual({"count": 1, "held": 3.0, "mean": 6.0, "peak": 6.0, "over_seconds": 10.0}, sustained)
+        # 1-sample blip or < 5s stays silent
+        self.assertIsNone(sf_state.over_cores_facts(line(
+            "blip", 1, 100.0, wall=100.0, cores_peak=8.0, over_cores_s=6.0, over_cores_samples=1,
+        )))
+        self.assertIsNone(sf_state.over_cores_facts(line(
+            "short", 1, 100.0, wall=100.0, cores_peak=8.0, over_cores_s=4.9, over_cores_samples=2,
+        )))
+        self.assertIsNone(sf_state.over_cores_facts(line("fast", 1, 24.0, wall=4.0)))
+        # Ineligible: all-slot, capacity=1, session, non-released, bad types
+        self.assertIsNone(sf_state.over_cores_facts(line("all", 4, 600.0, wall=100.0)))
+        self.assertIsNone(sf_state.over_cores_facts(line("one-cap", 1, 600.0, wall=100.0, capacity=1)))
+        self.assertIsNone(sf_state.over_cores_facts(line("sess", 1, 600.0, wall=100.0, session={"name": "s"})))
+        self.assertIsNone(sf_state.over_cores_facts(line("reaped", 1, 600.0, wall=100.0, outcome="reaped")))
+        self.assertIsNone(sf_state.over_cores_facts(line("bool-cpu", 1, True, wall=100.0)))
+        self.assertIsNone(sf_state.over_cores_facts(line("nan-cpu", 1, float("nan"), wall=100.0)))
 
     def test_status_tags_a_held_lease_measured_far_above_its_slots(self):
         self.assertEqual(" over-cores=6.0/3", sf_query.cores_tag(1, 600.0, 12, 4))
@@ -146,6 +181,79 @@ class CoreWeightTests(SlotCase):
         lines = self.tool("history", "2").stdout.splitlines()
         self.assertIn("used 6.0 cores > 3 held, 10 MB", lines[0])
         self.assertIn("used 1.5 cores, 10 MB", lines[1], "a lease within its slots reads as before")
+
+    def test_history_marks_burst_only_over_cores_run(self):
+        self.history([line("burst-1", 1, 250.0, wall=100.0, cores_peak=8.5, over_cores_s=12.0, over_cores_samples=3)])
+        lines = self.tool("history", "1").stdout.splitlines()
+        self.assertIn("used 2.5 cores (peak 8.5 > 3 held), 10 MB", lines[0])
+
+    def test_release_emits_warning_queue_log_and_event_for_over_cores_and_stays_silent_otherwise(self):
+        (self.state / "queue").mkdir(parents=True, exist_ok=True)
+        pid = os.getpid()
+
+        def release_case(label: str, count: int, usage: dict[str, Any] | None, *, session: dict[str, Any] | None = None
+                         ) -> str:
+            path = self.state / "queue" / f"0000000001-{pid}.json"
+            entry = sf_entry.new_request(
+                pid, "start", count, label, "cargo test", "/work", "2026-12-06T00:00:00Z", "normal", f"id-{label}",
+                session=session,
+            )
+            sf_entry.to_held(entry, "2026-12-06T00:00:01Z", 1_800_000_000.0)
+            sf_state.write(path, entry)
+            buf = io.StringIO()
+            old_env = dict(os.environ)
+            try:
+                os.environ.update(self.env)
+                with contextlib.redirect_stderr(buf):
+                    sf_leases.release(path, count, 0, usage, held=True)
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+            return buf.getvalue()
+
+        # Burst over-cores on 1 slot (3-core budget on 12-core/4-slot machine) -> warns + logs + event
+        burst_err = release_case("burst-job", 1, {
+            "cpu": 120.0, "cpu_detached": 0.0, "wall": 60.0, "cores_peak": 9.2,
+            "over_cores_s": 12.0, "over_cores_samples": 3, "rss_peak_mb": 100.0, "rss_mean_mb": 50.0,
+        })
+        self.assertIn("slot: warning: burst-job used peak 9.2 cores (mean 2.0, over 3-core budget for 12s)", burst_err)
+        self.assertIn("cap concurrency to $SLOTFATHER_LEASE_CORES or ask -n 4 (--cores auto)", burst_err)
+
+        # Whole-run sustained over-cores -> warns
+        sustained_err = release_case("sustained-job", 1, {
+            "cpu": 60.0, "cpu_detached": 0.0, "wall": 10.0, "cores_peak": 6.0,
+            "rss_peak_mb": 100.0, "rss_mean_mb": 50.0,
+        })
+        self.assertIn("slot: warning: sustained-job used peak 6.0 cores (mean 6.0, over 3-core budget for 10s)",
+                      sustained_err)
+        self.assertIn("or ask -n 2 (--cores auto)", sustained_err)
+
+        # Silent cases: 1-sample blip, all-slot (count == capacity), session, usage=None
+        self.assertEqual("", release_case("blip", 1, {
+            "cpu": 10.0, "wall": 10.0, "cores_peak": 9.0, "over_cores_s": 2.0, "over_cores_samples": 1,
+        }))
+        self.assertEqual("", release_case("all-slots", 4, {
+            "cpu": 120.0, "wall": 10.0, "cores_peak": 12.0, "over_cores_s": 10.0, "over_cores_samples": 3,
+        }))
+        self.assertEqual("", release_case("sess", 1, {
+            "cpu": 60.0, "wall": 10.0, "cores_peak": 6.0,
+        }, session={"name": "s", "idle": 60, "expect": None, "stopping": False, "runs": 0, "busy": 0.0,
+                    "last_use": "2026-12-06T00:00:01Z"}))
+        self.assertEqual("", release_case("no-usage", 1, None))
+
+        # Validate events.jsonl strictly and check queue.log
+        events_path = self.state / "events.jsonl"
+        self.assertEqual([], eventcheck.validate_file(str(events_path), strict=True))
+        over_events = [json.loads(ln) for ln in events_path.read_text().splitlines()
+                       if json.loads(ln)["kind"] == "lease.over_cores"]
+        self.assertEqual(["burst-job", "sustained-job"], [e["subject"]["label"] for e in over_events])
+        self.assertTrue(all(e["level"] == "warn" for e in over_events))
+        self.assertEqual(
+            {"count": 1, "cores_held": 3.0, "cores_mean": 2.0, "cores_peak": 9.2, "over_seconds": 12.0},
+            over_events[0]["details"],
+        )
+        queue_log = (self.state / "queue.log").read_text()
+        self.assertEqual(2, queue_log.count(" over-cores: "))
 
 
 if __name__ == "__main__":

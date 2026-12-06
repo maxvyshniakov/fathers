@@ -128,12 +128,35 @@ asks for:
 - `advise` reports the weighted slot count as `weight` (see [api](api.md), core weight), for `--cores C` or, by
   default, the family's measured use; `jobs` is unchanged.
 - `status` tags a held lease whose holder last measured its tree at 1.5 times its slots' cores or more:
-  `over-cores=6.1/3` (cores used now / cores held). `history` marks such a finished lease `used 6.0 cores > 3 held`,
-  and `stats` lists such families under "asks far below use".
+  `over-cores=6.1/3` (cores used now / cores held). `history` marks such a finished lease `used 6.0 cores > 3 held`
+  (or `used 2.5 cores (peak 6.0 > 3 held)` for a multi-second burst), and `stats` lists such families under "asks far
+  below use" and counts qualifying runs under `over-cores runs:` (`--json`: `cores_peak`, `over_cores_runs`).
+- At lease release, when a non-session, partial-capacity lease exceeded 1.5 times its slots' cores (`CORES_OVER * held`)
+  for at least 2 samples and 5 s (or averaged at least that over 5 s or more), Slotfather prints a warning on stderr
+  (`slot: warning: ...; cap concurrency to $SLOTFATHER_LEASE_CORES`) and records `over-cores:` in `queue.log` and a
+  `lease.over_cores` (`level: "warn"`) event in `events.jsonl` (fathers#260). Single-sample blips, `-n all`, 1-slot
+  capacities, sessions, and nested/bypass runs stay silent.
 
 An all-slot request and a session ask for the machine rather than for cores and are left out. A family is the label
 without its ticket or agent id, so `browser-17` and `browser-18` weigh together; the library's `acquire()` and
 `-n N` callers ask what they asked before.
+
+#### Advisory caller contract
+
+Slotfather is **advisory**: it does not enforce cgroups or OS CPU caps on running process trees, and the CPU load gate
+(`1.5 × cores`) holds back *new* admissions rather than throttling running leases. Slotfather intentionally does not
+auto-export tool-specific concurrency variables (`CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`) or auto-demote
+leases with `nice` / `taskpolicy -b` (which pins Apple Silicon builds to efficiency cores). Callers stay within their
+budget by:
+
+- Reading `SLOTFATHER_LEASE_CORES` (`max(1, floor(min(count, total) * cores / total))`), exported alongside
+  `SLOTFATHER_LEASE`, `SLOTFATHER_SLOTS` (`SLOTFATHER_COUNT`), and `SLOTFATHER_YIELD`. `SLOTFATHER_CORES` is the
+  host core-count override, **not** the lease budget.
+- Dividing `SLOTFATHER_LEASE_CORES` across parallel jobs (`max(1, SLOTFATHER_LEASE_CORES // jobs)`) when setting
+  `CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS`, `NEXTEST_TEST_THREADS`, `--maxWorkers`, or `make -j`.
+- Wrapping heavy builds and compiler invocations in `slotfather run` so they do not contribute to unleased
+  `outside_cpu`.
+- Opting into `SLOTFATHER_POLICY=background` when OS background QoS (`taskpolicy -b nice -n 10`) is wanted.
 
 ### Idle leases
 

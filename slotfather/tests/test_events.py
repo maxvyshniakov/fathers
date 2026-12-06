@@ -26,6 +26,7 @@ from test_slotfather import TOOL, SlotCase
 
 # queue.log's lines, by their first words, and the event kinds that mirror them
 MIRROR = (("granted ", ("lease.granted",)), ("released ", ("lease.released", "request.left")),
+          ("over-cores: ", ("lease.over_cores",)),
           ("reaped ", ("lease.reaped", "request.reaped")), ("reprioritized ", ("request.reprioritized",)),
           ("waiting long: ", ("request.waiting_long",)), ("asked ", ("lease.yield_asked",)),
           ("withdrew ", ("lease.yield_withdrawn",)), ("yielded ", ("lease.yielded",)),
@@ -33,6 +34,7 @@ MIRROR = (("granted ", ("lease.granted",)), ("released ", ("lease.released", "re
           ("reaping resumed", ("reap.resumed",)))
 QUEUE_LOG = re.compile(
     r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (granted \d+ to .* \(pid \d+\)|released \d+ \(\d+-\d+\.json\)|"
+                       r"over-cores: .*|"
                        r"reaped (held|waiting) lease of \d+ for .* \(pid \d+ exited\)|reprioritized .* \(pid \d+\) "
                        r"from \w+ to \w+|waiting long: .*|asked .* \(pid \d+\) to yield \d+ for .*|withdrew the yield "
                        r"request to .* \(pid \d+\)|yielded \d+ \(\d+-\d+\.json\) to .*|"

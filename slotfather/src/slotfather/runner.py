@@ -174,7 +174,7 @@ def stop_group(
 
 
 def execute(argv: list[str], environment: dict[str, str], background: bool = False, marker: Path | None = None,
-            directory: Path | None = None) -> tuple[int, dict[str, Any] | None]:
+            directory: Path | None = None, *, over_limit: float | None = None) -> tuple[int, dict[str, Any] | None]:
     """Runs argv in its own process group with `environment` added and waits for it, forwarding SIGINT, SIGTERM and
     SIGHUP to the group and ending any remaining group members after the command exits (fathers#275): (its exit
     status, 128 + the signal when one ended it; what its process tree used, where measured). With `marker`, a held
@@ -235,7 +235,7 @@ def execute(argv: list[str], environment: dict[str, str], background: bool = Fal
             def carrying(pids: list[int]) -> set[int]:
                 return _process.carrying(pids, text)
             watch = _usage.Watch(_usage.TreeUsage(child.pid, started, carrying, attributed=attributed),
-                                 marker.parent.parent, entry=marker)
+                                 marker.parent.parent, entry=marker, over_limit=over_limit)
         elif directory is not None:
             watch = _usage.Watch(_usage.TreeUsage(child.pid, started, attributed=attributed), directory)
         watch_started = False
@@ -317,8 +317,14 @@ def run(count: int | str, label: str, argv: list[str], wait: float | None = None
                 print(f"slot: {found}", file=sys.stderr, flush=True)
     with lease:
         marker = lease.path if lease.path is not None and not lease.inherited else None
+        over_limit: float | None = None
+        if count != "all" and marker is not None:
+            with contextlib.suppress(_config.SlotError):
+                capacity = _settings.total()
+                if capacity > 1 and 1 <= lease.count < capacity:
+                    over_limit = _config.CORES_OVER * (lease.count * _config.cores() / capacity)
         child_env = lease.environment()
         child_env["SLOTFATHER_SLOTS"] = str(lease.count)
         child_env["SLOTFATHER_LEASE_CORES"] = str(lease_cores(lease.count))
-        lease.status, lease.usage = execute(argv, child_env, background, marker)
+        lease.status, lease.usage = execute(argv, child_env, background, marker, over_limit=over_limit)
     return lease.status

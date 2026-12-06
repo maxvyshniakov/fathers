@@ -181,6 +181,25 @@ class StatsTests(SlotCase):
         self.assertEqual(overall["outcomes"], group["outcomes"])
         text = self.stats()
         self.assertIn("ran 2 (exit nonzero 1), reaped 2 (1 held, 1 waiting), gave up 1, refused 1", text)
+        self.assertNotIn("over-cores runs:", text)
+
+    def test_stats_reports_cores_peak_and_over_cores_runs_on_v1_and_v2_lines(self) -> None:
+        self.write("history.jsonl", [
+            V1,
+            v2("ok", "make test", 1, 0, 20, 40.0, cores_peak=2.5),
+            v2("burst", "cargo test", 1, 0, 60, 120.0, cores_peak=9.4, over_cores_s=10.0, over_cores_samples=3),
+            v2("sustained", "npx playwright test", 1, 0, 20, 120.0),
+        ])
+        summary = json.loads(self.stats("--json"))
+        self.assertEqual(9.4, summary["overall"]["cores_peak"])
+        self.assertEqual(2, summary["overall"]["over_cores_runs"])
+        by_label = {g["label"]: g for g in summary["groups"]}
+        self.assertIsNone(by_label["old"]["cores_peak"])
+        self.assertEqual(0, by_label["old"]["over_cores_runs"])
+        self.assertEqual(9.4, by_label["burst"]["cores_peak"])
+        self.assertEqual(1, by_label["burst"]["over_cores_runs"])
+        self.assertEqual(1, by_label["sustained"]["over_cores_runs"])
+        self.assertIn("over-cores runs: 2 of 3 measured, peak 9.4 cores", self.stats())
 
 
 class KindTests(unittest.TestCase):
