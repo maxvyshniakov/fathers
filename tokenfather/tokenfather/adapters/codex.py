@@ -13,6 +13,7 @@ from ..schema import (
     as_list,
     classify_tools,
     detect_cache_miss,
+    extract_task_role,
     format_timestamp,
     parse_timestamp,
 )
@@ -20,6 +21,37 @@ from ..schema import (
 
 def _as_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+_CODEX_PREAMBLE_PREFIXES = (
+    "# agents.md instructions",
+    "<instructions>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<external_codex_",
+    "<user_instructions>",
+    "<collaboration_mode>",
+)
+
+
+def _is_codex_preamble(text: str) -> bool:
+    lower = text.lstrip().lower()
+    return any(lower.startswith(prefix) for prefix in _CODEX_PREAMBLE_PREFIXES)
+
+
+def _extract_codex_message_text(payload: dict[str, Any]) -> str:
+    content = payload.get("content")
+    if isinstance(content, str):
+        return content
+    blocks = as_list(content)
+    if blocks is None:
+        return ""
+    parts: list[str] = []
+    for raw_block in blocks:
+        block = as_dict(raw_block)
+        if block is not None and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+    return "\n".join(parts)
 
 
 class CodexAdapter:
@@ -62,6 +94,14 @@ class CodexAdapter:
         last_total_tokens = _as_int(cursor.get("last_total_tokens"))
         pending_tools: list[str] = list(cursor.get("pending_tools") or [])
         pending_cmds: list[str] = list(cursor.get("pending_cmds") or [])
+        raw_task_role = cursor.get("task_role")
+        task_role = raw_task_role if isinstance(raw_task_role, str) else ""
+        raw_first_user = cursor.get("first_user_seen")
+        first_user_seen = (
+            raw_first_user
+            if isinstance(raw_first_user, bool)
+            else bool(task_role or seen_ids or prev_time is not None)
+        )
 
         # Pre-scan batch to see if token_usage_record exists (modern Codex emits both token_usage_record and
         # event_msg:token_count for the same request; prefer token_usage_record when present to avoid double counting).
@@ -125,6 +165,22 @@ class CodexAdapter:
                         args_raw = payload.get("arguments") or payload.get("input") or ""
                         if isinstance(args_raw, str):
                             pending_cmds.append(args_raw)
+                elif ptype == "message" and payload.get("role") == "user" and not first_user_seen:
+                    user_text = _extract_codex_message_text(payload)
+                    if user_text.strip() and not _is_codex_preamble(user_text):
+                        first_user_seen = True
+                        parsed_role = extract_task_role(user_text)
+                        if parsed_role:
+                            task_role = parsed_role
+                continue
+
+            if rec_type == "event_msg" and payload.get("type") == "user_message" and not first_user_seen:
+                msg_text = payload.get("message")
+                if isinstance(msg_text, str) and msg_text.strip():
+                    first_user_seen = True
+                    parsed_role = extract_task_role(msg_text)
+                    if parsed_role:
+                        task_role = parsed_role
                 continue
 
             usage_dict: dict[str, Any] | None = None
@@ -255,6 +311,7 @@ class CodexAdapter:
                 gap_seconds=gap_seconds,
                 cache_miss=miss,
                 cache_miss_reason=reason,
+                task_role=task_role,
             ))
 
             pending_tools.clear()
@@ -280,4 +337,6 @@ class CodexAdapter:
         cursor["last_total_tokens"] = last_total_tokens
         cursor["pending_tools"] = pending_tools[-64:]
         cursor["pending_cmds"] = pending_cmds[-64:]
+        cursor["task_role"] = task_role
+        cursor["first_user_seen"] = first_user_seen
         return records

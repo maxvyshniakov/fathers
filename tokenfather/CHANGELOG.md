@@ -7,6 +7,11 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Added
 
+- `tokenfather report` parses canonical `Role: <role>` headers from the first user message into `by_role` (falling
+  back to `main`/`subagent`) with per-role `output_tokens`, `sessions`, and `by_model_effort` breakdowns, adds
+  `turn_patterns` waste detectors (`truncation_spill_reads`, `same_path_rewrites`,
+  `same_path_rewrite_output_tokens`, `consecutive_failed_commands`, `headless_update_steps`), and includes a
+  `top_sessions` summary of the highest-cost sessions (`fathers#279`).
 - `tokenfather status [--state-dir DIR] [--json]`: read-only snapshot over materialized `daily/*.jsonl` rollups
   reporting today's UTC usage totals and per-lane aggregates without scanning raw transcripts or mutating state
   (`fathers#266`).
