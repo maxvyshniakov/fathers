@@ -766,7 +766,8 @@ class ScratchCase(unittest.TestCase):
         self.env: dict[str, str] = {
             k: v for k, v in os.environ.items()
             if not k.startswith(("STRAYLIGHT_", "LANEFATHER_", "SLOTFATHER_", "GIT_", "FIXTURE_",
-                                 "ANTIGRAVITY_", "AGY_", "T3_", "T3CODE_", "CLAUDE_", "CODEX_", "SPAWNFATHER_", "FAKE_"))
+                                 "ANTIGRAVITY_", "AGY_", "T3_", "T3CODE_", "CLAUDE_", "CODEX_", "SPAWNFATHER_",
+                                 "FAKE_", "FRICTION_"))
             and k not in ("CODEX_CLI_PATH", "PYTHONPATH", "ANTHROPIC_MODEL", "AGENT_TRANSCRIPT_PATH",
                           "THOUGHT_LEVEL")
             and not k.startswith("MASTACK_")
@@ -786,6 +787,7 @@ class ScratchCase(unittest.TestCase):
             SLOTFATHER_LOADAVG="0.1",
             FAKE_SLOTFATHER_LOG=str(self.tmp / "slotfather.log"),
             FAKE_SPAWNFATHER_LOG=str(self.tmp / "spawnfather.log"),
+            FRICTION_JOURNAL="off",
         )
 
     def write(self, base: Any, name: str, text: str) -> pathlib.Path:
@@ -842,7 +844,7 @@ class LaneCase(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("STRAYLIGHT_", "LANEFATHER_", "SLOTFATHER_", "GIT_", "FIXTURE_",
                                          "ANTIGRAVITY_", "AGY_", "T3_", "T3CODE_", "CLAUDE_", "CODEX_", "SPAWNFATHER_",
-                                         "FAKE_"))
+                                         "FAKE_", "FRICTION_"))
                     and k not in ("CODEX_CLI_PATH", "PYTHONPATH", "ANTHROPIC_MODEL", "AGENT_TRANSCRIPT_PATH",
                                   "THOUGHT_LEVEL")
                     and not k.startswith("MASTACK_")}
@@ -865,7 +867,8 @@ class LaneCase(unittest.TestCase):
                         FIXTURE_VERIFY_LOG=str(self.verify_log), FAKE_GH_COMMENTS=str(self.comments),
                         FAKE_GH_LOG=str(self.tmp / "gh.log"), SLOTFATHER_LOADAVG="0.1",
                         FAKE_SLOTFATHER_LOG=str(self.tmp / "slotfather.log"),
-                        FAKE_SPAWNFATHER_LOG=str(self.tmp / "spawnfather.log"))
+                        FAKE_SPAWNFATHER_LOG=str(self.tmp / "spawnfather.log"),
+                        FRICTION_JOURNAL="off")
         # The base repository is built once per test process and copied for each test (fathers#95): a copy is a
         # fraction of git init, the fixture files and a commit.
         shutil.copytree(template_repository(), self.repo, symlinks=True)

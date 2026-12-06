@@ -37,6 +37,7 @@ from . import (
     claims,
     config,
     done,
+    friction,
     github,
     journal,
     lanes,
@@ -248,6 +249,15 @@ def perform_review(
             owner_pid=pid,
             owner_start=pid_start,
             finished=finished_at,
+        )
+        raw_reviewer = (completed.raw or {}).get("reviewer")
+        friction.log_review_findings(
+            completed.findings,
+            label=label,
+            tip=tip,
+            main=main,
+            reviewer_name=raw_reviewer if isinstance(raw_reviewer, str) else None,
+            store=store,
         )
     else:
         outcome_status = "failed"
@@ -807,6 +817,16 @@ def perform_delta_review(
             finished=finished_at,
             record=record,
         )
+        finished_delta_raw = completed.delta_raw or {}
+        delta_reviewer = finished_delta_raw.get("reviewer")
+        friction.log_review_findings(
+            review_record.extract_findings(finished_delta_raw),
+            label=delta_label(lane_id),
+            tip=landed_tip,
+            main=main,
+            reviewer_name=delta_reviewer if isinstance(delta_reviewer, str) else None,
+            store=store,
+        )
     else:
         outcome_status = "failed"
         completed = review_record.ReviewRecord.fail_delta(
@@ -1167,6 +1187,7 @@ def _record_external_review(
     merge_panel: bool = False,
     given: RecordedVerdict | None = None,
     record: Record | None = None,
+    main: str | None = None,
 ) -> review_record.ReviewRecord:
     given = given or RecordedVerdict()
     text, findings, meta = _read_external_report(
@@ -1195,6 +1216,15 @@ def _record_external_review(
     }
     completed = review_record.ReviewRecord.record_external(
         store, label, payload, force=force, merge_panel=merge_panel, finished=finished_at, record=record,
+    )
+    meta_reviewer = meta.get("reviewer")
+    friction.log_review_findings(
+        findings,
+        label=label,
+        tip=tip,
+        main=main,
+        reviewer_name=meta_reviewer if isinstance(meta_reviewer, str) else None,
+        store=store,
     )
     raw = completed.raw or {}
     counts = " ".join(f"{s.lower()}={sum(1 for f in findings if f['severity'] == s)}" for s in SEVERITIES)
@@ -1307,6 +1337,7 @@ def audit_lane(args: Any, store: state.Store) -> int:
         completed = _record_external_review(
             store, label, fields, base=base, tip=tip, tree=tree,
             report_path=record_file, alias=alias, force=bool(args.force_reason), given=recorded_verdict(args),
+            main=main,
         )
     else:
         resolved = scope.resolve(record, base, store.project)
@@ -1481,6 +1512,7 @@ def record_lane_review(args: Any, store: state.Store) -> int:
         merge_panel=merge_panel,
         given=given,
         record=record,
+        main=main,
     )
     if record.get("pre_land_fix"):
         record = store.update(args.id, lambda latest: latest.pop("pre_land_fix", None) is not None)
@@ -2302,6 +2334,7 @@ def _run_overall_target(
         completed = _record_external_review(
             store, label, fields, base=base, tip=sha, tree=tree,
             report_path=record_file, alias=alias, force=bool(args.force_reason), given=recorded_verdict(args),
+            main=main,
         )
         print("\n".join(review_lines(completed, prog=prog)))
         return 0

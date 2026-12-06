@@ -1040,7 +1040,8 @@ def _review_prompt(cfg: Config, request: Request, diff: str | None) -> str:
         "```json",
         '{"findings": [{"severity": "P1", "category": "bug", "file": "path/in/repo", "line": 123,',
         '               "title": "one line", "detail": "the failure scenario and the fix",',
-        '               "package": "only for package-misuse: the npm name"}]}',
+        '               "package": "only for package-misuse: the npm name",',
+        '               "component": "optional for package-misuse: exported symbol"}]}',
         "```",
         "",
         'With nothing to report, end with {"findings": []}.',
@@ -1110,8 +1111,11 @@ def _parse_findings(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
             raw_cat = entry.get("category")
             category = raw_cat.strip().lower() if isinstance(raw_cat, str) else ""
             package = entry.get("package") if category == "package-misuse" else None
+            raw_component = entry.get("component") if category == "package-misuse" else None
             line = entry.get("line")
             raw_title = entry.get("title")
+            if not isinstance(raw_title, str) or not raw_title.strip():
+                raw_title = entry.get("summary")
             raw_detail = entry.get("detail")
             raw_id = entry.get("id")
             raw_falsifier = entry.get("falsifier")
@@ -1127,6 +1131,8 @@ def _parse_findings(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
                 "detail": raw_detail.strip()[:4000] if isinstance(raw_detail, str) else "",
                 "mark": None,
             }
+            if isinstance(raw_component, str) and raw_component.strip():
+                finding["component"] = raw_component.strip()[:200]
             if isinstance(raw_id, str) and raw_id.strip():
                 finding["id"] = raw_id.strip()[:120]
             if isinstance(raw_falsifier, str) and raw_falsifier.strip():
