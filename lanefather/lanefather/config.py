@@ -157,11 +157,12 @@ class Config:
     project_hooks: tuple[tuple[str, str], ...] = ()
     gc_after_remove: tuple[str, ...] = ()
     gc_after_remove_report: bool = False
-    # [gc] dirs and branches (fathers#44): the worktrees under .claude/worktrees gc may collect, by name (a pattern
-    # without '/') or by path from the main checkout, or by branch; and the merged branches it deletes.
-    # Codex's codex-* worktrees are under .claude/worktrees, so .claude/worktrees/* covers them.
-    gc_dirs: tuple[str, ...] = ("agent-*", "lane-*", ".claude/worktrees/*")
-    gc_branches: tuple[str, ...] = ("worktree-agent-*", "lane/*", "claude/*", "codex/*")
+    # [gc] roots, dirs and branches (fathers#44, fathers#278): the worktrees under managed roots
+    # (.claude/worktrees, ~/.t3/worktrees, and optional [gc] roots) gc may collect, by name (a pattern
+    # without '/') or by path, or by branch; and the merged branches it deletes.
+    gc_roots: tuple[str, ...] = ()
+    gc_dirs: tuple[str, ...] = ("agent-*", "lane-*", "t3-*", ".claude/worktrees/*")
+    gc_branches: tuple[str, ...] = ("worktree-agent-*", "lane/*", "claude/*", "codex/*", "t3/*")
     # A session worktree (one the agent and lane patterns do not name) that never had a commit of its own may
     # still be open; gc keeps it unless this is set (fathers#44 review).
     gc_collect_uncommitted_sessions: bool = False
@@ -305,8 +306,8 @@ TABLE_KEYS = {
     "gate": ("stamp_tool", "stamp_file", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "hooks": ("process_scan", "project"),
-    "gc": ("after_remove", "after_remove_report", "dirs", "branches", "collect_uncommitted_sessions", "disposable",
-           "log_max_age_days", "log_max_mb"),
+    "gc": ("after_remove", "after_remove_report", "roots", "dirs", "branches", "collect_uncommitted_sessions",
+           "disposable", "log_max_age_days", "log_max_mb"),
     "tickets": ("integrated_label", "land_comment", "fixes_trailer", "release_comment", "preview", "repo", "umbrella"),
     "slots": ("priority",),
     "review": ("blocks", "panel", "panel_required", "classes"),
@@ -385,6 +386,13 @@ def _patterns(table: dict[str, Any], key: str, default: tuple[str, ...], section
     found = _strings(table, key, default)
     if not all(found):
         raise LaneError(f"{CONFIG_NAME}: [{section}] {key} takes non-empty patterns")
+    return found
+
+
+def _gc_roots(table: dict[str, Any], default: tuple[str, ...]) -> tuple[str, ...]:
+    found = _strings(table, "roots", default)
+    if any(not entry.strip() for entry in found):
+        raise LaneError(f"{CONFIG_NAME}: [gc] roots takes non-empty path strings")
     return found
 
 
@@ -596,6 +604,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         project_hooks=tuple(sorted((str(name), str(script)) for name, script in project_hooks.items())),
         gc_after_remove=_strings(gc, "after_remove", default.gc_after_remove),
         gc_after_remove_report=gc_report,
+        gc_roots=_gc_roots(gc, default.gc_roots),
         gc_dirs=_patterns(gc, "dirs", default.gc_dirs),
         gc_branches=_patterns(gc, "branches", default.gc_branches),
         gc_collect_uncommitted_sessions=uncommitted,

@@ -42,6 +42,59 @@ def worktrees_root(common: str, project: config.Config | None = None) -> Path:
     return worktrees_root_from_main(main_checkout(common), project)
 
 
+def t3_worktrees_root() -> Path:
+    """T3 Code's managed worktrees root (`$T3_HOME/worktrees` or `~/.t3/worktrees`, fathers#278)."""
+    raw = os.environ.get("T3_HOME")
+    base = Path(raw).expanduser() if raw else Path.home() / ".t3"
+    return base / "worktrees"
+
+
+def _root_unsafe_reason(resolved: str, main_real: str, state_real: str | None) -> str | None:
+    if resolved == "/":
+        return "resolves to '/'"
+    if resolved == main_real or main_real.startswith(resolved + "/"):
+        return f"equals or contains the main checkout {main_real}"
+    if state_real is not None and (
+        resolved == state_real
+        or state_real.startswith(resolved + "/")
+        or resolved.startswith(state_real + "/")
+    ):
+        return f"overlaps the lane state directory {state_real}"
+    return None
+
+
+def gc_candidate_roots(
+    main: str,
+    project: config.Config | None = None,
+    *,
+    state_dir: str | Path | None = None,
+) -> tuple[str, ...]:
+    """Deduplicated realpath strings of directories under which `gc` may collect linked worktrees (fathers#278):
+    `worktrees_root_from_main`, `<main>/.claude/worktrees`, `t3_worktrees_root()`, and `[gc] roots`."""
+    cfg = project or config.DEFAULT
+    main_real = os.path.realpath(main)
+    state_real = os.path.realpath(state_dir) if state_dir is not None else None
+    repo_name = os.path.basename(main_real)
+    roots: list[str] = []
+    for builtin in (
+        worktrees_root_from_main(main_real, cfg),
+        Path(main_real) / ".claude" / "worktrees",
+        t3_worktrees_root(),
+    ):
+        resolved = os.path.realpath(builtin)
+        if _root_unsafe_reason(resolved, main_real, state_real) is None:
+            roots.append(resolved)
+    for raw_root in cfg.gc_roots:
+        expanded = os.path.expanduser(raw_root.replace("{repo}", repo_name))
+        candidate = expanded if os.path.isabs(expanded) else os.path.join(main_real, expanded)
+        resolved = os.path.realpath(candidate)
+        unsafe = _root_unsafe_reason(resolved, main_real, state_real)
+        if unsafe is not None:
+            raise LaneError(f"{config.CONFIG_NAME}: [gc] roots entry {raw_root!r} {unsafe}")
+        roots.append(resolved)
+    return tuple(dict.fromkeys(roots))
+
+
 def ensure_claude_excluded(common: str, worktree_path: str | Path) -> bool:
     """When `worktree_path` lives under `<main>/.claude/worktrees/`, ensure `.claude/worktrees/` is listed in
     `<common>/info/exclude` (unless already ignored by Git) so `git status` and publish checks do not report

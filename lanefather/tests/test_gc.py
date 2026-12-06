@@ -694,3 +694,172 @@ class ScratchAndLogGcTests(GcCase):
         self.assertTrue(audit_log.exists(), "_audit.<live_id> log must be spared")
         self.assertTrue(ship_log.exists(), "running review receipt log must be spared")
         self.assertFalse(evictable.exists())
+
+
+class T3WorktreeGcTests(GcCase):
+    """fathers#278: gc discovers and collects merged worktrees under ~/.t3/worktrees and configured [gc] roots."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_home = self.tmp / "home"
+        self.fake_home.mkdir()
+        self.env["HOME"] = str(self.fake_home)
+        self.env.pop("T3_HOME", None)
+
+    def configure(self, text: str) -> None:
+        cfg = self.integration / ".lanefather.toml"
+        base = cfg.read_text().split("\n[gc]", 1)[0]
+        cfg.write_text(base + "\n[gc]\n" + text)
+
+    def kept(self, report: dict[str, Any], path: Path) -> str:
+        return next(a["reason"] for a in report["kept"] if a["path"] == str(path.resolve()))
+
+    def t3_worktree(
+        self,
+        name: str,
+        branch: str | None,
+        *,
+        slug: str | None = None,
+        work: bool = True,
+        publish: bool = True,
+        merge_integrate: bool = False,
+        age: bool = True,
+    ) -> Path:
+        repo_slug = slug or self.repo.name
+        root = self.fake_home / ".t3" / "worktrees" / repo_slug
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / name
+        if branch:
+            self.git(self.repo, "worktree", "add", "-q", "-b", branch, str(path), "integrate/q")
+        else:
+            self.git(self.repo, "worktree", "add", "-q", "--detach", str(path), "integrate/q")
+        if work:
+            self.commit(path, {f"docs/{name}.txt": f"work in {name}\n"}, f"work in {name}")
+        if merge_integrate and branch:
+            self.git(self.integration, "merge", "-q", "--no-edit", branch)
+        if publish:
+            self.publish(path)
+        if age:
+            self.age(path)
+        return path
+
+    def test_t3_lane_and_session_worktrees_collect_with_family_rules_and_dry_run_json(self):
+        # Create published first so its commit is independent of local_only's merge into integrate/q.
+        published = self.t3_worktree("t3-published", "t3/published", publish=True)
+        # t3-* on lane/* -> agent/lane family: merged into integrate/* suffices.
+        lane_wt = self.t3_worktree("t3-lane-merged", "lane/t3-merged", publish=False, merge_integrate=True)
+        # t3-* on t3/* -> session family: merged only into integrate/* is kept.
+        local_only = self.t3_worktree("t3-local-only", "t3/local-only", publish=False, merge_integrate=True)
+
+        preview = self.collect("--dry-run")
+        self.assertEqual(preview["v"], 1)
+        preview_paths = {a["path"] for a in preview["removed"] if a["kind"] == "worktree"}
+        self.assertIn(str(lane_wt.resolve()), preview_paths)
+        self.assertIn(str(published.resolve()), preview_paths)
+        self.assertNotIn(str(local_only.resolve()), preview_paths)
+        self.assertTrue(lane_wt.exists() and published.exists(), "dry-run must not delete")
+
+        report = self.collect()
+        self.assertFalse(lane_wt.exists())
+        self.assertFalse(published.exists())
+        self.assertTrue(local_only.exists())
+        self.assertIn("not merged into origin", self.kept(report, local_only))
+        self.assertNotIn("lane/t3-merged", self.branches())
+        self.assertNotIn("t3/published", self.branches())
+        self.assertIn("t3/local-only", self.branches())
+
+    def test_t3_gc_spares_dirty_young_unmerged_uncommitted_ignored_open_active_symlink_and_manual(self):
+        self.use_real_spawnfather()
+        dirty = self.t3_worktree("t3-dirty", "t3/dirty")
+        self.write(dirty, "lib/api.txt", "dirty\n")
+        self.age(dirty)
+
+        young = self.t3_worktree("t3-young", "t3/young", age=False)
+        unmerged = self.t3_worktree("t3-unmerged", "t3/unmerged", publish=False)
+        uncommitted = self.t3_worktree("t3-uncommitted", "t3/uncommitted", work=False, publish=True)
+
+        ignored = self.t3_worktree("t3-ignored", "t3/ignored", age=False)
+        self.write(ignored, ".claude/settings.local.json", "{}\n")
+        self.age(ignored)
+
+        owned = self.t3_worktree("t3-owned", "t3/owned")
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "held-t3.json").write_text(json.dumps({
+            "id": "held-t3", "status": "active", "worktree": str(owned.resolve()), "branch": "t3/owned",
+        }))
+
+        active = self.t3_worktree("t3-active", "t3/active")
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=active)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+
+        # Manual checkout outside candidate roots -> never touched and its branch is spared.
+        manual = self.tmp / "manual-checkout"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "t3/manual", str(manual), "integrate/q")
+        self.commit(manual, {"docs/manual.txt": "manual\n"}, "manual")
+        self.publish(manual)
+        self.age(manual)
+
+        # Symlinked worktree path under ~/.t3/worktrees -> detected via listed path and kept.
+        real_target = self.tmp / "real-t3-target"
+        t3_repo_dir = self.fake_home / ".t3" / "worktrees" / self.repo.name
+        t3_repo_dir.mkdir(parents=True, exist_ok=True)
+        symlink_wt = t3_repo_dir / "t3-symlink"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "t3/symlink", str(symlink_wt), "integrate/q")
+        self.commit(symlink_wt, {"docs/sym.txt": "sym\n"}, "sym")
+        self.publish(symlink_wt)
+        self.age(symlink_wt)
+        symlink_wt.rename(real_target)
+        symlink_wt.symlink_to(real_target)
+
+        report = self.collect()
+        for path, expected_reason in (
+            (dirty, "uncommitted"),
+            (young, "active"),
+            (unmerged, "not merged"),
+            (uncommitted, "no commit of its own"),
+            (ignored, "ignored files"),
+            (owned, "record"),
+            (active, str(child.pid)),
+            (symlink_wt, "symbolic-link"),
+        ):
+            self.assertTrue(path.exists(), f"{path} must be kept")
+            self.assertIn(expected_reason, self.kept(report, path))
+
+        self.assertTrue(manual.exists(), "manual checkout outside candidate roots must be spared")
+        self.assertNotIn(str(manual.resolve()), [a["path"] for a in report["kept"]])
+        self.assertIn("t3/manual", self.branches(), "branch of manual checkout must be spared")
+
+    def test_gc_handles_spaces_unicode_custom_roots_and_symlinked_home_prefix(self):
+        # Symlinked HOME prefix (simulating macOS /var -> /private/var) resolved before leaf creation.
+        sym_home = self.tmp / "sym-home"
+        sym_home.symlink_to(self.fake_home)
+        self.env["HOME"] = str(sym_home)
+        uni = self.t3_worktree("t3-café space", "t3/unicode-space", slug="my repo")
+        report = self.collect()
+        self.assertFalse(uni.exists(), report)
+        self.assertNotIn("t3/unicode-space", self.branches())
+
+        # Custom [gc] roots with {repo} placeholder and absolute/tilde dir pattern.
+        custom_root = self.tmp / "extra-roots"
+        custom_wt = custom_root / self.repo.name / "custom-one"
+        custom_wt.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.repo, "worktree", "add", "-q", "-b", "t3/custom", str(custom_wt), "integrate/q")
+        self.commit(custom_wt, {"docs/custom.txt": "custom\n"}, "custom")
+        self.publish(custom_wt)
+        self.age(custom_wt)
+        self.configure(f'roots = ["{custom_root}/{{repo}}"]\ndirs = ["{custom_root}/*/*"]\n')
+        report2 = self.collect()
+        self.assertFalse(custom_wt.exists(), report2)
+
+    def test_gc_rejects_dangerous_configured_roots(self):
+        for bad_root, msg in (
+            ("/", "resolves to '/'"),
+            (".", "main checkout"),
+            ("..", "main checkout"),
+            (str(self.state), "state directory"),
+        ):
+            with self.subTest(bad_root=bad_root):
+                self.configure(f'roots = ["{bad_root}"]\n')
+                output = self.lane("gc", "--json", ok=False)
+                self.assertIn(msg, output)

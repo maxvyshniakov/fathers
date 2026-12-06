@@ -57,19 +57,31 @@ def current_branch(worktree: Any) -> str:
 
 
 def worktree_list(cwd: Any) -> list[dict[str, str]]:
+    result = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "worktree", "list", "--porcelain", "-z"],
+        cwd=cwd, capture_output=True, text=True, env=_git_env(),
+    )
+    if result.returncode:
+        raise LaneError(
+            f"git -c core.quotePath=false worktree list --porcelain -z in {cwd}: {result.stderr.strip()}"
+        )
     entries: list[dict[str, str]] = []
     entry: dict[str, str] = {}
-    for line in git(cwd, "worktree", "list", "--porcelain").splitlines() + [""]:
-        if not line:
+    for record in result.stdout.split("\0"):
+        if not record:
             if entry:
                 entries.append(entry)
             entry = {}
-        elif line.startswith("worktree "):
-            entry["path"] = os.path.realpath(line[len("worktree "):])
-        elif line.startswith("branch refs/heads/"):
-            entry["branch"] = line[len("branch refs/heads/"):]
-        elif line == "locked" or line.startswith("locked "):
-            entry["locked"] = line[len("locked "):] or "no reason given"
+        elif record.startswith("worktree "):
+            raw = record[len("worktree "):]
+            entry["listed"] = raw
+            entry["path"] = os.path.realpath(raw)
+        elif record.startswith("branch refs/heads/"):
+            entry["branch"] = record[len("branch refs/heads/"):]
+        elif record == "locked" or record.startswith("locked "):
+            entry["locked"] = record[len("locked "):] or "no reason given"
+    if entry:
+        entries.append(entry)
     return entries
 
 

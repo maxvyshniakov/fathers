@@ -759,5 +759,172 @@ class ReviewFixRoundTests(ReviewGateCase):
         self.assertNotIn("LANEFATHER_REVIEW_START=manual", out)
 
 
+class ReviewFrictionLoggingTests(LaneCase):
+    """fathers#111: completed reviews log package-misuse findings to the agent-friction journal."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write(self.tmp / "table", "models.toml", MODELS_TABLE)
+        self.env["LANEFATHER_MODELS"] = str(self.tmp / "table" / "models.toml")
+
+    def landed(self, lane_id: str, path: str = "lib/api.txt", text: str = "foo\nbaz\n") -> str:
+        worktree = self.created(lane_id, path)
+        self.commit(worktree, {path: text})
+        self.lane("check", lane_id)
+        self.lane("land", lane_id, "--force-reason", "test post-land review")
+        return worktree
+
+    MISUSE_FINDINGS = (
+        "Review findings.\n\n"
+        "```json\n"
+        '{"findings": [\n'
+        '  {"severity": "P1", "file": "lib/api.txt", "line": 2, "title": "Uses deprecated v1 helper",\n'
+        '   "detail": "Call v2 helper instead", "category": "package-misuse", "package": "@scope/ui-kit",\n'
+        '   "component": "Button"},\n'
+        '  {"severity": "P2", "file": "lib/api.txt", "line": 1, "title": "Ordinary style issue",\n'
+        '   "detail": "Rename local variable", "category": "correctness"}\n'
+        "]}\n"
+        "```\n"
+    )
+
+    def _journal_events(self, path: pathlib.Path) -> list[dict[str, Any]]:
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+    def test_cli_review_logs_only_package_misuse_and_is_idempotent_on_show_mark_force_and_recover(self) -> None:
+        journal_file = self.tmp / "friction" / "events.jsonl"
+        self.env["FRICTION_JOURNAL"] = str(journal_file)
+        self.review_text.write_text(self.MISUSE_FINDINGS)
+        self.landed("a")
+        self.lane("review", "a")
+        rows = self._journal_events(journal_file)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["package"], "@scope/ui-kit")
+        self.assertEqual(rows[0]["component"], "Button")
+        self.assertEqual(rows[0]["kind"], "review-finding")
+        self.assertEqual(rows[0]["rule"], "package-misuse")
+        self.assertEqual(rows[0]["source"], "lanefather")
+
+        # Repeated review (already_finished), --show, --mark, --force-reason same tip, and --recover must not double-log.
+        self.lane("review", "a")
+        self.lane("review", "a", "--show")
+        self.lane("review", "a", "--mark", "1", "rejected:false positive")
+        self.lane("review", "a", "--force-reason", "re-check same tip")
+        self.lane("review", "a", "--recover", ok=False)
+        self.assertEqual(len(self._journal_events(journal_file)), 1)
+
+        # A second lane with the same finding logs a new event with the same fingerprint.
+        self.landed("b", "lib/other.txt", "other\n")
+        self.lane("review", "b")
+        rows_after = self._journal_events(journal_file)
+        self.assertEqual(len(rows_after), 2)
+        self.assertEqual(rows_after[0]["fingerprint"], rows_after[1]["fingerprint"])
+        self.assertNotEqual(rows_after[0]["why"], rows_after[1]["why"])
+
+    def test_failed_review_and_friction_off_log_nothing(self) -> None:
+        journal_file = self.tmp / "friction" / "events.jsonl"
+        self.env["FRICTION_JOURNAL"] = str(journal_file)
+        self.landed("fail1")
+        self.env["FIXTURE_ANTIGRAVITY_MODE"] = "fail"
+        self.env["LANEFATHER_CLAUDE"] = ""
+        try:
+            self.lane("review", "fail1", ok=False)
+        finally:
+            self.env.pop("FIXTURE_ANTIGRAVITY_MODE", None)
+            self.env.pop("LANEFATHER_CLAUDE", None)
+        self.assertEqual(self._journal_events(journal_file), [])
+
+        self.env["FRICTION_JOURNAL"] = "off"
+        self.review_text.write_text(self.MISUSE_FINDINGS)
+        self.landed("off1", "lib/off1.txt", "off\n")
+        self.lane("review", "off1")
+        self.assertEqual(self._journal_events(journal_file), [])
+
+    def test_record_external_and_double_merge_panel_and_delta_review_log_without_duplicates(self) -> None:
+        journal_file = self.tmp / "friction" / "events.jsonl"
+        self.env["FRICTION_JOURNAL"] = str(journal_file)
+        worktree = self.created("dbl", "lib/**")
+        self.commit(worktree, {"lib/api.txt": "foo\ndouble\n"})
+        self.lane("check", "dbl")
+        rec_init = self.record("dbl")
+        rec_init["review_class"] = "double"
+        (self.state / "dbl.json").write_text(json.dumps(rec_init))
+
+        first_report = self.tmp / "first-panel.md"
+        first_report.write_text(self.MISUSE_FINDINGS)
+        self.lane("review", "dbl", "--record", str(first_report), "--reviewer", "carbon")
+        rows = self._journal_events(journal_file)
+        self.assertEqual(len(rows), 1)
+
+        second_report = self.tmp / "second-panel.md"
+        second_report.write_text(
+            "Second reviewer.\n\n```json\n"
+            '{"findings": [{"severity": "P2", "file": "lib/api.txt", "line": 3, '
+            '"title": "Missing provider wrapper", "detail": "Wrap in ThemeProvider", '
+            '"category": "package-misuse", "package": "@scope/theme"}]}\n'
+            "```\n"
+        )
+        # Re-recording with another reviewer on a double lane merges panel without re-logging first reviewer's findings.
+        self.lane("review", "dbl", "--record", str(second_report), "--reviewer", "fable")
+        rows2 = self._journal_events(journal_file)
+        self.assertEqual([r["package"] for r in rows2], ["@scope/ui-kit", "@scope/theme"])
+
+        # Delta review logs only delta_findings, not primary findings.
+        self.commit(worktree, {"lib/api.txt": "foo\ndouble\ndelta\n"})
+        self.lane("check", "dbl")
+        self.lane("land", "dbl", "--force-reason", "test delta review")
+        self.review_text.write_text(
+            "Delta review.\n\n```json\n"
+            '{"findings": [{"severity": "P1", "file": "lib/api.txt", "line": 4, '
+            '"title": "Delta misuse", "detail": "Use v3 hook", '
+            '"category": "package-misuse", "package": "@scope/delta-kit"}]}\n'
+            "```\n"
+        )
+        from lanefather import config as lf_config
+        from lanefather import review as lf_review
+        from lanefather import state as lf_state
+        rec = self.record("dbl")
+        reviewed_tip = self.review("dbl")["tip"]
+        landed_tip = rec["landed"]["tip"]
+        cfg = lf_config.load(self.integration / ".lanefather.toml")
+        store = lf_state.Store(cfg, directory=self.state)
+        saved_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            lf_review.perform_delta_review(store, rec, reviewed_tip, landed_tip)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+        rows3 = self._journal_events(journal_file)
+        self.assertEqual([r["package"] for r in rows3], ["@scope/ui-kit", "@scope/theme", "@scope/delta-kit"])
+
+    def test_record_part4_summary_and_empty_title_with_distinct_detail_log_all_events(self) -> None:
+        journal_file = self.tmp / "friction" / "events.jsonl"
+        self.env["FRICTION_JOURNAL"] = str(journal_file)
+        worktree = self.created("p4", "lib/**")
+        self.commit(worktree, {"lib/api.txt": "foo\npart4\n"})
+        self.lane("check", "p4")
+        report = self.tmp / "part4.md"
+        report.write_text(
+            "Blind review.\n\n```json\n"
+            '{"findings": [\n'
+            '  {"id": "F1", "severity": "P1", "file": "lib/api.txt", "line": 2, '
+            '"summary": "Calls deprecated helper A", "category": "package-misuse", '
+            '"package": "@scope/ui-kit", "component": "Dialog"},\n'
+            '  {"id": "F2", "severity": "P2", "file": "lib/api.txt", "line": 3, '
+            '"title": "", "detail": "Reaches into internal data-slot attribute", '
+            '"category": "package-misuse", "package": "@scope/ui-kit"}\n'
+            "]}\n```\n"
+        )
+        self.lane("review", "p4", "--record", str(report), "--reviewer", "carbon")
+        rows = self._journal_events(journal_file)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["component"], "Dialog")
+        self.assertEqual(rows[0]["detail"], "Calls deprecated helper A")
+        self.assertEqual(rows[1]["detail"], "Reaches into internal data-slot attribute")
+        self.assertNotEqual(rows[0]["fingerprint"], rows[1]["fingerprint"])
+
+
 if __name__ == "__main__":
     unittest.main()
