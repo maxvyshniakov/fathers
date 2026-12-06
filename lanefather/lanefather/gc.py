@@ -104,10 +104,22 @@ class Project:
                 records = [r for r in all_records if not lifecycle.finished(r)]
                 entries = worktree_list(self._root)
                 removed: set[str] = set()
-                wt_root = os.path.realpath(worktrees.worktrees_root_from_main(self._root, self._settings))
-                for entry in entries:
+                main_real = os.path.realpath(self._root)
+                state_real = os.path.realpath(self._store.directory)
+                candidate_roots = worktrees.gc_candidate_roots(
+                    self._root, self._settings, state_dir=self._store.directory
+                )
+                for entry in entries[1:]:
                     path = entry["path"]
-                    if not path.startswith(wt_root + "/"):
+                    if path in {main_real, state_real} or path.startswith(state_real + "/"):
+                        continue
+                    listed = entry.get("listed", path)
+                    listed_anchor = os.path.join(os.path.realpath(os.path.dirname(listed)), os.path.basename(listed))
+                    if not any(
+                        candidate.startswith(root + "/")
+                        for root in candidate_roots
+                        for candidate in (path, listed_anchor)
+                    ):
                         continue
                     reason = self._keep(entry, targets, records)
                     if reason:
@@ -399,7 +411,8 @@ class Project:
         holder = re.search(r"\(pid (\d+)\)", lock or "")
         if holder and _alive(int(holder[1])):
             return f"locked by a live claude agent (pid {holder[1]})"
-        if not os.path.isdir(path) or os.path.islink(path):
+        listed = entry.get("listed", path)
+        if not os.path.isdir(path) or os.path.islink(listed) or os.path.islink(path):
             return "missing or symbolic-link worktree"
         if Path(path, ".keep").exists():
             return ".keep: " + Path(path, ".keep").read_text(errors="replace").strip()[:120]
@@ -437,13 +450,25 @@ class Project:
                             for p in self._settings.gc_disposable)]
 
     def _dir_collected(self, path: str) -> bool:
-        """A pattern with a '/' matches the path from the main checkout, one without the directory's name."""
-        relative = os.path.relpath(path, os.path.realpath(self._root))
+        """A pattern without '/' matches the directory's basename; one starting with '~/' or '/' expands '~',
+        resolves its static prefix via realpath and matches `path`; a relative pattern with '/' matches the path
+        relative to the main checkout only when inside it."""
+        main_real = os.path.realpath(self._root)
+        relative = os.path.relpath(path, main_real)
         patterns = self._settings.gc_dirs
         default_cfg = config.Config()
         if self._settings.worktrees_root != default_cfg.worktrees_root and patterns == default_cfg.gc_dirs:
-            patterns = (*patterns, f"{self._settings.worktrees_root.strip('/')}/*")
-        return any(fnmatch.fnmatchcase(relative if "/" in p else os.path.basename(path), p) for p in patterns)
+            patterns = (*patterns, f"{self._settings.worktrees_root.rstrip('/')}/*")
+        for pattern in patterns:
+            if "/" not in pattern:
+                if fnmatch.fnmatchcase(os.path.basename(path), pattern):
+                    return True
+            elif pattern.startswith(("~/", "/")):
+                if _match_absolute_pattern(path, pattern):
+                    return True
+            elif relative != ".." and not relative.startswith("../") and fnmatch.fnmatchcase(relative, pattern):
+                return True
+        return False
 
     def _branch_collected(self, branch: str) -> bool:
         if not branch or branch in self._settings.promoted or branch.startswith("integrate/"):
@@ -489,6 +514,21 @@ class Project:
 def upstream(targets: list[str]) -> list[str]:
     """The targets that are origin's: work merged only into a local integrate/* branch is not yet upstream."""
     return [t for t in targets if t.startswith("refs/remotes/")]
+
+
+def _match_absolute_pattern(path: str, pattern: str) -> bool:
+    expanded = os.path.expanduser(pattern)
+    parts = Path(expanded).parts
+    static_parts: list[str] = []
+    glob_parts: list[str] = []
+    for index, part in enumerate(parts):
+        if any(ch in part for ch in "*?["):
+            glob_parts = list(parts[index:])
+            break
+        static_parts.append(part)
+    resolved_prefix = os.path.realpath(os.path.join(*static_parts)) if static_parts else ""
+    resolved_pattern = os.path.join(resolved_prefix, *glob_parts) if glob_parts else resolved_prefix
+    return fnmatch.fnmatchcase(path, resolved_pattern)
 
 
 def _record_scratch_reals(records: list[state.Record]) -> set[str]:

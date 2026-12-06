@@ -8,6 +8,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `lanefather gc` now discovers and collects merged worktrees under `~/.t3/worktrees` (or `$T3_HOME/worktrees`) and
+  optional `[gc] roots` (with `t3-*` and `t3/*` in default `[gc] dirs`/`branches`, NUL-delimited
+  `git worktree list --porcelain -z`, realpath-safe symlink detection, and manual-checkout sparing) (fathers#278).
+
 - `ranged_jobs()` (`check_jobs`, `gate_jobs`, `post_merge_jobs`) now respects Slotfather's `memory_level` cap instead
   of overriding `jobs` upward to the idle ceiling under memory pressure (`short` caps `effective_max` to
   `effective_min`; `warning` caps it to `max(effective_min, min(effective_max, 2))`) (fathers#277).

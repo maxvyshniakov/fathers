@@ -160,16 +160,22 @@ class ConfigTests(ConfigCase):
 
     def test_gc_patterns_default_to_agent_lane_claude_and_codex_worktrees(self):
         default = config.Config()
-        self.assertEqual(default.gc_dirs, ("agent-*", "lane-*", ".claude/worktrees/*"))
+        self.assertEqual(default.gc_dirs, ("agent-*", "lane-*", "t3-*", ".claude/worktrees/*"))
+        self.assertEqual(default.gc_roots, ())
         self.assertFalse(default.gc_collect_uncommitted_sessions)
         self.assertIn("node_modules", default.gc_disposable)
-        self.assertEqual(default.gc_branches, ("worktree-agent-*", "lane/*", "claude/*", "codex/*"))
+        self.assertEqual(default.gc_branches, ("worktree-agent-*", "lane/*", "claude/*", "codex/*", "t3/*"))
         self.assertEqual((default.gc_log_max_age_days, default.gc_log_max_mb), (14, 256))
-        found = self.use('[gc]\ndirs = "agent-*"\nbranches = []\nlog_max_age_days = 7\nlog_max_mb = 64\n')
+        found = self.use('[gc]\nroots = ["~/.t3/worktrees/{repo}"]\ndirs = "agent-*"\nbranches = []\n'
+                         'log_max_age_days = 7\nlog_max_mb = 64\n')
+        self.assertEqual(found.gc_roots, ("~/.t3/worktrees/{repo}",))
         self.assertEqual((found.gc_dirs, found.gc_branches), (("agent-*",), ()))
         self.assertEqual((found.gc_log_max_age_days, found.gc_log_max_mb), (7, 64))
         disabled = self.use('[gc]\nlog_max_age_days = 0\nlog_max_mb = 0\n')
         self.assertEqual((disabled.gc_log_max_age_days, disabled.gc_log_max_mb), (0, 0))
+        for bad in ('[gc]\nroots = [""]\n', '[gc]\nroots = ["   "]\n', '[gc]\nroots = [1]\n'):
+            with self.subTest(bad=bad), self.assertRaises(LaneError):
+                self.use(bad)
 
     def test_find_reads_the_repository_top_or_lanefather_config(self):
         repo = self.tmp / "repo"
