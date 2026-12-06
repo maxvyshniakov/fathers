@@ -65,11 +65,13 @@ def stop_inside(project: config.Config) -> bool:
 @dataclass(frozen=True)
 class Evidence:
     """What Lanefather vouches for when it asks for a removal: the refs the work is merged into (`bases`), ignored
-    files that may go (`disposable`), a person's override (`override`), and whether to stop what works inside."""
+    files that may go (`disposable`), a person's override (`override`), whether to stop what works inside, and
+    whether to leave the worktree's branch ref in place."""
     bases: tuple[str, ...] = ()
     disposable: tuple[str, ...] = ()
     override: str | None = None
     stop_inside: bool = False
+    keep_branch: bool = False
 
     def words(self) -> list[str]:
         found = [word for base in self.bases if base for word in ("--base", base)]
@@ -78,6 +80,8 @@ class Evidence:
             found += ["--override", self.override]
         if self.stop_inside:
             found.append("--stop-inside")
+        if self.keep_branch:
+            found.append("--keep-branch")
         return found
 
 
@@ -96,6 +100,7 @@ class Spawnfather:
 
     def __init__(self, program: str):
         self.program = program
+        self.reap_capabilities: frozenset[str] | None = None
 
     def run(self, *args: str) -> tuple[int, str, str]:
         try:
@@ -116,7 +121,20 @@ class Spawnfather:
         if not isinstance(data, dict):
             return False
         lifetimes: Any = cast(dict[str, Any], data).get("lifetimes")
-        return isinstance(lifetimes, dict) and cast(dict[str, Any], lifetimes).get("v") == 1
+        if not isinstance(lifetimes, dict) or cast(dict[str, Any], lifetimes).get("v") != 1:
+            return False
+        raw_reap: Any = cast(dict[str, Any], lifetimes).get("reap")
+        if isinstance(raw_reap, list):
+            self.reap_capabilities = frozenset(
+                item for item in cast(list[Any], raw_reap) if isinstance(item, str)
+            )
+        else:
+            self.reap_capabilities = frozenset()
+        return True
+
+    def supports_reap(self, flag: str) -> bool:
+        """Whether the negotiated Spawnfather advertises `flag` in `lifetimes.reap`."""
+        return self.reap_capabilities is not None and flag in self.reap_capabilities
 
     def register(self, lane: str, kind: str, path: str) -> str | None:
         """Own `path` for the lane; None when it is owned (now or already) or gone, else why not."""

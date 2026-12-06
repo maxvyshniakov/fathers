@@ -514,12 +514,14 @@ def removal_paths(record: Record, *, store: state.Store | None = None) -> list[s
     return found
 
 
-def evidence(store: state.Store, bases: list[str], override: str | None) -> lifetimes.Evidence:
+def evidence(store: state.Store, bases: list[str], override: str | None, *,
+             keep_branch: bool = False) -> lifetimes.Evidence:
     """What done and drop vouch for to Spawnfather: the commits the lane's work is in (`bases`: the integration tip
-    for done, the base for drop), the ignored files that may go (`[gc] disposable`), a --force-reason, and whether
-    to stop what still works inside (`[done] stop_inside`)."""
+    for done, the base for drop), the ignored files that may go (`[gc] disposable`), a --force-reason, whether
+    to stop what still works inside (`[done] stop_inside`), and whether to leave the worktree's branch ref."""
     return lifetimes.Evidence(bases=tuple(b for b in bases if b), disposable=store.project.gc_disposable,
-                              override=override, stop_inside=lifetimes.stop_inside(store.project))
+                              override=override, stop_inside=lifetimes.stop_inside(store.project),
+                              keep_branch=keep_branch)
 
 
 def on_demand(spawnfather: lifetimes.Spawnfather, record: Record, *, store: state.Store | None = None,
@@ -1146,7 +1148,12 @@ def abandon_lane(lane_id: str, reason: str, store: state.Store, *,
                 raise LaneError(
                     f"abandon refused: branch {kept_ref} already exists at {existing_kept[:10]}; choose another ref"
                 )
-        proof = evidence(store, vouched, force_reason)
+        preserve_branch = (
+            kept_ref is not None
+            and kept_ref in {branch_name, harness}
+            and spawnfather.supports_reap("keep-branch")
+        )
+        proof = evidence(store, vouched, force_reason, keep_branch=preserve_branch)
         held, hard_refusals, _ = holders(
             record, store, spawnfather, main, proof, verb="abandon",
             clean_stale_base=not refusals or bool(force_reason),

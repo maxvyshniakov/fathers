@@ -196,7 +196,8 @@ def capabilities(store: Store) -> dict[str, Any]:
         dashboard["changelog"] = changelog
     # What a requester that owns lifetimes through Spawnfather negotiates (Lanefather, fathers#171).
     lifetimes = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"],
-                 "reap": ["owner", "worktree", "base", "disposable", "override", "stop-inside", "identity"],
+                 "reap": ["owner", "worktree", "base", "disposable", "override", "stop-inside", "keep-branch",
+                          "identity"],
                  "hand": ["owner", "kind"]}
     return {"v": 1, "tool": "spawnfather", "version": __version__, "commit": _release.commit().strip(" ()"),
             "dashboard": dashboard, "lifetimes": lifetimes}

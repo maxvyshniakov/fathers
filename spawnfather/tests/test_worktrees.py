@@ -158,6 +158,18 @@ class GuardTests(WorktreeCase):
         self.assertEqual([], kind.named(["git", "worktree", "list"], ""))
         self.assertEqual([], kind.named(["git", "status"], ""))
 
+    def test_listing_preserves_multiline_lock_reason_and_special_paths(self):
+        locked = self.worktree('wt café "quoted"', "locked-multiline")
+        self.git(self.repo, "worktree", "lock", "--reason", "a\n\nb", str(locked))
+        items = worktrees.listing(str(self.repo))
+        self.assertIsNotNone(items)
+        assert items is not None
+        self.assertEqual(2, len(items))
+        entry = next(i for i in items if i["path"] == str(locked))
+        self.assertEqual("a\n\nb", entry["locked"])
+        self.assertEqual("locked-multiline", entry["branch"])
+        self.assertEqual("locked: a\n\nb", self.refusal(locked))
+
 
 class MoreGuardTests(WorktreeCase):
     def test_a_merge_with_its_own_resolution_is_not_merged_though_git_cherry_finds_every_patch(self):

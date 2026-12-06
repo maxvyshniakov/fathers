@@ -345,10 +345,38 @@ class SessionWorktreeTests(GcCase):
         self.assertFalse(dead.exists())
 
     def test_a_branch_outside_the_patterns_outlives_its_removed_worktree(self):
+        self.use_real_spawnfather()
         feature = self.session("feature-work", "feature/work")
-        self.collect()
+        collected = self.session("claude-done", "claude/done")
+        preview = self.collect("--dry-run")
+        report = self.collect()
         self.assertFalse(feature.exists())
+        self.assertFalse(collected.exists())
         self.assertIn("feature/work", self.branches(), "only a branch the patterns name is deleted")
+        self.assertNotIn("claude/done", self.branches())
+        preview_branches = sorted(a["path"] for a in preview["removed"] if a["kind"] == "branch")
+        live_branches = sorted(a["path"] for a in report["removed"] if a["kind"] == "branch")
+        self.assertEqual(preview_branches, ["claude/done"])
+        self.assertEqual(live_branches, preview_branches)
+
+    def test_older_spawnfather_without_keep_branch_keeps_uncollected_branch_and_reports_collected_branch(self):
+        feature = self.session("feature-old", "feature/old")
+        agent = self.candidate("old-sf")
+        self.env["FAKE_SPAWNFATHER_NO_KEEP_BRANCH"] = "1"
+        try:
+            preview = self.collect("--dry-run")
+            report = self.collect()
+        finally:
+            self.env.pop("FAKE_SPAWNFATHER_NO_KEEP_BRANCH", None)
+        self.assertTrue(feature.exists(), "older Spawnfather would delete feature/old so gc must keep the worktree")
+        self.assertIn("older Spawnfather would delete branch feature/old", self.kept(report, feature))
+        self.assertIn("feature/old", self.branches())
+        self.assertFalse(agent.exists())
+        self.assertNotIn("worktree-agent-old-sf", self.branches())
+        preview_branches = sorted(a["path"] for a in preview["removed"] if a["kind"] == "branch")
+        live_branches = sorted(a["path"] for a in report["removed"] if a["kind"] == "branch")
+        self.assertEqual(preview_branches, ["worktree-agent-old-sf"])
+        self.assertEqual(live_branches, preview_branches)
 
     def test_the_patterns_are_project_config(self):
         claude = self.session("affectionate-hypatia-145d8b", "claude/affectionate-hypatia-145d8b")

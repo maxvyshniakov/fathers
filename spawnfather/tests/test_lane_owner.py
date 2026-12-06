@@ -242,6 +242,16 @@ class LaneResourceTests(WorktreeCase):
                                                   .stdout)["results"][0]["result"])
         self.assertEqual(0, self.cli("reap", "--worktree", str(loose), "--base", "main", "--json").returncode)
         self.assertFalse(loose.exists())
+        self.assertNotIn("worktree-agent-old", self.branches())
+        kept_branch_wt = self.worktree("keep-branch-wt", "feature/keep-me")
+        self.assertEqual(0, self.cli("reap", "--worktree", str(kept_branch_wt), "--keep-branch", "--json").returncode)
+        self.assertFalse(kept_branch_wt.exists())
+        self.assertIn("feature/keep-me", self.branches())
+        lane_keep = self.worktree("lane-keep", "lane/keep-me")
+        self.own_lane("worktree", lane_keep, lane_id="keep")
+        self.assertEqual("stopped", self.reap_lane("--keep-branch", lane_id="keep")[0]["result"])
+        self.assertFalse(lane_keep.exists())
+        self.assertIn("lane/keep-me", self.branches())
         owned = self.worktree("lane-a", "lane/a")
         self.own_lane("worktree", owned)
         refused = self.cli("reap", "--worktree", str(owned), "--json")
@@ -264,6 +274,7 @@ class LaneResourceTests(WorktreeCase):
 
     def test_usage_of_the_new_options(self):
         for words, why in ((("reap", "--owner", "s1", "--base", "main"), "go with --id"),
+                           (("reap", "--owner", "s1", "--keep-branch"), "go with --id"),
                            (("reap", "--owner", "lane:/p/a", "--override", " "), "needs a reason"),
                            (("own-resource", "--owner", "s1", "--kind", "dir", "--id", "/x"), "lane:PROJECT/ID"),
                            (("own-resource", "--owner", "lane:/p/a", "--kind", "docker", "--id", "x"),

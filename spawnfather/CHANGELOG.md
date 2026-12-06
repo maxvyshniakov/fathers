@@ -137,6 +137,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `spawnfather reap` now accepts `--keep-branch` (advertised in `capabilities --json` under `lifetimes.reap`) so
+  callers like `lanefather gc` can remove a worktree without deleting its branch, and `worktrees.listing` now parses
+  `git -c core.quotePath=false worktree list --porcelain -z` via the shared `fathers_common.worktrees` parser so
+  multi-line lock reasons (`\n\n`) and special paths parse identically across tools (fathers#283).
 - Worktree reaping now recognizes `origin/dev` (and local `dev` when a repository has no `origin`) as a merge base,
   detects multi-commit squash-merges via a safe virtual-squash `git cherry` check when there are no merge commits in
   range, and treats ignored `artifacts/` build/test output as disposable (fathers#258).

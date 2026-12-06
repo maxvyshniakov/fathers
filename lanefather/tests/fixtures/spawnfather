@@ -88,13 +88,31 @@ def remove(entry, override):
     if keep and re.search(keep, path) and not override:
         return "failed", "kept: in use by pid 4242 (fake)"
     if entry["kind"] == "worktree":
-        listed = git("-C", path, "worktree", "list", "--porcelain").stdout
-        main = listed.split("\n", 1)[0].removeprefix("worktree ")
-        block = next((b for b in listed.split("\n\n") if b.startswith(f"worktree {path}\n")), "")
-        force = ["--force", "--force"] if "\nlocked" in block else ["--force"]
+        listed = git("-C", path, "-c", "core.quotePath=false", "worktree", "list", "--porcelain", "-z").stdout
+        stanzas = []
+        current = {}
+        for record in listed.split("\0"):
+            if not record:
+                if current:
+                    stanzas.append(current)
+                    current = {}
+            elif record.startswith("worktree "):
+                current["path"] = os.path.realpath(record[len("worktree "):])
+            elif record.startswith("branch refs/heads/"):
+                current["branch"] = record[len("branch refs/heads/"):]
+            elif record == "locked" or record.startswith("locked "):
+                current["locked"] = True
+        if current:
+            stanzas.append(current)
+        main = stanzas[0]["path"]
+        matched = next((s for s in stanzas if s.get("path") == path), {})
+        is_locked = bool(matched.get("locked"))
+        force = ["--force", "--force"] if is_locked else ["--force"]
         ran = git("-C", main, "worktree", "remove", *force, path)
         if ran.returncode:
             return "failed", ran.stderr.strip()
+        if os.environ.get("FAKE_SPAWNFATHER_NO_KEEP_BRANCH") and matched.get("branch"):
+            git("-C", main, "branch", "-D", matched["branch"])
     else:
         shutil.rmtree(path)
     return "stopped", ""
@@ -114,7 +132,10 @@ def main(args):
     if command == "capabilities":
         found = {"v": 1, "tool": "spawnfather", "version": "fake"}
         if not os.environ.get("FAKE_SPAWNFATHER_OLD"):
-            found["lifetimes"] = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"]}
+            reap_caps = ["owner", "worktree", "base", "disposable", "override", "stop-inside", "identity"]
+            if not os.environ.get("FAKE_SPAWNFATHER_NO_KEEP_BRANCH"):
+                reap_caps.insert(-1, "keep-branch")
+            found["lifetimes"] = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"], "reap": reap_caps}
         print(json.dumps(found))
         return 0
     data = load()

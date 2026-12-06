@@ -350,8 +350,9 @@ record names again before they ask for a removal, so a lane started before the u
 ask `spawnfather reap --owner lane:...` with the integration tip (done) or the base (drop) as `--base`, `[gc]
 disposable` as `--disposable`, a `--force-reason` as `--override`, and `--stop-inside` when `[done] stop_inside` is
 true: first as a dry run under the state lock, whose refusals join done's, then for real outside it. A reap
-Spawnfather refuses leaves the lane landed; done again retries. `gc` asks `spawnfather reap --worktree PATH` for each
-candidate its policy lets through. Without a Spawnfather that offers lifetimes v1, `done` (interactive too), `drop`
+Spawnfather refuses leaves the lane landed; done again retries. `gc` asks `spawnfather reap --worktree PATH` (with
+`--keep-branch` when advertised in `lifetimes.reap`, so `[gc] branches` remains the sole branch-deletion policy) for
+each candidate its policy lets through. Without a Spawnfather that offers lifetimes v1, `done` (interactive too), `drop`
 refuse with exit 3 and `gc` keeps every candidate; no override lifts that. The lane's own throwaway checkouts (a red
 check's base checkout, a review's, the smoke's and the gate's) and the shared cache partitions stay Lanefather's.
 

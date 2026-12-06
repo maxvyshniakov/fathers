@@ -99,8 +99,12 @@ class Project:
             if not targets:
                 result.kept.append({"path": self._root, "reason": "no merge target refs"})
             else:
+                keep_branch_supported = (
+                    self._spawnfather is not None and self._spawnfather.supports_reap("keep-branch")
+                )
                 self._proof = lifetimes.Evidence(bases=tuple(targets), disposable=self._settings.gc_disposable,
-                                                 stop_inside=lifetimes.stop_inside(self._settings))
+                                                 stop_inside=lifetimes.stop_inside(self._settings),
+                                                 keep_branch=keep_branch_supported)
                 records = [r for r in all_records if not lifecycle.finished(r)]
                 entries = worktree_list(self._root)
                 removed: set[str] = set()
@@ -440,6 +444,8 @@ class Project:
             return f"it holds a Git repository at {nested}"
         if self._spawnfather is None:
             return f"{lifetimes.INSTALL_HINT}; worktree use is unknown"
+        if branch and not self._branch_collected(branch) and not self._spawnfather.supports_reap("keep-branch"):
+            return f"{lifetimes.INSTALL_HINT}; older Spawnfather would delete branch {branch}"
         return None
 
     def _ignored(self, path: str) -> list[str]:
@@ -482,13 +488,25 @@ class Project:
         path = entry["path"]
         assert self._spawnfather is not None and self._proof is not None
         size = worktrees.size(path)
+        branch = entry.get("branch")
+        watch_branch = bool(
+            branch
+            and not dry_run
+            and not self._proof.keep_branch
+            and self._branch_collected(branch)
+            and git_ok(self._root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+        )
         reaped = self._spawnfather.remove_worktree(path, self._proof, dry_run=dry_run, reason="lanefather gc")
         if reaped.kept:
             raise Kept("; ".join(k.removeprefix(f"{path}: ").removeprefix("kept: ") for k in reaped.kept))
         left = reaped.stopped
-        result.removed.append({"kind": "worktree", "path": path, "branch": entry.get("branch"), "bytes": size,
+        result.removed.append({"kind": "worktree", "path": path, "branch": branch, "bytes": size,
                                "stopped": left})
         result.freed += size
+        if watch_branch and branch and not git_ok(
+            self._root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"
+        ):
+            result.removed.append({"kind": "branch", "path": branch})
         hook = self._settings.gc_after_remove
         if not dry_run and hook:
             project = str(self._settings.path.parent) if self._settings.path else self._root

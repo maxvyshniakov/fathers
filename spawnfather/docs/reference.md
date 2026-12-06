@@ -186,7 +186,7 @@ stops it with argv run without a shell, with a timeout (`STOP_TIMEOUT`, 120 s, p
 | `tailscale-serve` | `PROTO:PORT[/PATH]` (`https:6475`, `https:443/docs`, `tcp:5432`) | `tailscale serve status --json` has that route | `tailscale serve --PROTO=PORT [--set-path=PATH] off --yes`: that route only |
 | `safari-tp` | its main process's pid | that pid runs with its recorded start time | `osascript`: `tell application id "com.apple.SafariTechnologyPreview" to quit`, only while it is the only instance |
 | `command` | a name | `--alive` exits 0 (1: gone; anything else: unknown) | `--stop` |
-| `worktree` | the linked worktree's real path (`resource` also records `repo`, its main checkout, `common`, its repository's common git dir, and `branch`) | the path exists and that repository's `git worktree list --porcelain` lists it (another repository at that path: gone) | `git worktree remove PATH` (never `rm -rf`; `--force` only when an `--override` lifted a dirty tree or a lock), then `git update-ref -d refs/heads/BRANCH SHA` for the tip that was checked; refused while a guard keeps it |
+| `worktree` | the linked worktree's real path (`resource` also records `repo`, its main checkout, `common`, its repository's common git dir, and `branch`) | the path exists and that repository's `git -c core.quotePath=false worktree list --porcelain -z` lists it (another repository at that path: gone) | `git worktree remove PATH` (never `rm -rf`; `--force` only when an `--override` lifted a dirty tree or a lock), then `git update-ref -d refs/heads/BRANCH SHA` for the tip that was checked unless `--keep-branch` is given; refused while a guard keeps it |
 | `dir` | a folder's real path; only a lane owner owns one (`own-resource --owner lane:... --kind dir`) | the folder exists and is no symbolic link | `rm -rf -- PATH`; refused while a guard keeps it |
 
 After the stop the resource must be seen gone within the grace (at least 5 s); otherwise, or when a stop command
@@ -229,8 +229,10 @@ an owner's end ever reaps it, and `extend` refuses it; owning a resource the sam
 `reap --owner lane:<project>/<id>` takes the lane's entries and the agents' and shells' entries tagged with that
 lane (`lane` with the same `lane_project`, or none and started inside one of the lane's worktrees), in this order:
 processes, other resources, worktrees, folders, the deepest path of each first; the first one that fails stops the
-reap. `reap --lane ID` (a bare id) never takes a lane owner's entries. With `--base`, `--disposable`, `--override`
-and `--stop-inside` it takes the requester's evidence for its worktrees and folders: `--stop-inside` first stops the
+reap. `reap --lane ID` (a bare id) never takes a lane owner's entries. With `--base`, `--disposable`, `--override`,
+`--stop-inside` and `--keep-branch` it takes the requester's evidence for its worktrees and folders: `--keep-branch`
+removes the worktree while leaving its branch ref in place (advertised as `keep-branch` in `lifetimes.reap`);
+`--stop-inside` first stops the
 processes working inside that no active entry holds, that are this user's and no terminal's or agent session's (nor
 above one), and that run below no live agent session (pid, start time and command checked before each signal;
 `unowned.reaped` with `working inside PATH`); a dry run lists them as `stops`. `reap --worktree PATH` is a
