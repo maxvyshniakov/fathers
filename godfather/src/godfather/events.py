@@ -18,6 +18,7 @@ import contextlib
 from dataclasses import dataclass, field
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -369,7 +370,16 @@ LEVEL_STYLE = {"error": "bad", "warn": "warn"}
 
 
 def _number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _finite_number(value: Any) -> float | None:
+    return float(value) if _number(value) else None
 
 
 def _span(value: Any) -> str:
@@ -429,6 +439,28 @@ def slotfather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
                 (_words(f"exit {status}", _span(ran)), "bad")
             return Shown("released", (text,), count)
         return Shown("released", ((f"ended {_span(ran)}".strip(), "dim"),), count)
+    if kind == "lease.over_cores":
+        raw_peak = _finite_number(details.get("cores_peak"))
+        raw_held = _finite_number(details.get("cores_held"))
+        raw_mean = _finite_number(details.get("cores_mean"))
+        over = _finite_number(details.get("over_seconds"))
+        peak = raw_peak if raw_peak is not None and raw_peak > 0 else None
+        held = raw_held if raw_held is not None and raw_held > 0 else None
+        mean = raw_mean if raw_mean is not None and raw_mean >= 0 else None
+        held_text = f"{round(held, 1) + 0.0:g}" if held is not None else ""
+        if peak is not None and held is not None:
+            peak_text = f"peak {peak:.1f} > {held_text} cores"
+            slot_summary: Part | None = (f"peak {peak:.1f} > {held_text}", "warn")
+        elif peak is not None:
+            peak_text = f"peak {peak:.1f} cores"
+            slot_summary = (f"peak {peak:.1f}", "warn")
+        else:
+            peak_text = ""
+            slot_summary = None
+        mean_text = f"mean {mean:.1f}" if mean is not None else ""
+        over_text = _span(over) if over is not None and over >= 1 else ""
+        words = _words(peak_text, mean_text, over_text) or "over cores"
+        return Shown("over cores", ((words, "warn"),), count, slot_detail=slot_summary)
     if kind == "request.left":
         return Shown("left", ((f"gave up {_minutes(details.get('gave_up_after'))}".strip(), "dim"),), count)
     if kind in ("lease.reaped", "request.reaped"):
@@ -643,12 +675,8 @@ def tokenfather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
         wu: Any = details.get("weighted_units")
         cache: Any = details.get("cache_read_pct")
         misses = whole_pos("cache_misses")
-        wu_text = f"{short(float(wu))}u" if isinstance(wu, (int, float)) and not isinstance(wu, bool) else ""
-        cache_text = (
-            f"cache {short(float(cache))}%"
-            if isinstance(cache, (int, float)) and not isinstance(cache, bool)
-            else ""
-        )
+        wu_text = f"{short(float(wu))}u" if _number(wu) else ""
+        cache_text = f"cache {short(float(cache))}%" if _number(cache) else ""
         return Shown(
             "daily",
             ((_words(

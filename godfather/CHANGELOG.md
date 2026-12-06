@@ -6,6 +6,10 @@ Versions and release rules: [README.md](README.md#versions).
 
 ### Added
 
+- EVENTS formats Slotfather's `lease.over_cores` event (`over cores` in `warn` style, with `peak X.Y > Z` in
+  `SLOTS LOG` and peak, mean and over-budget duration in `FULL LOG` / `EVENT DETAILS`), keeping the accompanying
+  `lease.released` run row intact (fathers#282).
+
 - Tokenfather integration (fathers#269): Godfather discovers `tokenfather` (`tokn`) on the 10 s snapshot cadence,
   surfaces a matched lane's `tokens` row (`<N> reqs · <W>u`, plus cache misses when non-zero) in Overview `DETAILS` and
   Page `2` `LANE DETAILS` via strict `(project, lane_id)` joins, adds `TOKENS LOG` (with today's compact rollup in its
