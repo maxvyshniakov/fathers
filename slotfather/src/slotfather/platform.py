@@ -199,33 +199,197 @@ def memory_short() -> str | None:
     return memory_level()[1]
 
 
-def memory_level() -> tuple[str, str | None]:
-    """How tight memory is for new leases: ("normal", None), ("warning", why) or ("short", why). macOS: the kernel's
-    memory-pressure level (2 warning, 4 critical, which is short), with a free-swap fallback when pressure is
-    unavailable (allocated swap can grow while pressure is normal); Linux: linux_level(). Free swap under its floor
-    is short."""
-    seam = _config.setting("MEMORY_FILE")  # test seam: "<free swap MB> <pressure level>"
-    if seam:
-        try:
-            free, level = (float(v) for v in Path(seam).read_text().split()[:2])
-        except (OSError, ValueError):
-            return "normal", None
-    elif linux():
-        return linux_level(linux_memory())
-    else:
-        free, level = swap_free_mb(), pressure_level()
-    pressed = None
+def _parse_memory_file(seam: str) -> tuple[float, float, int | None, float | None, float | None] | None:
+    """Parse SLOTFATHER_MEMORY_FILE: `<free_swap_mb> <pressure_level> [free_pct] [swap_used_mb] [total_ram_mb]`."""
+    try:
+        tokens = Path(seam).read_text().split()
+        if len(tokens) < 2:
+            return None
+        free = float(tokens[0])
+        level = float(tokens[1])
+        free_pct = int(float(tokens[2])) if len(tokens) >= 3 else None
+        swap_used = float(tokens[3]) if len(tokens) >= 4 else None
+        total_ram = float(tokens[4]) if len(tokens) >= 5 else None
+        return free, level, free_pct, swap_used, total_ram
+    except (OSError, ValueError):
+        return None
+
+
+def read_memory_hold(directory: Path | None = None, *, now: float | None = None) -> dict[str, Any] | None:
+    """Read the persisted memory-pressure hysteresis latch (`memory_hold.json`), or None if absent/invalid/stale."""
+    path = (directory or _config.state_dir()) / "memory_hold.json"
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    data = cast(dict[str, Any], raw)
+    level = data.get("level")
+    updated_at = data.get("updated_at")
+    if (
+        level not in ("short", "warning")
+        or not isinstance(updated_at, (int, float))
+        or isinstance(updated_at, bool)
+        or not math.isfinite(updated_at)
+    ):
+        return None
+    current = time.time() if now is None else now
+    age = current - float(updated_at)
+    if age > _config.MEMORY_HOLD_STALE_SECONDS or age < -60.0:
+        return None
+    reason = data.get("reason")
+    return {"level": level, "reason": reason if isinstance(reason, str) else None, "updated_at": float(updated_at)}
+
+
+def classify_macos_memory(
+    *,
+    level: float | None,
+    free_pct: int | None = None,
+    swap_free: float | None = None,
+    swap_used: float | None = None,
+    total_ram_mb: float | None = None,
+    from_seam: bool = False,
+    latched_level: str | None = None,
+) -> tuple[str, str | None]:
+    """Classify macOS (or memory-file seam) memory pressure with hysteresis deadbands (fathers#277)."""
+    warn_free_pct = _config.number_setting("MIN_FREE_MEM_PCT", _config.MIN_FREE_MEM_PCT)
+    short_free_pct = _config.number_setting("SHORT_FREE_MEM_PCT", _config.SHORT_FREE_MEM_PCT)
+    clear_free_pct = warn_free_pct + _config.FREE_MEM_HYSTERESIS_PCT
+    stepdown_free_pct = short_free_pct + _config.FREE_MEM_HYSTERESIS_PCT
+    warn_swap_pct = _config.number_setting("WARN_SWAP_USED_PCT", _config.WARN_SWAP_USED_PCT)
+    short_swap_pct = _config.number_setting("SHORT_SWAP_USED_PCT", _config.SHORT_SWAP_USED_PCT)
+    clear_swap_pct = max(0.0, warn_swap_pct - _config.SWAP_HYSTERESIS_PCT)
+    stepdown_swap_pct = max(0.0, short_swap_pct - _config.SWAP_HYSTERESIS_PCT)
+    swap_used_pct = (
+        (swap_used / total_ram_mb * 100.0)
+        if (swap_used is not None and total_ram_mb is not None and total_ram_mb > 0)
+        else None
+    )
+
+    raw_kind = "normal"
+    raw_reason: str | None = None
     if level is not None and level >= _config.CRITICAL_PRESSURE_LEVEL:
-        return "short", f"memory pressure level {level:.0f} (critical)"
-    if level is not None and level > _config.MAX_PRESSURE_LEVEL:
-        pressed = f"memory pressure level {level:.0f} (warning)"
-    if macos_pressure_active(level):
-        # vm.swapusage is the current allocation, not macOS's expandable swap limit.
-        return ("warning", pressed) if pressed else ("normal", None)
-    floor = _config.number_setting("MIN_FREE_SWAP_MB", _config.MIN_FREE_SWAP_MB)
-    if free is not None and free < floor:
-        return "short", f"free swap {free:.0f} MB is under {floor:.0f} MB"
-    return ("warning", pressed) if pressed else ("normal", None)
+        raw_kind, raw_reason = "short", f"memory pressure level {level:.0f} (critical)"
+    elif free_pct is not None and free_pct < short_free_pct:
+        raw_kind, raw_reason = "short", f"free memory {free_pct}% is below {short_free_pct:g}% floor"
+    elif swap_used_pct is not None and swap_used_pct >= short_swap_pct and swap_used is not None and total_ram_mb:
+        limit_gb = total_ram_mb * short_swap_pct / 100.0 / 1024.0
+        raw_kind = "short"
+        raw_reason = (
+            f"swap used {swap_used / 1024.0:.1f} GB is at or above {limit_gb:.1f} GB "
+            f"({short_swap_pct:g}% of {total_ram_mb / 1024.0:.1f} GB RAM)"
+        )
+    elif (
+        level is not None
+        and level > _config.MAX_PRESSURE_LEVEL
+        and swap_used_pct is not None
+        and swap_used_pct >= warn_swap_pct
+        and swap_used is not None
+        and total_ram_mb
+    ):
+        raw_kind = "short"
+        raw_reason = (
+            f"memory pressure level {level:.0f} with swap used {swap_used / 1024.0:.1f} GB "
+            f"({swap_used_pct:.0f}% of {total_ram_mb / 1024.0:.1f} GB RAM)"
+        )
+    elif from_seam or not macos_pressure_active(level):
+        floor = _config.number_setting("MIN_FREE_SWAP_MB", _config.MIN_FREE_SWAP_MB)
+        if swap_free is not None and swap_free < floor:
+            raw_kind, raw_reason = "short", f"free swap {swap_free:.0f} MB is under {floor:.0f} MB"
+
+    if raw_kind == "normal":
+        if level is not None and level > _config.MAX_PRESSURE_LEVEL:
+            raw_kind, raw_reason = "warning", f"memory pressure level {level:.0f} (warning)"
+        elif free_pct is not None and free_pct < warn_free_pct:
+            raw_kind, raw_reason = "warning", f"free memory {free_pct}% is below {warn_free_pct:g}% warning threshold"
+        elif swap_used_pct is not None and swap_used_pct >= warn_swap_pct and swap_used is not None and total_ram_mb:
+            limit_gb = total_ram_mb * warn_swap_pct / 100.0 / 1024.0
+            raw_kind = "warning"
+            raw_reason = (
+                f"swap used {swap_used / 1024.0:.1f} GB is at or above {limit_gb:.1f} GB "
+                f"({warn_swap_pct:g}% of {total_ram_mb / 1024.0:.1f} GB RAM)"
+            )
+
+    if raw_kind == "short":
+        return raw_kind, raw_reason
+
+    if latched_level == "short":
+        if free_pct is not None and free_pct < stepdown_free_pct:
+            return "short", (
+                f"memory pressure holding (short) until free memory >= {stepdown_free_pct:g}% (currently {free_pct}%)"
+            )
+        if swap_used_pct is not None and swap_used_pct >= stepdown_swap_pct:
+            return "short", (
+                f"memory pressure holding (short) until swap used < {stepdown_swap_pct:g}% of RAM "
+                f"(currently {swap_used_pct:.0f}%)"
+            )
+        if (
+            level is not None
+            and level > _config.MAX_PRESSURE_LEVEL
+            and swap_used_pct is not None
+            and swap_used_pct >= clear_swap_pct
+        ):
+            return "short", (
+                f"memory pressure holding (short) at level {level:.0f} until swap used < {clear_swap_pct:g}% of RAM "
+                f"(currently {swap_used_pct:.0f}%)"
+            )
+
+    if raw_kind == "warning":
+        return raw_kind, raw_reason
+
+    if latched_level in ("short", "warning"):
+        if free_pct is not None and free_pct < clear_free_pct:
+            return "warning", (
+                f"memory pressure holding until free memory >= {clear_free_pct:g}% (currently {free_pct}%)"
+            )
+        if swap_used_pct is not None and swap_used_pct >= clear_swap_pct:
+            return "warning", (
+                f"memory pressure holding until swap used < {clear_swap_pct:g}% of RAM "
+                f"(currently {swap_used_pct:.0f}%)"
+            )
+
+    return "normal", None
+
+
+def memory_level(*, directory: Path | None = None, now: float | None = None) -> tuple[str, str | None]:
+    """How tight memory is for new leases: ("normal", None), ("warning", why) or ("short", why). macOS: the kernel's
+    memory-pressure level, free-memory percentage (`kern.memorystatus_level`), and swap usage relative to physical RAM
+    with hysteresis deadbands (and free-swap fallback when pressure is unavailable); Linux: linux_level()."""
+    seam = _config.setting("MEMORY_FILE")
+    if seam:
+        parsed = _parse_memory_file(seam)
+        if parsed is None:
+            return "normal", None
+        free, level, free_pct, swap_used, total_ram = parsed
+        latched = read_memory_hold(directory, now=now)
+        return classify_macos_memory(
+            level=level,
+            free_pct=free_pct,
+            swap_free=free,
+            swap_used=swap_used,
+            total_ram_mb=total_ram,
+            from_seam=True,
+            latched_level=latched["level"] if latched is not None else None,
+        )
+    if linux():
+        return linux_level(linux_memory())
+    usage = swap_usage_detail()
+    swap_free = usage[2] if usage and usage[0] > 0 else None
+    swap_used = usage[1] if usage and usage[0] > 0 else None
+    level = pressure_level()
+    free_pct = macos_free_memory_pct()
+    total_ram = total_memory_mb()
+    latched = read_memory_hold(directory, now=now)
+    return classify_macos_memory(
+        level=level,
+        free_pct=free_pct,
+        swap_free=swap_free,
+        swap_used=swap_used,
+        total_ram_mb=total_ram,
+        from_seam=False,
+        latched_level=latched["level"] if latched is not None else None,
+    )
 
 
 def linux() -> bool:
@@ -450,7 +614,65 @@ def linux_level(facts: dict[str, Any]) -> tuple[str, str | None]:
     return found
 
 
+_SYSCTL_UNAVAILABLE = object()
+
+
+def _sysctlbyname(name: str) -> str | object:
+    """Zero-subprocess macOS sysctlbyname reader for hot memory/swap scalars, or _SYSCTL_UNAVAILABLE on fallback."""
+    if sys.platform != "darwin":
+        return _SYSCTL_UNAVAILABLE
+    if name not in (
+        "kern.memorystatus_vm_pressure_level",
+        "kern.memorystatus_level",
+        "hw.memsize",
+        "vm.swapusage",
+    ):
+        return _SYSCTL_UNAVAILABLE
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        if name in ("kern.memorystatus_vm_pressure_level", "kern.memorystatus_level"):
+            val = ctypes.c_int32()
+            size = ctypes.c_size_t(ctypes.sizeof(val))
+            if libc.sysctlbyname(name.encode(), ctypes.byref(val), ctypes.byref(size), None, 0) == 0:
+                return str(val.value)
+            return _SYSCTL_UNAVAILABLE
+        if name == "hw.memsize":
+            val64 = ctypes.c_uint64()
+            size = ctypes.c_size_t(ctypes.sizeof(val64))
+            if libc.sysctlbyname(b"hw.memsize", ctypes.byref(val64), ctypes.byref(size), None, 0) == 0:
+                return str(val64.value)
+            return _SYSCTL_UNAVAILABLE
+
+        class _XswUsage(ctypes.Structure):
+            _fields_ = (
+                ("xsu_total", ctypes.c_uint64),
+                ("xsu_avail", ctypes.c_uint64),
+                ("xsu_used", ctypes.c_uint64),
+                ("xsu_pagesize", ctypes.c_uint32),
+                ("xsu_encrypted", ctypes.c_int32),
+            )
+
+        xsw = _XswUsage()
+        size = ctypes.c_size_t(ctypes.sizeof(xsw))
+        if libc.sysctlbyname(b"vm.swapusage", ctypes.byref(xsw), ctypes.byref(size), None, 0) == 0:
+            mib = 1024 * 1024
+            enc = "  (encrypted)" if xsw.xsu_encrypted else ""
+            return (
+                f"total = {xsw.xsu_total / mib:.2f}M  "
+                f"used = {xsw.xsu_used / mib:.2f}M  "
+                f"free = {xsw.xsu_avail / mib:.2f}M{enc}"
+            )
+    except (OSError, AttributeError, TypeError, ValueError):
+        return _SYSCTL_UNAVAILABLE
+    return _SYSCTL_UNAVAILABLE
+
+
 def sysctl(name: str) -> str | None:
+    fast = _sysctlbyname(name)
+    if isinstance(fast, str):
+        return fast
     try:
         result = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, timeout=_config.PS_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired):
@@ -458,19 +680,52 @@ def sysctl(name: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def swap_usage(report: str | None = None) -> tuple[float, float] | None:
-    """(total, free) swap in MB from `sysctl vm.swapusage` (Linux: /proc/meminfo), or None where the host does not
-    report it."""
+def total_memory_mb() -> float | None:
+    """Physical host memory in MB (macOS hw.memsize; Linux MemTotal), or None where unavailable."""
+    if linux():
+        found = meminfo().get("MemTotal")
+        return found / 1024.0 if found else None
+    if macos():
+        raw = sysctl("hw.memsize")
+        return int(raw) / (1024.0 * 1024.0) if raw and raw.isdigit() else None
+    return None
+
+
+def swap_usage_detail(report: str | None = None) -> tuple[float, float, float] | None:
+    """(total, used, free) swap in MB from `vm.swapusage` (Linux: /proc/meminfo), or None where unavailable."""
     if report is None and linux():
         facts = linux_memory(pressure={})
-        return None if facts["swap_total"] is None else (float(facts["swap_total"]), float(facts["swap_free"] or 0.0))
-    found = re.search(r"total = ([\d.]+)([MG]).*?free = ([\d.]+)([MG])",
-                      (sysctl("vm.swapusage") or "") if report is None else report)
+        if facts["swap_total"] is None:
+            return None
+        total_mb = float(facts["swap_total"])
+        free_mb = float(facts["swap_free"] or 0.0)
+        return (total_mb, max(0.0, total_mb - free_mb), free_mb)
+    text = (sysctl("vm.swapusage") or "") if report is None else report
+    found = re.search(r"total = ([\d.]+)([MG]).*?free = ([\d.]+)([MG])", text)
     if not found:
         return None
     total_mb = float(found[1]) * (1024 if found[2] == "G" else 1)
     free_mb = float(found[3]) * (1024 if found[4] == "G" else 1)
-    return (total_mb, free_mb)
+    used_match = re.search(r"used = ([\d.]+)([MG])", text)
+    used_mb = (
+        float(used_match[1]) * (1024 if used_match[2] == "G" else 1)
+        if used_match
+        else max(0.0, total_mb - free_mb)
+    )
+    return (total_mb, used_mb, free_mb)
+
+
+def swap_usage(report: str | None = None) -> tuple[float, float] | None:
+    """(total, free) swap in MB from `sysctl vm.swapusage` (Linux: /proc/meminfo), or None where the host does not
+    report it."""
+    detail = swap_usage_detail(report)
+    return (detail[0], detail[2]) if detail is not None else None
+
+
+def swap_used_mb(report: str | None = None) -> float | None:
+    """Used swap in MB, or None where unavailable."""
+    detail = swap_usage_detail(report)
+    return detail[1] if detail is not None else None
 
 
 def swap_free_mb(report: str | None = None) -> float | None:
@@ -520,6 +775,7 @@ class MemorySnapshot(NamedTuple):
     used_mb: float | None = None
     free_pct: int | None = None
     swap_total_mb: float | None = None
+    swap_used_mb: float | None = None
     swap_free_mb: float | None = None
     pressure_level: float | None = None
     psi_some: float | None = None
@@ -540,9 +796,17 @@ def memory_snapshot(
     """Read host memory/swap/pressure/PSI/cgroup facts in one place for board, usage, and sweep."""
     seam = _config.setting("MEMORY_FILE") if honor_memory_file else None
     if seam:
-        with contextlib.suppress(OSError, ValueError):
-            free, level = (float(v) for v in Path(seam).read_text().split()[:2])
-            return MemorySnapshot(swap_free_mb=free, pressure_level=level, from_seam=True)
+        parsed = _parse_memory_file(seam)
+        if parsed is not None:
+            free, level, free_pct, swap_used, total_ram = parsed
+            return MemorySnapshot(
+                total_mb=total_ram,
+                free_pct=free_pct,
+                swap_used_mb=swap_used,
+                swap_free_mb=free,
+                pressure_level=level,
+                from_seam=True,
+            )
         return MemorySnapshot(from_seam=True)
     if linux():
         facts = linux_memory()
@@ -551,20 +815,28 @@ def memory_snapshot(
         free_pct = (
             round(100 * float(avail) / float(total)) if include_free_pct and avail is not None and total else None
         )
+        swap_total = facts["swap_total"]
+        swap_free = facts["swap_free"]
+        swap_used = (
+            max(0.0, float(swap_total) - float(swap_free))
+            if swap_total is not None and swap_free is not None
+            else None
+        )
         return MemorySnapshot(
             total_mb=total,
             available_mb=avail,
             free_pct=free_pct,
-            swap_total_mb=facts["swap_total"],
-            swap_free_mb=facts["swap_free"],
+            swap_total_mb=swap_total,
+            swap_used_mb=swap_used,
+            swap_free_mb=swap_free,
             psi_some=facts["psi_some"],
             psi_full=facts["psi_full"],
             cgroup=facts.get("cgroup"),
             cgroup_max_mb=facts.get("cgroup_max"),
             cgroup_available_mb=facts.get("cgroup_available"),
         )
-    usage = swap_usage()
-    swap_total, swap_free = usage if usage is not None else (None, None)
+    usage = swap_usage_detail()
+    swap_total, swap_used, swap_free = usage if usage is not None else (None, None, None)
     level = pressure_level() if include_pressure else None
     total_mb: float | None = None
     used_mb: float | None = None
@@ -581,6 +853,7 @@ def memory_snapshot(
         used_mb=used_mb,
         free_pct=free_pct,
         swap_total_mb=swap_total,
+        swap_used_mb=swap_used,
         swap_free_mb=swap_free,
         pressure_level=level,
     )

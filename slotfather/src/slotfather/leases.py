@@ -411,8 +411,11 @@ def grant(directory: Path, table: _queue.Table) -> str | None:
     shared = _settings.order_settings(directory, environment=False)
     window = _config.overtake_window()
     _schedule.fit(waiters, slots)
+    host = _queue.live_host(directory=directory, unleased_cpu=_queue.unleased_cpu_reader(held))
     outcome = _queue.admission(directory, waiters, held, slots, other, moment=moment, settings=settings,
-                               shared_settings=shared, estimate=estimate).plan_grants()
+                               shared_settings=shared, estimate=estimate, host=host).plan_grants()
+    if host.memory_sampled:
+        _state.write_memory_hold(directory, *host.memory, now=moment)
     starting = [item.entry for item in outcome.started]
     for entry in _schedule.reservations(waiters, outcome.keeper):
         if not any(entry is g for g in starting):  # a grant is written below; one gated keeps its own

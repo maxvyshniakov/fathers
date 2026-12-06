@@ -683,6 +683,10 @@ class Host:
         self._unleased_cpu: float | None | _Unset = _UNSET
 
     @property
+    def memory_sampled(self) -> bool:
+        return not isinstance(self._memory, _Unset)
+
+    @property
     def memory(self) -> tuple[str, str | None]:
         if isinstance(self._memory, _Unset):
             src = self._memory_src
@@ -949,7 +953,16 @@ def _gate(
     for entry in grants:
         grant_count = (granted_counts or {}).get(id(entry), int(entry["count"]))
         block: GateBlock | None = None
-        if used and kind != "normal":
+        if not used and kind != "normal":
+            min_count = entry.get("min_count")
+            base = min_count if type(min_count) is int else int(entry["count"])
+            upper = entry.get("max_count")
+            if type(upper) is int and upper > base:
+                if kind == "short":
+                    grant_count = max(base, 1)
+                elif kind == "warning":
+                    grant_count = max(base, min(grant_count, 2))
+        elif used and kind != "normal":
             if not allowance:
                 block = GateBlock("memory", why or WARNING_WAIT)
             elif entry.get("all") or pressed:

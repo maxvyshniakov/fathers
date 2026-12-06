@@ -556,11 +556,13 @@ def available(directory: Path | None = None, label: str = "", command: str = "")
 
 
 def size(maximum: int, cores: int, total: int, averages: tuple[float, float, float], held: int,
-         waiting: bool = False, exclusive: bool = False, unleased_cpu: float | None = None) -> dict[str, Any]:
+         waiting: bool = False, exclusive: bool = False, unleased_cpu: float | None = None,
+         memory_level: str = "normal") -> dict[str, Any]:
     """A job count for work that runs beside `held` leased slots (or after them, when `exclusive`) under load
     `averages` (1, 5 and 15 minutes) that include processes taking no lease. When `unleased_cpu` (measured CPU cores
     used outside leases) is given, `unleased_load` is capped by it so leased runnable/I/O-wait threads on Linux are
-    not misattributed as unleased load. The module docstring has the formula."""
+    not misattributed as unleased load. Under memory pressure (`warning` or `short`), `worker_budget` is capped
+    (`short` -> 1; `warning` -> at most 2). The module docstring has the formula."""
     per_slot = cores / total
     load1, load5, load15 = averages
     load = min(load1, load5)
@@ -571,6 +573,10 @@ def size(maximum: int, cores: int, total: int, averages: tuple[float, float, flo
     capacity = max(0, math.floor((cores - busy) / per_slot + 0.5))
     free = total if exclusive else 0 if waiting else max(0, total - held)
     worker_budget = max(1, min(maximum, capacity, free))
+    if memory_level == "short":
+        worker_budget = 1
+    elif memory_level == "warning":
+        worker_budget = min(worker_budget, max(1, min(2, maximum)))
     return {"jobs": worker_budget, "maximum": maximum, "exclusive": exclusive, "cores": cores, "total": total,
             "cores_per_slot": round(per_slot, 2), "held": held, "waiting": waiting, "free": free,
             "load": round(load, 2), "load1": round(load1, 2), "load5": round(load5, 2), "load15": round(load15, 2),
@@ -593,18 +599,21 @@ def advise(maximum: int | None = None, exclusive: bool = False, cores_now: int |
     waiters = [e for e in live if _entry.is_waiting(e)]
     machine = cores_now or _config.cores()
     averages = averages or _platform.loads()
-    host = _queue.live_host(averages=averages, cores=machine, unleased_cpu=_queue.unleased_cpu_reader(holders))
+    host = _queue.live_host(directory=found_look.directory, averages=averages, cores=machine,
+                            unleased_cpu=_queue.unleased_cpu_reader(holders))
     adm = _queue.admission(found_look.directory, waiters, holders, slots, other,
                            settings=found_look.settings, estimate=found_look.estimate, host=host)
     block = adm.advise_block(label, command)
     capped_held = min(held, slots)
-    found = size(maximum or slots, machine, slots, averages, capped_held, block.waiting, exclusive)
-    baseline = size(maximum or slots, machine, slots, (0.0, 0.0, 0.0), capped_held, block.waiting, exclusive)
+    found = size(maximum or slots, machine, slots, averages, capped_held, block.waiting, exclusive,
+                 memory_level=block.memory_level)
+    baseline = size(maximum or slots, machine, slots, (0.0, 0.0, 0.0), capped_held, block.waiting, exclusive,
+                    memory_level=block.memory_level)
     if found["capacity"] < baseline["capacity"]:
         measured_unleased = host.unleased_cpu
         if measured_unleased is not None:
             found = size(maximum or slots, machine, slots, averages, capped_held, block.waiting, exclusive,
-                         unleased_cpu=measured_unleased)
+                         unleased_cpu=measured_unleased, memory_level=block.memory_level)
     found["run_estimate"] = block.run_estimate
     ram_gib = basis["memory_gib"]
     if ram_gib is None:
@@ -619,11 +628,14 @@ def advise(maximum: int | None = None, exclusive: bool = False, cores_now: int |
     with contextlib.suppress(OSError, ValueError, TypeError):
         from . import estimates as _estimates
         recommended_gib = _estimates.cached_estimates(found_look.directory).recommended_gib_per_slot()
+    mem_snap = _platform.memory_snapshot(include_free_pct=True, include_pressure=False)
     found.update(capacity_mode=basis["mode"], gib_per_slot=gib_per_slot,
                  gib_per_slot_source=gib_per_slot_source, memory_gib=ram_gib,
                  recommended_gib_per_slot=recommended_gib,
                  memory_budget_mb=block.memory_budget_mb, memory_expected_mb=block.memory_expected_mb,
                  memory_short=block.memory_short, memory_level=block.memory_level,
+                 memory_free_pct=mem_snap.free_pct,
+                 swap_used_mb=None if mem_snap.swap_used_mb is None else round(mem_snap.swap_used_mb, 1),
                  load_block=block.load_block, memory_budget_block=block.memory_budget_block,
                  group_cap_block=block.group_cap_block)
     return found

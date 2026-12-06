@@ -545,6 +545,44 @@ class RecentCpuTests(SlotCase):
         self.assertIsNotNone(mac_rows["quiet"]["idle_since"])
         self.assertEqual(400.0, mac_rows["quiet"]["cpu"])
 
+    def test_dashboard_model_reads_memory_hold_from_look_directory(self) -> None:
+        sf_query = importlib.import_module("slotfather.query")
+        sf_state = importlib.import_module("slotfather.state")
+        sf_platform = importlib.import_module("slotfather.platform")
+        tool = board()
+        (self.state / "queue").mkdir(parents=True, exist_ok=True)
+        holder_pid, holder_start = self.holder()
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        (self.state / "queue" / f"{1:010d}-{holder_pid}.json").write_text(json.dumps(
+            {"pid": holder_pid, "start": holder_start, "count": 1, "label": "holder", "cmd": "sleep 60",
+             "since": since, "granted": since, "state": "held"}))
+        with tempfile.TemporaryDirectory() as other_dir:
+            other_root = _Path(other_dir)
+            memory_file = other_root / "memory"
+            # Raw reading is normal (level=1, free_pct=40, swap=58% < 65% short),
+            # but with a fresh "short" latch in self.state it holds "short" (>= 55% stepdown).
+            memory_file.write_text("4000 1 40 19005 32768\n")
+            sf_state.write_memory_hold(self.state, "short", "memory pressure level 4 (critical)")
+            env = {k: v for k, v in self.env.items() if not k.startswith("SLOTFATHER_")}
+            env.update(
+                SLOTFATHER_DIR=str(other_root),
+                SLOTFATHER_MEMORY_FILE=str(memory_file),
+                SLOTFATHER_SLOTS="4",
+                SLOTFATHER_LOADAVG="0.1",
+            )
+            fake_usage: tuple[dict[int, tuple[float, int, str]], dict[int, list[int]]] = ({}, {})
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(sf_platform.sys, "platform", "darwin"),
+                mock.patch.object(tool, "process_usage", return_value=fake_usage),
+            ):
+                look = sf_query.look(self.state)
+                model = tool.dashboard_model(look=look)
+            self.assertEqual(str(self.state), model["directory"])
+            self.assertEqual(0, model["admission"])
+            self.assertIsNotNone(model["memory_block"])
+            self.assertIn("holding (short)", model["memory_block"] or "")
+
 
 class MachineFactTests(unittest.TestCase):
     def test_macos_memory_counts_active_wired_and_compressor_physical_pages(self) -> None:

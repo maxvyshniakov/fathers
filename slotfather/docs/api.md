@@ -60,6 +60,9 @@ reports:
 - `memory_budget_mb`, `memory_expected_mb`, `memory_budget_block`: effective expected-peak memory budget in MB (lower
   of `memory_share × RAM` and `memory_budget_mb`), currently held expected peak memory in MB, and why the request would
   wait for the budget (or `null`).
+- `memory_free_pct`, `swap_used_mb` (fathers#277): system-wide free memory percentage (`kern.memorystatus_level` on
+  macOS; `MemAvailable / MemTotal` on Linux) and used swap in MB, or `null` when unavailable. `advise` caps `jobs` to
+  `1` under `memory_level == "short"` and to at most `2` under `memory_level == "warning"`.
 - `group_cap_block`: why a per-group concurrency cap would hold the request back (probed by `label` and `cmd`), or
   `null`.
 

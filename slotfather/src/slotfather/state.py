@@ -432,3 +432,16 @@ def log(directory: Path, message: str) -> None:
     """Appends a line to queue.log, bounded as history.jsonl is (append_bounded()); callers hold the queue lock."""
     with contextlib.suppress(OSError):
         append_bounded(directory / "queue.log", f"{_config.now()} {message}\n", QUEUE_LOG_MAX)
+
+
+def write_memory_hold(directory: Path, level: str, reason: str | None, *, now: float | None = None) -> None:
+    """Persist or clear the hysteresis memory-hold latch under the queue lock (fathers#277)."""
+    if foreign_owner(directory) is not None:
+        return
+    path = directory / "memory_hold.json"
+    with contextlib.suppress(OSError):
+        if level in ("short", "warning"):
+            payload = {"level": level, "reason": reason, "updated_at": time.time() if now is None else float(now)}
+            atomic_write(path, json.dumps(payload) + "\n")
+        else:
+            path.unlink(missing_ok=True)

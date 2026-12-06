@@ -6,6 +6,15 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- macOS memory-pressure guard with hysteresis and adaptive `advise` / idle-queue clamping (fathers#277): reads
+  `kern.memorystatus_vm_pressure_level`, `kern.memorystatus_level`, `vm.swapusage`, and `hw.memsize` directly via
+  `ctypes` `sysctlbyname` (zero subprocesses, with `sysctl` fallback), evaluates free-memory % (`< 25%` warning,
+  `< 15%` short) and swap-used vs RAM (`>= 50%` warning, `>= 65%` short, or level >= 2 with swap >= 50% short) even
+  when kernel pressure level is 1, persists a 300 s-expiring hysteresis latch in `memory_hold.json` under the queue
+  lock (read-only in `status`/`advise`), clamps ranged `-n MIN-MAX` grants on idle queues (`short` -> `max(MIN, 1)`,
+  `warning` -> `max(MIN, min(count, 2))`), caps `advise` `jobs` (`short` -> `1`, `warning` -> at most `2`), and adds
+  `memory_free_pct` and `swap_used_mb` to `advise --json`.
+
 - `install.py` adds `--prefix DIR` (installing commands under `<prefix>/bin` and releases under
   `<prefix>/lib/slotfather/releases`), maintains an atomically switched `current` symlink alongside the installed
   wrappers with full rollback on swap or smoke-check failure, and stages `PROVENANCE.json` when present (fathers#268).

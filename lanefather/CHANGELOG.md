@@ -8,6 +8,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `ranged_jobs()` (`check_jobs`, `gate_jobs`, `post_merge_jobs`) now respects Slotfather's `memory_level` cap instead
+  of overriding `jobs` upward to the idle ceiling under memory pressure (`short` caps `effective_max` to
+  `effective_min`; `warning` caps it to `max(effective_min, min(effective_max, 2))`) (fathers#277).
+
 - Pre-lane Specifier gate (`lanefather.specifier`):
   - `[lane] specifier = "optional" | "required"` (default `"optional"`), plus `--specifier PATH` (UTF-8 regular file,
     non-empty, at most 32 KiB, atomically copied to `<scratch[0]>/specifier.md` under the state lock with SHA-256 and
