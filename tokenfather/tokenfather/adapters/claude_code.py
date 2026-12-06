@@ -88,7 +88,11 @@ class ClaudeCodeAdapter:
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")
-        first_user_seen = raw_first_user if isinstance(raw_first_user, bool) else bool(task_role)
+        first_user_seen = (
+            raw_first_user
+            if isinstance(raw_first_user, bool)
+            else bool(task_role or seen_ids or parse_timestamp(prev_time_str) is not None)
+        )
 
         # Claude Code writes one line per content block with the same message.id and streaming usage updates.
         # Group lines in this batch by message.id so each model request is counted once with its latest/max
@@ -121,6 +125,8 @@ class ClaudeCodeAdapter:
                 continue
 
             if rec_type == "user" and not first_user_seen:
+                if obj.get("isMeta") is True:
+                    continue
                 user_msg = as_dict(obj.get("message"))
                 if user_msg is not None:
                     user_text = _extract_user_text(user_msg)

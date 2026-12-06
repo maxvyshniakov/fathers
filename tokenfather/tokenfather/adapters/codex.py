@@ -23,6 +23,22 @@ def _as_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
+_CODEX_PREAMBLE_PREFIXES = (
+    "# agents.md instructions",
+    "<instructions>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<external_codex_",
+    "<user_instructions>",
+    "<collaboration_mode>",
+)
+
+
+def _is_codex_preamble(text: str) -> bool:
+    lower = text.lstrip().lower()
+    return any(lower.startswith(prefix) for prefix in _CODEX_PREAMBLE_PREFIXES)
+
+
 def _extract_codex_message_text(payload: dict[str, Any]) -> str:
     content = payload.get("content")
     if isinstance(content, str):
@@ -81,7 +97,11 @@ class CodexAdapter:
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")
-        first_user_seen = raw_first_user if isinstance(raw_first_user, bool) else bool(task_role)
+        first_user_seen = (
+            raw_first_user
+            if isinstance(raw_first_user, bool)
+            else bool(task_role or seen_ids or prev_time is not None)
+        )
 
         # Pre-scan batch to see if token_usage_record exists (modern Codex emits both token_usage_record and
         # event_msg:token_count for the same request; prefer token_usage_record when present to avoid double counting).
@@ -147,7 +167,7 @@ class CodexAdapter:
                             pending_cmds.append(args_raw)
                 elif ptype == "message" and payload.get("role") == "user" and not first_user_seen:
                     user_text = _extract_codex_message_text(payload)
-                    if user_text.strip():
+                    if user_text.strip() and not _is_codex_preamble(user_text):
                         first_user_seen = True
                         parsed_role = extract_task_role(user_text)
                         if parsed_role:

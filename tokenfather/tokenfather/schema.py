@@ -41,20 +41,75 @@ WAIT_SHELL_RE = re.compile(r"(?:^|[;&|]\s*)(?:sleep\b|until\b|while\s+.*sleep\b)
 SMALL_READ_SHELL_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:sed\s+-n\b|grep\b|rg\b|head\b|tail\b|wc\b|ls\b|cat\b|awk\b)", re.MULTILINE
 )
-TASK_ROLE_RE = re.compile(r"^[ \t]*Role:[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})\b", re.IGNORECASE | re.MULTILINE)
+CANONICAL_TASK_ROLES = frozenset({
+    "implement",
+    "visual",
+    "review",
+    "critique",
+    "specify",
+    "design",
+    "audit",
+    "scout",
+    "routine",
+    "research",
+})
+TASK_ROLE_ALIASES: dict[str, str] = {
+    "implementer": "implement",
+    "implementation": "implement",
+    "reviewer": "review",
+    "specifier": "specify",
+    "advisor": "specify",
+    "critic": "critique",
+}
+TASK_ROLE_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*role[ \t]*:\*\*|(?:\*\*)?role(?:\*\*)?[ \t]*:)[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+TASK_ROLE_TAG_RE = re.compile(r"\[role[ \t]*:[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})\]", re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    """Remove Markdown fenced code blocks (``` or ~~~) so examples/code do not match role headers."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        if not fence_char:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                candidate_char = m.group(1)[0]
+                if candidate_char == "`" and "`" in line[m.end() :]:
+                    out.append(line)
+                    continue
+                fence_char = candidate_char
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            stripped = line.lstrip(" \t")
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char + " \t") == "":
+                fence_char = ""
+                fence_len = 0
+    return "\n".join(out)
 
 
 def extract_task_role(text: str) -> str:
     """Parse a canonical `Role: <role>` header from the first user message, or return ''."""
     if not text:
         return ""
-    match = TASK_ROLE_RE.search(text)
-    if not match:
-        return ""
-    role = match.group(1).lower()
-    if role == "sub-agent":
-        return "subagent"
-    return role
+    cleaned = _strip_fenced_blocks(text)
+    best: tuple[int, str] | None = None
+    for pattern in (TASK_ROLE_LINE_RE, TASK_ROLE_TAG_RE):
+        for match in pattern.finditer(cleaned):
+            raw = match.group(1).lower()
+            candidate = TASK_ROLE_ALIASES.get(raw, raw)
+            if candidate in CANONICAL_TASK_ROLES:
+                pos = match.start()
+                if best is None or pos < best[0]:
+                    best = (pos, candidate)
+                break
+    return best[1] if best is not None else ""
 
 
 def as_dict(value: Any) -> dict[str, Any] | None:

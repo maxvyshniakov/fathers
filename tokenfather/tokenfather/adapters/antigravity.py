@@ -27,6 +27,7 @@ from ..schema import (
     format_timestamp,
     nonneg_int,
     parse_timestamp,
+    valid_daily_row,
 )
 
 EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
@@ -36,7 +37,11 @@ GIT_C_RE = re.compile(r"""git\s+-C\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 CD_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 WORKTREE_PATH_RE = re.compile(r"^(.+/\.claude/worktrees/[^/]+)(?:/.*)?$")
 SPILL_OUTPUT_RE = re.compile(r"/\.system_generated/steps/[^/]+/output\.txt$")
-COMMAND_EXIT_RE = re.compile(r"(?:^|\n)Command exited with code (\d+)\.")
+_CMD_HEADER_LINES = r"(?:(?:Created At|Completed At|Duration|Command|Cwd|Exit Code|Status):[^\n]*\n|\n)*"
+GENERIC_COMMAND_EXIT_RE = re.compile(rf"\A{_CMD_HEADER_LINES}Command exited with code (\d+)\.")
+SYSTEM_COMMAND_EXIT_RE = re.compile(
+    rf'\ATask id "[^"\n]+" finished with result:\n{_CMD_HEADER_LINES}Command exited with code (\d+)\.'
+)
 FAILED_CMD_STREAK_THRESHOLD = 3
 SUBAGENT_HEADER_RE = re.compile(
     r"(?:^|\n)\s*(?:"
@@ -425,12 +430,22 @@ class AntigravityAdapter:
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")
-        first_user_seen = raw_first_user if isinstance(raw_first_user, bool) else bool(task_role)
+        first_user_seen = (
+            raw_first_user
+            if isinstance(raw_first_user, bool)
+            else bool(task_role or seen_ids or prev_time is not None)
+        )
         raw_written = as_list(cursor.get("written_paths")) or []
         written_order: list[str] = [p for p in raw_written if isinstance(p, str) and p]
         written_paths: set[str] = set(written_order)
         failed_cmd_streak = nonneg_int(cursor.get("failed_cmd_streak")) or 0
         pending_failed_streaks = nonneg_int(cursor.get("pending_failed_cmd_streaks")) or 0
+        raw_last_rec = as_dict(cursor.get("last_record"))
+        last_record_dict: dict[str, Any] | None = (
+            dict(raw_last_rec)
+            if raw_last_rec is not None and valid_daily_row(raw_last_rec) is not None
+            else None
+        )
         compacted = bool(cursor.get("compacted", False))
         prefix_mutated = bool(cursor.get("prefix_mutated", False))
 
@@ -469,6 +484,25 @@ class AntigravityAdapter:
             return full_steps.get(step_idx)
 
         records: list[RequestRecord] = []
+
+        def _apply_command_exit(exit_code: str) -> None:
+            nonlocal failed_cmd_streak, pending_failed_streaks, last_record_dict
+            if exit_code != "0":
+                failed_cmd_streak += 1
+                if failed_cmd_streak == FAILED_CMD_STREAK_THRESHOLD:
+                    if records:
+                        records[-1].failed_command_streaks += 1
+                        last_record_dict = records[-1].to_dict()
+                    elif last_record_dict is not None:
+                        restored = RequestRecord.from_dict(last_record_dict)
+                        restored.failed_command_streaks += 1
+                        records.append(restored)
+                        last_record_dict = restored.to_dict()
+                    else:
+                        pending_failed_streaks += 1
+            else:
+                failed_cmd_streak = 0
+
         for line_no, obj, trunc_fields in parsed_lines:
             step_type = obj.get("type")
 
@@ -490,22 +524,18 @@ class AntigravityAdapter:
                         parsed_role = extract_task_role(content)
                         if parsed_role:
                             task_role = parsed_role
+                    if step_type == "SYSTEM_MESSAGE":
+                        sys_exit = SYSTEM_COMMAND_EXIT_RE.match(content)
+                        if sys_exit:
+                            _apply_command_exit(sys_exit.group(1))
                 continue
 
             if step_type == "GENERIC":
                 content = obj.get("content")
                 if isinstance(content, str):
-                    exit_match = COMMAND_EXIT_RE.search(content)
+                    exit_match = GENERIC_COMMAND_EXIT_RE.match(content)
                     if exit_match:
-                        if exit_match.group(1) != "0":
-                            failed_cmd_streak += 1
-                            if failed_cmd_streak == FAILED_CMD_STREAK_THRESHOLD:
-                                if records:
-                                    records[-1].failed_command_streaks += 1
-                                else:
-                                    pending_failed_streaks += 1
-                        else:
-                            failed_cmd_streak = 0
+                        _apply_command_exit(exit_match.group(1))
                 continue
 
             if step_type in ("COMPACT", "COMPACTED"):
@@ -677,6 +707,7 @@ class AntigravityAdapter:
             prev_context_tokens = context_tokens
             if model:
                 prev_model = model
+            last_record_dict = records[-1].to_dict()
 
         cursor["seen_ids"] = seen_order[-5000:]
         cursor["line_offset"] = line_offset + len(lines)
@@ -696,4 +727,5 @@ class AntigravityAdapter:
         cursor["written_paths"] = written_order[-500:]
         cursor["failed_cmd_streak"] = failed_cmd_streak
         cursor["pending_failed_cmd_streaks"] = pending_failed_streaks
+        cursor["last_record"] = last_record_dict
         return records

@@ -59,11 +59,12 @@ def build_report(
     by_model_effort: dict[str, dict[str, Any]] = {}
     by_role: dict[str, dict[str, Any]] = {}
     role_contexts: dict[str, list[int]] = {}
-    role_sessions: dict[str, set[str]] = {}
+    role_sessions: dict[str, set[tuple[str, str, str]]] = {}
     by_day: dict[str, dict[str, Any]] = {}
     by_week: dict[str, dict[str, Any]] = {}
     by_lane: dict[tuple[str, str], dict[str, Any]] = {}
-    by_session: dict[tuple[str, str], dict[str, Any]] = {}
+    by_session: dict[tuple[str, str, str], dict[str, Any]] = {}
+    session_agents: dict[tuple[str, str], set[str]] = {}
 
     miss_count = 0
     miss_weighted = 0.0
@@ -144,15 +145,16 @@ def build_report(
         role_me_row["weighted_units"] += comp["total"]
         role_me_row["output_tokens"] += rec.output_tokens
         role_contexts.setdefault(effective_role, []).append(ctx)
-        sess_ident = rec.session_id or rec.agent_id
-        if sess_ident:
-            role_sessions.setdefault(effective_role, set()).add(sess_ident)
+        if rec.session_id or rec.agent_id:
+            run_key = (rec.provider, rec.session_id, rec.agent_id)
+            role_sessions.setdefault(effective_role, set()).add(run_key)
+            if rec.session_id and rec.agent_id:
+                session_agents.setdefault((rec.provider, rec.session_id), set()).add(rec.agent_id)
 
-        # By session (for top_sessions summary)
-        if sess_ident:
-            sess_key = (rec.provider, sess_ident)
-            sess_row = by_session.setdefault(sess_key, {
-                "session_id": sess_ident,
+            # By session (for top_sessions summary)
+            sess_row = by_session.setdefault(run_key, {
+                "session_id": rec.session_id,
+                "agent_id": rec.agent_id,
                 "provider": rec.provider,
                 "role": effective_role,
                 "has_task_role": bool(rec.task_role),
@@ -265,17 +267,27 @@ def build_report(
             }
         rb["by_model_effort"] = role_me_out
 
+    def _display_session_id(row: dict[str, Any]) -> str:
+        sid = str(row["session_id"])
+        aid = str(row["agent_id"])
+        if not sid:
+            return aid
+        agents = session_agents.get((str(row["provider"]), sid), set())
+        if len(agents) > 1 and aid and aid != sid:
+            return f"{sid}/{aid}"
+        return sid
+
     top_sessions: list[dict[str, Any]] = []
     for row in sorted(
         by_session.values(),
-        key=lambda item: (-item["weighted_units"], -item["output_tokens"], item["session_id"]),
+        key=lambda item: (-item["weighted_units"], -item["output_tokens"], _display_session_id(item)),
     )[:5]:
         me_wu_map: dict[str, float] = row["me_wu"]
         primary_me = max(me_wu_map.items(), key=lambda kv: (kv[1], kv[0]))[0] if me_wu_map else "unknown:default"
         lc_map: dict[str, int] = row["lane_counts"]
         primary_lane = max(lc_map.items(), key=lambda kv: (kv[1], kv[0]))[0] if lc_map else ""
         top_sessions.append({
-            "session_id": row["session_id"],
+            "session_id": _display_session_id(row),
             "provider": row["provider"],
             "role": row["role"],
             "model_effort": primary_me,

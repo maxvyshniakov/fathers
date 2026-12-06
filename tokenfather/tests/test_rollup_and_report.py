@@ -666,6 +666,138 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertIn("Top sessions:", rendered)
         self.assertIn("sess-spec-1", rendered)
 
+    def test_report_separates_claude_code_coordinator_and_subagents_sharing_session_id(self) -> None:
+        from tokenfather.schema import RequestRecord
+
+        pricing = load_pricing(self.tmp / "missing-models.toml")
+        recs = [
+            RequestRecord(
+                provider="claude-code", request_id="m1", time="2026-12-06T10:00:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="s1",
+                agent_role="main", task_role="", agent_type="main", transcript_path="",
+                model="claude-opus-5-5", effort="high",
+                input_tokens=1_000, output_tokens=10_000, cache_read_tokens=0, cache_write_tokens=0,
+            ),
+            RequestRecord(
+                provider="claude-code", request_id="m2", time="2026-12-06T10:01:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="agent-1",
+                agent_role="subagent", task_role="specify", agent_type="subagent", transcript_path="",
+                model="claude-opus-5-5", effort="medium",
+                input_tokens=1_000, output_tokens=25_000, cache_read_tokens=0, cache_write_tokens=0,
+            ),
+            RequestRecord(
+                provider="claude-code", request_id="m3", time="2026-12-06T10:02:00Z", day="2026-12-06",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="agent-2",
+                agent_role="subagent", task_role="specify", agent_type="subagent", transcript_path="",
+                model="claude-opus-5-5", effort="medium",
+                input_tokens=1_000, output_tokens=20_000, cache_read_tokens=0, cache_write_tokens=0,
+            ),
+        ]
+        rep = build_report(recs, pricing)
+        self.assertEqual(2, rep["by_role"]["specify"]["sessions"])
+        self.assertEqual(1, rep["by_role"]["main"]["sessions"])
+        self.assertEqual(3, len(rep["top_sessions"]))
+        roles_by_id = {row["session_id"]: row["role"] for row in rep["top_sessions"]}
+        self.assertEqual("main", roles_by_id["s1"])
+        self.assertEqual("specify", roles_by_id["s1/agent-1"])
+        self.assertEqual("specify", roles_by_id["s1/agent-2"])
+
+    def test_incremental_collect_flushes_end_of_session_failed_command_streak(self) -> None:
+        ag_dir = (
+            self.home / ".t3" / "userdata" / "providers" / "antigravity" / "hash1"
+            / "antigravity-acp" / "brain" / "ag-end-streak" / ".system_generated" / "logs"
+        )
+        ag_dir.mkdir(parents=True)
+        ag_file = ag_dir / "transcript.jsonl"
+        batch1 = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T12:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"false\""}}],
+            }),
+            json.dumps({
+                "step_index": 2, "type": "GENERIC", "created_at": "2026-12-06T12:00:01Z",
+                "content": "Created At: 2026-12-06T12:00:00Z\nCommand exited with code 1.\n",
+            }),
+            json.dumps({
+                "step_index": 3, "type": "GENERIC", "created_at": "2026-12-06T12:00:02Z",
+                "content": "Created At: 2026-12-06T12:00:01Z\nCommand exited with code 1.\n",
+            }),
+            json.dumps({
+                "step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T12:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000,
+                "cache_read_tokens": 1_000, "output_tokens": 200,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"false\""}}],
+            }),
+        ]
+        ag_file.write_text("\n".join(batch1) + "\n", encoding="utf-8")
+
+        store = RollupStore(self.state, events_log=self.events)
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+        self.assertEqual(0, sum(r.failed_command_streaks for r in store.read_records()))
+
+        # Batch 2 appends ONLY the 3rd failing command at end of session (no subsequent PLANNER_RESPONSE).
+        with open(ag_file, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "step_index": 5, "type": "GENERIC", "created_at": "2026-12-06T12:00:06Z",
+                "content": "Created At: 2026-12-06T12:00:05Z\nCommand exited with code 1.\n",
+            }) + "\n")
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+        records = store.read_records()
+        self.assertEqual(1, sum(r.failed_command_streaks for r in records))
+
+    def test_replaced_transcript_inode_clears_stale_adapter_cursor_keys(self) -> None:
+        ag_dir = (
+            self.home / ".t3" / "userdata" / "providers" / "antigravity" / "hash1"
+            / "antigravity-acp" / "brain" / "ag-replace" / ".system_generated" / "logs"
+        )
+        ag_dir.mkdir(parents=True)
+        ag_file = ag_dir / "transcript.jsonl"
+        target_path = "/Users/test/fathers/tokenfather/demo.py"
+        old_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T10:00:00Z",
+                "content": "Role: specify\nInitial spec.",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": json.dumps(target_path), "Overwrite": "true"}},
+                ],
+            }),
+        ]
+        ag_file.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
+        store = RollupStore(self.state, events_log=self.events)
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+
+        # Replace transcript at a new inode with a different Role: and a fresh first write to target_path.
+        replacement = ag_dir / "transcript.jsonl.new"
+        new_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T11:00:00Z",
+                "content": "Role: review\nFresh session.",
+            }),
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T11:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 200,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": json.dumps(target_path), "Overwrite": "true"}},
+                ],
+            }),
+        ]
+        replacement.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        os.replace(replacement, ag_file)
+
+        store.collect(home=self.home, lane_dirs=[self.lanes_dir])
+        cursors = store.load_cursors()
+        cur = cursors[str(ag_file)]
+        self.assertEqual(2, cur["line_offset"])
+        self.assertEqual("review", cur["task_role"])
+        new_rec = next(r for r in store.read_records() if r.request_id == "ag-replace:step:2")
+        self.assertEqual("review", new_rec.task_role)
+        self.assertEqual(0, new_rec.same_path_rewrites)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -647,6 +647,179 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual(1, len(cx_recs))
         self.assertEqual("implement", cx_recs[0].task_role)
 
+    def test_codex_skips_preamble_response_items_before_first_user_role(self) -> None:
+        cx_path = self.tmp / "rollout-preamble.jsonl"
+        cx_lines = [
+            json.dumps({"timestamp": "2026-12-06T10:00:00.000Z", "type": "session_meta",
+                        "payload": {"session_id": "cx-pre", "cwd": "/proj"}}),
+            json.dumps({
+                "timestamp": "2026-12-06T10:00:00.100Z", "type": "response_item",
+                "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "# AGENTS.md instructions\n<INSTRUCTIONS>\nRole: scout\n</INSTRUCTIONS>",
+                    }],
+                },
+            }),
+            json.dumps({
+                "timestamp": "2026-12-06T10:00:00.200Z", "type": "response_item",
+                "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "<environment_context>\n<cwd>/proj</cwd>\n</environment_context>",
+                    }],
+                },
+            }),
+            json.dumps({"timestamp": "2026-12-06T10:00:01.000Z", "type": "event_msg",
+                        "payload": {"type": "user_message", "message": "Role: implement\nBuild feature."}}),
+            json.dumps({"timestamp": "2026-12-06T10:00:05.000Z", "type": "token_usage_record",
+                        "payload": {"response_id": "r1",
+                                    "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50}}}),
+        ]
+        cx_recs = CodexAdapter().parse_lines(cx_path, cx_lines, {}, "testhost")
+        self.assertEqual(1, len(cx_recs))
+        self.assertEqual("implement", cx_recs[0].task_role)
+
+    def test_antigravity_failed_command_streaks_system_message_and_non_command_generic(self) -> None:
+        adapter = AntigravityAdapter()
+        # 1. Three async SYSTEM_MESSAGE command failures trigger a streak of 1.
+        async_lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"pytest\""}}],
+            }),
+            json.dumps({
+                "step_index": 2, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-06T10:00:06Z",
+                "content": 'Task id "t1" finished with result:\nDuration: 6s\nCommand exited with code 1.\n',
+            }),
+            json.dumps({
+                "step_index": 3, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-06T10:00:12Z",
+                "content": 'Task id "t2" finished with result:\nDuration: 6s\nCommand exited with code 127.\n',
+            }),
+            json.dumps({
+                "step_index": 4, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-06T10:00:18Z",
+                "content": 'Task id "t3" finished with result:\nDuration: 6s\nCommand exited with code 1.\n',
+            }),
+        ]
+        async_recs = adapter.parse_lines(self.tmp / "ag-async.jsonl", async_lines, {}, "testhost")
+        self.assertEqual(1, len(async_recs))
+        self.assertEqual(1, async_recs[0].failed_command_streaks)
+
+        # 2. Two failing GENERIC commands + one passing SYSTEM_MESSAGE + one GENERIC non-command output quoting
+        #    "\nCommand exited with code 1." must yield 0 streaks.
+        mixed_lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:05:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100,
+                "tool_calls": [],
+            }),
+            json.dumps({
+                "step_index": 2, "type": "GENERIC", "created_at": "2026-12-06T10:05:01Z",
+                "content": "Created At: 2026-12-06T10:05:00Z\nCommand exited with code 1.\n",
+            }),
+            json.dumps({
+                "step_index": 3, "type": "GENERIC", "created_at": "2026-12-06T10:05:02Z",
+                "content": "Created At: 2026-12-06T10:05:01Z\nCommand exited with code 1.\n",
+            }),
+            json.dumps({
+                "step_index": 4, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-06T10:05:10Z",
+                "content": 'Task id "t-ok" finished with result:\nDuration: 8s\nCommand exited with code 0.\n',
+            }),
+            json.dumps({
+                "step_index": 5, "type": "GENERIC", "created_at": "2026-12-06T10:05:12Z",
+                "content": "Showing lines 1-5 of 5\n1: test log\nCommand exited with code 1.\n",
+            }),
+        ]
+        mixed_recs = adapter.parse_lines(self.tmp / "ag-mixed.jsonl", mixed_lines, {}, "testhost")
+        self.assertEqual(1, len(mixed_recs))
+        self.assertEqual(0, mixed_recs[0].failed_command_streaks)
+
+    def test_extract_task_role_ignores_code_and_fences_and_normalizes_aliases(self) -> None:
+        from tokenfather.schema import extract_task_role
+
+        self.assertEqual("", extract_task_role("class A:\n    role: str\n"))
+        self.assertEqual("", extract_task_role("```\nRole: implement\n```"))
+        self.assertEqual("", extract_task_role("Role: The reviewer should check this."))
+        self.assertEqual("review", extract_task_role("**Role:** reviewer\nInspect diff."))
+        self.assertEqual("implement", extract_task_role("- Role: implementer\nBuild it."))
+        self.assertEqual("specify", extract_task_role("class A:\n    role: str\n\nRole: advisor\n"))
+        self.assertEqual("scout", extract_task_role("Please run [Role: scout] on repo."))
+        self.assertEqual("critique", extract_task_role("**Role**: critic\nJudge plan."))
+
+    def test_legacy_mid_session_cursor_and_claude_code_is_meta_user_records(self) -> None:
+        # 1. Antigravity pre-upgrade mid-session cursor (seen_ids + prev_time, no first_user_seen).
+        ag_cursor: dict[str, object] = {
+            "seen_ids": ["conv-legacy:step:1"],
+            "prev_time": "2026-12-06T10:00:00Z",
+        }
+        ag_lines = [
+            json.dumps({
+                "step_index": 2, "type": "USER_INPUT", "created_at": "2026-12-06T10:01:00Z",
+                "content": "Role: review\nFollow up message.",
+            }),
+            json.dumps({
+                "step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T10:01:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100,
+            }),
+        ]
+        ag_recs = AntigravityAdapter().parse_lines(self.tmp / "ag-legacy.jsonl", ag_lines, ag_cursor, "testhost")
+        self.assertEqual(1, len(ag_recs))
+        self.assertEqual("", ag_recs[0].task_role)
+
+        # 2. Claude Code pre-upgrade mid-session cursor.
+        cc_cursor: dict[str, object] = {"seen_ids": ["m0"], "prev_time": "2026-12-06T10:00:00.000Z"}
+        cc_lines = [
+            json.dumps({
+                "type": "user", "sessionId": "cc-leg", "cwd": "/proj",
+                "timestamp": "2026-12-06T10:01:00.000Z",
+                "message": {"role": "user", "content": "Role: review\nFollow up."},
+            }),
+            json.dumps({
+                "type": "assistant", "sessionId": "cc-leg", "cwd": "/proj",
+                "timestamp": "2026-12-06T10:01:05.000Z",
+                "message": {
+                    "id": "m1", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 50,
+                              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                    "content": [],
+                },
+            }),
+        ]
+        cc_recs = ClaudeCodeAdapter().parse_lines(self.tmp / "cc-legacy.jsonl", cc_lines, cc_cursor, "testhost")
+        self.assertEqual("", cc_recs[0].task_role)
+
+        # 3. Claude Code leading isMeta=True user record must NOT latch first_user_seen.
+        cc_meta_lines = [
+            json.dumps({
+                "type": "user", "isMeta": True, "sessionId": "cc-meta", "cwd": "/proj",
+                "timestamp": "2026-12-06T10:00:00.000Z",
+                "message": {"role": "user", "content": "<local-command-caveat>Caveat</local-command-caveat>"},
+            }),
+            json.dumps({
+                "type": "user", "sessionId": "cc-meta", "cwd": "/proj",
+                "timestamp": "2026-12-06T10:00:01.000Z",
+                "message": {"role": "user", "content": "Role: review\nInspect diff."},
+            }),
+            cc_lines[1],
+        ]
+        cc_meta_recs = ClaudeCodeAdapter().parse_lines(self.tmp / "cc-meta.jsonl", cc_meta_lines, {}, "testhost")
+        self.assertEqual("review", cc_meta_recs[0].task_role)
+
+        # 4. Codex pre-upgrade mid-session cursor.
+        cx_cursor: dict[str, object] = {"seen_ids": ["r0"], "prev_time": "2026-12-06T10:00:00.000Z"}
+        cx_lines = [
+            json.dumps({"timestamp": "2026-12-06T10:01:00.000Z", "type": "event_msg",
+                        "payload": {"type": "user_message", "message": "Role: review\nFollow up."}}),
+            json.dumps({"timestamp": "2026-12-06T10:01:05.000Z", "type": "token_usage_record",
+                        "payload": {"response_id": "r1",
+                                    "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50}}}),
+        ]
+        cx_recs = CodexAdapter().parse_lines(self.tmp / "cx-legacy.jsonl", cx_lines, cx_cursor, "testhost")
+        self.assertEqual("", cx_recs[0].task_role)
+
 
 if __name__ == "__main__":
     unittest.main()
