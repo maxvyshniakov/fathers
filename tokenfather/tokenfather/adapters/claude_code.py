@@ -17,6 +17,9 @@ from ..schema import (
     format_timestamp,
     parse_timestamp,
 )
+from .t3 import SUBAGENT_HEADER_RE, T3WorkspaceIndex, resolve_t3_db_path
+
+CLAUDE_CODE_T3_PROVIDERS: tuple[str, ...] = ("claudeAgent", "claude-code")
 
 
 def _as_int(value: Any) -> int:
@@ -50,10 +53,29 @@ def _read_subagent_meta(path: Path) -> dict[str, Any]:
 class ClaudeCodeAdapter:
     name = "claude-code"
 
-    def __init__(self, *, cache_policy: ProviderCachePolicy | None = None):
+    def __init__(
+        self,
+        *,
+        t3_db_path: Path | None = None,
+        cache_policy: ProviderCachePolicy | None = None,
+    ):
+        self._t3_db_path = t3_db_path
+        self._home: Path | None = None
+        self._t3_cache: dict[Path, T3WorkspaceIndex] = {}
         self.cache_policy = cache_policy or policy_for_provider(self.name)
 
+    def _get_t3_index(self, transcript_path: Path) -> T3WorkspaceIndex:
+        db_path = resolve_t3_db_path(self._t3_db_path, transcript_path, self._home)
+        if db_path is None:
+            return T3WorkspaceIndex()
+        cached = self._t3_cache.get(db_path)
+        if cached is None:
+            cached = T3WorkspaceIndex.from_sqlite(db_path, providers=CLAUDE_CODE_T3_PROVIDERS)
+            self._t3_cache[db_path] = cached
+        return cached
+
     def discover(self, home: Path) -> list[Path]:
+        self._home = home
         projects_dir = home / ".claude" / "projects"
         if not projects_dir.is_dir():
             return []
@@ -69,11 +91,26 @@ class ClaudeCodeAdapter:
         cursor: dict[str, Any],
         host: str,
     ) -> list[RequestRecord]:
-        is_subagent = path.parent.name == "subagents"
-        meta = _read_subagent_meta(path) if is_subagent else {}
-        agent_role = "subagent" if is_subagent else "main"
-        agent_type = str(meta.get("agentType") or ("subagent" if is_subagent else "main"))
+        native_subagent = path.parent.name == "subagents"
+        meta = _read_subagent_meta(path) if native_subagent else {}
+        raw_meta_agent_type = meta.get("agentType")
+        meta_agent_type = (
+            raw_meta_agent_type if isinstance(raw_meta_agent_type, str) and raw_meta_agent_type else ""
+        )
         agent_id = path.stem
+
+        t3_info = None if native_subagent else self._get_t3_index(path).lookup(agent_id)
+        if native_subagent:
+            agent_role = "subagent"
+        elif t3_info is not None:
+            agent_role = "subagent" if t3_info.is_subagent else "main"
+        else:
+            raw_agent_role = cursor.get("agent_role")
+            agent_role = (
+                raw_agent_role
+                if isinstance(raw_agent_role, str) and raw_agent_role in ("main", "subagent")
+                else "main"
+            )
 
         raw_seen = as_list(cursor.get("seen_ids")) or []
         seen_order: list[str] = [str(s) for s in raw_seen]
@@ -84,7 +121,7 @@ class ClaudeCodeAdapter:
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
         compacted = bool(cursor.get("compacted", False))
         cwd = str(cursor.get("cwd") or "")
-        session_id = str(cursor.get("session_id") or (path.parent.parent.name if is_subagent else path.stem))
+        session_id = str(cursor.get("session_id") or (path.parent.parent.name if native_subagent else path.stem))
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")
@@ -132,6 +169,8 @@ class ClaudeCodeAdapter:
                     user_text = _extract_user_text(user_msg)
                     if user_text.strip():
                         first_user_seen = True
+                        if not native_subagent and t3_info is None and SUBAGENT_HEADER_RE.search(user_text):
+                            agent_role = "subagent"
                         parsed_role = extract_task_role(user_text)
                         if parsed_role:
                             task_role = parsed_role
@@ -253,7 +292,7 @@ class ClaudeCodeAdapter:
                 if cache_write_total == 0:
                     cache_write_total = short_tok + long_tok
             elif cache_write_total > 0:
-                buckets["short" if is_subagent else "long"] = cache_write_total
+                buckets["short" if agent_role == "subagent" else "long"] = cache_write_total
 
             out_details = as_dict(usage.get("output_tokens_details"))
             reasoning_tokens = _as_int(out_details.get("thinking_tokens")) if out_details is not None else 0
@@ -296,7 +335,7 @@ class ClaudeCodeAdapter:
                 session_id=str(entry["session_id"]),
                 agent_id=agent_id,
                 agent_role=agent_role,
-                agent_type=agent_type,
+                agent_type=meta_agent_type or agent_role,
                 transcript_path=str(path),
                 model=str(entry["model"]),
                 effort=str(entry["effort"]),
@@ -343,6 +382,7 @@ class ClaudeCodeAdapter:
         cursor["compacted"] = compacted
         cursor["cwd"] = cwd
         cursor["session_id"] = session_id
+        cursor["agent_role"] = agent_role
         cursor["task_role"] = task_role
         cursor["first_user_seen"] = first_user_seen
         return records

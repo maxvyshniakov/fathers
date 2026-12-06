@@ -5,12 +5,9 @@ Discovers ~/.t3/userdata/providers/antigravity/**/brain/*/.system_generated/logs
 """
 from __future__ import annotations
 
-import contextlib
-from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
-import sqlite3
 from typing import Any
 
 from fathers_common.reviews import extract_review_checkout_root
@@ -29,6 +26,14 @@ from ..schema import (
     parse_timestamp,
     valid_daily_row,
 )
+from .t3 import SUBAGENT_HEADER_RE, T3ThreadInfo, T3WorkspaceIndex, resolve_t3_db_path
+
+__all__ = [
+    "SUBAGENT_HEADER_RE",
+    "AntigravityAdapter",
+    "T3ThreadInfo",
+    "T3WorkspaceIndex",
+]
 
 EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
 WORKSPACE_RE = re.compile(r"(?:Command Working Directory:\s*|Active Workspaces:\s*\n-\s*)(/\S+)")
@@ -43,14 +48,6 @@ SYSTEM_COMMAND_EXIT_RE = re.compile(
     rf'\ATask id "[^"\n]+" finished with result:\n{_CMD_HEADER_LINES}Command exited with code (\d+)\.'
 )
 FAILED_CMD_STREAK_THRESHOLD = 3
-SUBAGENT_HEADER_RE = re.compile(
-    r"(?:^|\n)\s*(?:"
-    r"you are (?:running as )?(?:a |an |the )?(?:[\w-]+\s+){0,3}?sub-?agent\b"
-    r"|act as (?:a |an |the )?(?:[\w-]+\s+){0,3}?sub-?agent\b"
-    r"|role:\s*[^\n]*\bsub-?agent\b"
-    r")",
-    re.IGNORECASE,
-)
 
 PATH_ARG_KEYS = (
     "Cwd",
@@ -67,86 +64,6 @@ HOME_IGNORED_RE = re.compile(
     r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$))"
 )
 HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config")
-
-
-@dataclass(frozen=True)
-class T3ThreadInfo:
-    """Workspace and role metadata resolved from T3's read-only statev2.sqlite."""
-
-    thread_id: str
-    workspace: str
-    is_subagent: bool
-
-
-class T3WorkspaceIndex:
-    """Read-only lookup from Antigravity conversation ID (brain/<conv_id>) to T3 thread metadata."""
-
-    def __init__(self, by_conv_id: dict[str, T3ThreadInfo] | None = None):
-        self._by_conv_id: dict[str, T3ThreadInfo] = dict(by_conv_id) if by_conv_id else {}
-
-    def lookup(self, conv_id: str) -> T3ThreadInfo | None:
-        return self._by_conv_id.get(conv_id)
-
-    @classmethod
-    def from_sqlite(cls, db_path: Path) -> T3WorkspaceIndex:
-        if not db_path.is_file():
-            return cls()
-        conn: sqlite3.Connection | None = None
-        try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            projects: dict[str, str] = {}
-            for project_id, workspace_root in conn.execute(
-                "SELECT project_id, workspace_root FROM projection_projects"
-            ):
-                if isinstance(project_id, str) and isinstance(workspace_root, str) and workspace_root:
-                    projects[project_id] = workspace_root
-
-            threads: dict[str, tuple[str, bool]] = {}
-            for thread_id, project_id, payload_json in conn.execute(
-                "SELECT thread_id, project_id, payload_json FROM orchestration_v2_projection_threads"
-            ):
-                if not isinstance(thread_id, str) or not thread_id:
-                    continue
-                payload = _parse_json_dict(payload_json)
-                wt_raw = payload.get("worktreePath") if payload is not None else None
-                worktree_path = wt_raw.strip() if isinstance(wt_raw, str) and wt_raw.strip() else ""
-                workspace = worktree_path or (projects.get(project_id, "") if isinstance(project_id, str) else "")
-                lineage = as_dict(payload.get("lineage")) if payload is not None else None
-                rel = str(lineage.get("relationshipToParent") or "").lower() if lineage is not None else ""
-                is_subagent = (
-                    thread_id.startswith(("thread:delegated-task:", "thread:subagent:"))
-                    or rel == "subagent"
-                )
-                threads[thread_id] = (workspace, is_subagent)
-
-            by_conv_id: dict[str, T3ThreadInfo] = {}
-            for thread_id, payload_json in conn.execute(
-                "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads "
-                "WHERE provider = 'antigravity'"
-            ):
-                if not isinstance(thread_id, str) or not thread_id:
-                    continue
-                payload = _parse_json_dict(payload_json)
-                if payload is None:
-                    continue
-                native_ref = as_dict(payload.get("nativeThreadRef"))
-                native_id = native_ref.get("nativeId") if native_ref is not None else None
-                if not isinstance(native_id, str) or not native_id:
-                    continue
-                default_sub = thread_id.startswith(("thread:delegated-task:", "thread:subagent:"))
-                workspace, is_subagent = threads.get(thread_id, ("", default_sub))
-                by_conv_id[native_id] = T3ThreadInfo(
-                    thread_id=thread_id,
-                    workspace=workspace,
-                    is_subagent=is_subagent,
-                )
-            return cls(by_conv_id)
-        except (sqlite3.Error, OSError):
-            return cls()
-        finally:
-            if conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.close()
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
@@ -360,18 +277,7 @@ class AntigravityAdapter:
         self.cache_policy = cache_policy or policy_for_provider(self.name)
 
     def _get_t3_index(self, transcript_path: Path) -> T3WorkspaceIndex:
-        db_path = self._t3_db_path
-        if db_path is None:
-            for parent in transcript_path.parents:
-                if parent.name == "userdata" and parent.parent.name == ".t3":
-                    candidate = parent / "statev2.sqlite"
-                    if candidate.is_file():
-                        db_path = candidate
-                    break
-        if db_path is None and self._home is not None:
-            candidate = self._home / ".t3" / "userdata" / "statev2.sqlite"
-            if candidate.is_file():
-                db_path = candidate
+        db_path = resolve_t3_db_path(self._t3_db_path, transcript_path, self._home)
         if db_path is None:
             return T3WorkspaceIndex()
         cached = self._t3_cache.get(db_path)
