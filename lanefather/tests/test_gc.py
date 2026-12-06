@@ -891,3 +891,77 @@ class T3WorktreeGcTests(GcCase):
                 self.configure(f'roots = ["{bad_root}"]\n')
                 output = self.lane("gc", "--json", ok=False)
                 self.assertIn(msg, output)
+
+    def test_gc_prunes_unlocked_prunable_t3_admin_entries_and_spares_locked_missing_and_symlinks(self):
+        import shutil
+
+        # 1. Locked missing merged t3-* worktree -> admin entry and branch kept (e.g. unmounted volume).
+        locked_wt = self.t3_worktree("t3-locked-missing", "t3/locked-missing", publish=True)
+        locked_admin = Path(self.git(locked_wt, "rev-parse", "--absolute-git-dir"))
+        self.git(self.repo, "worktree", "lock", "--reason", "on external volume", str(locked_wt))
+        shutil.rmtree(locked_wt)
+
+        # 2. Dead claude-agent lock on missing t3-* worktree -> still locked, never pruned.
+        dead_locked_wt = self.t3_worktree("t3-dead-locked-missing", "t3/dead-locked-missing", publish=True)
+        dead_locked_admin = Path(self.git(dead_locked_wt, "rev-parse", "--absolute-git-dir"))
+        self.git(self.repo, "worktree", "lock", "--reason", "claude agent dead (pid 99999999)", str(dead_locked_wt))
+        shutil.rmtree(dead_locked_wt)
+
+        # 3. Broken symlink at t3-* path -> lexists is True, never enters pruned.
+        broken_sym = self.t3_worktree("t3-broken-sym", "t3/broken-sym", publish=True)
+        broken_sym_admin = Path(self.git(broken_sym, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(broken_sym)
+        broken_sym.symlink_to(self.tmp / "nonexistent-target")
+
+        # When only locked-missing and broken-symlink entries exist, live gc does not run git worktree prune.
+        only_spared = self.collect()
+        self.assertEqual(only_spared["errors"], [], only_spared)
+        self.assertEqual(only_spared["removed"], [], only_spared)
+        self.assertIn("missing or symbolic-link", self.kept(only_spared, broken_sym))
+        self.assertTrue(broken_sym_admin.is_dir(), "broken symlink admin entry stays when pruned is empty")
+        self.assertTrue(locked_admin.is_dir())
+        self.assertTrue(dead_locked_admin.is_dir())
+
+        # 4. Unlocked missing merged & unmerged t3-* worktrees (removed externally, e.g. by T3 Code).
+        prunable_wt = self.t3_worktree("t3-prunable", "t3/prunable", publish=True)
+        prunable_admin = Path(self.git(prunable_wt, "rev-parse", "--absolute-git-dir"))
+        unmerged_wt = self.t3_worktree("t3-unmerged-gone", "t3/unmerged-gone", publish=False)
+        unmerged_admin = Path(self.git(unmerged_wt, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(prunable_wt)
+        shutil.rmtree(unmerged_wt)
+
+        preview = self.collect("--dry-run")
+        self.assertEqual(preview["errors"], [], preview)
+        self.assertEqual(
+            [{"kind": "branch", "path": "t3/prunable"}],
+            [r for r in preview["removed"] if r["kind"] in ("worktree", "branch")],
+        )
+        self.assertEqual(preview["freed"], 0)
+        self.assertTrue(prunable_admin.is_dir(), "dry-run must not prune admin entries")
+        self.assertIn("t3/prunable", self.branches())
+        self.assertNotIn(str(prunable_wt.resolve()), [k["path"] for k in preview["kept"]])
+
+        report = self.collect()
+        self.assertEqual(report["errors"], [], report)
+        self.assertEqual(
+            [{"kind": "branch", "path": "t3/prunable"}],
+            [r for r in report["removed"] if r["kind"] in ("worktree", "branch")],
+        )
+        self.assertEqual(report["freed"], 0)
+        self.assertFalse(prunable_admin.exists(), "unlocked prunable admin entry must be pruned")
+        self.assertFalse(unmerged_admin.exists(), "unlocked prunable admin entry must be pruned")
+        self.assertNotIn("t3/prunable", self.branches())
+        self.assertIn("t3/unmerged-gone", self.branches(), "unmerged branch must be kept")
+
+        # Locked missing entries stay intact with their branches pinned; broken symlink and its branch stay intact.
+        self.assertTrue(locked_admin.is_dir(), "locked missing admin entry must be kept")
+        self.assertIn("t3/locked-missing", self.branches())
+        self.assertIn("locked: on external volume", self.kept(report, locked_wt))
+
+        self.assertTrue(dead_locked_admin.is_dir(), "locked missing admin entry (even dead agent pid) must be kept")
+        self.assertIn("t3/dead-locked-missing", self.branches())
+        self.assertIn("missing or symbolic-link", self.kept(report, dead_locked_wt))
+
+        self.assertTrue(broken_sym.is_symlink())
+        self.assertIn("t3/broken-sym", self.branches())
+        self.assertIn("missing or symbolic-link", self.kept(report, broken_sym))

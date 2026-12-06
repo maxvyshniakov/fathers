@@ -559,6 +559,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather gc` now prunes unlocked `prunable` worktree admin entries (`.git/worktrees/*`) whose directories under
+  candidate roots were removed externally (for example by T3 Code) before collecting merged `[gc] branches` such as
+  `t3/*`, with `--dry-run` parity, while never pruning locked missing worktrees or symlinks (fathers#284).
 - `lanefather gc` now passes `--keep-branch` to `spawnfather reap --worktree` when advertised in `lifetimes.reap`
   (falling back safely on older Spawnfather installs by keeping worktrees on uncollected branches and reporting
   collected branches removed during reap), so branches outside `[gc] branches` outlive their removed worktrees and
