@@ -88,7 +88,7 @@ COMMANDS: dict[str, Command] = {
                      "[--review-decision TEXT] [--review-reason TEXT] [--base REF] [--branch NAME] "
                      "[--after ID...] [--scratch DIR...] [--fix-of ID,ID] [--agent KIND] "
                      "[--force-reason REASON] [--create | --no-worktree] [--json] | <id> --create [--json]",
-                     "fix-login --ticket 12 --claims 'app/**' --create"),
+                     "fix-login --ticket 12 --claims 'app/**' --specifier spec.md --create"),
     "next": Command("the first ready queue entry; --start registers it",
                     "[--start] [--base REF] [--create] [--force-reason REASON]",
                     "--start --create"),

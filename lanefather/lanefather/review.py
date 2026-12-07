@@ -611,22 +611,34 @@ def review_lines(
     return lines
 
 
+def _review_start_env(project: config.Config) -> str | None:
+    """Validated `REVIEW_START` env value (`"auto"` or `"manual"`), or None when unset, blank, or invalid."""
+    raw = project.env("REVIEW_START")
+    if not raw or not raw.strip():
+        return None
+    try:
+        parsed = settings.parse(settings.BY_KEY["review.start"], raw, environment=True)
+    except settings.SettingError:
+        return None
+    return str(parsed)
+
+
 def review_start_manual(project: config.Config = config.DEFAULT) -> bool:
-    """LANEFATHER_REVIEW_START when set, else `[review] start`, else this machine's `review.start` setting."""
-    found = project.env("REVIEW_START")
-    if found:
-        return found != "auto"
+    """LANEFATHER_REVIEW_START when valid, else `[review] start`, else this machine's `review.start` setting."""
+    found = _review_start_env(project)
+    if found is not None:
+        return found == "manual"
     if project.review_start is not None:
-        return project.review_start != "auto"
+        return project.review_start == "manual"
     saved = settings.value("review.start")
     if saved is not None:
-        return saved != "auto"
+        return saved == "manual"
     return settings.BY_KEY["review.start"].default == "manual"
 
 
 def review_start_source(project: config.Config = config.DEFAULT) -> str:
     """What made land skip the review, for its message."""
-    if project.env("REVIEW_START"):
+    if _review_start_env(project) == "manual":
         return f"{project.env_names('REVIEW_START')}=manual"
     if project.review_start == "manual":
         return f"{config.CONFIG_NAME} [review] start=manual"

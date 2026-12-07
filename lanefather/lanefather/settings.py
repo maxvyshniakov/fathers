@@ -173,7 +173,7 @@ def environment(knob: Knob, project: config.Config | None = None) -> tuple[str, 
             # readable, with the environment's own LANEFATHER_ name.
             value = os.environ.get(f"LANEFATHER_{setting}")
             found = (f"LANEFATHER_{setting}", value) if value else None
-        if found and found[1]:
+        if found and found[1].strip():
             return found
     return None
 

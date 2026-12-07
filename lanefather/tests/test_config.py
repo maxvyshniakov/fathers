@@ -227,6 +227,38 @@ class ConfigTests(ConfigCase):
         self.assertFalse(auto_row["writable"])
         self.assertFalse(review.review_start_manual(auto_cfg))
 
+        # Whitespace-padded " auto " agrees between settings.document and review_start_manual.
+        os.environ["LANEFATHER_REVIEW_START"] = " auto "
+        padded_row = next(
+            item
+            for section in settings.document(manual_cfg)["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+            if item["key"] == "review.start"
+        )
+        self.assertEqual(padded_row["value"], "auto")
+        self.assertEqual(padded_row["source"], "env LANEFATHER_REVIEW_START")
+        self.assertFalse(review.review_start_manual(manual_cfg))
+
+        # Blank env behaves as unset in both settings.document and review_start_manual/source.
+        os.environ["LANEFATHER_REVIEW_START"] = "   "
+        blank_row = next(
+            item
+            for section in settings.document(auto_cfg)["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+            if item["key"] == "review.start"
+        )
+        self.assertEqual(blank_row["value"], "auto")
+        self.assertEqual(blank_row["source"], f"{config.CONFIG_NAME} [review] start")
+        self.assertFalse(review.review_start_manual(auto_cfg))
+        self.assertEqual(review.review_start_source(default_cfg), "lanefather settings review.start=manual")
+
+        # Invalid env does not silently override [review] start = "auto" or claim =manual.
+        os.environ["LANEFATHER_REVIEW_START"] = "automatic"
+        self.assertFalse(review.review_start_manual(auto_cfg))
+        self.assertEqual(review.review_start_source(default_cfg), "lanefather settings review.start=manual")
+
     def test_gc_patterns_default_to_agent_lane_claude_and_codex_worktrees(self):
         default = config.Config()
         self.assertEqual(default.gc_dirs, ("agent-*", "lane-*", "t3-*", ".claude/worktrees/*"))

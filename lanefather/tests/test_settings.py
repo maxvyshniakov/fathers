@@ -204,7 +204,15 @@ class SettingsTests(_SettingsHelpers, LaneCase):
         self.lane("land", "b", "--force-reason", "test")
         self.assertEqual(self.wait_review("b")["status"], "finished")
 
-        # Resetting restores the "manual" default.
+        # Explicit check/set back to "manual" previews manual mode and prunes the saved default key.
+        checked_manual = self.settings("check", "review.start", "manual")
+        self.assertIn("no review", checked_manual["preview"])
+        set_manual = self.settings("set", "review.start", "manual")
+        self.assertEqual((self.rows(set_manual)["review.start"]["value"], self.rows(set_manual)["review.start"]["source"]),
+                         ("manual", "default"))
+
+        # Setting "auto" again then resetting restores the "manual" default.
+        self.settings("set", "review.start", "auto")
         reset = self.settings("reset", "review.start")
         self.assertEqual((self.rows(reset)["review.start"]["value"], self.rows(reset)["review.start"]["source"]),
                          ("manual", "default"))

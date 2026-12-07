@@ -657,7 +657,7 @@ class MissingVerifierTests(LaneCase):
     def test_check_refuses_cleanly_when_configured_verifier_is_missing(self):
         self.commit(
             self.integration,
-            {".lanefather.toml": '[checks]\nverify = "./scripts/missing-verify.sh"\n'},
+            {".lanefather.toml": '[checks]\nverify = "./scripts/missing-verify.sh"\n\n[lane]\nspecifier = "optional"\n'},
             "point checks.verify to missing script",
         )
         worktree = self.created("a", "lib/**")

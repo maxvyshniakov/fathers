@@ -105,10 +105,13 @@ Start with a configured verifier, a clean repository and an integration worktree
 
 ```sh
 git worktree add -b integrate/work .claude/worktrees/integrate dev
-lanefather start example-change --ticket none --base integrate/work --claims 'src/**' --create
+lanefather start example-change --ticket none --base integrate/work --claims 'src/**' \
+  --no-specifier 'tiny README walkthrough' --create
 ```
 
-The command prints the task worktree and branch. Work there, commit the change, then:
+By default (`[lane] specifier = "required"`), non-fix lanes require either `--specifier PATH` (a pre-lane spec note)
+or an explicit `--no-specifier REASON`; set `[lane] specifier = "optional"` in `.lanefather.toml` to opt out. The
+command prints the task worktree and branch. Work there, commit the change, then:
 
 ```sh
 lanefather check example-change
