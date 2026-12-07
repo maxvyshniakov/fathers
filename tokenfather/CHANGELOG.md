@@ -54,6 +54,10 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Fixed
 
+- `CodexAdapter` now resolves T3-delegated Codex subagents via shared `tokenfather/adapters/t3.py` (`.codex` ancestry
+  lookup in `resolve_t3_db_path`, `T3WorkspaceIndex.from_sqlite(..., providers=("codex",))`, and first-user
+  `SUBAGENT_HEADER_RE` fallback), and `AntigravityAdapter`, `ClaudeCodeAdapter`, and `CodexAdapter` validate cursor and
+  metadata `agent_role` and string fields strictly without `str(...)` coercion (`fathers#292`).
 - `ClaudeCodeAdapter` now shares read-only T3 `statev2.sqlite` (`claudeAgent` / `claude-code`) and
   `SUBAGENT_HEADER_RE` lookup with `AntigravityAdapter` via `tokenfather/adapters/t3.py`, classifying T3-delegated
   top-level Claude Code child transcripts as `agent_role = "subagent"` (applying the 5m subagent TTL and `"short"`

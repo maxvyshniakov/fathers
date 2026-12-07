@@ -300,39 +300,65 @@ class AntigravityAdapter:
         cursor: dict[str, Any],
         host: str,
     ) -> list[RequestRecord]:
-        conv_id = str(cursor.get("conv_id") or _conversation_id_from_path(path))
+        raw_conv_id = cursor.get("conv_id")
+        conv_id = raw_conv_id if isinstance(raw_conv_id, str) and raw_conv_id else _conversation_id_from_path(path)
         t3_info = self._get_t3_index(path).lookup(conv_id)
         meta = _read_sibling_metadata(path)
-        session_id = str(
-            (t3_info.thread_id if t3_info is not None and t3_info.thread_id else "")
-            or cursor.get("session_id")
-            or conv_id
-        )
+        t3_thread_id = t3_info.thread_id if t3_info is not None and t3_info.thread_id else ""
+        raw_session_id = cursor.get("session_id")
+        cursor_session_id = raw_session_id if isinstance(raw_session_id, str) and raw_session_id else ""
+        session_id = t3_thread_id or cursor_session_id or conv_id
 
         raw_seen = as_list(cursor.get("seen_ids")) or []
-        seen_order: list[str] = [str(s) for s in raw_seen]
+        seen_order: list[str] = [s for s in raw_seen if isinstance(s, str) and s]
         seen_ids: set[str] = set(seen_order)
         line_offset = _as_int(cursor.get("line_offset"))
-        prev_time_str: str | None = cursor.get("prev_time")
+        raw_prev_time = cursor.get("prev_time")
+        prev_time_str: str | None = raw_prev_time if isinstance(raw_prev_time, str) and raw_prev_time else None
         prev_time = parse_timestamp(prev_time_str) if prev_time_str else None
-        prev_model: str | None = cursor.get("prev_model")
+        raw_prev_model = cursor.get("prev_model")
+        prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
 
         t3_workspace = t3_info.workspace if t3_info is not None and not _is_ignored_path(t3_info.workspace) else ""
-        meta_cwd = str(meta.get("cwd") or meta.get("workspace") or "")
+        raw_meta_cwd = meta.get("cwd")
+        raw_meta_ws = meta.get("workspace")
+        meta_cwd = (
+            raw_meta_cwd
+            if isinstance(raw_meta_cwd, str) and raw_meta_cwd
+            else (raw_meta_ws if isinstance(raw_meta_ws, str) and raw_meta_ws else "")
+        )
         if _is_ignored_path(meta_cwd):
             meta_cwd = ""
-        explicit_cwd = str(cursor.get("explicit_cwd") or "")
-        cwd = str(explicit_cwd or t3_workspace or cursor.get("cwd") or meta_cwd or "")
+        raw_explicit_cwd = cursor.get("explicit_cwd")
+        explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
+        raw_cursor_cwd = cursor.get("cwd")
+        cursor_cwd = raw_cursor_cwd if isinstance(raw_cursor_cwd, str) and raw_cursor_cwd else ""
+        cwd = explicit_cwd or t3_workspace or cursor_cwd or meta_cwd
 
         if t3_info is not None:
             agent_role = "subagent" if t3_info.is_subagent else "main"
         else:
-            agent_role = str(cursor.get("agent_role") or meta.get("agent_role") or "main")
-            meta_role = str(meta.get("role", "")).lower()
-            if "subagent" in meta_role or "sub-agent" in meta_role:
-                agent_role = "subagent"
-        agent_type = str(cursor.get("agent_type") or meta.get("agent_type") or "antigravity")
+            raw_cursor_role = cursor.get("agent_role")
+            raw_meta_agent_role = meta.get("agent_role")
+            if isinstance(raw_cursor_role, str) and raw_cursor_role in ("main", "subagent"):
+                agent_role = raw_cursor_role
+            elif isinstance(raw_meta_agent_role, str) and raw_meta_agent_role in ("main", "subagent"):
+                agent_role = raw_meta_agent_role
+            else:
+                agent_role = "main"
+            raw_meta_role = meta.get("role")
+            if isinstance(raw_meta_role, str):
+                meta_role = raw_meta_role.lower()
+                if "subagent" in meta_role or "sub-agent" in meta_role:
+                    agent_role = "subagent"
+        raw_cursor_type = cursor.get("agent_type")
+        raw_meta_type = meta.get("agent_type")
+        agent_type = (
+            raw_cursor_type
+            if isinstance(raw_cursor_type, str) and raw_cursor_type
+            else (raw_meta_type if isinstance(raw_meta_type, str) and raw_meta_type else "antigravity")
+        )
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")

@@ -1021,6 +1021,205 @@ class AdapterFixtureTests(unittest.TestCase):
             )
             self.assertEqual("subagent", r_mock[0].agent_role)
 
+    def test_codex_t3_delegated_subagent_via_sqlite_and_header_fallback(self) -> None:
+        db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                    provider_thread_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    provider TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p1", "/Users/test/fathers"))
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("thread:delegated-task:cx-sub-1", "p1", json.dumps({"lineage": {"relationshipToParent": "subagent"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("thread-cx-main", "p1", json.dumps({"lineage": {"relationshipToParent": None}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-cx-1",
+                    "thread:delegated-task:cx-sub-1",
+                    "codex",
+                    json.dumps({"nativeThreadRef": {"driver": "codex", "nativeId": "01a1ff40-0001"}}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-cx-main",
+                    "thread-cx-main",
+                    "codex",
+                    json.dumps({"nativeThreadRef": {"driver": "codex", "nativeId": "01a1ff40-0002"}}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        sess_dir = self.tmp / ".codex" / "sessions" / "2026" / "12" / "07"
+        sess_dir.mkdir(parents=True)
+
+        # 1. T3 SQLite discovered via .codex ancestry matches session_meta.session_id -> "subagent".
+        sub_rollout = sess_dir / "rollout-2026-12-07T01-00-00-01a1ff40-0001.jsonl"
+        sub_lines = [
+            json.dumps({
+                "timestamp": "2026-12-07T01:00:00.000Z", "type": "session_meta",
+                "payload": {"session_id": "01a1ff40-0001", "cwd": "/Users/test/fathers"},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T01:00:01.000Z", "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Do the work."},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T01:00:05.000Z", "type": "token_usage_record",
+                "payload": {"response_id": "resp-1", "usage": {"input_tokens": 100, "output_tokens": 50}},
+            }),
+        ]
+        adapter = CodexAdapter()
+        recs_sub = adapter.parse_lines(sub_rollout, sub_lines, {}, "testhost")
+        self.assertEqual(1, len(recs_sub))
+        self.assertEqual("subagent", recs_sub[0].agent_role)
+
+        # 2. Without session_meta in batch, rollout filename UUID suffix still resolves via T3 SQLite.
+        recs_suffix = adapter.parse_lines(sub_rollout, [sub_lines[2]], {}, "testhost")
+        self.assertEqual(1, len(recs_suffix))
+        self.assertEqual("subagent", recs_suffix[0].agent_role)
+
+        # 3. T3 SQLite authoritative is_subagent=False overrides stale cursor and explicit subagent header.
+        main_rollout = sess_dir / "rollout-2026-12-07T01-10-00-01a1ff40-0002.jsonl"
+        main_lines = [
+            json.dumps({
+                "timestamp": "2026-12-07T01:10:00.000Z", "type": "session_meta",
+                "payload": {"session_id": "01a1ff40-0002", "cwd": "/Users/test/fathers"},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T01:10:01.000Z", "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Act as the implementation sub-agent for this task."},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T01:10:05.000Z", "type": "token_usage_record",
+                "payload": {"response_id": "resp-2", "usage": {"input_tokens": 100, "output_tokens": 50}},
+            }),
+        ]
+        recs_main = adapter.parse_lines(main_rollout, main_lines, {"agent_role": "subagent"}, "testhost")
+        self.assertEqual("main", recs_main[0].agent_role)
+
+        # 4. Corrupt/missing T3 DB fails open: first-user SUBAGENT_HEADER_RE classifies and persists across batches;
+        #    malformed cursor values are ignored rather than coerced with str(...).
+        corrupt_db = self.tmp / "corrupt-codex-t3.sqlite"
+        corrupt_db.write_text("not-sqlite", encoding="utf-8")
+        fail_open = CodexAdapter(t3_db_path=corrupt_db)
+        fallback_rollout = sess_dir / "rollout-2026-12-07T02-00-00-local-only.jsonl"
+        bad_cursor: dict[str, object] = {"agent_role": 123, "session_id": True, "cwd": 456, "model": 789}
+        b1 = [
+            json.dumps({
+                "timestamp": "2026-12-07T02:00:00.000Z", "type": "response_item",
+                "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "You are a research subagent."}],
+                },
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T02:00:05.000Z", "type": "token_usage_record",
+                "payload": {"response_id": "resp-3", "usage": {"input_tokens": 100, "output_tokens": 50}},
+            }),
+        ]
+        b2 = [
+            json.dumps({
+                "timestamp": "2026-12-07T02:01:00.000Z", "type": "token_usage_record",
+                "payload": {"response_id": "resp-4", "usage": {"input_tokens": 100, "output_tokens": 50}},
+            }),
+        ]
+        r_b1 = fail_open.parse_lines(fallback_rollout, b1, bad_cursor, "testhost")
+        r_b2 = fail_open.parse_lines(fallback_rollout, b2, bad_cursor, "testhost")
+        self.assertEqual("subagent", r_b1[0].agent_role)
+        self.assertEqual("subagent", r_b2[0].agent_role)
+        self.assertEqual(fallback_rollout.stem, r_b1[0].session_id)
+        self.assertEqual("", r_b1[0].project)
+        self.assertEqual("", r_b1[0].model)
+
+    def test_antigravity_and_claude_code_strict_cursor_and_meta_types(self) -> None:
+        # 1. Antigravity malformed cursor & metadata.json: no str(...) coercions, invalid agent_role falls back to main.
+        logs_dir = (
+            self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+            / "brain" / "conv-malformed" / ".system_generated" / "logs"
+        )
+        logs_dir.mkdir(parents=True)
+        (logs_dir.parent.parent / "metadata.json").write_text(
+            json.dumps({"agent_role": True, "role": 123, "cwd": 456, "workspace": False, "agent_type": 789}),
+            encoding="utf-8",
+        )
+        ag_path = logs_dir / "transcript.jsonl"
+        ag_lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100,
+            }),
+        ]
+        ag_cursor: dict[str, object] = {
+            "agent_role": 123,
+            "conv_id": True,
+            "session_id": 456,
+            "cwd": 789,
+            "explicit_cwd": False,
+            "agent_type": 999,
+            "seen_ids": [123, "existing-id"],
+            "prev_time": 12345,
+            "prev_model": True,
+        }
+        ag_recs = AntigravityAdapter().parse_lines(ag_path, ag_lines, ag_cursor, "testhost")
+        self.assertEqual(1, len(ag_recs))
+        self.assertEqual("main", ag_recs[0].agent_role)
+        self.assertEqual("antigravity", ag_recs[0].agent_type)
+        self.assertEqual("conv-malformed", ag_recs[0].session_id)
+        self.assertEqual("conv-malformed", ag_recs[0].agent_id)
+        self.assertEqual("", ag_recs[0].project)
+        self.assertEqual("main", ag_cursor["agent_role"])
+
+        # Non-canonical string agent_role in cursor also falls back to "main".
+        ag_recs2 = AntigravityAdapter().parse_lines(ag_path, ag_lines, {"agent_role": "bogus"}, "testhost")
+        self.assertEqual("main", ag_recs2[0].agent_role)
+
+        # 2. Claude Code malformed cursor: cwd and session_id refuse non-str values.
+        cc_path = self.tmp / "cc-strict.jsonl"
+        cc_lines = [
+            json.dumps({
+                "type": "assistant", "timestamp": "2026-12-07T01:00:00.000Z",
+                "message": {
+                    "id": "m1", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 50,
+                              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                    "content": [],
+                },
+            }),
+        ]
+        cc_cursor: dict[str, object] = {"cwd": 123, "session_id": True, "agent_role": 456, "prev_time": 999}
+        cc_recs = ClaudeCodeAdapter().parse_lines(cc_path, cc_lines, cc_cursor, "testhost")
+        self.assertEqual(1, len(cc_recs))
+        self.assertEqual("", cc_recs[0].project)
+        self.assertEqual("cc-strict", cc_recs[0].session_id)
+        self.assertEqual("main", cc_recs[0].agent_role)
+
 
 if __name__ == "__main__":
     unittest.main()
