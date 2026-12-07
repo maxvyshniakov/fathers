@@ -1243,6 +1243,131 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual("cc-strict", cc_recs[0].session_id)
         self.assertEqual("main", cc_recs[0].agent_role)
 
+    def test_codex_t3_workspace_fallback_when_cwd_empty(self) -> None:
+        db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                    provider_thread_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    provider TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p1", "/Users/test/fathers"))
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (
+                    "thread:delegated-task:cx-wt",
+                    "p1",
+                    json.dumps({
+                        "worktreePath": "/Users/test/fathers/.claude/worktrees/lane-cx-wt",
+                        "lineage": {"relationshipToParent": "subagent"},
+                    }),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (
+                    "thread:delegated-task:cx-ignored",
+                    "p1",
+                    json.dumps({
+                        "worktreePath": "/Users/test/mastack",
+                        "lineage": {"relationshipToParent": "subagent"},
+                    }),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-cx-wt",
+                    "thread:delegated-task:cx-wt",
+                    "codex",
+                    json.dumps({"nativeThreadRef": {"driver": "codex", "nativeId": "01a1ff40-wt01"}}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-cx-ign",
+                    "thread:delegated-task:cx-ignored",
+                    "codex",
+                    json.dumps({"nativeThreadRef": {"driver": "codex", "nativeId": "01a1ff40-ign1"}}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        sess_dir = self.tmp / ".codex" / "sessions" / "2026" / "12" / "07"
+        sess_dir.mkdir(parents=True)
+        adapter = CodexAdapter()
+
+        # 1. Empty cwd in session_meta falls back to t3_info.workspace and preserves native session_id.
+        wt_rollout = sess_dir / "rollout-2026-12-07T03-00-00-01a1ff40-wt01.jsonl"
+        wt_lines = [
+            json.dumps({
+                "timestamp": "2026-12-07T03:00:00.000Z", "type": "session_meta",
+                "payload": {"session_id": "01a1ff40-wt01", "cwd": ""},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T03:00:05.000Z", "type": "token_usage_record",
+                "payload": {"response_id": "resp-wt-1", "usage": {"input_tokens": 100, "output_tokens": 50}},
+            }),
+        ]
+        cursor: dict[str, object] = {}
+        recs_wt = adapter.parse_lines(wt_rollout, wt_lines, cursor, "testhost")
+        self.assertEqual(1, len(recs_wt))
+        self.assertEqual("01a1ff40-wt01", recs_wt[0].session_id)
+        self.assertEqual("subagent", recs_wt[0].agent_role)
+        self.assertEqual("/Users/test/fathers/.claude/worktrees/lane-cx-wt", recs_wt[0].project)
+        self.assertEqual("/Users/test/fathers/.claude/worktrees/lane-cx-wt", cursor["cwd"])
+
+        # 2. Without session_meta, rollout filename suffix resolves t3_info.workspace fallback.
+        recs_no_meta = adapter.parse_lines(wt_rollout, [wt_lines[1]], {}, "testhost")
+        self.assertEqual(1, len(recs_no_meta))
+        self.assertEqual("/Users/test/fathers/.claude/worktrees/lane-cx-wt", recs_no_meta[0].project)
+
+        # 3. Explicit non-empty cwd in session_meta takes precedence over t3_info.workspace.
+        explicit_lines = [
+            json.dumps({
+                "timestamp": "2026-12-07T03:05:00.000Z", "type": "session_meta",
+                "payload": {"session_id": "01a1ff40-wt01", "cwd": "/Users/test/explicit-repo"},
+            }),
+            wt_lines[1],
+        ]
+        recs_explicit = adapter.parse_lines(wt_rollout, explicit_lines, {}, "testhost")
+        self.assertEqual("/Users/test/explicit-repo", recs_explicit[0].project)
+
+        # 4. Ignored T3 workspace path (e.g. ~/mastack) is NOT adopted when cwd is empty.
+        ign_rollout = sess_dir / "rollout-2026-12-07T03-10-00-01a1ff40-ign1.jsonl"
+        ign_lines = [
+            json.dumps({
+                "timestamp": "2026-12-07T03:10:00.000Z", "type": "session_meta",
+                "payload": {"session_id": "01a1ff40-ign1", "cwd": ""},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T03:10:05.000Z", "type": "token_usage_record",
+                "payload": {"response_id": "resp-ign-1", "usage": {"input_tokens": 100, "output_tokens": 50}},
+            }),
+        ]
+        recs_ign = adapter.parse_lines(ign_rollout, ign_lines, {}, "testhost")
+        self.assertEqual(1, len(recs_ign))
+        self.assertEqual("", recs_ign[0].project)
+
 
 if __name__ == "__main__":
     unittest.main()

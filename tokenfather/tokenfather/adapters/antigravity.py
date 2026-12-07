@@ -26,7 +26,13 @@ from ..schema import (
     parse_timestamp,
     valid_daily_row,
 )
-from .t3 import SUBAGENT_HEADER_RE, T3ThreadInfo, T3WorkspaceIndex, resolve_t3_db_path
+from .t3 import (
+    SUBAGENT_HEADER_RE,
+    T3ThreadInfo,
+    T3WorkspaceIndex,
+    is_ignored_path,
+    resolve_t3_db_path,
+)
 
 __all__ = [
     "SUBAGENT_HEADER_RE",
@@ -60,10 +66,6 @@ PATH_ARG_KEYS = (
     "TargetFile",
     "AbsolutePath",
 )
-HOME_IGNORED_RE = re.compile(
-    r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$)|mastack(?:/|$))"
-)
-HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config", "mastack")
 READ_ONLY_TOOLS = frozenset({
     "read_file",
     "grep_search",
@@ -146,20 +148,7 @@ def _read_sibling_metadata(path: Path) -> dict[str, Any]:
 
 def _is_ignored_path(path_str: str) -> bool:
     """Return True if path_str is under a $HOME-level tool/config/scratch directory (not an in-repo dotdir)."""
-    if not path_str or not path_str.startswith("/"):
-        return True
-    normalized = path_str.rstrip("/")
-    if "/.t3/userdata/antigravity-tmp/" in path_str:
-        return False
-    if HOME_IGNORED_RE.match(normalized):
-        return True
-    home_str = str(Path.home()).rstrip("/")
-    if home_str and normalized.startswith(home_str + "/"):
-        rel = normalized[len(home_str) + 1 :]
-        for prefix in HOME_IGNORED_REL_PREFIXES:
-            if rel == prefix or rel.startswith(prefix + "/"):
-                return True
-    return False
+    return is_ignored_path(path_str, home=Path.home())
 
 
 def _clean_extracted_path(raw: str) -> str:

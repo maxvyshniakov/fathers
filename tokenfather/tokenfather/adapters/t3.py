@@ -19,6 +19,28 @@ SUBAGENT_HEADER_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+HOME_IGNORED_RE = re.compile(
+    r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$)|mastack(?:/|$))"
+)
+HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config", "mastack")
+
+
+def is_ignored_path(path_str: str, *, home: Path | None = None) -> bool:
+    """Return True if path_str is under a $HOME-level tool/config/scratch directory (not an in-repo dotdir)."""
+    if not path_str or not path_str.startswith("/"):
+        return True
+    normalized = path_str.rstrip("/")
+    if "/.t3/userdata/antigravity-tmp/" in path_str:
+        return False
+    if HOME_IGNORED_RE.match(normalized):
+        return True
+    home_str = str(home if home is not None else Path.home()).rstrip("/")
+    if home_str and normalized.startswith(home_str + "/"):
+        rel = normalized[len(home_str) + 1 :]
+        for prefix in HOME_IGNORED_REL_PREFIXES:
+            if rel == prefix or rel.startswith(prefix + "/"):
+                return True
+    return False
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
@@ -40,22 +62,49 @@ class T3ThreadInfo:
 
 
 class T3WorkspaceIndex:
-    """Read-only lookup from provider native conversation/session ID to T3 thread metadata."""
+    """Read-only lookup between provider native conversation/session IDs and T3 thread metadata."""
 
     def __init__(self, by_conv_id: dict[str, T3ThreadInfo] | None = None):
         self._by_conv_id: dict[str, T3ThreadInfo] = dict(by_conv_id) if by_conv_id else {}
+        by_thread_id: dict[str, list[str]] = {}
+        for conv_id, info in self._by_conv_id.items():
+            if conv_id and info.thread_id:
+                bucket = by_thread_id.setdefault(info.thread_id, [])
+                if conv_id not in bucket:
+                    bucket.append(conv_id)
+        self._by_thread_id: dict[str, tuple[str, ...]] = {
+            tid: tuple(cids) for tid, cids in by_thread_id.items()
+        }
 
     def lookup(self, conv_id: str) -> T3ThreadInfo | None:
         return self._by_conv_id.get(conv_id)
+
+    def native_ids_for_thread(self, thread_id: str) -> tuple[str, ...]:
+        return self._by_thread_id.get(thread_id, ())
+
+    def session_aliases(self) -> dict[str, tuple[str, ...]]:
+        """Return bidirectional thread_id <-> nativeId aliases for LaneIndex session matching."""
+        aliases: dict[str, list[str]] = {}
+        for thread_id, native_ids in self._by_thread_id.items():
+            for native_id in native_ids:
+                if native_id == thread_id:
+                    continue
+                t_bucket = aliases.setdefault(thread_id, [])
+                if native_id not in t_bucket:
+                    t_bucket.append(native_id)
+                n_bucket = aliases.setdefault(native_id, [])
+                if thread_id not in n_bucket:
+                    n_bucket.append(thread_id)
+        return {k: tuple(v) for k, v in aliases.items()}
 
     @classmethod
     def from_sqlite(
         cls,
         db_path: Path,
         *,
-        providers: tuple[str, ...] = ("antigravity",),
+        providers: tuple[str, ...] | None = ("antigravity",),
     ) -> T3WorkspaceIndex:
-        if not providers or not db_path.is_file():
+        if (providers is not None and not providers) or not db_path.is_file():
             return cls()
         conn: sqlite3.Connection | None = None
         try:
@@ -86,13 +135,19 @@ class T3WorkspaceIndex:
                 )
                 threads[thread_id] = (workspace, is_subagent)
 
-            placeholders = ", ".join("?" for _ in providers)
+            if providers is None:
+                provider_rows = conn.execute(
+                    "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads"
+                )
+            else:
+                placeholders = ", ".join("?" for _ in providers)
+                provider_rows = conn.execute(
+                    "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads "
+                    f"WHERE provider IN ({placeholders})",
+                    providers,
+                )
             by_conv_id: dict[str, T3ThreadInfo] = {}
-            for thread_id, payload_json in conn.execute(
-                "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads "
-                f"WHERE provider IN ({placeholders})",
-                providers,
-            ):
+            for thread_id, payload_json in provider_rows:
                 if not isinstance(thread_id, str) or not thread_id:
                     continue
                 payload = _parse_json_dict(payload_json)
@@ -116,6 +171,20 @@ class T3WorkspaceIndex:
             if conn is not None:
                 with contextlib.suppress(sqlite3.Error):
                     conn.close()
+
+
+def load_t3_session_aliases(
+    home: Path | None = None,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Return bidirectional T3 thread_id <-> provider nativeId aliases from read-only statev2.sqlite."""
+    resolved = (
+        db_path
+        if db_path is not None
+        else (home or Path.home()).expanduser() / ".t3" / "userdata" / "statev2.sqlite"
+    )
+    return T3WorkspaceIndex.from_sqlite(resolved, providers=None).session_aliases()
 
 
 def resolve_t3_db_path(

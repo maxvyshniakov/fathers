@@ -18,7 +18,7 @@ from ..schema import (
     format_timestamp,
     parse_timestamp,
 )
-from .t3 import SUBAGENT_HEADER_RE, T3ThreadInfo, T3WorkspaceIndex, resolve_t3_db_path
+from .t3 import SUBAGENT_HEADER_RE, T3ThreadInfo, T3WorkspaceIndex, is_ignored_path, resolve_t3_db_path
 
 CODEX_T3_PROVIDERS: tuple[str, ...] = ("codex",)
 ROLLOUT_ID_RE = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)$")
@@ -150,6 +150,8 @@ class CodexAdapter:
         t3_info = _lookup_t3(session_id)
         if t3_info is not None:
             agent_role = "subagent" if t3_info.is_subagent else "main"
+            if not cwd and t3_info.workspace and not is_ignored_path(t3_info.workspace, home=self._home):
+                cwd = t3_info.workspace
         else:
             raw_agent_role = cursor.get("agent_role")
             agent_role = (
@@ -191,6 +193,8 @@ class CodexAdapter:
                 t3_info = _lookup_t3(session_id)
                 if t3_info is not None:
                     agent_role = "subagent" if t3_info.is_subagent else "main"
+                    if not cwd and t3_info.workspace and not is_ignored_path(t3_info.workspace, home=self._home):
+                        cwd = t3_info.workspace
                 continue
 
             if rec_type == "turn_context":
