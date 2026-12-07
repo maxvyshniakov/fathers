@@ -1121,15 +1121,23 @@ def _read_external_report(
             raise LaneUsageError("--record without a report FILE requires --verdict approve|changes_requested")
         text, findings = _verdict_report(given, meta, tip=expected_tip, tree=expected_tree)
         return text, findings, meta
-    path = Path(report_path)
-    if not path.is_file():
-        raise LaneError(f"--record {report_path}: file does not exist")
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise LaneError(f"--record {report_path}: could not read UTF-8 report ({error})") from None
-    if not text.strip():
-        raise LaneError(f"--record {report_path}: report file is empty")
+    if report_path == "-":
+        try:
+            text = sys.stdin.read()
+        except (OSError, UnicodeDecodeError) as error:
+            raise LaneError(f"--record -: could not read UTF-8 report from stdin ({error})") from None
+        if not text.strip():
+            raise LaneError("--record -: report from stdin is empty")
+    else:
+        path = Path(report_path)
+        if not path.is_file():
+            raise LaneError(f"--record {report_path}: file does not exist")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            raise LaneError(f"--record {report_path}: could not read UTF-8 report ({error})") from None
+        if not text.strip():
+            raise LaneError(f"--record {report_path}: report file is empty")
     findings = reviewer.parse_findings(text, strict=True)
     report_tip, report_tree = reviewer.parse_report_metadata(text)
     if report_tip and expected_tip and not expected_tip.startswith(report_tip) and report_tip != expected_tip:
@@ -1182,7 +1190,11 @@ def _record_external_review(
     text, findings, meta = _read_external_report(
         report_path, alias, store.project, expected_tip=tip, expected_tree=tree, given=given,
     )
-    source_file = str(Path(report_path).resolve()) if isinstance(report_path, str) and report_path else None
+    source_file = (
+        str(Path(report_path).resolve())
+        if isinstance(report_path, str) and report_path and report_path != "-"
+        else None
+    )
     reviews = store.reviews_dir
     reviews.mkdir(parents=True, exist_ok=True)
     output_name = f"{label}.{meta['reviewer']}.md" if merge_panel else f"{label}.md"
@@ -1263,7 +1275,11 @@ def _record_external_delta_review(
     text, findings, meta = _read_external_report(
         report_path, alias, store.project, expected_tip=landed_tip, expected_tree=tree, given=given,
     )
-    source_file = str(Path(report_path).resolve()) if isinstance(report_path, str) and report_path else None
+    source_file = (
+        str(Path(report_path).resolve())
+        if isinstance(report_path, str) and report_path and report_path != "-"
+        else None
+    )
     reviews = store.reviews_dir
     reviews.mkdir(parents=True, exist_ok=True)
     output = reviews / f"{lane_id}.delta.md"

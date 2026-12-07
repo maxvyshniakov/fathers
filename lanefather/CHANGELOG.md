@@ -8,6 +8,14 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `lanefather review --record -` reads an external review report with its fenced JSON `findings` block directly from
+  stdin (applying the same strict parsing, `tip`/`tree` binding, and `--verdict` checks as a report file, with
+  `source_file: null`) so delegated reviews need no temporary file on disk.
+
+- `lanefather promote` post-publish `prune_landed` now skips older `landed` lanes whose merge commit was already an
+  ancestor of every promoted target branch before the run started, preventing unrelated historical `done refused`
+  warnings and repeated `gh` lookups on every subsequent `promote`.
+
 - `lanefather start --specifier-session ID` (and `specifier_session` in `queue.toml`) records the specifier run's
   session/thread ID or `t3-thread://v2/...` URI verbatim at `record["specifier"]["session"]` (omitted when unset,
   validated on exit 2, attachable on `start <id> --create` when a planned lane already carries a specifier note, and

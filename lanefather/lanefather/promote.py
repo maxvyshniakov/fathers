@@ -272,6 +272,7 @@ class PromoteRun:
     record: dict[str, Any] | None = None
     step_evidence: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
     exempt_lanes: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    previous_heads: dict[str, str] = field(default_factory=dict[str, str])
 
 
 def substitute(text: str, values: dict[str, str]) -> str:
@@ -646,6 +647,7 @@ def step_publish_refs(run: PromoteRun) -> int:
                 raise LaneError(f"promote refused: local {branch} has commits that are not in {run.sha[:10]}:\n"
                                 f"{foreign}\n{way_out[0].upper() + way_out[1:]}. Nothing was pushed")
             moves.append((branch, old))
+        run.previous_heads = {branch: old for branch, old in moves if old}
         if not run.no_push:
             refspecs = [f"{run.sha}:refs/heads/{branch}" for branch in run.branches]
             print(f"lane: pushing {run.sha[:10]} {run.subject!r} to {run.remote} {' and '.join(run.branches)}",
@@ -701,6 +703,8 @@ def step_prune_landed(run: PromoteRun) -> None:
     pruned = 0
     released = 0
     refused_count = 0
+    prev_shas = [sha for sha in run.previous_heads.values() if sha]
+    all_branches_had_head = bool(prev_shas) and len(prev_shas) == len(run.branches)
     for record in state.of_project(run.store.lanes(), run.common):
         if not lifecycle.awaiting_done(record) or done.kept(record):
             continue
@@ -710,6 +714,12 @@ def step_prune_landed(run: PromoteRun) -> None:
         if not isinstance(merge, str) or not merge:
             continue
         if not git_ok(run.cwd, "merge-base", "--is-ancestor", merge, run.sha):
+            continue
+        # Skip older lanes that were already on every promoted branch before this run started;
+        # `done --finished` / `gc` handle historical cleanup without spamming unrelated promotes.
+        if all_branches_had_head and all(
+            git_ok(run.cwd, "merge-base", "--is-ancestor", merge, old) for old in prev_shas
+        ):
             continue
         lane_id = str(record["id"])
         try:

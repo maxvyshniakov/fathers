@@ -3,8 +3,10 @@
 like a review lanefather ran, without `--force-reason`."""
 from __future__ import annotations
 
+import io
 import json
 from typing import Any
+from unittest import mock
 
 from support import LaneCase
 
@@ -223,3 +225,36 @@ class RecordVerdictTests(LaneCase):
             ("ext-a", "approve", "https://x/1"),
             ("ext-b", "changes_requested", "https://x/2"),
         ])
+
+    def test_record_from_stdin_reads_report_without_temp_file(self) -> None:
+        self.git(self.repo, "branch", "dev")
+        worktree = self.created("s", "lib/**")
+        tip = self.commit(worktree, {"lib/api.txt": "foo\nstdin\n"})
+        self.lane("check", "s")
+
+        # Empty stdin is refused.
+        with mock.patch("sys.stdin", io.StringIO("   \n")):
+            empty = self.lane("review", "s", "--record", "-", "--reviewer", "claude-fable-5-2",
+                              "--verdict", "approve", ok=False, process=False)
+        self.assertIn("report from stdin is empty", empty)
+        self.assertFalse((self.state / "s.review.json").exists())
+
+        # Missing fenced JSON block is still refused on stdin.
+        with mock.patch("sys.stdin", io.StringIO("Looks fine, no JSON block.\n")):
+            bad = self.lane("review", "s", "--record", "-", "--reviewer", "claude-fable-5-2",
+                            "--verdict", "approve", ok=False, process=False)
+        self.assertIn("JSON", bad)
+
+        # Valid fenced JSON report from stdin records on a full-class lane with source_file=None.
+        payload = f'Clean.\n\n```json\n{{"tip": "{tip}", "findings": []}}\n```\n'
+        with mock.patch("sys.stdin", io.StringIO(payload)):
+            out = self.lane("review", "s", "--record", "-", "--reviewer", "claude-fable-5-2",
+                            "--verdict", "approve", "--ref", REF, "--note", "stdin review", process=False)
+        self.assertIn("by claude-fable-5-2", out)
+        self.assertIn("0 findings", out)
+        rev = self.review("s")
+        self.assertEqual((rev["status"], rev["recorded"], rev["verdict"], rev["ref"], rev["findings"]),
+                         ("finished", True, "approve", REF, []))
+        self.assertIsNone(rev["source_file"])
+        self.assertEqual(rev["tip"], tip)
+        self.assertIn("Clean.", (self.state / "reviews" / "s.md").read_text())

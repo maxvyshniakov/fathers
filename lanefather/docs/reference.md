@@ -226,8 +226,9 @@ landed tip on a landed one), so `land`, `promote`, `done`, `findings`, `show`, `
 and need no `--force-reason`; a later commit makes it stale under the same rules (above), and replacing a stale one
 takes `--force-reason`, logged.
 
-- With `FILE`, the report's JSON `findings` block is parsed strictly, and its optional `tip`/`tree` must match. On
-  `full` and `double` lanes, `FILE` is required unless `--force-reason` is passed (logged).
+- With `FILE` (or `-` to read the report from stdin), the report's JSON `findings` block is parsed strictly, and its
+  optional `tip`/`tree` must match. On `full` and `double` lanes, `FILE` (or `-`) is required unless `--force-reason`
+  is passed (logged).
 - Without `FILE` (on `none`/`evidence` lanes, overall reviews, or with `--force-reason` on `full`/`double` lanes),
   `--verdict` is the review: `approve` records no findings; `changes_requested` records one P1 finding whose title is
   the first line of `--note` (required) and whose detail is the note and `--ref`. It holds the gate until it is marked

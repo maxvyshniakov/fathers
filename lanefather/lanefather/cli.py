@@ -492,8 +492,8 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.add_argument("--compare", action="store_true",
                    help="each reviewer's findings side by side with their marks (fixed or rejected)")
     p.add_argument("--record", metavar="FILE", nargs="?", const=True,
-                   help="record a review performed outside lanefather (requires --reviewer): its report FILE "
-                        "(required on full/double lanes unless --force-reason is passed), or with --verdict alone")
+                   help="record a review performed outside lanefather (requires --reviewer): its report FILE or '-' "
+                        "for stdin (required on full/double lanes unless --force-reason is passed), or --verdict alone")
     p.add_argument("--verdict", choices=review.RECORD_VERDICTS,
                    help="with --record: approve (no findings) or changes_requested (one blocking finding, --note); "
                         "with a FILE, checked against its findings")

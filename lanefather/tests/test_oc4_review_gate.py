@@ -332,6 +332,27 @@ class OC4PreLandReviewAndPromotePruneTests(LaneCase):
         ]
         self.assertTrue(refused_events, "expected lane.done_refused event when unattended prune refuses")
 
+        # Promoting a later unrelated lane onto dev must not re-attempt or re-spam the older
+        # already-promoted lane whose merge was already an ancestor of dev before this run.
+        wt2 = self.created("fresh", "lib/fresh.txt")
+        self.commit(wt2, {"lib/fresh.txt": "fresh commit\n"})
+        self.lane("check", "fresh")
+        self.lane("review", "fresh", "--record", str(self._clean_report("fresh.md")), "--reviewer", "carbon")
+        self.lane("land", "fresh", "--keep")
+        self.lane("keep", "fresh", "--off")
+
+        sha2 = self.tip()
+        out2 = self.lane("promote", sha2, "--no-push", "--wait", "0")
+        self.assertIn(f"Promoted {sha2[:10]}", out2)
+        self.assertNotIn("dirty", out2)
+        self.assertEqual(self.record("fresh")["status"], "done")
+        self.assertEqual(self.record("dirty")["status"], "landed")
+        refused_after = [
+            e for e in self.events_of("lane.done_refused")
+            if e.get("subject", {}).get("id") == "dirty"
+        ]
+        self.assertEqual(len(refused_after), len(refused_events))
+
     def test_fileless_force_reason_on_double_lane_and_combined_override_reasons(self) -> None:
         wt = self.created("dbl", "lib/dbl.txt", "--review", "double")
         self.commit(wt, {"lib/dbl.txt": "double lane\n"})
