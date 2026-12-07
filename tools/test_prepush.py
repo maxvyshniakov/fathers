@@ -78,8 +78,11 @@ class PushTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.root)], check=True)
         (self.root / "tools").mkdir()
         (self.root / ".githooks").mkdir()
+        (self.root / "common" / "fathers_common").mkdir(parents=True)
         for name in ("verify.py", "prepush.py"):
             shutil.copy(ROOT / "tools" / name, self.root / "tools" / name)
+        for name in ("__init__.py", "worktrees.py"):
+            shutil.copy(ROOT / "common" / "fathers_common" / name, self.root / "common" / "fathers_common" / name)
         shutil.copy(ROOT / ".githooks/pre-push", self.root / ".githooks/pre-push")
         (self.root / "tools/checks.py").write_text(STUB)
         (self.root / "verdict").write_text("pass\n")
@@ -256,6 +259,16 @@ class PushTests(unittest.TestCase):
         loop_admin.mkdir()
         (loop_admin / "gitdir").write_text(f"{loop_dir / 'wt' / '.git'}\n", encoding="utf-8")
 
+        # (e) Stale fathers-pre-push-* entry whose gitdir is a FIFO (must skip via lstat without blocking).
+        fifo_admin = worktrees_dir / "fathers-pre-push-fifo"
+        fifo_admin.mkdir()
+        os.mkfifo(fifo_admin / "gitdir")
+
+        # (f) Stale fathers-pre-push-* entry with a relative gitdir path.
+        rel_admin = worktrees_dir / "fathers-pre-push-rel"
+        rel_admin.mkdir()
+        (rel_admin / "gitdir").write_text("../../../../fathers-pre-push-rel/.git\n", encoding="utf-8")
+
         # Valid stale target entry that should be cleaned when passed as target.
         done_target = base_dir / "fathers-pre-push-done"
         done_admin = worktrees_dir / "fathers-pre-push-done"
@@ -268,17 +281,26 @@ class PushTests(unittest.TestCase):
         self.assertTrue(locked.is_dir())
         self.assertTrue(symlinked.is_dir())
         self.assertTrue(loop_admin.is_dir())
+        self.assertTrue(fifo_admin.is_dir())
+        self.assertFalse(rel_admin.exists())
         self.assertFalse(done_admin.exists())
 
-        # Re-create done_admin and exercise target mode with all guarded entries still present.
+        # Re-create done_admin and rel_admin and exercise target mode with all guarded entries still present.
         done_admin.mkdir()
         (done_admin / "gitdir").write_text(f"{done_target / '.git'}\n", encoding="utf-8")
+        rel_target = base_dir / "fathers-pre-push-rel"
+        rel_admin.mkdir()
+        (rel_admin / "gitdir").write_text("../../../../fathers-pre-push-rel/.git\n", encoding="utf-8")
         prepush._clean_prepush_worktree_entries(self.root, env, target=done_target)
         self.assertTrue(ext.is_dir())
         self.assertTrue(locked.is_dir())
         self.assertTrue(symlinked.is_dir())
         self.assertTrue(loop_admin.is_dir())
+        self.assertTrue(fifo_admin.is_dir())
+        self.assertTrue(rel_admin.is_dir())
         self.assertFalse(done_admin.exists())
+        prepush._clean_prepush_worktree_entries(self.root, env, target=rel_target)
+        self.assertFalse(rel_admin.exists())
 
 
 def _pending(root: Path, env: dict[str, str], sha: str) -> set[str] | None:

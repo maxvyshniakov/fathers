@@ -3,6 +3,7 @@ that keep one (dirty, unique commits, ignored files, a nested repository, a proc
 the owner's end, and the sweep's pass over unowned worktrees with its dry run and `git worktree prune`."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import sys
 import time
 from typing import Any
 import unittest
+from unittest import mock
 
 from support import ROOT, Case, eventcheck
 
@@ -870,6 +872,75 @@ class SweepTests(WorktreeCase):
         self.assertTrue((admin_root / "claude-missing").is_dir(), "known=False must protect .claude/worktrees/*")
         self.assertTrue(sym_admin.is_dir(), "symlinked gitdir must not be pruned")
         self.assertTrue(dotdot_admin.is_dir(), "live symlink/.. external worktree must not be pruned")
+
+    def test_prune_stale_worktrees_guards_dangling_lock_non_utf8_eloop_dry_run_and_rmtree_error(self) -> None:
+        """fathers#300: dangling-symlink locked, non-UTF-8 gitdir, ELOOP external entry (0 lexists probes),
+        dry_run/live report parity, and rmtree failure -> notes parity."""
+        managed_root = self.repo / ".codex" / "worktrees"
+        managed_root.mkdir(parents=True, exist_ok=True)
+        admin_root = self.repo / ".git" / "worktrees"
+        admin_root.mkdir(parents=True, exist_ok=True)
+
+        # Dangling-symlink locked entry under managed root must be preserved.
+        locked_admin = admin_root / "01-locked"
+        locked_admin.mkdir()
+        (locked_admin / "gitdir").write_text(f"{managed_root / 'gone-locked' / '.git'}\n", encoding="utf-8")
+        (locked_admin / "locked").symlink_to(self.tmp / "missing-lock-target")
+
+        # Non-UTF-8 gitdir entry under external path must be skipped cleanly.
+        non_utf8_admin = admin_root / "02-non-utf8"
+        non_utf8_admin.mkdir()
+        (non_utf8_admin / "gitdir").write_bytes(b"/tmp/wt-\xff/.git\n")
+
+        # Self-referential symlink directory outside managed roots: must never be probed with lexists.
+        loop_dir = self.tmp / "loop"
+        loop_dir.symlink_to(loop_dir)
+        loop_wt = f"{loop_dir}/ext-wt"
+        loop_admin = admin_root / "03-loop"
+        loop_admin.mkdir()
+        (loop_admin / "gitdir").write_text(f"{loop_wt}/.git\n", encoding="utf-8")
+
+        # Valid stale managed entry.
+        stale_admin = admin_root / "04-stale"
+        stale_admin.mkdir()
+        (stale_admin / "gitdir").write_text(f"{managed_root / 'gone-stale' / '.git'}\n", encoding="utf-8")
+
+        probed: list[str] = []
+        real_lexists = os.path.lexists
+
+        def spy_lexists(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> bool:
+            probed.append(os.fsdecode(path))
+            return real_lexists(path)
+
+        lanes = worktrees.Lanes([], known=True)
+        with mock.patch("os.path.lexists", side_effect=spy_lexists):
+            dry_pruned, dry_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+                str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=True,
+            )
+        expected_line = f"{self.repo}: Removing worktrees/04-stale: gitdir file points to non-existent location"
+        self.assertEqual([expected_line], dry_pruned)
+        self.assertEqual([], dry_notes)
+        self.assertNotIn(loop_wt, probed)
+        self.assertTrue(stale_admin.is_dir(), "dry_run must not remove admin dir")
+
+        boom = PermissionError(errno.EACCES, "denied")
+        with mock.patch("shutil.rmtree", side_effect=boom):
+            err_pruned, err_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+                str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=False,
+            )
+        self.assertEqual([], err_pruned)
+        self.assertEqual([f"{self.repo}: cannot prune worktrees/04-stale: {boom}"], err_notes)
+        self.assertTrue(stale_admin.is_dir())
+
+        live_pruned, live_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+            str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=False,
+        )
+        self.assertEqual(dry_pruned, live_pruned)
+        self.assertEqual([], live_notes)
+        self.assertFalse(stale_admin.exists())
+        self.assertTrue(locked_admin.is_dir())
+        self.assertTrue(non_utf8_admin.is_dir())
+        self.assertTrue(loop_admin.is_dir())
 
 
 if __name__ == "__main__":

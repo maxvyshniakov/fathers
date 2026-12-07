@@ -24,7 +24,9 @@ standalone; in a checkout, symlinks expose the same `fathers_common/` directory 
   - `installer.py`: shared release installer primitives (interpreter validation, Git checkout/dirty checks, source
     digests, immutable release staging, atomic symlink switching, and rollback-safe wrapper swapping).
   - `worktrees.py`: shared `git -c core.quotePath=false worktree list --porcelain -z` parser (`PORCELAIN_Z_ARGS`,
-    `PorcelainWorktree`, `parse_worktree_porcelain_z`) used by Spawnfather and Lanefather (`fathers#283`).
+    `PorcelainWorktree`, `parse_worktree_porcelain_z`, `fathers#283`) and scoped `.git/worktrees/<admin>` pruner
+    (`prune_worktree_admin_entries`, `prune_worktree_admin_for_paths`, `worktree_target_predicate`, `fathers#300`)
+    used by Spawnfather, Lanefather, and `tools/prepush.py`.
 - `eventcheck.py`: standalone validator for the shared event schema, version 1. Every package's tests check their
   `events.jsonl` with it in strict mode.
 - `cliconvention.py`: conformance harness for [docs/cli.md](../docs/cli.md).

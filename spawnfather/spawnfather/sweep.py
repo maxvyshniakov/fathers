@@ -29,11 +29,12 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import stat
 import sys
 import time
 from typing import Any
+
+from fathers_common.worktrees import prune_worktree_admin_entries
 
 from . import browser as _browser
 from . import cpu as _cpu
@@ -263,59 +264,34 @@ def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str],
     `git worktree prune` so broken symlinks and external unlocked missing worktrees stay intact (fathers#286)."""
     if not common:
         return [], []
-    worktrees_dir = Path(common) / "worktrees"
-    if worktrees_dir.is_symlink() or not worktrees_dir.is_dir():
-        return [], []
     real_main = os.path.realpath(main)
     managed_roots = (
         os.path.join(real_main, ".claude", "worktrees"),
         os.path.join(real_main, ".codex", "worktrees"),
     )
-    pruned: list[str] = []
-    notes: list[str] = []
-    try:
-        admins = sorted(worktrees_dir.iterdir())
-    except OSError:
-        return [], []
-    for admin in admins:
-        if admin.is_symlink() or not admin.is_dir():
-            continue
-        locked = admin / "locked"
-        if locked.is_symlink() or locked.exists():
-            continue
-        gitdir_file = admin / "gitdir"
-        if gitdir_file.is_symlink() or not gitdir_file.is_file():
-            continue
+
+    def is_managed_unowned(_admin_name: str, wt_path: str) -> bool:
+        if not any(marker in wt_path for marker in WORKTREES):
+            return False
+        wt_p = Path(wt_path)
+        parent = os.fsdecode(wt_p.parent)
         try:
-            raw = os.fsdecode(gitdir_file.read_bytes()).rstrip("\r\n")
+            real_parent = os.path.realpath(parent)
         except OSError:
-            continue
-        if not raw or "\n" in raw or "\r" in raw or "\x00" in raw:
-            continue
-        gitdir_path = Path(raw) if os.path.isabs(raw) else (admin / raw)
-        if gitdir_path.name != ".git" or gitdir_path.parent.name in ("", ".", ".."):
-            continue
-        worktree_path = str(gitdir_path.parent)
-        if os.path.lexists(worktree_path):
-            continue  # existing worktree or broken symlink: never prune
-        parent = str(gitdir_path.parent.parent)
-        if not os.path.isdir(parent):
-            continue  # missing/unmounted parent volume: never prune
-        real_parent = os.path.realpath(parent)
+            return False
         if not any(real_parent == root or real_parent.startswith(root + "/") for root in managed_roots):
-            continue  # external worktree outside managed agent roots: never prune
-        resolved_wt = os.path.join(real_parent, gitdir_path.parent.name)
-        if f"worktree:{resolved_wt}" in owned or f"worktree:{worktree_path}" in owned:
-            continue
-        if lanes.holds(resolved_wt) or lanes.holds(worktree_path):
-            continue
-        if not dry_run:
-            try:
-                shutil.rmtree(admin)
-            except OSError as error:
-                notes.append(f"{main}: cannot prune worktrees/{admin.name}: {error}")
-                continue
-        pruned.append(f"{main}: Removing worktrees/{admin.name}: gitdir file points to non-existent location")
+            return False
+        if not os.path.isdir(parent):
+            return False
+        resolved_wt = os.path.join(real_parent, wt_p.name)
+        if f"worktree:{resolved_wt}" in owned or f"worktree:{wt_path}" in owned:
+            return False
+        return not (lanes.holds(resolved_wt) or lanes.holds(wt_path))
+
+    res = prune_worktree_admin_entries(common, is_managed_unowned, dry_run=dry_run)
+    pruned = [f"{main}: Removing worktrees/{p.admin_name}: gitdir file points to non-existent location"
+              for p in res.pruned]
+    notes = [f"{main}: cannot prune worktrees/{e.admin_name}: {e.error}" for e in res.errors]
     return pruned, notes
 
 
