@@ -964,6 +964,25 @@ class ParkAndAbandonTests(LaneCase):
         self.lane("abandon", "kb", "--reason", "done", "--keep-branch", "park/kb")
         self.assertEqual(self.git(self.repo, "rev-parse", "refs/heads/park/kb"), tip)
 
+    def test_abandon_keep_branch_and_park_restore_ref_with_older_spawnfather(self):
+        self.env["FAKE_SPAWNFATHER_NO_KEEP_BRANCH"] = "1"
+
+        # 1. abandon --keep-branch when kept_ref is checked out in the worktree under older Spawnfather.
+        wt_a = pathlib.Path(self.created("old-ab", "lib/a.txt"))
+        tip_a = self.commit(wt_a, {"lib/a.txt": "unmerged old abandon\n"})
+        self.git(wt_a, "checkout", "-q", "-b", "wip/old-ab")
+        self.lane("abandon", "old-ab", "--reason", "defer", "--keep-branch", "wip/old-ab")
+        self.assertFalse(wt_a.exists())
+        self.assertEqual(tip_a, self.git(self.repo, "rev-parse", "--verify", "refs/heads/wip/old-ab"))
+
+        # 2. park when park/<id> is checked out in the worktree under older Spawnfather.
+        wt_b = pathlib.Path(self.created("old-pk", "lib/b.txt"))
+        tip_b = self.commit(wt_b, {"lib/b.txt": "unmerged old park\n"})
+        self.git(wt_b, "checkout", "-q", "-b", "park/old-pk")
+        self.lane("park", "old-pk", "--reason", "pause")
+        self.assertFalse(wt_b.exists())
+        self.assertEqual(tip_b, self.git(self.repo, "rev-parse", "--verify", "refs/heads/park/old-pk"))
+
     def test_park_refuses_diverged_existing_park_branch_and_start_refuses_parked_id(self):
         wt = pathlib.Path(self.created("pk", "lib/**"))
         tip = self.commit(wt, {"lib/api.txt": "foo\nnew work\n"})

@@ -108,6 +108,7 @@ class Project:
                 records = [r for r in all_records if not lifecycle.finished(r)]
                 entries = worktree_list(self._root)
                 removed: set[str] = set()
+                prunable_entries: list[dict[str, str]] = []
                 pruned: set[str] = set()
                 live_candidates: list[dict[str, str]] = []
                 main_real = os.path.realpath(self._root)
@@ -127,18 +128,29 @@ class Project:
                         for candidate in (path, listed_anchor)
                     ):
                         continue
-                    if _unlocked_prunable(entry):
-                        if self._invoked_from == path or self._invoked_from.startswith(path + "/"):
-                            continue
+                    if _unlocked_prunable(entry) and self._prunable_eligible(entry, records):
+                        prunable_entries.append(entry)
                         pruned.add(path)
                     else:
                         live_candidates.append(entry)
-                if pruned and not dry_run:
-                    try:
-                        git(self._root, "worktree", "prune")
-                    except LaneError as error:
-                        result.errors.append(str(error))
-                        pruned.clear()
+                if prunable_entries and not dry_run:
+                    actually_pruned: set[str] = set()
+                    for entry in prunable_entries:
+                        path = entry["path"]
+                        current = next((w for w in worktree_list(self._root) if w["path"] == path), None)
+                        if current is None:
+                            actually_pruned.add(path)
+                            continue
+                        if not (_unlocked_prunable(current) and self._prunable_eligible(current, records)):
+                            continue
+                        target = current.get("listed", path)
+                        try:
+                            git(self._root, "worktree", "remove", "--force", "--", target)
+                        except LaneError as error:
+                            result.errors.append(f"{path}: {error}")
+                            continue
+                        actually_pruned.add(path)
+                    pruned = actually_pruned
                 for entry in live_candidates:
                     path = entry["path"]
                     reason = self._keep(entry, targets, records, ignore_paths=pruned)
@@ -416,6 +428,20 @@ class Project:
                 result.errors.append(f"lane {record['id']}: {error}")
                 continue
             result.removed.append({"kind": "lane", "path": record["id"]})
+
+    def _prunable_eligible(self, entry: dict[str, str], records: list[state.Record]) -> bool:
+        """Whether an unlocked prunable worktree entry passes [gc] collection, protection, and lane-ownership guards."""
+        path, branch = entry["path"], entry.get("branch", "")
+        if self._invoked_from == path or self._invoked_from.startswith(path + "/"):
+            return False
+        if not (self._dir_collected(path) or self._branch_collected(branch)):
+            return False
+        if branch in self._settings.promoted or branch.startswith("integrate/"):
+            return False
+        return not any(
+            os.path.realpath(r.get("worktree") or "/") == path or (branch and r.get("branch") == branch)
+            for r in records
+        )
 
     def _keep(
         self,

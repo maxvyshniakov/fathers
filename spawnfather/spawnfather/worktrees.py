@@ -477,7 +477,20 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         return f"locked: {held}"
 
     def other_worktree() -> str | None:
-        other = next((str(e.get("path")) for e in entries if str(e.get("path")).startswith(path + "/")), None)
+        other = next(
+            (
+                str(e.get("path"))
+                for e in entries
+                if str(e.get("path")).startswith(path + "/")
+                and not (
+                    e.get("prunable")
+                    and not e.get("locked")
+                    and not os.path.lexists(str(e.get("listed") or e.get("path") or ""))
+                    and not os.path.lexists(str(e.get("path") or ""))
+                )
+            ),
+            None,
+        )
         return f"it holds the worktree {other}" if other else None
 
     def repository() -> str | None:

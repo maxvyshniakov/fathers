@@ -418,6 +418,26 @@ class MoreGuardTests(WorktreeCase):
         self.commit(extra, "e3-after-squash.txt")
         self.assertEqual("commits not in origin/main", self.refusal(extra))
 
+    def test_other_worktree_skips_unlocked_absent_prunable_nested_but_keeps_locked_or_symlink(self):
+        outer = self.worktree("outer", "outer")
+        inner = outer / "nested-wt"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "inner", str(inner), "main")
+        self.assertIn("holds the worktree", self.refusal(outer) or "")
+
+        # Removing the unlocked nested directory makes it prunable and absent: outer is no longer blocked.
+        shutil.rmtree(inner)
+        self.assertIsNone(self.refusal(outer))
+
+        # Replacing the absent path with a broken symlink blocks outer again.
+        inner.symlink_to(self.tmp / "nonexistent-target")
+        self.assertIn("holds the worktree", self.refusal(outer) or "")
+        inner.unlink()
+        self.assertIsNone(self.refusal(outer))
+
+        # Locking the absent prunable nested worktree blocks outer again.
+        self.git(self.repo, "worktree", "lock", "--reason", "keep", str(inner))
+        self.assertIn("holds the worktree", self.refusal(outer) or "")
+
         # 3. Merge commit in target..HEAD: refused even when squashed cleanly into origin/main.
         side = self.worktree("side-sq", "side-sq")
         self.commit(side, "s1.txt")
