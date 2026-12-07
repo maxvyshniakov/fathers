@@ -99,11 +99,18 @@ class Project:
             if not targets:
                 result.kept.append({"path": self._root, "reason": "no merge target refs"})
             else:
+                keep_branch_supported = (
+                    self._spawnfather is not None and self._spawnfather.supports_reap("keep-branch")
+                )
                 self._proof = lifetimes.Evidence(bases=tuple(targets), disposable=self._settings.gc_disposable,
-                                                 stop_inside=lifetimes.stop_inside(self._settings))
+                                                 stop_inside=lifetimes.stop_inside(self._settings),
+                                                 keep_branch=keep_branch_supported)
                 records = [r for r in all_records if not lifecycle.finished(r)]
                 entries = worktree_list(self._root)
                 removed: set[str] = set()
+                prunable_entries: list[dict[str, str]] = []
+                pruned: set[str] = set()
+                live_candidates: list[dict[str, str]] = []
                 main_real = os.path.realpath(self._root)
                 state_real = os.path.realpath(self._store.directory)
                 candidate_roots = worktrees.gc_candidate_roots(
@@ -121,13 +128,42 @@ class Project:
                         for candidate in (path, listed_anchor)
                     ):
                         continue
-                    reason = self._keep(entry, targets, records)
+                    if _unlocked_prunable(entry) and self._prunable_eligible(entry, records):
+                        prunable_entries.append(entry)
+                        pruned.add(path)
+                    else:
+                        live_candidates.append(entry)
+                if prunable_entries and not dry_run:
+                    actually_pruned: set[str] = set()
+                    for entry in prunable_entries:
+                        path = entry["path"]
+                        current = next((w for w in worktree_list(self._root) if w["path"] == path), None)
+                        if current is None:
+                            actually_pruned.add(path)
+                            continue
+                        if not (_unlocked_prunable(current) and self._prunable_eligible(current, records)):
+                            continue
+                        target = current.get("listed", path)
+                        try:
+                            git(self._root, "worktree", "remove", "--force", "--", target)
+                        except LaneError as error:
+                            result.errors.append(f"{path}: {error}")
+                            continue
+                        actually_pruned.add(path)
+                    pruned = actually_pruned
+                for entry in live_candidates:
+                    path = entry["path"]
+                    reason = self._keep(entry, targets, records, ignore_paths=pruned)
                     if reason:
                         result.kept.append({"path": path, "reason": reason})
                         continue
                     # Read again immediately before removal: don't act on an earlier state snapshot if Git changed.
                     current = next((w for w in worktree_list(self._root) if w["path"] == path), None)
-                    reason = self._keep(current, targets, records) if current else "worktree disappeared"
+                    reason = (
+                        self._keep(current, targets, records, ignore_paths=pruned)
+                        if current
+                        else "worktree disappeared"
+                    )
                     if reason:
                         result.kept.append({"path": path, "reason": reason})
                         continue
@@ -141,8 +177,9 @@ class Project:
                         result.errors.append(f"{path}: {error}")
                         continue
                     removed.add(path)
-                in_use = {e.get("branch") for e in entries if e["path"] not in removed}
-                in_use.update(f"worktree-{os.path.basename(e['path'])}" for e in entries if e["path"] not in removed)
+                gone_paths = removed | pruned
+                in_use = {e.get("branch") for e in entries if e["path"] not in gone_paths}
+                in_use.update(f"worktree-{os.path.basename(e['path'])}" for e in entries if e["path"] not in gone_paths)
                 in_use.update(r.get("branch") for r in records)
                 for branch in git(self._root, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines():
                     if not self._branch_collected(branch) or branch in in_use:
@@ -392,7 +429,28 @@ class Project:
                 continue
             result.removed.append({"kind": "lane", "path": record["id"]})
 
-    def _keep(self, entry: dict[str, str], targets: list[str], records: list[state.Record]) -> str | None:
+    def _prunable_eligible(self, entry: dict[str, str], records: list[state.Record]) -> bool:
+        """Whether an unlocked prunable worktree entry passes [gc] collection, protection, and lane-ownership guards."""
+        path, branch = entry["path"], entry.get("branch", "")
+        if self._invoked_from == path or self._invoked_from.startswith(path + "/"):
+            return False
+        if not (self._dir_collected(path) or self._branch_collected(branch)):
+            return False
+        if branch in self._settings.promoted or branch.startswith("integrate/"):
+            return False
+        return not any(
+            os.path.realpath(r.get("worktree") or "/") == path or (branch and r.get("branch") == branch)
+            for r in records
+        )
+
+    def _keep(
+        self,
+        entry: dict[str, str],
+        targets: list[str],
+        records: list[state.Record],
+        *,
+        ignore_paths: set[str] | None = None,
+    ) -> str | None:
         path, branch = entry["path"], entry.get("branch", "")
         if self._invoked_from == path or self._invoked_from.startswith(path + "/"):
             return "the collector is running inside this worktree"
@@ -400,7 +458,12 @@ class Project:
             return "not a collected worktree: neither [gc] dirs nor [gc] branches names it"
         if branch in self._settings.promoted or branch.startswith("integrate/"):
             return f"it has {branch} checked out"
-        inside = next((w["path"] for w in worktree_list(self._root) if w["path"].startswith(path + "/")), None)
+        ignored = ignore_paths or set()
+        inside = next(
+            (w["path"] for w in worktree_list(self._root)
+             if w["path"] not in ignored and w["path"].startswith(path + "/")),
+            None,
+        )
         if inside:
             return f"it holds the worktree {inside}"
         if any(os.path.realpath(r.get("worktree") or "/") == path or r.get("branch") == branch for r in records):
@@ -440,6 +503,8 @@ class Project:
             return f"it holds a Git repository at {nested}"
         if self._spawnfather is None:
             return f"{lifetimes.INSTALL_HINT}; worktree use is unknown"
+        if branch and not self._branch_collected(branch) and not self._spawnfather.supports_reap("keep-branch"):
+            return f"{lifetimes.INSTALL_HINT}; older Spawnfather would delete branch {branch}"
         return None
 
     def _ignored(self, path: str) -> list[str]:
@@ -482,13 +547,25 @@ class Project:
         path = entry["path"]
         assert self._spawnfather is not None and self._proof is not None
         size = worktrees.size(path)
+        branch = entry.get("branch")
+        watch_branch = bool(
+            branch
+            and not dry_run
+            and not self._proof.keep_branch
+            and self._branch_collected(branch)
+            and git_ok(self._root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+        )
         reaped = self._spawnfather.remove_worktree(path, self._proof, dry_run=dry_run, reason="lanefather gc")
         if reaped.kept:
             raise Kept("; ".join(k.removeprefix(f"{path}: ").removeprefix("kept: ") for k in reaped.kept))
         left = reaped.stopped
-        result.removed.append({"kind": "worktree", "path": path, "branch": entry.get("branch"), "bytes": size,
+        result.removed.append({"kind": "worktree", "path": path, "branch": branch, "bytes": size,
                                "stopped": left})
         result.freed += size
+        if watch_branch and branch and not git_ok(
+            self._root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"
+        ):
+            result.removed.append({"kind": "branch", "path": branch})
         hook = self._settings.gc_after_remove
         if not dry_run and hook:
             project = str(self._settings.path.parent) if self._settings.path else self._root
@@ -509,6 +586,17 @@ class Project:
                     result.freed += report["freed"]
                 except ValueError as error:
                     result.errors.append(f"after_remove {path}: invalid cleanup report: {error}")
+
+
+def _unlocked_prunable(entry: dict[str, str]) -> bool:
+    """Whether a git worktree entry is prunable, unlocked, and absent on disk (never a symlink)."""
+    listed = entry.get("listed", entry["path"])
+    return (
+        bool(entry.get("prunable"))
+        and not entry.get("locked")
+        and not os.path.lexists(listed)
+        and not os.path.lexists(entry["path"])
+    )
 
 
 def upstream(targets: list[str]) -> list[str]:

@@ -5,6 +5,8 @@ import os
 import subprocess
 from typing import Any
 
+from fathers_common.worktrees import PORCELAIN_Z_ARGS, parse_worktree_porcelain_z
+
 from . import config
 from .errors import LaneError
 
@@ -58,29 +60,27 @@ def current_branch(worktree: Any) -> str:
 
 def worktree_list(cwd: Any) -> list[dict[str, str]]:
     result = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "worktree", "list", "--porcelain", "-z"],
+        ["git", *PORCELAIN_Z_ARGS],
         cwd=cwd, capture_output=True, text=True, env=_git_env(),
     )
     if result.returncode:
         raise LaneError(
-            f"git -c core.quotePath=false worktree list --porcelain -z in {cwd}: {result.stderr.strip()}"
+            f"git {' '.join(PORCELAIN_Z_ARGS)} in {cwd}: {result.stderr.strip()}"
         )
     entries: list[dict[str, str]] = []
-    entry: dict[str, str] = {}
-    for record in result.stdout.split("\0"):
-        if not record:
-            if entry:
-                entries.append(entry)
-            entry = {}
-        elif record.startswith("worktree "):
-            raw = record[len("worktree "):]
-            entry["listed"] = raw
-            entry["path"] = os.path.realpath(raw)
-        elif record.startswith("branch refs/heads/"):
-            entry["branch"] = record[len("branch refs/heads/"):]
-        elif record == "locked" or record.startswith("locked "):
-            entry["locked"] = record[len("locked "):] or "no reason given"
-    if entry:
+    for item in parse_worktree_porcelain_z(result.stdout):
+        entry: dict[str, str] = {
+            "listed": item.listed,
+            "path": os.path.realpath(item.listed),
+        }
+        if item.head:
+            entry["head"] = item.head
+        if item.branch is not None:
+            entry["branch"] = item.branch
+        if item.locked is not None:
+            entry["locked"] = item.locked or "no reason given"
+        if item.prunable is not None:
+            entry["prunable"] = item.prunable or "prunable"
         entries.append(entry)
     return entries
 

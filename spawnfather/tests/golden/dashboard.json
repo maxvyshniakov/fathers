@@ -75,6 +75,7 @@
       "disposable",
       "override",
       "stop-inside",
+      "keep-branch",
       "identity"
      ],
      "v": 1

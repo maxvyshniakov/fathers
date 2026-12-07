@@ -559,6 +559,14 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather gc` now prunes unlocked `prunable` worktree admin entries (`.git/worktrees/*`) whose directories under
+  candidate roots were removed externally (for example by T3 Code) before collecting merged `[gc] branches` such as
+  `t3/*`, with `--dry-run` parity, while never pruning locked missing worktrees or symlinks (fathers#284).
+- `lanefather gc` now passes `--keep-branch` to `spawnfather reap --worktree` when advertised in `lifetimes.reap`
+  (falling back safely on older Spawnfather installs by keeping worktrees on uncollected branches and reporting
+  collected branches removed during reap), so branches outside `[gc] branches` outlive their removed worktrees and
+  live `gc --json` matches `--dry-run`; `gitops.worktree_list` now shares `fathers_common.worktrees` with Spawnfather
+  (fathers#283).
 - Overall review fixes (`fathers#273`): narrowed `hooks/reference-transaction` to explicit session-identity variables;
   unified review exemption logic in `lanefather.review_class` across `land`, `review_gate`, `done`, and `stats`;
   enforced `active_families` in `lanefather.reviewer`; included `p0` counts in `stats` (JSON and text),

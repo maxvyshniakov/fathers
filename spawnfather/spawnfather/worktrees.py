@@ -57,6 +57,8 @@ import stat
 import time
 from typing import Any, NamedTuple
 
+from fathers_common.worktrees import PORCELAIN_Z_ARGS, parse_worktree_porcelain_z
+
 from . import procs as _procs
 from . import safety as _safety
 from .defaults import RESOURCE_TIMEOUT
@@ -73,15 +75,18 @@ LOCAL_BASES = ("refs/heads/main", "refs/heads/master", "refs/heads/dev")
 
 
 class Evidence:
-    """What the requester of a removal vouches for (fathers#171): `bases`, refs (or commits) its work may be merged
-    into besides origin's default branch; `disposable`, ignored-file patterns that may go besides DISPOSABLE;
-    `override`, a reason that lifts every work guard. `lifted` collects the work guards an override lifted, for the
-    stop event."""
+    """What the requester of a removal vouches for (fathers#171, fathers#283): `bases`, refs (or commits) its work
+    may be merged into besides origin's default branch; `disposable`, ignored-file patterns that may go besides
+    DISPOSABLE; `override`, a reason that lifts every work guard; `keep_branch`, leave the worktree's branch ref in
+    place instead of deleting it when merged. `lifted` collects the work guards an override lifted, for the stop
+    event."""
 
-    def __init__(self, bases: Sequence[str] = (), disposable: Sequence[str] = (), override: str | None = None):
+    def __init__(self, bases: Sequence[str] = (), disposable: Sequence[str] = (), override: str | None = None,
+                 keep_branch: bool = False):
         self.bases = tuple(str(b) for b in bases if b)
         self.disposable = tuple(str(d) for d in disposable if d)
         self.override = override or None
+        self.keep_branch = bool(keep_branch)
         self.lifted: list[str] = []
 
     @classmethod
@@ -90,10 +95,12 @@ class Evidence:
             return given
         data = as_dict(given)
         return cls([str(b) for b in as_list(data.get("bases"))], [str(d) for d in as_list(data.get("disposable"))],
-                   str(data["override"]) if data.get("override") else None)
+                   str(data["override"]) if data.get("override") else None,
+                   data.get("keep_branch") is True)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"bases": list(self.bases), "disposable": list(self.disposable), "override": self.override}
+        return {"bases": list(self.bases), "disposable": list(self.disposable), "override": self.override,
+                "keep_branch": self.keep_branch}
 
 
 NONE = Evidence()
@@ -115,31 +122,27 @@ def common_dir(path: str) -> str | None:
 
 
 def listing(repo: str) -> list[dict[str, Any]] | None:
-    """`git worktree list --porcelain` of the repository at `repo` (any of its worktrees or its common dir), each
-    {path (resolved), listed (as git has it), head, branch, bare, detached, locked, prunable, main}; None when git
-    cannot list it."""
-    code, out = git(repo, "worktree", "list", "--porcelain")
+    """`git -c core.quotePath=false worktree list --porcelain -z` of the repository at `repo` (any of its worktrees
+    or its common dir), each {path (resolved), listed (as git has it), head, branch, bare, detached, locked,
+    prunable, main}; None when git cannot list it."""
+    code, out = git(repo, *PORCELAIN_Z_ARGS)
     if code != 0:
         return None
     found: list[dict[str, Any]] = []
-    for block in out.strip().split("\n\n"):
-        item: dict[str, Any] = {"locked": None, "prunable": None, "branch": None, "bare": False, "detached": False}
-        for line in block.splitlines():
-            word, _, value = line.partition(" ")
-            if word == "worktree":
-                item["listed"] = value
-                item["path"] = os.path.realpath(value) if os.path.exists(value) else value
-            elif word == "HEAD":
-                item["head"] = value
-            elif word == "branch":
-                item["branch"] = value.removeprefix("refs/heads/")
-            elif word in ("bare", "detached"):
-                item[word] = True
-            elif word in ("locked", "prunable"):
-                item[word] = value or word
-        if item.get("path"):
-            item["main"] = not found
-            found.append(item)
+    for index, w in enumerate(parse_worktree_porcelain_z(out)):
+        item: dict[str, Any] = {
+            "listed": w.listed,
+            "path": os.path.realpath(w.listed) if os.path.exists(w.listed) else w.listed,
+            "branch": w.branch,
+            "bare": w.bare,
+            "detached": w.detached,
+            "locked": (w.locked or "locked") if w.locked is not None else None,
+            "prunable": (w.prunable or "prunable") if w.prunable is not None else None,
+            "main": index == 0,
+        }
+        if w.head:
+            item["head"] = w.head
+        found.append(item)
     return found
 
 
@@ -474,7 +477,20 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         return f"locked: {held}"
 
     def other_worktree() -> str | None:
-        other = next((str(e.get("path")) for e in entries if str(e.get("path")).startswith(path + "/")), None)
+        other = next(
+            (
+                str(e.get("path"))
+                for e in entries
+                if str(e.get("path")).startswith(path + "/")
+                and not (
+                    e.get("prunable")
+                    and not e.get("locked")
+                    and not os.path.lexists(str(e.get("listed") or e.get("path") or ""))
+                    and not os.path.lexists(str(e.get("path") or ""))
+                )
+            ),
+            None,
+        )
         return f"it holds the worktree {other}" if other else None
 
     def repository() -> str | None:
@@ -579,9 +595,10 @@ def plan(resource: Mapping[str, Any], idle: float | None = None, now: float | No
     if evidence.override and any(w.startswith(forced) for w in evidence.lifted):
         force = ["--force", "--force"] if locked else ["--force"]
     steps.append(["git", "-C", repo, "worktree", "remove", *force, path])
-    tip = branch_tip(repo, item.get("branch"), items, path, evidence.bases)
-    if tip:
-        steps.append(["git", "-C", repo, "update-ref", "-d", f"refs/heads/{tip[0]}", tip[1]])
+    if not evidence.keep_branch:
+        tip = branch_tip(repo, item.get("branch"), items, path, evidence.bases)
+        if tip:
+            steps.append(["git", "-C", repo, "update-ref", "-d", f"refs/heads/{tip[0]}", tip[1]])
     return steps
 
 

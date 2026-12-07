@@ -345,10 +345,38 @@ class SessionWorktreeTests(GcCase):
         self.assertFalse(dead.exists())
 
     def test_a_branch_outside_the_patterns_outlives_its_removed_worktree(self):
+        self.use_real_spawnfather()
         feature = self.session("feature-work", "feature/work")
-        self.collect()
+        collected = self.session("claude-done", "claude/done")
+        preview = self.collect("--dry-run")
+        report = self.collect()
         self.assertFalse(feature.exists())
+        self.assertFalse(collected.exists())
         self.assertIn("feature/work", self.branches(), "only a branch the patterns name is deleted")
+        self.assertNotIn("claude/done", self.branches())
+        preview_branches = sorted(a["path"] for a in preview["removed"] if a["kind"] == "branch")
+        live_branches = sorted(a["path"] for a in report["removed"] if a["kind"] == "branch")
+        self.assertEqual(preview_branches, ["claude/done"])
+        self.assertEqual(live_branches, preview_branches)
+
+    def test_older_spawnfather_without_keep_branch_keeps_uncollected_branch_and_reports_collected_branch(self):
+        feature = self.session("feature-old", "feature/old")
+        agent = self.candidate("old-sf")
+        self.env["FAKE_SPAWNFATHER_NO_KEEP_BRANCH"] = "1"
+        try:
+            preview = self.collect("--dry-run")
+            report = self.collect()
+        finally:
+            self.env.pop("FAKE_SPAWNFATHER_NO_KEEP_BRANCH", None)
+        self.assertTrue(feature.exists(), "older Spawnfather would delete feature/old so gc must keep the worktree")
+        self.assertIn("older Spawnfather would delete branch feature/old", self.kept(report, feature))
+        self.assertIn("feature/old", self.branches())
+        self.assertFalse(agent.exists())
+        self.assertNotIn("worktree-agent-old-sf", self.branches())
+        preview_branches = sorted(a["path"] for a in preview["removed"] if a["kind"] == "branch")
+        live_branches = sorted(a["path"] for a in report["removed"] if a["kind"] == "branch")
+        self.assertEqual(preview_branches, ["worktree-agent-old-sf"])
+        self.assertEqual(live_branches, preview_branches)
 
     def test_the_patterns_are_project_config(self):
         claude = self.session("affectionate-hypatia-145d8b", "claude/affectionate-hypatia-145d8b")
@@ -863,3 +891,133 @@ class T3WorktreeGcTests(GcCase):
                 self.configure(f'roots = ["{bad_root}"]\n')
                 output = self.lane("gc", "--json", ok=False)
                 self.assertIn(msg, output)
+
+    def test_gc_prunes_unlocked_prunable_t3_admin_entries_and_spares_locked_missing_and_symlinks(self):
+        import shutil
+
+        # 1. Locked missing merged t3-* worktree -> admin entry and branch kept (e.g. unmounted volume).
+        locked_wt = self.t3_worktree("t3-locked-missing", "t3/locked-missing", publish=True)
+        locked_admin = Path(self.git(locked_wt, "rev-parse", "--absolute-git-dir"))
+        self.git(self.repo, "worktree", "lock", "--reason", "on external volume", str(locked_wt))
+        shutil.rmtree(locked_wt)
+
+        # 2. Dead claude-agent lock on missing t3-* worktree -> still locked, never pruned.
+        dead_locked_wt = self.t3_worktree("t3-dead-locked-missing", "t3/dead-locked-missing", publish=True)
+        dead_locked_admin = Path(self.git(dead_locked_wt, "rev-parse", "--absolute-git-dir"))
+        self.git(self.repo, "worktree", "lock", "--reason", "claude agent dead (pid 99999999)", str(dead_locked_wt))
+        shutil.rmtree(dead_locked_wt)
+
+        # 3. Broken symlink at t3-* path -> lexists is True, never enters pruned.
+        broken_sym = self.t3_worktree("t3-broken-sym", "t3/broken-sym", publish=True)
+        broken_sym_admin = Path(self.git(broken_sym, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(broken_sym)
+        broken_sym.symlink_to(self.tmp / "nonexistent-target")
+
+        # 3b. Out-of-root unlocked missing worktree on merged t3/* -> outside candidate_roots, never pruned.
+        ext_wt = self.tmp / "external" / "manual-wt"
+        ext_wt.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.repo, "worktree", "add", "-q", "-b", "t3/external", str(ext_wt), "origin/main")
+        ext_admin = Path(self.git(ext_wt, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(ext_wt)
+
+        # When only locked-missing and broken-symlink entries exist, live gc does not run git worktree prune.
+        only_spared = self.collect()
+        self.assertEqual(only_spared["errors"], [], only_spared)
+        self.assertEqual(only_spared["removed"], [], only_spared)
+        self.assertIn("missing or symbolic-link", self.kept(only_spared, broken_sym))
+        self.assertTrue(broken_sym_admin.is_dir(), "broken symlink admin entry stays when pruned is empty")
+        self.assertTrue(ext_admin.is_dir(), "out-of-root missing admin entry stays when pruned is empty")
+        self.assertTrue(locked_admin.is_dir())
+        self.assertTrue(dead_locked_admin.is_dir())
+
+        # 4. Unlocked missing merged & unmerged t3-* worktrees (removed externally, e.g. by T3 Code).
+        prunable_wt = self.t3_worktree("t3-prunable", "t3/prunable", publish=True)
+        (prunable_wt / "staged.txt").write_text("dirty index\n")
+        self.git(prunable_wt, "add", "staged.txt")
+        prunable_admin = Path(self.git(prunable_wt, "rev-parse", "--absolute-git-dir"))
+        unmerged_wt = self.t3_worktree("t3-unmerged-gone", "t3/unmerged-gone", publish=False)
+        unmerged_admin = Path(self.git(unmerged_wt, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(prunable_wt)
+        shutil.rmtree(unmerged_wt)
+
+        preview = self.collect("--dry-run")
+        self.assertEqual(preview["errors"], [], preview)
+        self.assertEqual(
+            [{"kind": "branch", "path": "t3/prunable"}],
+            [r for r in preview["removed"] if r["kind"] in ("worktree", "branch")],
+        )
+        self.assertEqual(preview["freed"], 0)
+        self.assertTrue(prunable_admin.is_dir(), "dry-run must not prune admin entries")
+        self.assertIn("t3/prunable", self.branches())
+        self.assertNotIn(str(prunable_wt.resolve()), [k["path"] for k in preview["kept"]])
+
+        report = self.collect()
+        self.assertEqual(report["errors"], [], report)
+        self.assertEqual(
+            [{"kind": "branch", "path": "t3/prunable"}],
+            [r for r in report["removed"] if r["kind"] in ("worktree", "branch")],
+        )
+        self.assertEqual(report["freed"], 0)
+        self.assertFalse(prunable_admin.exists(), "unlocked prunable admin entry must be pruned")
+        self.assertFalse(unmerged_admin.exists(), "unlocked prunable admin entry must be pruned")
+        self.assertNotIn("t3/prunable", self.branches())
+        self.assertIn("t3/unmerged-gone", self.branches(), "unmerged branch must be kept")
+
+        # Locked missing entries stay intact with their branches pinned; broken symlink and out-of-root stay intact.
+        self.assertTrue(locked_admin.is_dir(), "locked missing admin entry must be kept")
+        self.assertIn("t3/locked-missing", self.branches())
+        self.assertIn("locked: on external volume", self.kept(report, locked_wt))
+
+        self.assertTrue(dead_locked_admin.is_dir(), "locked missing admin entry (even dead agent pid) must be kept")
+        self.assertIn("t3/dead-locked-missing", self.branches())
+        self.assertIn("missing or symbolic-link", self.kept(report, dead_locked_wt))
+
+        self.assertTrue(broken_sym.is_symlink())
+        self.assertTrue(broken_sym_admin.is_dir(), "broken symlink admin entry must not be pruned by live gc")
+        self.assertTrue(ext_admin.is_dir(), "out-of-root missing admin entry must not be pruned by live gc")
+        self.assertIn("t3/broken-sym", self.branches())
+        self.assertIn("t3/external", self.branches())
+        self.assertIn("missing or symbolic-link", self.kept(report, broken_sym))
+
+        # Pass 2: broken symlink and out-of-root missing worktrees must still pin their merged branches.
+        report2 = self.collect()
+        self.assertEqual(report2["errors"], [], report2)
+        self.assertEqual(report2["removed"], [], report2)
+        self.assertTrue(broken_sym_admin.is_dir())
+        self.assertTrue(ext_admin.is_dir())
+        self.assertIn("t3/broken-sym", self.branches())
+        self.assertIn("t3/external", self.branches())
+
+    def test_gc_spares_uncollected_promoted_and_live_lane_missing_worktrees(self):
+        import shutil
+
+        self.configure('dirs = ["agent-*"]\nbranches = ["worktree-agent-*", "worktree-lane-*"]\n')
+
+        # 1. Missing worktree under candidate_roots that matches neither [gc] dirs nor [gc] branches.
+        uncollected_wt = self.t3_worktree("t3-keep", "t3/keep", publish=True)
+        uncollected_admin = Path(self.git(uncollected_wt, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(uncollected_wt)
+
+        # 2. Missing worktree under candidate_roots checked out on an integrate/* branch.
+        integ_wt = self.repo / ".claude" / "worktrees" / "agent-integ"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "integrate/other", str(integ_wt), "origin/main")
+        integ_admin = Path(self.git(integ_wt, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(integ_wt)
+
+        # 3. Active lane record whose worktree directory disappeared on disk, with a merged harness branch.
+        live_wt = Path(self.created("live", "lib/live.txt"))
+        live_admin = Path(self.git(live_wt, "rev-parse", "--absolute-git-dir"))
+        self.git(self.repo, "branch", "worktree-lane-live", "origin/main")
+        shutil.rmtree(live_wt)
+
+        preview = self.collect("--dry-run")
+        self.assertEqual(preview["errors"], [], preview)
+        self.assertEqual(preview["removed"], [], preview)
+
+        report = self.collect()
+        self.assertEqual(report["errors"], [], report)
+        self.assertEqual(report["removed"], [], report)
+        self.assertTrue(uncollected_admin.is_dir(), "uncollected missing admin entry must be spared")
+        self.assertTrue(integ_admin.is_dir(), "integrate/* missing admin entry must be spared")
+        self.assertTrue(live_admin.is_dir(), "live lane missing admin entry must be spared")
+        self.assertIn("worktree-lane-live", self.branches(), "live lane harness branch must stay pinned")

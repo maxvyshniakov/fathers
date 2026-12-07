@@ -28,6 +28,27 @@ import subprocess
 import sys
 
 
+def _ensure_common_on_path():
+    candidates = [os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "common")]
+    for entry in list(sys.path):
+        if entry:
+            candidates.append(os.path.join(os.path.realpath(entry), "..", "common"))
+    for candidate in candidates:
+        real = os.path.realpath(candidate)
+        if os.path.isdir(os.path.join(real, "fathers_common")) and real not in sys.path:
+            sys.path.insert(0, real)
+            return
+
+
+_ensure_common_on_path()
+from fathers_common.worktrees import PORCELAIN_Z_ARGS, parse_worktree_porcelain_z  # noqa: E402
+
+PROTECTED_BRANCHES = ("dev", "main", "master")
+DEFAULT_BASES = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
+                 "refs/remotes/origin/dev")
+LOCAL_BASES = ("refs/heads/main", "refs/heads/master", "refs/heads/dev")
+
+
 def state_path():
     if os.environ.get("FAKE_SPAWNFATHER_STATE"):
         return os.environ["FAKE_SPAWNFATHER_STATE"]
@@ -76,7 +97,22 @@ def dir_integrity_refusal(path):
     return None
 
 
-def remove(entry, override):
+def default_bases(repo):
+    found = [ref for ref in DEFAULT_BASES if git("-C", repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0]
+    if found:
+        return found
+    return [ref for ref in LOCAL_BASES if git("-C", repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0]
+
+
+def merge_targets(repo, extra):
+    found = default_bases(repo)
+    for given in extra:
+        if given not in found and git("-C", repo, "rev-parse", "--verify", "-q", f"{given}^{{commit}}").returncode == 0:
+            found.append(given)
+    return found
+
+
+def remove(entry, override, *, keep_branch=False, bases=()):
     path = entry["id"]
     if not os.path.lexists(path):
         return "gone", ""
@@ -88,13 +124,38 @@ def remove(entry, override):
     if keep and re.search(keep, path) and not override:
         return "failed", "kept: in use by pid 4242 (fake)"
     if entry["kind"] == "worktree":
-        listed = git("-C", path, "worktree", "list", "--porcelain").stdout
-        main = listed.split("\n", 1)[0].removeprefix("worktree ")
-        block = next((b for b in listed.split("\n\n") if b.startswith(f"worktree {path}\n")), "")
-        force = ["--force", "--force"] if "\nlocked" in block else ["--force"]
+        listed = git("-C", path, *PORCELAIN_Z_ARGS).stdout
+        parsed = parse_worktree_porcelain_z(listed)
+        stanzas = [
+            {
+                "path": os.path.realpath(w.listed) if os.path.exists(w.listed) else w.listed,
+                "branch": w.branch,
+                "locked": w.locked is not None,
+            }
+            for w in parsed
+        ]
+        main = stanzas[0]["path"]
+        matched = next((s for s in stanzas if s["path"] == path), {})
+        is_locked = bool(matched.get("locked"))
+        force = ["--force", "--force"] if is_locked else ["--force"]
         ran = git("-C", main, "worktree", "remove", *force, path)
         if ran.returncode:
             return "failed", ran.stderr.strip()
+        branch = matched.get("branch")
+        if (
+            not keep_branch
+            and branch
+            and branch not in PROTECTED_BRANCHES
+            and not branch.startswith("integrate/")
+            and not any(s.get("branch") == branch and s["path"] != path for s in stanzas)
+        ):
+            sha_res = git("-C", main, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+            sha = sha_res.stdout.strip() if sha_res.returncode == 0 else ""
+            targets = merge_targets(main, bases)
+            if sha and targets and any(
+                git("-C", main, "merge-base", "--is-ancestor", sha, target).returncode == 0 for target in targets
+            ):
+                git("-C", main, "update-ref", "-d", f"refs/heads/{branch}", sha)
     else:
         shutil.rmtree(path)
     return "stopped", ""
@@ -114,7 +175,10 @@ def main(args):
     if command == "capabilities":
         found = {"v": 1, "tool": "spawnfather", "version": "fake"}
         if not os.environ.get("FAKE_SPAWNFATHER_OLD"):
-            found["lifetimes"] = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"]}
+            reap_caps = ["owner", "worktree", "base", "disposable", "override", "stop-inside", "identity"]
+            if not os.environ.get("FAKE_SPAWNFATHER_NO_KEEP_BRANCH"):
+                reap_caps.insert(-1, "keep-branch")
+            found["lifetimes"] = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"], "reap": reap_caps}
         print(json.dumps(found))
         return 0
     data = load()
@@ -164,6 +228,11 @@ def main(args):
         return 0
     if command == "reap":
         dry, override = "--dry-run" in args, option(args, "--override")
+        keep_branch = "--keep-branch" in args
+        if keep_branch and os.environ.get("FAKE_SPAWNFATHER_NO_KEEP_BRANCH"):
+            print("spawnfather: reap: unrecognized arguments: --keep-branch", file=sys.stderr)
+            return 2
+        bases = option(args, "--base", many=True)
         if option(args, "--worktree"):
             path = os.path.realpath(option(args, "--worktree"))
             chosen = [{"entry": "worktree", "kind": "worktree", "id": path}]
@@ -184,7 +253,7 @@ def main(args):
                 else:
                     results.append(row(entry, "would-stop", "reap"))
                 continue
-            result, why = remove(entry, override)
+            result, why = remove(entry, override, keep_branch=keep_branch, bases=bases)
             results.append(row(entry, result, f"reap; {why}" if why else "reap"))
             if result == "failed":
                 break

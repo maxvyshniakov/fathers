@@ -295,6 +295,50 @@ class SpawnfatherContractTests(LaneCase):
         self.assertTrue((outside / "keep.txt").exists())
         self.assertTrue(wt_s.exists())
 
+    def test_abandon_keep_branch_and_park_survive_when_checked_out_in_worktree(self):
+        # 1. abandon --keep-branch wip/a when wip/a is checked out in the lane worktree at unmerged commit C.
+        wt_a = pathlib.Path(self.created("a", "lib/a.txt"))
+        self.commit(wt_a, {"lib/a.txt": "unmerged a\n"}, "wip: a")
+        tip_a = self.git(wt_a, "rev-parse", "HEAD")
+        self.git(wt_a, "checkout", "-q", "-b", "wip/a")
+        out_a = self.lane("abandon", "a", "--reason", "defer", "--keep-branch", "wip/a")
+        self.assertIn("wip/a", out_a)
+        self.assertFalse(wt_a.exists())
+        self.assertEqual(tip_a, self.git(self.repo, "rev-parse", "--verify", "refs/heads/wip/a"))
+        self.assertNotIn("lane/a", self.git(self.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines())
+
+        # 2. park when park/b is checked out in the lane worktree at unmerged commit C2.
+        wt_b = pathlib.Path(self.created("b", "lib/b.txt"))
+        self.commit(wt_b, {"lib/b.txt": "unmerged b\n"}, "wip: b")
+        tip_b = self.git(wt_b, "rev-parse", "HEAD")
+        self.git(wt_b, "checkout", "-q", "-b", "park/b")
+        out_b = self.lane("park", "b", "--reason", "pause")
+        self.assertIn("park/b", out_b)
+        self.assertFalse(wt_b.exists())
+        self.assertEqual(tip_b, self.git(self.repo, "rev-parse", "--verify", "refs/heads/park/b"))
+        self.assertNotIn("lane/b", self.git(self.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines())
+
+    def test_gc_dry_run_matches_live_when_outer_holds_deleted_prunable_inner(self):
+        outer = self.repo / ".claude" / "worktrees" / "agent-outer"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "worktree-agent-outer", str(outer), "integrate/q")
+
+        inner = outer / ".claude" / "worktrees" / "agent-inner"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "worktree-agent-inner", str(inner), "integrate/q")
+        shutil.rmtree(outer / ".claude")
+
+        past = time.time() - 3 * 3600
+        gitdir = pathlib.Path(self.git(outer, "rev-parse", "--absolute-git-dir"))
+        for p in (outer, gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"):
+            if p.exists():
+                os.utime(p, (past, past))
+
+        dry = json.loads(self.lane("gc", "--dry-run", "--json"))
+        live = json.loads(self.lane("gc", "--json"))
+        self.assertEqual(dry["errors"], [], dry)
+        self.assertEqual(live["errors"], [], live)
+        self.assertEqual(dry["removed"], live["removed"], f"dry={dry}\nlive={live}")
+        self.assertFalse(outer.exists(), live)
+
 
 if __name__ == "__main__":
     unittest.main()

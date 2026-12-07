@@ -514,12 +514,14 @@ def removal_paths(record: Record, *, store: state.Store | None = None) -> list[s
     return found
 
 
-def evidence(store: state.Store, bases: list[str], override: str | None) -> lifetimes.Evidence:
+def evidence(store: state.Store, bases: list[str], override: str | None, *,
+             keep_branch: bool = False) -> lifetimes.Evidence:
     """What done and drop vouch for to Spawnfather: the commits the lane's work is in (`bases`: the integration tip
-    for done, the base for drop), the ignored files that may go (`[gc] disposable`), a --force-reason, and whether
-    to stop what still works inside (`[done] stop_inside`)."""
+    for done, the base for drop), the ignored files that may go (`[gc] disposable`), a --force-reason, whether
+    to stop what still works inside (`[done] stop_inside`), and whether to leave the worktree's branch ref."""
     return lifetimes.Evidence(bases=tuple(b for b in bases if b), disposable=store.project.gc_disposable,
-                              override=override, stop_inside=lifetimes.stop_inside(store.project))
+                              override=override, stop_inside=lifetimes.stop_inside(store.project),
+                              keep_branch=keep_branch)
 
 
 def on_demand(spawnfather: lifetimes.Spawnfather, record: Record, *, store: state.Store | None = None,
@@ -1024,7 +1026,7 @@ def park_lane(lane_id: str, reason: str, store: state.Store) -> dict[str, Any]:
                 f"park refused: branch {park_ref} already exists at {existing_park[:10]} and is not an ancestor of "
                 f"{tip[:10]}; inspect or remove {park_ref} first"
             )
-        proof = evidence(store, [tip], None)
+        proof = evidence(store, [tip], None, keep_branch=spawnfather.supports_reap("keep-branch"))
         held, hard_refusals, _ = holders(
             record, store, spawnfather, main, proof, verb="park", clean_stale_base=not refusals
         )
@@ -1039,6 +1041,8 @@ def park_lane(lane_id: str, reason: str, store: state.Store) -> dict[str, Any]:
         freed, removed = remove(
             record, store, spawnfather, main, proof, verb="park", holding=tip, keep_branches=(park_ref,)
         )
+        if not git_ok(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{park_ref}^{{commit}}"):
+            git(main, "branch", park_ref, tip)
         now = journal.now()
         parked_info: dict[str, Any] = {"ref": park_ref, "tip": tip, "reason": cleaned_reason, "at": now}
         lifecycle.transition(
@@ -1146,7 +1150,8 @@ def abandon_lane(lane_id: str, reason: str, store: state.Store, *,
                 raise LaneError(
                     f"abandon refused: branch {kept_ref} already exists at {existing_kept[:10]}; choose another ref"
                 )
-        proof = evidence(store, vouched, force_reason)
+        preserve_branch = kept_ref is not None and spawnfather.supports_reap("keep-branch")
+        proof = evidence(store, vouched, force_reason, keep_branch=preserve_branch)
         held, hard_refusals, _ = holders(
             record, store, spawnfather, main, proof, verb="abandon",
             clean_stale_base=not refusals or bool(force_reason),
@@ -1167,6 +1172,10 @@ def abandon_lane(lane_id: str, reason: str, store: state.Store, *,
             record, store, spawnfather, main, proof, verb="abandon",
             holding=save_tip or None, keep_branches=(kept_ref,) if kept_ref is not None else (),
         )
+        if kept_ref is not None and save_tip and not git_ok(
+            main, "rev-parse", "--verify", "--quiet", f"refs/heads/{kept_ref}^{{commit}}"
+        ):
+            git(main, "branch", kept_ref, save_tip)
         now = journal.now()
         abandoned_info: dict[str, Any] = {
             "reason": cleaned_reason, "at": now, "tip": tip or None, "kept_branch": kept_ref,
