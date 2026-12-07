@@ -6,6 +6,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `spawnfather sweep` now removes stale `.git/worktrees/*` admin entries individually for unowned, unlocked, missing
+  worktrees under the repository's managed `.claude/worktrees/` and `.codex/worktrees/` directories instead of calling
+  repo-wide `git worktree prune`, leaving broken-symlink worktrees and external unlocked missing worktrees intact
+  (fathers#286).
 - Internal ownership checks (`reap --pid`, `reap --pid --force`, `reap --pid --started`, `leftovers`, `--stop-inside`,
   and foreground `agent-browser` adoption) now share a single read-only `active_members` helper that includes
   unpersisted `.pid`-backed `agent-browser` daemons and their descendants without calling `lsof`, closing the window

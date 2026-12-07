@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import stat
 import sys
 import time
@@ -255,13 +256,75 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
     return report
 
 
+def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str], lanes: _worktrees.Lanes,
+                           dry_run: bool) -> tuple[list[str], list[str]]:
+    """Remove stale `.git/worktrees/<name>` admin entries only for unowned, unlocked, missing worktrees under
+    `main`'s managed agent worktree roots (`.claude/worktrees/`, `.codex/worktrees/`), never running repo-wide
+    `git worktree prune` so broken symlinks and external unlocked missing worktrees stay intact (fathers#286)."""
+    if not common:
+        return [], []
+    worktrees_dir = Path(common) / "worktrees"
+    if worktrees_dir.is_symlink() or not worktrees_dir.is_dir():
+        return [], []
+    real_main = os.path.realpath(main)
+    managed_roots = (
+        os.path.join(real_main, ".claude", "worktrees"),
+        os.path.join(real_main, ".codex", "worktrees"),
+    )
+    pruned: list[str] = []
+    notes: list[str] = []
+    try:
+        admins = sorted(worktrees_dir.iterdir())
+    except OSError:
+        return [], []
+    for admin in admins:
+        if admin.is_symlink() or not admin.is_dir():
+            continue
+        locked = admin / "locked"
+        if locked.is_symlink() or locked.exists():
+            continue
+        try:
+            raw = (admin / "gitdir").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        gitdir_path = Path(raw) if os.path.isabs(raw) else (admin / raw)
+        norm_gitdir = os.path.normpath(str(gitdir_path))
+        if os.path.basename(norm_gitdir) != ".git":
+            continue
+        worktree_path = os.path.dirname(norm_gitdir)
+        if os.path.lexists(worktree_path):
+            continue  # existing worktree or broken symlink: never prune
+        parent = os.path.dirname(worktree_path)
+        if not os.path.isdir(parent):
+            continue  # missing/unmounted parent volume: never prune
+        real_parent = os.path.realpath(parent)
+        if not any(real_parent == root or real_parent.startswith(root + "/") for root in managed_roots):
+            continue  # external worktree outside managed agent roots: never prune
+        resolved_wt = os.path.join(real_parent, os.path.basename(worktree_path))
+        if f"worktree:{resolved_wt}" in owned or f"worktree:{worktree_path}" in owned:
+            continue
+        if resolved_wt in lanes.paths or worktree_path in lanes.paths:
+            continue
+        if not dry_run:
+            try:
+                shutil.rmtree(admin)
+            except OSError as error:
+                notes.append(f"{main}: cannot prune worktrees/{admin.name}: {error}")
+                continue
+        pruned.append(f"{main}: Removing worktrees/{admin.name}: gitdir file points to non-existent location")
+    return pruned, notes
+
+
 def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | None, now: float, dry_run: bool,
                     owned: dict[str, str], grace: float) -> dict[str, Any]:
     """Every repository's linked worktrees (worktrees.repositories). One no entry and no live Lanefather lane owns
     goes through worktrees.plan, the guarded removal an owned worktree's stop uses, with 24 h of quiet required, and
     resources.stop runs it; the others are reported. A first look with the sweep's process table picks the
-    candidates; plan reads everything again right before. `git worktree prune` drops the entries whose folder is
-    gone. A dry run removes and prunes nothing."""
+    candidates; plan reads everything again right before. Stale `.git/worktrees/*` admin entries for missing
+    managed agent worktrees are removed individually without repo-wide `git worktree prune`. A dry run removes and
+    prunes nothing."""
     found: dict[str, Any] = {"removed": [], "pruned": [], "kept": [], "notes": []}
     lanes = _worktrees.lane_worktrees()
     if not lanes.known:
@@ -316,14 +379,9 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | No
                 if outcome.get("warning"):
                     removed["warning"] = outcome["warning"]
             found["removed"].append(removed)
-        code, out = _worktrees.git(main, "worktree", "prune", "--dry-run", "--verbose", both=True)
-        stale = [line.strip() for line in out.splitlines() if line.strip()] if code == 0 else []
-        if stale and not dry_run:
-            code, _ = _worktrees.git(main, "worktree", "prune")
-            if code != 0:
-                found["notes"].append(f"{main}: git worktree prune failed")
-                stale = []
-        found["pruned"] += [f"{main}: {line}" for line in stale]
+        pruned, prune_notes = _prune_stale_worktrees(main, common, owned, lanes, dry_run)
+        found["pruned"] += pruned
+        found["notes"] += prune_notes
     return found
 
 

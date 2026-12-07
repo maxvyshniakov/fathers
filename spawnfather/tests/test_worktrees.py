@@ -683,7 +683,9 @@ class SweepTests(WorktreeCase):
     def test_the_dry_run_prints_the_plan_and_changes_nothing(self):
         gone = self.worktree("gone", "gone")
         self.make_idle(gone)
-        missing = self.worktree("missing", "missing")
+        missing = self.repo / ".claude" / "worktrees" / "missing"
+        missing.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.repo, "worktree", "add", "-q", "-b", "missing", str(missing), "main")
         shutil.rmtree(missing)
         report = self.run_sweep(dry_run=True)
         self.assertEqual([str(gone)], [i["id"] for i in report["worktrees"]["removed"]])
@@ -702,7 +704,9 @@ class SweepTests(WorktreeCase):
         work = self.worktree("work", "work")
         self.commit(work, "mine.txt")
         self.make_idle(work)
-        missing = self.worktree("missing", "missing")
+        missing = self.repo / ".claude" / "worktrees" / "missing"
+        missing.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.repo, "worktree", "add", "-q", "-b", "missing", str(missing), "main")
         shutil.rmtree(missing)
         owned = self.worktree("owned", "owned")
         self.make_idle(owned)
@@ -779,6 +783,42 @@ class SweepTests(WorktreeCase):
         self.assertEqual([str(wt)], [i["id"] for i in report["worktrees"]["removed"]])
         self.assertFalse(wt.exists())
         self.assertNotIn("dev-squashed", self.branches())
+
+    def test_sweep_targeted_prune_preserves_broken_symlinks_and_external_missing_worktrees(self) -> None:
+        """fathers#286: sweep removes only stale admin entries under managed agent worktree roots, leaving
+        broken-symlink worktrees and external unlocked missing worktrees intact."""
+        managed_root = self.repo / ".claude" / "worktrees"
+        managed_root.mkdir(parents=True, exist_ok=True)
+
+        managed_missing = managed_root / "managed-missing"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "managed-missing", str(managed_missing), "main")
+        shutil.rmtree(managed_missing)
+
+        broken_link = managed_root / "broken-link"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "broken-link", str(broken_link), "main")
+        shutil.rmtree(broken_link)
+        broken_link.symlink_to(self.tmp / "nonexistent-target")
+
+        external_missing = self.worktree("external-missing", "external-missing")
+        shutil.rmtree(external_missing)
+
+        admin_root = self.repo / ".git" / "worktrees"
+        for name in ("managed-missing", "broken-link", "external-missing"):
+            self.assertTrue((admin_root / name).is_dir(), f"expected admin dir for {name}")
+
+        dry = self.run_sweep(dry_run=True)
+        self.assertEqual(1, len(dry["worktrees"]["pruned"]), dry["worktrees"]["pruned"])
+        self.assertIn("managed-missing", dry["worktrees"]["pruned"][0])
+        for name in ("managed-missing", "broken-link", "external-missing"):
+            self.assertTrue((admin_root / name).is_dir(), f"dry-run must not remove {name}")
+
+        live = self.run_sweep(dry_run=False)
+        self.assertEqual(1, len(live["worktrees"]["pruned"]), live["worktrees"]["pruned"])
+        self.assertIn("managed-missing", live["worktrees"]["pruned"][0])
+        self.assertFalse((admin_root / "managed-missing").exists())
+        self.assertTrue((admin_root / "broken-link").is_dir(), "broken symlink admin dir must stay intact")
+        self.assertTrue((admin_root / "external-missing").is_dir(), "external missing admin dir must stay intact")
+        self.assertTrue(broken_link.is_symlink())
 
 
 if __name__ == "__main__":
