@@ -432,6 +432,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- Flipped two policy defaults (`fathers#298`): `[lane] specifier` now defaults to `"required"` (keeping explicit
+  `[lane] specifier = "optional"` and `--no-specifier REASON` as opt-outs, with `--fix-of` and `review --fix-lane`
+  still exempt), and machine setting `review.start` now defaults to `"manual"` so background reviewers are never
+  spawned unless opted into via `LANEFATHER_REVIEW_START=auto`, `[review] start = "auto"`, or
+  `lanefather settings set review.start auto`.
 - Raised Lanefather's opportunistic `slot-range` ceilings (`CHECK_MAX_JOBS`, `GATE_MAX_JOBS` in `host.py` and
   `RERUN_MAX_JOBS` in `verify.py`) to `4` so idle multi-slot machines utilize available slots instead of crawling on
   1–2 slots when verifiers enforce `SLOTFATHER_LEASE_CORES`, while keeping `minimum=1` for checks, `GATE_MIN_JOBS=2`

@@ -244,7 +244,7 @@ class PromoteGateTests(LaneCase):
         self.commit(self.integration, {".lanefather.toml": FIXTURE_CONFIG + tickets_cfg}, "enable release comments")
         old_main = self.git(remote, "rev-parse", "main")
         tip = self.landed("a", {"lib/extra.txt": "a\n"})
-        self.env["LANEFATHER_REVIEW_START"] = ""
+        self.env["LANEFATHER_REVIEW_START"] = "auto"
         # Dirty a file in self.repo (where main is checked out) that collides with the incoming commit so
         # git push succeeds (moving origin/main to tip) while local main refuses to move.
         self.write(self.repo, "lib/extra.txt", "dirty uncommitted\n")
@@ -810,7 +810,7 @@ class SingleBranchNoRustProjectTests(LaneCase):
             ".lanefather.toml": (
                 'project = "Plain"\n'
                 '[checks]\nverify = "verify.sh"\n'
-                '[lane]\nworktrees_root = ".worktrees"\n'
+                '[lane]\nworktrees_root = ".worktrees"\nspecifier = "optional"\n'
                 '[promote]\nbranches = ["main"]\n'
             ),
         }, "single-main no-rust policy")

@@ -45,7 +45,7 @@ SPAWN_ROWS: list[tuple[str, str, str, str, str, Any, dict[str, Any], str, str]] 
 # (section id, title, key, label, type, default, extra, the variable that makes it read-only, description)
 ROWS: dict[str, list[tuple[str, str, str, str, str, Any, dict[str, Any], str, str]]] = {
     "lanefather": [
-        ("review", "Review", "review.start", "Review start", "choice", "auto",
+        ("review", "Review", "review.start", "Review start", "choice", "manual",
          {"choices": [{"value": "auto", "label": "Automatic"}, {"value": "manual", "label": "Manual"}]},
          "LANEFATHER_REVIEW_START",
          "Whether land starts the lane's review in the background; manual waits for lanefather review ID."),

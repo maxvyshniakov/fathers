@@ -7,10 +7,11 @@ review gets the lane's diff against the last integration commit it merged, its a
 tickets without their comments, its decisions, its specs at the base) and the coding standards, never the lane's
 report, in a checkout detached at the lane tip. A failed reviewer run or an empty answer falls back to the next
 choice in `roles.review.choices`. A lane that changes only *.md and docs/**, none of them a steering file, and a
-fix lane are exempt. LANEFATHER_REVIEW_START=manual makes land and promote --ship print the review command instead
-of starting it. Mastack's `role` command, beside the models file, chooses the reviewer when present (fathers#150);
-`[review] panel` runs several reviewers at once, their findings numbered in one list for marks and the gate
-(fathers#151, fathers#272).
+fix lane are exempt. Manual review start is the default (land and promote --ship print the review command instead of
+starting it); `[review] start = "auto"`, `lanefather settings set review.start auto`, or `LANEFATHER_REVIEW_START=auto`
+opts into background spawning. Mastack's `role` command, beside the models file, chooses the reviewer when present
+(fathers#150); `[review] panel` runs several reviewers at once, their findings numbered in one list for marks and the
+gate (fathers#151, fathers#272).
 """
 from __future__ import annotations
 
@@ -614,10 +615,13 @@ def review_start_manual(project: config.Config = config.DEFAULT) -> bool:
     """LANEFATHER_REVIEW_START when set, else `[review] start`, else this machine's `review.start` setting."""
     found = project.env("REVIEW_START")
     if found:
-        return found == "manual"
+        return found != "auto"
     if project.review_start is not None:
-        return project.review_start == "manual"
-    return settings.value("review.start") == "manual"
+        return project.review_start != "auto"
+    saved = settings.value("review.start")
+    if saved is not None:
+        return saved != "auto"
+    return settings.BY_KEY["review.start"].default == "manual"
 
 
 def review_start_source(project: config.Config = config.DEFAULT) -> str:

@@ -132,10 +132,11 @@ A project can set a review panel (`[review] panel = ["carbon", "fable"]`) to hav
 once and compare them (`review ID --compare`); a panel member of the implementer's own model family still reviews,
 marked with a note, while a single reviewer is chosen from another family when the models file asks for it.
 
-Set `LANEFATHER_REVIEW_START=manual` to defer automatic background review starts (forced lands, stale delta reviews,
-post-hoc audit samples, and `promote --ship` overall reviews) and receive the review command instead. Required
-review still has to finish before promotion. Documentation-only changes outside steering files (and lanes explicitly
-exempted by `[review.classes]` or `--fix-of`) do not require an independent review.
+`review.start` defaults to `manual`, so forced lands, stale delta reviews, post-hoc audit samples, and `promote --ship`
+overall reviews print the review command instead of spawning a background reviewer (set `LANEFATHER_REVIEW_START=auto`,
+`[review] start = "auto"`, or `lanefather settings set review.start auto` to opt into automatic background starts).
+Required review still has to finish before promotion. Documentation-only changes outside steering files (and lanes
+explicitly exempted by `[review.classes]` or `--fix-of`) do not require an independent review.
 
 ## Inspect before changing anything
 

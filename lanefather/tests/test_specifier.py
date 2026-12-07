@@ -15,8 +15,10 @@ from lanefather.errors import LaneError
 
 
 class SpecifierConfigTests(unittest.TestCase):
-    def test_default_is_optional_and_required_is_accepted(self) -> None:
-        self.assertEqual(config.parse({}).specifier, "optional")
+    def test_default_is_required_and_optional_is_accepted(self) -> None:
+        self.assertEqual(config.Config().specifier, "required")
+        self.assertEqual(config.load(None).specifier, "required")
+        self.assertEqual(config.parse({}).specifier, "required")
         self.assertEqual(config.parse({"lane": {"specifier": "optional"}}).specifier, "optional")
         self.assertEqual(config.parse({"lane": {"specifier": "required"}}).specifier, "required")
 
@@ -28,7 +30,8 @@ class SpecifierConfigTests(unittest.TestCase):
 
 class SpecifierGateTests(LaneCase):
     def set_specifier_mode(self, mode: str) -> None:
-        text = FIXTURE_CONFIG.replace("[lane]\n", f'[lane]\nspecifier = "{mode}"\n', 1)
+        self.assertIn('specifier = "optional"\n', FIXTURE_CONFIG)
+        text = FIXTURE_CONFIG.replace('specifier = "optional"\n', f'specifier = "{mode}"\n', 1)
         self.commit(self.repo, {".lanefather.toml": text}, f"set specifier={mode}")
 
     def run_cli(self, *args: str, cwd: Any = None) -> tuple[int, str, str]:
@@ -78,6 +81,30 @@ class SpecifierGateTests(LaneCase):
             self.assertFalse((self.state / f"{lane_id}.scratch").exists())
             branches = self.git(self.repo, "branch", "--list", f"lane/{lane_id}")
             self.assertEqual(branches, "")
+
+    def test_unconfigured_project_defaults_to_required_gate(self) -> None:
+        self.assertIn('specifier = "optional"\n', FIXTURE_CONFIG)
+        text = FIXTURE_CONFIG.replace('specifier = "optional"\n', "", 1)
+        self.commit(self.repo, {".lanefather.toml": text}, "unset specifier")
+        code, out, err = self.run_cli("start", "def-refused", "--ticket", "12", "--claims", "lib/**", "--create")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(specifier.required_message("def-refused"), err)
+        self.assertFalse((self.state / "def-refused.json").exists())
+        self.assertFalse((self.state / "def-refused.scratch").exists())
+        self.assertEqual(self.git(self.repo, "branch", "--list", "lane/def-refused"), "")
+
+        code, out, err = self.run_cli(
+            "start", "def-waived", "--ticket", "12", "--claims", "lib/**",
+            "--no-specifier", "small mechanical tweak with no design risk",
+        )
+        self.assertEqual(code, 0, out + err)
+
+        note = self.make_note("def-note.md")
+        code, out, err = self.run_cli(
+            "start", "def-noted", "--ticket", "13", "--claims", "bin/**",
+            "--specifier", str(note),
+        )
+        self.assertEqual(code, 0, out + err)
 
     def test_force_reason_does_not_lift_required_gate(self) -> None:
         self.set_specifier_mode("required")

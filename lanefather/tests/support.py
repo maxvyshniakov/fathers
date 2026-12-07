@@ -67,6 +67,7 @@ FIXTURE_CONFIG = textwrap.dedent("""\
     cache_name = "fixture"
     targets = ["lane-{id}-target"]
     cache_partitions = "cargo-v2"
+    specifier = "optional"
 
     [gate]
     stamp_tool = "tools/verified-tree.sh"

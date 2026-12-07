@@ -39,7 +39,11 @@ class StatusTests(LaneCase):
         self.git(other, "init", "-q", "-b", "main")
         self.git(other, "config", "user.name", "Lane Test")
         self.git(other, "config", "user.email", "lane@example.com")
-        self.write(other, ".lanefather.toml", f'project = "Other"\nstate_dir = "{self.tmp / "other-state"}"\n')
+        self.write(
+            other,
+            ".lanefather.toml",
+            f'project = "Other"\nstate_dir = "{self.tmp / "other-state"}"\n[lane]\nspecifier = "optional"\n',
+        )
         self.write(other, "lib/api.txt", "foo\n")
         self.git(other, "add", ".")
         self.git(other, "commit", "-qm", "base")
