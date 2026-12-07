@@ -17,18 +17,13 @@ PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("codex", CODEX),
 )
 
-# Model family of a single-family harness (lanefather.events.actor / tokenfather adapter names).
+# Model family of a single-family harness (tokenfather adapter names).
 # Multi-family harnesses (e.g. T3 Code) are omitted so only their recorded model determines family.
 HARNESS_FAMILIES: dict[str, str] = {
     "claude-code": "anthropic",
     "codex": "openai",
     "antigravity": "google",
 }
-MODEL_FAMILIES: tuple[tuple[str, str], ...] = (
-    ("claude-", "anthropic"),
-    ("gpt-", "openai"),
-    ("gemini-", "google"),
-)
 
 _APP_BUNDLE = re.compile(r"(/(?:[^ ]| (?![-/]))*?\.app/Contents/\S*)")
 _INTERPRETER = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|Python|node|bun|deno)$")
@@ -40,9 +35,7 @@ __all__ = [
     "CLAUDE",
     "CODEX",
     "HARNESS_FAMILIES",
-    "MODEL_FAMILIES",
     "PATTERNS",
-    "agent_family",
     "agent_kind",
     "is_agent",
     "is_claude",
@@ -140,13 +133,3 @@ def agent_kind(cmd: str) -> str | None:
 def is_agent(cmd: str) -> bool:
     """Whether `cmd` is an agent session's process (Claude Code or Codex)."""
     return agent_kind(cmd) is not None
-
-
-def agent_family(kind: str, model: str = "") -> str | None:
-    """The model family of one recorded agent: its model's when the model names one, else its harness's when that
-    runs one family only."""
-    lowered = model.strip().lower()
-    for prefix, family in MODEL_FAMILIES:
-        if lowered.startswith(prefix):
-            return family
-    return HARNESS_FAMILIES.get(kind)

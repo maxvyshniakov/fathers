@@ -7,12 +7,15 @@ and FIFO guards, and isolation invariants behave identically across tools.
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass
 import errno
 import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
+import time
 
 PORCELAIN_Z_ARGS: tuple[str, ...] = ("-c", "core.quotePath=false", "worktree", "list", "--porcelain", "-z")
 
@@ -252,3 +255,50 @@ def prune_worktree_admin_for_paths(
     if not candidates:
         return WorktreeAdminPruneResult()
     return prune_worktree_admin_entries(common_dir, _predicate_from_matchers(names, candidates), dry_run=dry_run)
+
+
+def nested_repository(path: str | os.PathLike[str]) -> str | None:
+    """The first Git repository or worktree (a `.git` file or directory) below `path`'s top, ignored folders
+    included: removing `path` would delete it."""
+    root = os.fsdecode(path)
+    for folder, directories, files in os.walk(root):
+        if folder == root:
+            directories[:] = [d for d in directories if d != ".git"]
+            continue
+        if ".git" in directories or ".git" in files:
+            return os.path.relpath(folder, root)
+    return None
+
+
+def worktree_activity(
+    path: str | os.PathLike[str],
+    *,
+    gitdir: str | os.PathLike[str] | None = None,
+) -> float:
+    """Latest `mtime` across `path` and its Git metadata (`HEAD`, `index`, `logs/HEAD`); fails safe to `time.time()`
+    if `git rev-parse --absolute-git-dir` fails or none of the paths can be statted."""
+    root = os.fsdecode(path)
+    resolved_gitdir: str
+    if gitdir is not None:
+        resolved_gitdir = os.fsdecode(gitdir).strip()
+    else:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", root, "rev-parse", "--absolute-git-dir"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            resolved_gitdir = proc.stdout.strip() if proc.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            resolved_gitdir = ""
+    candidates = [root] + (
+        [os.path.join(resolved_gitdir, name) for name in ("HEAD", "index", "logs/HEAD")]
+        if resolved_gitdir
+        else []
+    )
+    times: list[float] = []
+    for candidate in candidates:
+        with contextlib.suppress(OSError):
+            times.append(os.stat(candidate).st_mtime)
+    return max(times, default=time.time())
