@@ -5,26 +5,37 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import unquote
 
 from fathers_common.reviews import candidate_lane_ids_from_review_label, parse_review_checkout_name
 
 from .schema import RequestRecord, as_dict, as_list
 
 T3_THREAD_REF_PREFIX = "t3-thread://"
+_REF_SPLIT_RE = re.compile(r"[\s,]+")
 
 
-def _extract_thread_id_from_ref(ref: Any) -> str:
-    """Extract the T3 thread ID after the final '/' of a `t3-thread://v2/<ws>/<id>` URI."""
+def _extract_thread_ids_from_ref(ref: Any) -> list[str]:
+    """Extract URL-decoded T3 thread IDs from one or more `t3-thread://<ver>/<ws>/<id>` URIs."""
     if not isinstance(ref, str):
-        return ""
+        return []
     stripped = ref.strip()
-    if not stripped.startswith(T3_THREAD_REF_PREFIX):
-        return ""
-    tail = stripped[len(T3_THREAD_REF_PREFIX) :].rstrip("/")
-    if "/" not in tail:
-        return ""
-    return tail.rsplit("/", 1)[-1].strip()
+    if not stripped:
+        return []
+    ids: list[str] = []
+    for token in _REF_SPLIT_RE.split(stripped):
+        if not token.startswith(T3_THREAD_REF_PREFIX):
+            continue
+        tail = token[len(T3_THREAD_REF_PREFIX) :].split("#", 1)[0].split("?", 1)[0].rstrip("/")
+        parts = tail.split("/")
+        if len(parts) < 3 or not all(parts):
+            continue
+        tid = unquote(parts[-1]).strip()
+        if tid:
+            ids.append(tid)
+    return ids
 
 
 @dataclass(frozen=True)
@@ -52,9 +63,7 @@ def _collect_review_entries(data: dict[str, Any], sessions: list[str], checkouts
         val = data.get(key)
         if isinstance(val, str) and val.strip():
             sessions.append(val.strip())
-    ref_tid = _extract_thread_id_from_ref(data.get("ref"))
-    if ref_tid:
-        sessions.append(ref_tid)
+    sessions.extend(_extract_thread_ids_from_ref(data.get("ref")))
     co = data.get("checkout")
     if isinstance(co, str) and co.strip():
         checkouts.append(co.strip())
@@ -91,13 +100,20 @@ def _load_review_sidecars(
         if not sessions and not checkouts:
             continue
         lane_ref = data.get("lane")
+        target_keys: list[str] = []
         if isinstance(lane_ref, str) and lane_ref.strip():
-            target_key = lane_ref.strip()
+            target_keys = [lane_ref.strip()]
         else:
-            stem = path.name[: -len(".review.json")]
-            candidates = candidate_lane_ids_from_review_label(stem)
-            target_key = next((c for c in candidates if c in known_lane_ids), candidates[0] if candidates else "")
-        if target_key:
+            raw_covers = as_list(data.get("covers"))
+            if raw_covers is not None:
+                target_keys = [c.strip() for c in raw_covers if isinstance(c, str) and c.strip()]
+            if not target_keys:
+                stem = path.name[: -len(".review.json")]
+                candidates = candidate_lane_ids_from_review_label(stem)
+                fallback = next((c for c in candidates if c in known_lane_ids), candidates[0] if candidates else "")
+                if fallback:
+                    target_keys = [fallback]
+        for target_key in target_keys:
             bucket = by_lane.setdefault(target_key, ([], []))
             bucket[0].extend(sessions)
             bucket[1].extend(checkouts)
@@ -184,11 +200,11 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
                     val = spec_dict.get(key)
                     if isinstance(val, str) and val.strip():
                         stripped_val = val.strip()
-                        ref_tid = _extract_thread_id_from_ref(stripped_val)
-                        spec_sessions.append(ref_tid or stripped_val)
-                spec_ref = _extract_thread_id_from_ref(spec_dict.get("ref"))
-                if spec_ref:
-                    spec_sessions.append(spec_ref)
+                        if stripped_val.startswith(T3_THREAD_REF_PREFIX):
+                            spec_sessions.extend(_extract_thread_ids_from_ref(stripped_val))
+                        else:
+                            spec_sessions.append(stripped_val)
+                spec_sessions.extend(_extract_thread_ids_from_ref(spec_dict.get("ref")))
             unique_sessions = tuple(dict.fromkeys(rev_sessions))
             unique_checkouts = tuple(dict.fromkeys(rev_checkouts))
             unique_spec_sessions = tuple(dict.fromkeys(spec_sessions))

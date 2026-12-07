@@ -688,19 +688,37 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         }), encoding="utf-8")
         (lanes_dir / "lane-a.review.json").write_text(json.dumps({
             "lane": "lane-a",
-            "ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-top",
-            "recorded": {"ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-rec"},
+            "ref": (
+                "t3-thread://v2/ws-1/thread%3Adelegated-task%3Arev-top, "
+                "t3-thread://v2/ws-1/thread:delegated-task:rev-top2"
+            ),
+            "recorded": {"ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-rec?tab=diff#top"},
             "panel": [
                 {"member": "carbon", "ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-panel"},
                 {"member": "bad", "ref": 123},
                 {"member": "bad2", "ref": "https://example.com/not-t3"},
+                {"member": "bad3", "ref": "t3-thread://v2/"},
+                {"member": "bad4", "ref": "t3-thread:///orphan"},
             ],
             "delta": {"ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-delta"},
+        }), encoding="utf-8")
+        # Overall batch review receipt without top-level "lane":
+        # 1-lane covers attributes; 2-lane covers stays ambiguous.
+        (lanes_dir / "_overall.one.review.json").write_text(json.dumps({
+            "kind": "overall",
+            "covers": ["lane-b"],
+            "ref": "t3-thread://v2/ws-1/thread%3Adelegated-task%3Abatch-one",
+        }), encoding="utf-8")
+        (lanes_dir / "_overall.two.review.json").write_text(json.dumps({
+            "kind": "overall",
+            "covers": ["lane-a", "lane-b"],
+            "ref": "t3-thread://v2/ws-1/thread%3Adelegated-task%3Abatch-shared",
         }), encoding="utf-8")
 
         idx = LaneIndex(load_lanes([lanes_dir]))
         for expected_tid in (
             "thread:delegated-task:rev-top",
+            "thread:delegated-task:rev-top2",
             "thread:delegated-task:rev-rec",
             "thread:delegated-task:rev-panel",
             "thread:delegated-task:rev-delta",
@@ -712,7 +730,12 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
 
         self.assertIn("thread:delegated-task:spec-b-uri", idx.by_session)
         self.assertEqual("lane-b", idx.by_session["thread:delegated-task:spec-b-uri"].lane_id)
+        self.assertIn("thread:delegated-task:batch-one", idx.by_session)
+        self.assertEqual("lane-b", idx.by_session["thread:delegated-task:batch-one"].lane_id)
+        self.assertNotIn("thread:delegated-task:batch-shared", idx.by_session)
         self.assertNotIn("not-t3", idx.by_session)
+        self.assertNotIn("v2", idx.by_session)
+        self.assertNotIn("orphan", idx.by_session)
 
     def test_antigravity_ignores_mastack_and_keeps_explicit_cwd_sticky_over_read_only_paths(self) -> None:
         db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
@@ -782,16 +805,28 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         mastack_file.write_text("schema = 1\n", encoding="utf-8")
         main_lines = [
             json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-07T01:04:55Z",
+                "content": "<user_information>\nCommand Working Directory: /Users/test/data-grid\n</user_information>",
+            }),
+            json.dumps({
                 "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:05:00Z",
                 "model": "gemini-4-neon-medium", "input_tokens": 5_000, "cache_read_tokens": 0, "output_tokens": 100,
                 "tool_calls": [{"name": "read_file", "args": {"Path": str(mastack_file)}}],
+            }),
+            # Ambient Command Working Directory (non-worktree) must NOT shadow read_file into a lane worktree.
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:05:10Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000,
+                "cache_read_tokens": 5_000, "output_tokens": 100,
+                "tool_calls": [{"name": "read_file", "args": {"Path": str(lane_file)}}],
             }),
         ]
         main_transcript.write_text("\n".join(main_lines) + "\n", encoding="utf-8")
         with mock.patch("tokenfather.adapters.antigravity.Path.home", return_value=self.tmp):
             main_recs = AntigravityAdapter().parse_lines(main_transcript, main_lines, {}, "testhost")
-        self.assertEqual(1, len(main_recs))
+        self.assertEqual(2, len(main_recs))
         self.assertEqual("/Users/test/data-grid", main_recs[0].project)
+        self.assertEqual(str(lane_wt), main_recs[1].project)
 
 
 if __name__ == "__main__":

@@ -1200,6 +1200,29 @@ class AdapterFixtureTests(unittest.TestCase):
         ag_recs2 = AntigravityAdapter().parse_lines(ag_path, ag_lines, {"agent_role": "bogus"}, "testhost")
         self.assertEqual("main", ag_recs2[0].agent_role)
 
+        # Non-bool compacted/prefix_mutated cursor fields and non-str metadata model/thought_level are rejected.
+        (logs_dir.parent.parent / "metadata.json").write_text(
+            json.dumps({"model": 123, "thought_level": True}),
+            encoding="utf-8",
+        )
+        ag_cold_lines = [
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:01:00Z",
+                "input_tokens": 50_000, "cache_read_tokens": 0, "output_tokens": 100,
+            }),
+        ]
+        ag_cold_cursor: dict[str, object] = {
+            "compacted": "false",
+            "prefix_mutated": 123,
+            "prev_time": "2026-12-07T01:00:00Z",
+            "prev_context_tokens": 50_000,
+        }
+        ag_recs3 = AntigravityAdapter().parse_lines(ag_path, ag_cold_lines, ag_cold_cursor, "testhost")
+        self.assertEqual(1, len(ag_recs3))
+        self.assertEqual("", ag_recs3[0].model)
+        self.assertEqual("", ag_recs3[0].effort)
+        self.assertEqual("implicit_eviction", ag_recs3[0].cache_miss_reason)
+
         # 2. Claude Code malformed cursor: cwd and session_id refuse non-str values.
         cc_path = self.tmp / "cc-strict.jsonl"
         cc_lines = [

@@ -223,18 +223,28 @@ def _extract_command_path(cmd: str) -> str:
     return ""
 
 
-def _extract_text_workspace(content: str) -> str:
+def _first_str(*values: Any) -> str:
+    for val in values:
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _extract_text_workspace(content: str) -> tuple[str, bool]:
+    """Return `(path, is_pinned)`: explicit `Worktree:` headers and worktree/review-checkout paths pin `explicit_cwd`;
+    ambient `<user_information>` main checkouts update fallback `cwd` without shadowing per-turn `read_cwd`."""
     wt = WORKTREE_HEADER_RE.search(content)
     if wt:
         candidate = _clean_extracted_path(wt.group(1))
         if not _is_ignored_path(candidate):
-            return candidate
+            return candidate, True
     ws = WORKSPACE_RE.search(content)
     if ws:
         candidate = _clean_extracted_path(ws.group(1))
         if not _is_ignored_path(candidate):
-            return candidate
-    return ""
+            pinned = bool(WORKTREE_PATH_RE.match(candidate) or extract_review_checkout_root(candidate))
+            return candidate, pinned
+    return "", False
 
 
 def _load_full_steps(path: Path, needed_steps: set[int]) -> dict[int, dict[str, Any]]:
@@ -341,7 +351,9 @@ class AntigravityAdapter:
             meta_cwd = ""
         raw_explicit_cwd = cursor.get("explicit_cwd")
         explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
-        if not explicit_cwd and t3_workspace and WORKTREE_PATH_RE.match(t3_workspace):
+        if not explicit_cwd and t3_workspace and (
+            WORKTREE_PATH_RE.match(t3_workspace) or extract_review_checkout_root(t3_workspace)
+        ):
             explicit_cwd = t3_workspace
         raw_cursor_cwd = cursor.get("cwd")
         cursor_cwd = raw_cursor_cwd if isinstance(raw_cursor_cwd, str) and raw_cursor_cwd else ""
@@ -389,8 +401,8 @@ class AntigravityAdapter:
             if raw_last_rec is not None and valid_daily_row(raw_last_rec) is not None
             else None
         )
-        compacted = bool(cursor.get("compacted", False))
-        prefix_mutated = bool(cursor.get("prefix_mutated", False))
+        compacted = cursor.get("compacted") is True
+        prefix_mutated = cursor.get("prefix_mutated") is True
 
         parsed_lines: list[tuple[int, dict[str, Any], set[str]]] = []
         needed_steps: set[int] = set()
@@ -456,10 +468,11 @@ class AntigravityAdapter:
                     if full_obj is not None and isinstance(full_obj.get("content"), str):
                         content = full_obj["content"]
                 if isinstance(content, str):
-                    extracted_ws = _extract_text_workspace(content)
+                    extracted_ws, is_pinned = _extract_text_workspace(content)
                     if extracted_ws:
-                        explicit_cwd = extracted_ws
                         cwd = extracted_ws
+                        if is_pinned:
+                            explicit_cwd = extracted_ws
                     if t3_info is None and SUBAGENT_HEADER_RE.search(content):
                         agent_role = "subagent"
                     if step_type == "USER_INPUT" and not first_user_seen and content.strip():
@@ -515,8 +528,8 @@ class AntigravityAdapter:
             ts_str = format_timestamp(moment)
             day = ts_str[:10]
 
-            model = str(obj.get("model") or meta.get("model") or "")
-            effort = str(obj.get("thought_level") or obj.get("effort") or meta.get("thought_level") or "")
+            model = _first_str(obj.get("model"), meta.get("model"))
+            effort = _first_str(obj.get("thought_level"), obj.get("effort"), meta.get("thought_level"))
             if not effort and model:
                 suffix = EFFORT_SUFFIX_RE.search(model)
                 if suffix:
