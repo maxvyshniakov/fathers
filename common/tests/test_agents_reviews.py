@@ -14,24 +14,13 @@ from fathers_common import agents, reviews  # noqa: E402
 
 
 class AgentFamilyTests(unittest.TestCase):
-    def test_model_prefix_takes_precedence_over_harness(self) -> None:
-        self.assertEqual("anthropic", agents.agent_family("t3-code", "claude-opus-4-6"))
-        self.assertEqual("openai", agents.agent_family("t3-code", "gpt-5.4"))
-        self.assertEqual("google", agents.agent_family("t3-code", "gemini-3.1-pro"))
-        self.assertEqual("openai", agents.agent_family("claude-code", "GPT-5-mini"))
-
-    def test_harness_fallback_when_model_empty_or_unrecognized(self) -> None:
-        self.assertEqual("anthropic", agents.agent_family("claude-code"))
-        self.assertEqual("openai", agents.agent_family("codex", ""))
-        self.assertEqual("google", agents.agent_family("antigravity", "custom-model"))
-        self.assertIsNone(agents.agent_family("t3-code", ""))
-        self.assertIsNone(agents.agent_family("unknown-harness", "unknown-model"))
-
     def test_harness_families_contents(self) -> None:
         self.assertEqual(
             {"claude-code": "anthropic", "codex": "openai", "antigravity": "google"},
             agents.HARNESS_FAMILIES,
         )
+        self.assertFalse(hasattr(agents, "MODEL_FAMILIES"))
+        self.assertFalse(hasattr(agents, "agent_family"))
 
 
 class ReviewNamingTests(unittest.TestCase):

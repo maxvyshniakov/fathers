@@ -57,7 +57,12 @@ import stat
 import time
 from typing import Any, NamedTuple
 
-from fathers_common.worktrees import PORCELAIN_Z_ARGS, parse_worktree_porcelain_z
+from fathers_common.worktrees import (
+    PORCELAIN_Z_ARGS,
+    nested_repository,
+    parse_worktree_porcelain_z,
+    worktree_activity,
+)
 
 from . import procs as _procs
 from . import safety as _safety
@@ -249,23 +254,12 @@ def activity(path: str) -> float:
     """The last change of the worktree's folder, HEAD, index and HEAD log (Lanefather's gc)."""
     code, out = git(path, "rev-parse", "--absolute-git-dir")
     gitdir = out.strip() if code == 0 else ""
-    candidates = [path] + ([os.path.join(gitdir, n) for n in ("HEAD", "index", "logs/HEAD")] if gitdir else [])
-    times: list[float] = []
-    for candidate in candidates:
-        with contextlib.suppress(OSError):
-            times.append(os.stat(candidate).st_mtime)
-    return max(times, default=time.time())
+    return worktree_activity(path, gitdir=gitdir)
 
 
 def nested(path: str) -> str | None:
     """The first Git repository or worktree below the worktree's top (ignored folders included)."""
-    for folder, directories, files in os.walk(path):
-        if folder == path:
-            directories[:] = [d for d in directories if d != ".git"]
-            continue
-        if ".git" in directories or ".git" in files:
-            return os.path.relpath(folder, path)
-    return None
+    return nested_repository(path)
 
 
 def ignored(path: str, extra: Sequence[str] = ()) -> list[str] | None:

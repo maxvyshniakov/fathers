@@ -1021,3 +1021,35 @@ class T3WorktreeGcTests(GcCase):
         self.assertTrue(integ_admin.is_dir(), "integrate/* missing admin entry must be spared")
         self.assertTrue(live_admin.is_dir(), "live lane missing admin entry must be spared")
         self.assertIn("worktree-lane-live", self.branches(), "live lane harness branch must stay pinned")
+
+    def test_gc_prunable_falls_back_to_admin_prune_and_last_activity_fails_safe(self):
+        import shutil
+        from unittest import mock
+
+        from lanefather import config, gc
+        from lanefather.errors import LaneError
+
+        # 1. If git worktree remove --force fails on a prunable entry, gc falls back to _prune_admin_entry.
+        wt = self.t3_worktree("t3-fallback", "t3/fallback", publish=True)
+        admin = Path(self.git(wt, "rev-parse", "--absolute-git-dir"))
+        shutil.rmtree(wt)
+        real_git = gc.git
+
+        def failing_remove(worktree: Any, *args: str, **kwargs: Any) -> str:
+            if args[:2] == ("worktree", "remove"):
+                raise LaneError("simulated corrupt sibling blocking git worktree remove")
+            return real_git(worktree, *args, **kwargs)
+
+        cfg = config.load(self.repo / ".lanefather.toml")
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(gc, "git", side_effect=failing_remove):
+            report = gc.Project(str(self.repo), cfg).run(dry_run=False)
+        self.assertEqual(report.errors, [])
+        self.assertFalse(admin.exists(), "admin prune fallback must remove stale prunable admin entry")
+        self.assertNotIn("t3/fallback", self.branches())
+
+        # 2. _last_activity fails safe to time.time() when git rev-parse fails on a disappearing worktree.
+        with (
+            mock.patch.object(gc, "git", side_effect=LaneError("gone")),
+            mock.patch("fathers_common.worktrees.time.time", return_value=1_700_005_555.0),
+        ):
+            self.assertEqual(gc._last_activity(str(self.tmp / "gone-wt")), 1_700_005_555.0)  # pyright: ignore[reportPrivateUsage]

@@ -19,9 +19,11 @@ from fathers_common.worktrees import (  # noqa: E402
     PorcelainWorktree,
     PrunedWorktreeAdmin,
     WorktreeAdminPruneResult,
+    nested_repository,
     parse_worktree_porcelain_z,
     prune_worktree_admin_entries,
     prune_worktree_admin_for_paths,
+    worktree_activity,
     worktree_target_predicate,
 )
 
@@ -411,6 +413,42 @@ class WorktreeAdminPrunerTests(unittest.TestCase):
         self.assertIs(result.errors[0].error, boom)
         self.assertTrue(unreadable_admin.is_dir(), "EACCES on wt_path must fail closed and preserve admin dir")
         self.assertTrue(err_admin.is_dir())
+
+
+class WorktreeTreeHelperTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="fathers-common-wt-helpers-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_nested_repository_ignores_top_git_and_finds_nested_dir_or_file(self) -> None:
+        wt = self.tmp / "wt"
+        (wt / ".git").mkdir(parents=True)
+        (wt / "src").mkdir()
+        self.assertIsNone(nested_repository(wt))
+
+        nested_file = wt / "sub" / "child-wt"
+        nested_file.mkdir(parents=True)
+        (nested_file / ".git").write_text("gitdir: /tmp/x\n", encoding="utf-8")
+        self.assertEqual(nested_repository(wt), os.path.join("sub", "child-wt"))
+
+        (nested_file / ".git").unlink()
+        (nested_file / ".git").mkdir()
+        self.assertEqual(nested_repository(wt), os.path.join("sub", "child-wt"))
+
+    def test_worktree_activity_uses_max_mtime_and_fails_safe_when_missing(self) -> None:
+        wt = self.tmp / "wt"
+        wt.mkdir()
+        gitdir = self.tmp / "gitdir"
+        (gitdir / "logs").mkdir(parents=True)
+        head = gitdir / "HEAD"
+        head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+        os.utime(wt, (1_700_000_000, 1_700_000_000))
+        os.utime(head, (1_700_000_500, 1_700_000_500))
+        self.assertEqual(worktree_activity(wt, gitdir=gitdir), 1_700_000_500.0)
+
+        # Missing worktree + empty gitdir fails safe to time.time() without raising.
+        with mock.patch("fathers_common.worktrees.time.time", return_value=1_700_009_999.0):
+            self.assertEqual(worktree_activity(self.tmp / "missing", gitdir=""), 1_700_009_999.0)
 
 
 if __name__ == "__main__":

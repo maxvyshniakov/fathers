@@ -36,6 +36,7 @@ import time
 from typing import Any, cast
 
 from fathers_common.reviews import AUDIT_LABEL_PREFIX, DELTA_LABEL_SUFFIX
+from fathers_common.worktrees import nested_repository, prune_worktree_admin_for_paths, worktree_activity
 
 from . import admission, config, done, lifecycle, lifetimes, review_record, state, worktrees
 from .errors import LaneError
@@ -147,8 +148,11 @@ class Project:
                         try:
                             git(self._root, "worktree", "remove", "--force", "--", target)
                         except LaneError as error:
-                            result.errors.append(f"{path}: {error}")
-                            continue
+                            with contextlib.suppress(LaneError, OSError):
+                                prune_worktree_admin_for_paths(common_dir(self._root), target, path)
+                            if any(w["path"] == path for w in worktree_list(self._root)):
+                                result.errors.append(f"{path}: {error}")
+                                continue
                         actually_pruned.add(path)
                     pruned = actually_pruned
                 for entry in live_candidates:
@@ -758,13 +762,7 @@ def _own_work(path: str) -> bool:
 def _nested_repository(path: str) -> str | None:
     """The first Git repository or worktree (a .git file or directory) below the worktree's top, ignored
     directories included: removing the worktree would delete it."""
-    for folder, directories, files in os.walk(path):
-        if folder == path:
-            directories[:] = [d for d in directories if d != ".git"]
-            continue
-        if ".git" in directories or ".git" in files:
-            return os.path.relpath(folder, path)
-    return None
+    return nested_repository(path)
 
 
 def _alive(pid: int) -> bool:
@@ -778,12 +776,11 @@ def _alive(pid: int) -> bool:
 
 
 def _last_activity(path: str) -> float:
-    gitdir = git(path, "rev-parse", "--absolute-git-dir")
-    times: list[float] = []
-    for candidate in (path, *(os.path.join(gitdir, n) for n in ("HEAD", "index", "logs/HEAD"))):
-        with contextlib.suppress(OSError):
-            times.append(os.stat(candidate).st_mtime)
-    return max(times, default=time.time())
+    try:
+        gitdir = git(path, "rev-parse", "--absolute-git-dir")
+    except LaneError:
+        gitdir = ""
+    return worktree_activity(path, gitdir=gitdir)
 
 
 def collect(args: Any, store: state.Store) -> int:
