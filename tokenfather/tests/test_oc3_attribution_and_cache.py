@@ -998,6 +998,126 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         self.assertEqual(1, len(legacy_recs))
         self.assertEqual("lane-cc", legacy_recs[0].lane_id)
 
+    def test_many_to_one_t3_threads_sharing_native_id_and_custom_home_ignored_paths(self) -> None:
+        from tokenfather.adapters.codex import CodexAdapter
+        from tokenfather.adapters.t3 import T3WorkspaceIndex
+
+        # F1: two distinct T3 threads sharing one nativeId keep both aliases and collide across lanes.
+        home = self.tmp / "custom-home-294"
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                    provider_thread_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    provider TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p1", str(home / "mastack")))
+            for tid in ("thread:1", "thread:2"):
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                    (tid, "p1", json.dumps({"worktreePath": str(home / "mastack")})),
+                )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-1", "thread:1", "claudeAgent", json.dumps({"nativeThreadRef": {"nativeId": "cc-shared"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-2", "thread:2", "claudeAgent", json.dumps({"nativeThreadRef": {"nativeId": "cc-shared"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-ag", "thread:1", "antigravity", json.dumps({"nativeThreadRef": {"nativeId": "ag-ign"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-cx", "thread:2", "codex", json.dumps({"nativeThreadRef": {"nativeId": "cx-ign"}})),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        t3_idx = T3WorkspaceIndex.from_sqlite(db_path, providers=None)
+        self.assertIn("cc-shared", t3_idx.native_ids_for_thread("thread:1"))
+        self.assertIn("cc-shared", t3_idx.native_ids_for_thread("thread:2"))
+
+        lanes_dir = self.tmp / "lanes-m2o"
+        lanes_dir.mkdir()
+        (lanes_dir / "lane-a.json").write_text(
+            json.dumps({"id": "lane-a", "status": "active", "common_dir": "/p/.git", "agents": []}),
+            encoding="utf-8",
+        )
+        (lanes_dir / "lane-b.json").write_text(
+            json.dumps({"id": "lane-b", "status": "active", "common_dir": "/p/.git", "agents": []}),
+            encoding="utf-8",
+        )
+        (lanes_dir / "lane-a.review.json").write_text(
+            json.dumps({"lane": "lane-a", "ref": "t3-thread://v2/ws/thread:1"}),
+            encoding="utf-8",
+        )
+        (lanes_dir / "lane-b.review.json").write_text(
+            json.dumps({"lane": "lane-b", "ref": "t3-thread://v2/ws/thread:2"}),
+            encoding="utf-8",
+        )
+        lane_idx = LaneIndex(load_lanes([lanes_dir]), session_aliases=t3_idx.session_aliases())
+        self.assertNotIn("cc-shared", lane_idx.by_session)
+        self.assertNotIn("thread:1", lane_idx.by_session)
+        self.assertNotIn("thread:2", lane_idx.by_session)
+
+        # F2: <custom_home>/mastack outside /Users/* and /home/* is filtered in both Antigravity and Codex
+        # without mocking Path.home().
+        ag_logs = (
+            home / ".t3" / "userdata" / "providers" / "antigravity"
+            / "h" / "brain" / "ag-ign" / ".system_generated" / "logs"
+        )
+        ag_logs.mkdir(parents=True)
+        ag_tr = ag_logs / "transcript.jsonl"
+        ag_lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T02:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10,
+            }),
+        ]
+        ag_tr.write_text("\n".join(ag_lines) + "\n", encoding="utf-8")
+        ag_recs = AntigravityAdapter().parse_lines(ag_tr, ag_lines, {}, "h")
+        self.assertEqual("", ag_recs[0].project)
+
+        cx_dir = home / ".codex" / "sessions" / "2026" / "12" / "07"
+        cx_dir.mkdir(parents=True)
+        cx_tr = cx_dir / "rollout-2026-12-07T02-00-00-cx-ign.jsonl"
+        cx_lines = [
+            json.dumps({
+                "timestamp": "2026-12-07T02:00:00.000Z", "type": "session_meta",
+                "payload": {"session_id": "cx-ign", "cwd": ""},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T02:00:05.000Z", "type": "token_usage_record",
+                "payload": {
+                    "response_id": "r1",
+                    "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10},
+                },
+            }),
+        ]
+        cx_tr.write_text("\n".join(cx_lines) + "\n", encoding="utf-8")
+        cx_recs = CodexAdapter().parse_lines(cx_tr, cx_lines, {}, "h")
+        self.assertEqual("", cx_recs[0].project)
+
 
 if __name__ == "__main__":
     unittest.main()

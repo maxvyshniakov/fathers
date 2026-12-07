@@ -30,6 +30,7 @@ from .t3 import (
     SUBAGENT_HEADER_RE,
     T3ThreadInfo,
     T3WorkspaceIndex,
+    infer_home_from_transcript,
     is_ignored_path,
     resolve_t3_db_path,
 )
@@ -146,9 +147,9 @@ def _read_sibling_metadata(path: Path) -> dict[str, Any]:
     return {}
 
 
-def _is_ignored_path(path_str: str) -> bool:
+def _is_ignored_path(path_str: str, *, home: Path | None = None) -> bool:
     """Return True if path_str is under a $HOME-level tool/config/scratch directory (not an in-repo dotdir)."""
-    return is_ignored_path(path_str, home=Path.home())
+    return is_ignored_path(path_str, home=home or Path.home())
 
 
 def _clean_extracted_path(raw: str) -> str:
@@ -156,10 +157,10 @@ def _clean_extracted_path(raw: str) -> str:
     return cleaned.rstrip(".,;:")
 
 
-def _infer_repo_root(raw_path: str, cache: dict[str, str]) -> str:
+def _infer_repo_root(raw_path: str, cache: dict[str, str], *, home: Path | None = None) -> str:
     """Resolve an absolute file/dir path to its enclosing git/worktree root, ignoring scratch/config dirs."""
     cleaned = _clean_extracted_path(raw_path)
-    if _is_ignored_path(cleaned):
+    if _is_ignored_path(cleaned, home=home):
         return ""
     if cleaned in cache:
         return cache[cleaned]
@@ -219,18 +220,18 @@ def _first_str(*values: Any) -> str:
     return ""
 
 
-def _extract_text_workspace(content: str) -> tuple[str, bool]:
+def _extract_text_workspace(content: str, *, home: Path | None = None) -> tuple[str, bool]:
     """Return `(path, is_pinned)`: explicit `Worktree:` headers and worktree/review-checkout paths pin `explicit_cwd`;
     ambient `<user_information>` main checkouts update fallback `cwd` without shadowing per-turn `read_cwd`."""
     wt = WORKTREE_HEADER_RE.search(content)
     if wt:
         candidate = _clean_extracted_path(wt.group(1))
-        if not _is_ignored_path(candidate):
+        if not _is_ignored_path(candidate, home=home):
             return candidate, True
     ws = WORKSPACE_RE.search(content)
     if ws:
         candidate = _clean_extracted_path(ws.group(1))
-        if not _is_ignored_path(candidate):
+        if not _is_ignored_path(candidate, home=home):
             pinned = bool(WORKTREE_PATH_RE.match(candidate) or extract_review_checkout_root(candidate))
             return candidate, pinned
     return "", False
@@ -328,7 +329,12 @@ class AntigravityAdapter:
         prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
 
-        t3_workspace = t3_info.workspace if t3_info is not None and not _is_ignored_path(t3_info.workspace) else ""
+        effective_home = infer_home_from_transcript(path, self._home)
+        t3_workspace = (
+            t3_info.workspace
+            if t3_info is not None and not _is_ignored_path(t3_info.workspace, home=effective_home)
+            else ""
+        )
         raw_meta_cwd = meta.get("cwd")
         raw_meta_ws = meta.get("workspace")
         meta_cwd = (
@@ -336,7 +342,7 @@ class AntigravityAdapter:
             if isinstance(raw_meta_cwd, str) and raw_meta_cwd
             else (raw_meta_ws if isinstance(raw_meta_ws, str) and raw_meta_ws else "")
         )
-        if _is_ignored_path(meta_cwd):
+        if _is_ignored_path(meta_cwd, home=effective_home):
             meta_cwd = ""
         raw_explicit_cwd = cursor.get("explicit_cwd")
         explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
@@ -457,7 +463,7 @@ class AntigravityAdapter:
                     if full_obj is not None and isinstance(full_obj.get("content"), str):
                         content = full_obj["content"]
                 if isinstance(content, str):
-                    extracted_ws, is_pinned = _extract_text_workspace(content)
+                    extracted_ws, is_pinned = _extract_text_workspace(content, home=effective_home)
                     if extracted_ws:
                         cwd = extracted_ws
                         if is_pinned:
@@ -574,12 +580,12 @@ class AntigravityAdapter:
                         if not write_or_cmd_cwd:
                             cmd_path = _extract_command_path(cmd)
                             if cmd_path:
-                                write_or_cmd_cwd = _infer_repo_root(cmd_path, root_cache)
+                                write_or_cmd_cwd = _infer_repo_root(cmd_path, root_cache, home=effective_home)
                     if (is_read_only and not read_cwd) or (not is_read_only and not write_or_cmd_cwd):
                         for arg_key in PATH_ARG_KEYS:
                             val = args.get(arg_key)
                             if isinstance(val, str) and val.startswith("/"):
-                                candidate = _infer_repo_root(val, root_cache)
+                                candidate = _infer_repo_root(val, root_cache, home=effective_home)
                                 if candidate:
                                     if is_read_only:
                                         read_cwd = candidate

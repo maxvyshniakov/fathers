@@ -1,6 +1,7 @@
 """Shared read-only T3 Code statev2.sqlite lookup and subagent header detection."""
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import contextlib
 from dataclasses import dataclass
 import json
@@ -64,7 +65,12 @@ class T3ThreadInfo:
 class T3WorkspaceIndex:
     """Read-only lookup between provider native conversation/session IDs and T3 thread metadata."""
 
-    def __init__(self, by_conv_id: dict[str, T3ThreadInfo] | None = None):
+    def __init__(
+        self,
+        by_conv_id: dict[str, T3ThreadInfo] | None = None,
+        *,
+        thread_native_ids: Mapping[str, Iterable[str]] | None = None,
+    ):
         self._by_conv_id: dict[str, T3ThreadInfo] = dict(by_conv_id) if by_conv_id else {}
         by_thread_id: dict[str, list[str]] = {}
         for conv_id, info in self._by_conv_id.items():
@@ -72,6 +78,14 @@ class T3WorkspaceIndex:
                 bucket = by_thread_id.setdefault(info.thread_id, [])
                 if conv_id not in bucket:
                     bucket.append(conv_id)
+        if thread_native_ids is not None:
+            for tid, native_ids in thread_native_ids.items():
+                if not tid:
+                    continue
+                bucket = by_thread_id.setdefault(tid, [])
+                for conv_id in native_ids:
+                    if conv_id and conv_id not in bucket:
+                        bucket.append(conv_id)
         self._by_thread_id: dict[str, tuple[str, ...]] = {
             tid: tuple(cids) for tid, cids in by_thread_id.items()
         }
@@ -83,10 +97,15 @@ class T3WorkspaceIndex:
         return self._by_thread_id.get(thread_id, ())
 
     def session_aliases(self) -> dict[str, tuple[str, ...]]:
-        """Return bidirectional thread_id <-> nativeId aliases for LaneIndex session matching."""
+        """Return bidirectional thread_id <-> nativeId aliases (plus sibling thread_ids sharing a nativeId)
+        for LaneIndex session matching and 1:1 collision withholding."""
         aliases: dict[str, list[str]] = {}
+        threads_by_native: dict[str, list[str]] = {}
         for thread_id, native_ids in self._by_thread_id.items():
             for native_id in native_ids:
+                t_list = threads_by_native.setdefault(native_id, [])
+                if thread_id not in t_list:
+                    t_list.append(thread_id)
                 if native_id == thread_id:
                     continue
                 t_bucket = aliases.setdefault(thread_id, [])
@@ -95,6 +114,16 @@ class T3WorkspaceIndex:
                 n_bucket = aliases.setdefault(native_id, [])
                 if thread_id not in n_bucket:
                     n_bucket.append(thread_id)
+        # When multiple T3 threads share one physical nativeId, link those sibling thread_ids so claiming
+        # different threads for the same transcript across two lanes collides under LaneIndex's 1:1 check.
+        for shared_threads in threads_by_native.values():
+            if len(shared_threads) <= 1:
+                continue
+            for tid in shared_threads:
+                t_bucket = aliases.setdefault(tid, [])
+                for sibling in shared_threads:
+                    if sibling != tid and sibling not in t_bucket:
+                        t_bucket.append(sibling)
         return {k: tuple(v) for k, v in aliases.items()}
 
     @classmethod
@@ -137,16 +166,18 @@ class T3WorkspaceIndex:
 
             if providers is None:
                 provider_rows = conn.execute(
-                    "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads"
+                    "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads "
+                    "ORDER BY provider_thread_id"
                 )
             else:
                 placeholders = ", ".join("?" for _ in providers)
                 provider_rows = conn.execute(
                     "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads "
-                    f"WHERE provider IN ({placeholders})",
+                    f"WHERE provider IN ({placeholders}) ORDER BY provider_thread_id",
                     providers,
                 )
             by_conv_id: dict[str, T3ThreadInfo] = {}
+            thread_native_ids: dict[str, list[str]] = {}
             for thread_id, payload_json in provider_rows:
                 if not isinstance(thread_id, str) or not thread_id:
                     continue
@@ -164,7 +195,10 @@ class T3WorkspaceIndex:
                     workspace=workspace,
                     is_subagent=is_subagent,
                 )
-            return cls(by_conv_id)
+                bucket = thread_native_ids.setdefault(thread_id, [])
+                if native_id not in bucket:
+                    bucket.append(native_id)
+            return cls(by_conv_id, thread_native_ids=thread_native_ids)
         except (sqlite3.Error, OSError):
             return cls()
         finally:
@@ -185,6 +219,16 @@ def load_t3_session_aliases(
         else (home or Path.home()).expanduser() / ".t3" / "userdata" / "statev2.sqlite"
     )
     return T3WorkspaceIndex.from_sqlite(resolved, providers=None).session_aliases()
+
+
+def infer_home_from_transcript(transcript_path: Path, home: Path | None) -> Path | None:
+    """Return explicit `home`, else infer `<home>` from `.t3`/`.claude`/`.codex` ancestry on `transcript_path`."""
+    if home is not None:
+        return home
+    for parent in transcript_path.parents:
+        if parent.name in (".t3", ".claude", ".codex"):
+            return parent.parent
+    return None
 
 
 def resolve_t3_db_path(
