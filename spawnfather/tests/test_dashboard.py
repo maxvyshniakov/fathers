@@ -139,6 +139,8 @@ class DashboardRowTests(Case):
             proc(200, ppid=1, pgid=200, start=FAKE_START, cmd="node server.js"),
             proc(350, ppid=1, pgid=350, start=LATER_START, cmd="/opt/bin/agent-browser-darwin-arm64"),
             proc(351, ppid=350, pgid=350, start=LATER_START, cmd="/opt/chromium --headless"),
+            # Unmatched ppid=1 browser daemon ensures Survey would reach browser.sockets without socket_reader stub.
+            proc(352, ppid=1, pgid=352, start=LATER_START, cmd="/opt/bin/agent-browser-darwin-arm64"),
         )
         expected_daemon_started = procs.started_at(LATER_START)
         assert expected_daemon_started is not None
