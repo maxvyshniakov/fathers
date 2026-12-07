@@ -353,8 +353,10 @@
       ],
       "auto": null,
       "cwd": null,
+      "daemons": [],
       "end": null,
       "exit": null,
+      "group": true,
       "id": "<id5>",
       "keep": "owner",
       "label": null,
@@ -371,6 +373,7 @@
       "processes": 0,
       "resource": null,
       "session": null,
+      "started": null,
       "state": "starting",
       "ttl": 3600.0,
       "ttl_left": "<v>"

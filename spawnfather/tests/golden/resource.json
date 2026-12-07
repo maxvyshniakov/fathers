@@ -144,8 +144,10 @@
       "argv": [],
       "auto": null,
       "cwd": "<root>",
+      "daemons": [],
       "end": null,
       "exit": null,
+      "group": false,
       "id": "<id1>",
       "keep": "owner",
       "label": "web",
@@ -166,6 +168,7 @@
        "name": null
       },
       "session": "s1",
+      "started": null,
       "state": "running",
       "ttl": 3600.0,
       "ttl_left": "<v>"

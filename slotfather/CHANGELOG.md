@@ -6,6 +6,12 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `slotfather sweep` and `outside` attribution now consume `started`, `group`, and `daemons` from `spawnfather list
+  --json` (keeping fallback logic for older Spawnfather releases): leader PIDs are verified by exact `started` epoch
+  within 1 s `btime` slack (rejecting recycled PIDs), non-leader adopted entries (`group: false`) never claim sibling
+  process-group members, and verified detached `agent-browser` daemons and their subtrees are spared in sweeps and
+  attributed in `outside` samples even after their leader exits (fathers#281).
+
 - `slotfather sweep` consults running Spawnfather entries (`spawnfather list --json`, honoring
   `$SLOTFATHER_SPAWNFATHER` once per sweep) during planning and spares their leader PID, process group (`pgid`), and
   descendants across `removed`, `orphan`, and `dev-server` in both dry-run and `--live` sweeps (`action: "spared"`,

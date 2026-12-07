@@ -325,6 +325,67 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual({205: "spawnfather adopt-nonleader"}, by_pid2)
         self.assertEqual({}, by_group2)
 
+    def test_spawn_owners_handles_exact_started_group_false_and_detached_daemons(self) -> None:
+        started_base = float(int(SINCE) + 5)  # matches proc() default epoch
+        procs = table(
+            proc(1, 0, "/sbin/init"),
+            proc(1182, 1, "/usr/lib/systemd/systemd --user"),
+            proc(300, 1182, "python3 -m slotfather run", 1.0),
+            # Exact started rejects detached recycled +10 s inside created+20s and adopted recycled -10 s
+            proc(400, 1, "node recycled-det.js", 60.0, pgid=400),
+            proc(410, 1, "node recycled-adp.js", 60.0, pgid=410),
+            # group: False with pid == pgid owns pid + child only, never sibling 422
+            proc(420, 1, "node nogroup-leader.js", 60.0, pgid=420),
+            proc(421, 420, "node nogroup-child.js", 60.0, pgid=420),
+            proc(422, 1, "node nogroup-sibling.js", 60.0, pgid=420),
+            # Detached agent-browser daemon (under systemd --user) whose leader 500 already exited
+            proc(510, 1182, "/opt/bin/agent-browser-linux-x64", 1.0, pgid=510),
+            proc(511, 510, "/opt/chromium/chrome --type=renderer", 120.0, pgid=510),
+            # Recycled daemon PID (started mismatch) and wrong-uid daemon -> NOT attributed
+            proc(520, 1, "/opt/bin/agent-browser-linux-x64", 1.0, pgid=520),
+            proc(521, 520, "/opt/chromium/chrome --type=renderer", 110.0, pgid=520),
+            Proc(530, 1, 530, UID + 1, "", "Mon Nov 23 09:37:00 2026", "/opt/bin/agent-browser-linux-x64", 1.0,
+                 epoch=int(started_base)),
+            Proc(531, 530, 530, UID + 1, "", "Mon Nov 23 09:37:00 2026", "/opt/chromium/chrome --type=renderer", 105.0,
+                 epoch=int(started_base)),
+        )
+        entries: list[dict[str, Any]] = [
+            {"id": "sf-det", "label": "det", "state": "running", "mode": "detached", "at": started_base + 5.0,
+             "age": 15.0, "pid": 400, "pgid": 400, "started": started_base - 10.0, "group": True, "processes": 1},
+            {"id": "sf-adp", "label": "adp", "state": "running", "mode": "adopted", "at": started_base + 100.0,
+             "age": 90.0, "pid": 410, "pgid": 410, "started": started_base + 10.0, "group": True, "processes": 1},
+            {"id": "sf-nogrp", "label": "nogrp", "state": "running", "mode": "adopted",
+             "pid": 420, "pgid": 420, "started": started_base + 1.0, "group": False, "processes": 2},
+            {"id": "sf-browser", "label": "e2e", "state": "running", "mode": "detached",
+             "pid": 500, "pgid": 500, "started": started_base - 50.0, "group": True, "processes": 2,
+             "daemons": [
+                 {"pid": 510, "started": started_base - 1.0},  # within 1.0 s btime slack
+                 {"pid": 520, "started": started_base - 30.0},  # recycled daemon pid
+                 {"pid": 530, "started": started_base},  # wrong uid
+             ]},
+        ]
+        by_pid, by_group = sf_outside.spawn_owners(entries, procs, moment=started_base + 100.0)
+        self.assertNotIn(400, by_pid)
+        self.assertNotIn(410, by_pid)
+        self.assertEqual("spawnfather nogrp", by_pid[420])
+        self.assertNotIn(420, by_group)
+        self.assertEqual("spawnfather e2e", by_pid[510])
+        self.assertNotIn(520, by_pid)
+        self.assertNotIn(530, by_pid)
+
+        with mock.patch.object(sf_platform, "linux", return_value=True), \
+                mock.patch.object(sf_platform, "macos", return_value=False):
+            measured = self.measure(procs, markers=no_markers, spawned=lambda: entries)
+        assert measured is not None
+        rows = {(row["family"], row["owner"]): row["processes"] for row in measured["top"]}
+        self.assertIn(("chrome", "spawnfather e2e"), rows)
+        self.assertEqual(1, rows[("chrome", "spawnfather e2e")])
+        # Recycled daemon 520's child 521 and wrong-uid 530's child 531 are unowned (owner=None)
+        self.assertEqual(2, rows[("chrome", None)])
+        # nogrp owns 420 + child 421, while sibling 422 stays unowned
+        self.assertEqual(2, rows[("node", "spawnfather nogrp")])
+        self.assertEqual(3, rows[("node", None)])  # 400, 410, 422
+
 
 class SpawnfatherTests(unittest.TestCase):
     def test_a_holder_asks_spawnfather_at_most_once_a_minute(self) -> None:

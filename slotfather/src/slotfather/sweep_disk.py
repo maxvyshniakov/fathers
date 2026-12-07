@@ -200,14 +200,47 @@ def spawnfather_entries(run: Run = subprocess.run) -> list[dict[str, Any]]:
             continue
         entry_id = entry.get("id")
         if isinstance(entry_id, str) and entry_id:
+            normalized: dict[str, Any] = dict(entry)
+            if "started" in normalized:
+                raw_started = normalized["started"]
+                if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool):
+                    started_val = float(raw_started)
+                    if math.isfinite(started_val):
+                        normalized["started"] = started_val
+            if "group" in normalized and not isinstance(normalized["group"], bool):
+                normalized["group"] = False
+            if "daemons" in normalized:
+                raw_daemons = normalized["daemons"]
+                clean_daemons: list[dict[str, Any]] = []
+                if isinstance(raw_daemons, list):
+                    seen_pids: set[int] = set()
+                    for item in cast(list[object], raw_daemons):
+                        if not isinstance(item, dict):
+                            continue
+                        item_dict = cast(dict[str, Any], item)
+                        d_pid = item_dict.get("pid")
+                        d_started = item_dict.get("started")
+                        if (
+                            isinstance(d_pid, int)
+                            and not isinstance(d_pid, bool)
+                            and d_pid > 1
+                            and d_pid not in seen_pids
+                            and isinstance(d_started, (int, float))
+                            and not isinstance(d_started, bool)
+                        ):
+                            d_val = float(d_started)
+                            if math.isfinite(d_val):
+                                seen_pids.add(d_pid)
+                                clean_daemons.append({"pid": d_pid, "started": d_val})
+                normalized["daemons"] = clean_daemons
             if listing_at is not None:
-                raw_created = entry.get("created")
+                raw_created = normalized.get("created")
                 has_created = (
                     isinstance(raw_created, (int, float))
                     and not isinstance(raw_created, bool)
                     and math.isfinite(float(raw_created))
                 )
-                raw_age = entry.get("age")
+                raw_age = normalized.get("age")
                 if (
                     not has_created
                     and isinstance(raw_age, (int, float))
@@ -215,10 +248,10 @@ def spawnfather_entries(run: Run = subprocess.run) -> list[dict[str, Any]]:
                 ):
                     age_val = float(raw_age)
                     if math.isfinite(age_val) and age_val >= 0:
-                        entry = {**entry, "created": listing_at - age_val}
-                if "at" not in entry:
-                    entry = {**entry, "at": listing_at}
-            active.append(entry)
+                        normalized["created"] = listing_at - age_val
+                if "at" not in normalized:
+                    normalized["at"] = listing_at
+            active.append(normalized)
     return active
 
 

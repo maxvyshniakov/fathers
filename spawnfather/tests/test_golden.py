@@ -23,7 +23,7 @@ from support import ROOT, Case, as_entry, plain, proc, table
 from spawnfather import changelog, events, launch, procs, reap, resources, sweep
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
-VOLATILE = {"age", "ttl_left", "at", "time", "created", "expires", "ended"}
+VOLATILE = {"age", "ttl_left", "at", "time", "created", "expires", "ended", "started"}
 START = re.compile(r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d+ "
                    r"\d\d:\d\d:\d\d \d{4}\b")
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
@@ -73,6 +73,9 @@ class Recorder:
             for key in ("supervisor", "owner"):
                 if isinstance(cast(dict[str, Any], entry.get(key) or {}).get("pid"), int):
                     self.pid(entry[key]["pid"])
+            for daemon in cast(list[Any], entry.get("daemons") or []):
+                if isinstance(daemon, list) and daemon and isinstance(daemon[0], int):
+                    self.pid(daemon[0])
         path = self.case.state / "events.jsonl"
         lines = path.read_text().splitlines() if path.exists() else []
         self.steps.append({"snapshot": name, "entries": entries, "events": [json.loads(line) for line in lines]})

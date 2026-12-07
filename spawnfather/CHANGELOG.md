@@ -6,6 +6,11 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `list --json` and `status --json` rows now include `started` (leader UTC epoch seconds, or `null` for `starting` /
+  `resource` entries), `group` (whether the entry owns its process group), and `daemons` (`[{"pid", "started"}]` for
+  verified detached `agent-browser` daemons, including `.pid`-backed daemons discovered in memory via cached session
+  lookup without `lsof` or disk writes) so Slotfather can match ownership without approximating start bounds
+  (fathers#281).
 - `install.py` now smoke-checks every staged release (`--version` and `capabilities --json`) before switching `current`
   or launchers, rolls back both `current` and command wrappers atomically if activation fails, cleans up broken staged
   releases and stale `.pending-*` directories, and includes `CHANGELOG.md` in its clean-checkout check (fathers#268).

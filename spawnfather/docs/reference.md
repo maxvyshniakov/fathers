@@ -75,9 +75,12 @@ A command run with `GODFATHER_ACTOR` set carries `via: "godfather"`.
   and for a worktree also repo, branch, age, size] from the last sweep, sweep: {time, result}, cpu, errors}`; `cpu`
   is the last sweep's CPU report (Sweep), `null` before one wrote it. Version 2 adds `cpu` to version 1 and changes
   nothing else. Each row also names its owner's kind (`owner_kind`: `claude`, `codex`, `shell` or `lane`),
-  `lane_project` for a lane owner (fathers#171; added within version 2), and `browser_session` for an
-  `auto: "browser"` foreground `agent-browser` entry (fathers#276). A resource entry's row has
-  `resource: {kind, id, name}` and
+  `lane_project` for a lane owner (fathers#171; added within version 2), `browser_session` for an
+  `auto: "browser"` foreground `agent-browser` entry (fathers#276), and `started` (leader start time as UTC epoch
+  seconds, or `null` for `starting` and `resource` entries), `group` (whether the entry owns its process group), and
+  `daemons` (`[{"pid", "started"}]` for verified detached `agent-browser` daemons, including `.pid`-backed daemons
+  found in memory without `lsof` or store writes; fathers#281). A resource entry's row has
+  `resource: {kind, id, name}`, `started: null`, `group: false`, `daemons: []`, and
   `processes: null`. It changes nothing.
 - `spawnfather changelog --json [--since VERSION]`: the installed release's CHANGELOG.md for Godfather's what's new
   (`godfather/docs/contracts/changelog.md`): `{v: 1, tool: "spawnfather", version, source, entries: [{version, date,

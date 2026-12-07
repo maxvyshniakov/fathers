@@ -22,8 +22,9 @@ individual processes of at least 1 % CPU), and a detached browser or WebKit XPC 
 comes to at least one core of `ps` CPU share, the sample stores it as `outside`: `cpu` (cores), `processes`, and
 `top`, the 8 busiest groups by command family and owner, each with its `cpu` and `processes`. A family is the
 program's name or the outermost app bundle it runs from (`node`, `Google Chrome`, `WindowServer`), never an
-argument or a directory, which can hold secrets and paths. An owner is the Spawnfather entry whose tree or process
-group holds the process (`spawnfather LABEL`; the holder asks `spawnfather list --json` at most once a minute), else
+argument or a directory, which can hold secrets and paths. An owner is the Spawnfather entry whose verified leader tree,
+owned process group (`group` not `false`), or verified detached `daemons` hold the process (`spawnfather LABEL`; the
+holder asks `spawnfather list --json` at most once a minute), else
 the nearest agent or terminal session above it (`claude 4120`), else none. A quieter sample stores no `outside`.
 `ps` CPU share is a decaying average of the last seconds on macOS and the average over the process's life on Linux.
 Machine samples are now version 2 (carrying `outside` when unleased work meets the threshold); version 1 samples still read and count in the machine part. Measured on a
