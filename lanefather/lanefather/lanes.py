@@ -548,11 +548,13 @@ def check_activation_options(prog: str, lane_id: str, record: Record, args: Any)
             f"start {lane_id} --create: --gate ({given_gate.strip()}) differs from planned lane's gate "
             f"({stored_gate}); update it with {prog} scope {lane_id}"
         )
-    given_spec = specifier.parse_optional(
+    specifier.parse_activation(
+        lane_id,
+        record,
         getattr(args, "specifier", None),
         getattr(args, "no_specifier", None),
+        getattr(args, "specifier_session", None),
     )
-    specifier.check_activation(lane_id, record, given_spec)
 
 
 def _apply_activation_review_opts(
@@ -696,9 +698,12 @@ def activate_planned(store: state.Store, lane_id: str, *, base: str | None = Non
                     new_dec = getattr(args, "review_decision", None)
                     new_gate = getattr(args, "gate", None)
                     new_reason = getattr(args, "review_reason", None)
-                    given_spec = specifier.parse_optional(
+                    given_spec, attach_session = specifier.parse_activation(
+                        lane_id,
+                        record,
                         getattr(args, "specifier", None),
                         getattr(args, "no_specifier", None),
+                        getattr(args, "specifier_session", None),
                     )
                     new_spec_record = (
                         specifier.materialize(
@@ -711,7 +716,10 @@ def activate_planned(store: state.Store, lane_id: str, *, base: str | None = Non
                         if given_spec is not None and specifier.of(record) is None
                         else None
                     )
-                    if any(v is not None for v in (new_review, new_dec, new_gate, new_reason, new_spec_record)):
+                    if any(
+                        v is not None
+                        for v in (new_review, new_dec, new_gate, new_reason, new_spec_record, attach_session)
+                    ):
                         def _apply_activation_extras(
                             rec: Record,
                             r: Any = new_review,
@@ -719,11 +727,21 @@ def activate_planned(store: state.Store, lane_id: str, *, base: str | None = Non
                             g: Any = new_gate,
                             w: Any = new_reason,
                             s: dict[str, Any] | None = new_spec_record,
+                            sess: str | None = attach_session,
                         ) -> bool:
                             changed = _apply_activation_review_opts(rec, r, d, g, w)
                             if s is not None and "specifier" not in rec:
                                 rec["specifier"] = s
                                 changed = True
+                            if sess is not None:
+                                raw_sp: Any = rec.get("specifier")
+                                if (
+                                    isinstance(raw_sp, dict)
+                                    and cast(dict[str, Any], raw_sp).get("status") == "note"
+                                    and "session" not in cast(dict[str, Any], raw_sp)
+                                ):
+                                    rec["specifier"] = {**cast(dict[str, Any], raw_sp), "session": sess}
+                                    changed = True
                             return changed
 
                         updated = store.update(lane_id, _apply_activation_extras)
@@ -860,6 +878,7 @@ def start(args: Any, store: state.Store) -> int:
     spec_input = specifier.resolve(
         getattr(args, "specifier", None),
         getattr(args, "no_specifier", None),
+        session=getattr(args, "specifier_session", None),
         lane_id=args.id,
         required=store.project.specifier == "required",
         exempt=bool(parents),
@@ -998,10 +1017,12 @@ def next_lane(args: Any, store: state.Store) -> int:
         return 3
     q_spec = ready.get("specifier")
     q_no_spec = ready.get("no_specifier")
+    q_spec_session = ready.get("specifier_session")
     if args.start:
         spec_input = specifier.resolve(
             q_spec if isinstance(q_spec, str) else None,
             q_no_spec if isinstance(q_no_spec, str) else None,
+            session=q_spec_session if isinstance(q_spec_session, str) else None,
             lane_id=ready["id"],
             required=store.project.specifier == "required",
             exempt=False,
@@ -1010,6 +1031,7 @@ def next_lane(args: Any, store: state.Store) -> int:
         spec_input = specifier.parse_optional(
             q_spec if isinstance(q_spec, str) else None,
             q_no_spec if isinstance(q_no_spec, str) else None,
+            session=q_spec_session if isinstance(q_spec_session, str) else None,
         )
     record, rules = prepare(store, os.getcwd(), ready["id"], ready["ticket"], list(ready["claims"]),
                             args.base or data.get("base"), [], spec=spec_input)

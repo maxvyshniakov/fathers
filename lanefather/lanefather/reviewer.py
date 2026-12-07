@@ -1050,12 +1050,28 @@ def _review_prompt(cfg: Config, request: Request, diff: str | None) -> str:
 
 
 
+_OPEN_JSON_FENCE = re.compile(r"^[ \t]*```json[ \t]*$")
+_CLOSE_FENCE = re.compile(r"^[ \t]*```[ \t]*$")
+
+
 def _extract_json_block(text: str) -> tuple[str | None, bool]:
-    """Return `(raw_json, had_json_source)`: the last fenced ` ```json ` block, else the whole trimmed body if it
-    starts with `{`. Never falls back past a malformed JSON block."""
-    fenced = re.findall(r"```json[ \t]*\n(.*?)```", text, re.S)
-    if fenced:
-        return fenced[-1], True
+    """Return `(raw_json, had_json_source)`: the last line-anchored fenced ` ```json ` block, else the whole trimmed
+    body if it starts with `{`. Never falls back past an unclosed or malformed JSON block."""
+    closed: list[str] = []
+    open_buf: list[str] | None = None
+    for line in re.split(r"\r?\n", text):
+        if open_buf is None:
+            if _OPEN_JSON_FENCE.match(line):
+                open_buf = []
+        elif _CLOSE_FENCE.match(line):
+            closed.append("\n".join(open_buf))
+            open_buf = None
+        else:
+            open_buf.append(line)
+    if open_buf is not None:
+        return "\n".join(open_buf), True
+    if closed:
+        return closed[-1], True
     stripped = text.strip()
     if stripped.startswith("{"):
         return stripped, True

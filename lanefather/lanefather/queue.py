@@ -77,6 +77,10 @@ def parse_queue(text: str, path: Path) -> tuple[dict[str, Any], list[dict[str, A
             problem = "no_specifier: reason for waiving the specifier note"
         elif "specifier" in item and "no_specifier" in item:
             problem = "specifier and no_specifier are mutually exclusive"
+        elif "specifier_session" in item and not isinstance(item.get("specifier_session"), str):
+            problem = "specifier_session: session id or URI for the specifier note"
+        elif "specifier_session" in item and "specifier" not in item:
+            problem = "specifier_session requires specifier"
         if problem:
             raise LaneError(f"{path} entry {index} ({item.get('id', '?')}): {problem}")
         checked.append(item)

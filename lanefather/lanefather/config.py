@@ -128,6 +128,7 @@ class Config:
     review_panel: tuple[str, ...] = ()
     review_panel_required: bool = False
     review_classes: ReviewClasses = ReviewClasses()
+    review_start: str | None = None
     # [done] auto (fathers#157): a lane that becomes finished runs done by itself, and start below the disk floor
     # runs done on the machine's finished lanes; false leaves both to `done`.
     done_auto: bool = True
@@ -310,7 +311,7 @@ TABLE_KEYS = {
            "disposable", "log_max_age_days", "log_max_mb"),
     "tickets": ("integrated_label", "land_comment", "fixes_trailer", "release_comment", "preview", "repo", "umbrella"),
     "slots": ("priority",),
-    "review": ("blocks", "panel", "panel_required", "classes"),
+    "review": ("blocks", "panel", "panel_required", "classes", "start"),
     "done": ("auto", "stop_inside"),
 }
 
@@ -540,6 +541,12 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     panel_required = review.get("panel_required", default.review_panel_required)
     if type(panel_required) is not bool:
         raise LaneError(f"{CONFIG_NAME}: [review] panel_required must be a boolean")
+    raw_review_start = review.get("start")
+    review_start: str | None = None
+    if raw_review_start is not None:
+        if not isinstance(raw_review_start, str) or raw_review_start not in ("auto", "manual"):
+            raise LaneError(f"{CONFIG_NAME}: [review] start must be 'auto' or 'manual'")
+        review_start = raw_review_start
     done_auto = finish.get("auto", default.done_auto)
     if type(done_auto) is not bool:
         raise LaneError(f"{CONFIG_NAME}: [done] auto must be a boolean")
@@ -580,6 +587,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         review_panel=_panel(review),
         review_panel_required=panel_required,
         review_classes=_review_classes(review),
+        review_start=review_start,
         done_auto=done_auto,
         done_stop_inside=done_stop_inside,
         slot_priority=_slot_priority(slot_table),

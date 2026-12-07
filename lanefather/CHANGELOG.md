@@ -8,6 +8,14 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `lanefather start --specifier-session ID` (and `specifier_session` in `queue.toml`) records the specifier run's
+  session/thread ID or `t3-thread://v2/...` URI verbatim at `record["specifier"]["session"]` (omitted when unset,
+  validated on exit 2, attachable on `start <id> --create` when a planned lane already carries a specifier note, and
+  preserved across `unpark` / JSON views) for Tokenfather attribution (fathers#290).
+
+- `[review] start = "auto" | "manual"` in `.lanefather.toml` configures manual review start at the project level
+  (below `LANEFATHER_REVIEW_START` and above machine `settings.json` `review.start`) (fathers#291).
+
 - Finished reviews (`review`, delta review, and `review --record`) now append `package-misuse` findings naming a
   package to the agent-friction journal (`$FRICTION_JOURNAL` or `$XDG_STATE_HOME/friction/events.jsonl` per
   `friction-contract.json` v1), fail-open and deduplicated per `label@tip` (fathers#111).
@@ -558,6 +566,21 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   lanefather` from its root installs it, and its documentation links point there.
 
 ### Fixed
+
+- `lanefather review` JSON extraction (`_extract_json_block`) now pairs line-anchored ` ```json ` / ` ``` ` fences
+  (failing closed on unclosed trailing fences) so literal triple-backticks inside JSON string values no longer
+  truncate strict `--record` parsing; post-land delta reviews honor manual mode (`LANEFATHER_REVIEW_START=manual`,
+  `[review] start = "manual"`, and `settings.json` `review.start = "manual"`) without spawning headless CLIs, and
+  `lanefather review <id> --record` now records deltas directly onto `Stale` landed receipts without `--force-reason`
+  (fathers#291).
+- Removed repo-wide `git worktree prune` from `done` and `worktrees` (`remove_checkout`, `smoke_checkout`); stale
+  worktree cleanup is now scoped strictly to targeted paths and missing `<worktrees_root>/smoke-<n>` entries using
+  `os.path.lexists`, preserving broken-symlink and unlocked missing external worktrees (fathers#286).
+- Added public `claims.clear_caches()` resetting all five claim/git caches between isolated tests, wired it into test
+  setup/teardown, and fixed `mkdtemp` directory leaks in `test_events.py` (fathers#287).
+- Reduced `lanefather/tests/` setup overhead with a shared read-only symlinked `_template_bin()`, `python3 -S`
+  stand-in shebangs, a pre-built `integrate-q` worktree template, in-process review parser tests, and faster
+  cross-project setup in `test_spawnfather_contract.py` (fathers#288).
 
 - `lanefather gc` now prunes unlocked `prunable` worktree admin entries (`.git/worktrees/*`) whose directories under
   candidate roots were removed externally (for example by T3 Code) before collecting merged `[gc] branches` such as

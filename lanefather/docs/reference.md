@@ -6,7 +6,7 @@
 
 ```
 lanefather start <id> --ticket N --claims GLOB... [--ticket N|--partial N...] [--decision URL...] [--spec PATH...]
-                 [--specifier PATH|--no-specifier REASON]
+                 [--specifier PATH [--specifier-session ID]|--no-specifier REASON]
                  [--review none|evidence|full|double] [--review-decision TEXT] [--gate NAME] [--review-reason TEXT]
                  [--base REF] [--after ID...] [--fix-of ID,ID] [--create] [--json]
 lanefather start <id> --create [--json]   activate a planned lane whose --after lanes have landed
@@ -439,6 +439,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `unclaimed`, `merge_config` | path prefixes or globs no lane claims (files with `.gitattributes` `merge=union` are also unclaimed automatically, without exempting broad globs/directories); `git -c` settings for land's merge |
 | `[checks]` `verify`, `plan_module`, `triage`, `toolchain`, `toolchain_name`, `slot_env` | the check contract below |
 | `[review]` `blocks` | the unmarked review finding severities that hold the batch gate, promote and `findings` (default `["P1", "P2"]`; fathers#109) |
+| `[review]` `start` | `"auto"` (default) or `"manual"`: whether `land` and `promote` start background reviews or print the `review` command instead (`LANEFATHER_REVIEW_START` overrides; falls back to machine setting `review.start`) |
 | `[review]` `panel`, `panel_required` | the review panel (fathers#151): two or more model aliases of the models file that review every lane at once; `panel_required = true` holds the gate while a member gave no answer ([Reviewer configuration](#reviewer-configuration)) |
 | `[review.classes]` `none`, `evidence`, `full`, `double`, `max_lines`, `max_files`, `audit_every` | risk-based review classes decided at `start --review` (stored as `review_class` on the lane record) and checked at `land` (fathers#252): path globs per class (`double` and `steering` checked first, then `evidence`/`none`, then `full`), diff size bounds (`max_lines`, `max_files`; binary files escalate `none`/`evidence` when `max_lines` is set), and 1-in-N (`audit_every`, default `5`, `0` disables) non-blocking post-hoc audit sampling of `none`/`evidence` lanes at `promote` (emitting `review.audit_alert` on P0/P1 findings) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |

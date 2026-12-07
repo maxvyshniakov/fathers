@@ -13,6 +13,7 @@ import contextlib
 import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,10 +27,11 @@ from fathers_common.reviews import (
 
 from . import config, review_record, state
 from .errors import LaneError
-from .gitops import git, git_ok, main_checkout, normalize_tmpdir, worktree_list
+from .gitops import common_dir, git, git_ok, main_checkout, normalize_tmpdir, worktree_list
 
 GATE_WORKTREE = "batch-gate"
 SMOKE_WORKTREE = "smoke"
+_SMOKE_NAME_RE = re.compile(rf"{re.escape(SMOKE_WORKTREE)}-\d+")
 BUN_INSTALL_TIMEOUT = 120
 
 
@@ -187,11 +189,38 @@ def linked_worktree_paths(worktree: Any) -> set[str]:
     return {os.path.realpath(w["path"]) for w in listed[1:] if w.get("path")}
 
 
+def _prune_admin_entry(common: str, target_path: str | Path) -> None:
+    """Remove only the `.git/worktrees/<entry>` admin dir whose `gitdir` points strictly to `target_path`.
+    Never `stat()`s unrelated worktree paths."""
+    admin_root = Path(common) / "worktrees"
+    if not admin_root.is_dir():
+        return
+    targets = {os.path.normpath(str(target_path)), os.path.realpath(str(target_path))}
+    try:
+        entries = list(admin_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        gitdir_file = entry / "gitdir"
+        try:
+            recorded = gitdir_file.read_text(encoding="utf-8", errors="surrogateescape").strip()
+        except OSError:
+            continue
+        if not recorded:
+            continue
+        if os.path.normpath(os.path.dirname(recorded)) in targets:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
 def remove_checkout(worktree: Any, path: Path) -> None:
     git(worktree, "worktree", "remove", "--force", "--force", str(path), check=False)
-    if path.exists():
+    if os.path.islink(path):
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    elif path.exists():
         shutil.rmtree(path, ignore_errors=True)
-    git(worktree, "worktree", "prune", check=False)
+    with contextlib.suppress(LaneError, OSError):
+        _prune_admin_entry(common_dir(str(worktree)), path)
 
 
 @contextlib.contextmanager
@@ -219,8 +248,30 @@ def smoke_checkout(common: str, merge: str, project: config.Config = config.DEFA
     main = main_checkout(common)
     root = worktrees_root(common, project)
     root.mkdir(parents=True, exist_ok=True)
-    git(main, "worktree", "prune", check=False)
-    listed = {w["path"] for w in worktree_list(main)}
+    root_real = os.path.realpath(root)
+    listed: set[str] = set()
+    for w in worktree_list(main):
+        w_path = w.get("path")
+        if not w_path:
+            continue
+        listed.add(w_path)
+        w_norm = os.path.normpath(w_path)
+        base_name = os.path.basename(w_norm)
+        if os.path.dirname(w_norm) != root_real or not _SMOKE_NAME_RE.fullmatch(base_name):
+            continue
+        if os.path.lexists(w_path):
+            continue
+        stale_lock = open(root / f".{base_name}.lock", "a")  # noqa: SIM115
+        try:
+            try:
+                fcntl.flock(stale_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            git(main, "worktree", "remove", "--force", "--force", w_path, check=False)
+            _prune_admin_entry(common, w_path)
+            listed.discard(w_path)
+        finally:
+            stale_lock.close()
     index = 0
     while True:
         path = os.path.realpath(root / f"{SMOKE_WORKTREE}-{index}")
@@ -235,12 +286,16 @@ def smoke_checkout(common: str, merge: str, project: config.Config = config.DEFA
         except BaseException:
             handle.close()
             raise
-        if path in listed or not os.path.exists(path):
+        if path in listed or not os.path.lexists(path):
             break
         # A directory that is not a worktree is someone else's: leave it.
         handle.close()
         index += 1
     try:
+        if path in listed and not os.path.lexists(path):
+            git(main, "worktree", "remove", "--force", "--force", path, check=False)
+            _prune_admin_entry(common, path)
+            listed.discard(path)
         if path in listed:
             prev_head = git(path, "rev-parse", "HEAD", check=False) or None
             git(path, "checkout", "-q", "--force", "--detach", merge)

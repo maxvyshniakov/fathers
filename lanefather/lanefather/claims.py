@@ -105,6 +105,15 @@ _head_kinds: dict[tuple[str, str], str] = {}
 _merge_attrs: dict[tuple[str, str], str] = {}
 
 
+def clear_caches() -> None:
+    """Clear all module-level claim/git caches (used between isolated test runs)."""
+    _head_kinds.clear()
+    _merge_attrs.clear()
+    expand_braces.cache_clear()
+    segments_overlap.cache_clear()
+    paths_overlap.cache_clear()
+
+
 def project_root(project: config.Config = config.DEFAULT, fallback: str | Path | None = None) -> str:
     """Where claim kinds are asked: the directory of the project's configuration, else fallback or the working
     directory."""

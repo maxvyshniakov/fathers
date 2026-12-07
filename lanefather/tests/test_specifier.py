@@ -455,6 +455,81 @@ class SpecifierGateTests(LaneCase):
         self.assertIn("1 undeclared", spec_lines[0])
         self.assertIn("1 exempt fix", spec_lines[0])
 
+    def test_specifier_session_stored_verbatim_omitted_when_unset_and_validated(self) -> None:
+        note = self.make_note("sess-note.md", "# Specifier note\n")
+        # 1. Omitting --specifier-session keeps legacy 5-key shape.
+        code, out, err = self.run_cli(
+            "start", "sess-legacy", "--ticket", "301", "--claims", "lib/legacy.txt",
+            "--specifier", str(note), "--json",
+        )
+        self.assertEqual(code, 0, err)
+        legacy_spec = self.record("sess-legacy")["specifier"]
+        self.assertEqual(set(legacy_spec.keys()), {"status", "path", "source", "sha256", "bytes"})
+        self.assertEqual(json.loads(out)["specifier"], legacy_spec)
+
+        # 2. Bare UUID session id (with surrounding whitespace trimmed).
+        bare_id = "1ee4584d-583d-4e1f-8fcb-e31fdb4a17da"
+        code, out, err = self.run_cli(
+            "start", "sess-bare", "--ticket", "302", "--claims", "lib/bare.txt",
+            "--specifier", str(note), "--specifier-session", f"  {bare_id}  ", "--json",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.record("sess-bare")["specifier"]["session"], bare_id)
+        self.assertEqual(json.loads(out)["specifier"]["session"], bare_id)
+
+        # 3. t3-thread://v2/... URI stored verbatim and preserved across unpark.
+        uri = "t3-thread://v2/ws-abc/1ee4584d-583d-4e1f-8fcb-e31fdb4a17da"
+        code, out, err = self.run_cli(
+            "start", "sess-uri", "--ticket", "303", "--claims", "lib/uri.txt",
+            "--specifier", str(note), "--specifier-session", uri, "--create", "--json",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.record("sess-uri")["specifier"]["session"], uri)
+        self.commit(json.loads(out)["worktree"], {"lib/uri.txt": "wip\n"})
+        self.lane("park", "sess-uri", "--reason", "pause")
+        self.lane("unpark", "sess-uri")
+        self.assertEqual(self.record("sess-uri")["specifier"]["session"], uri)
+
+        # 4. Invalid values & combinations exit 2 without writing state.
+        for bad_id, extra in (
+            ("bad-empty", ["--specifier", str(note), "--specifier-session", "   "]),
+            ("bad-space", ["--specifier", str(note), "--specifier-session", "a b"]),
+            ("bad-ctrl", ["--specifier", str(note), "--specifier-session", "abc\x07def"]),
+            ("bad-no-spec", ["--specifier-session", bare_id]),
+            ("bad-waive", ["--no-specifier", "single-module, no contract change", "--specifier-session", bare_id]),
+        ):
+            with self.subTest(bad_id):
+                code, _out, _err = self.run_cli(
+                    "start", bad_id, "--ticket", "304", "--claims", f"lib/{bad_id}.txt", *extra,
+                )
+                self.assertEqual(code, 2)
+                self.assertFalse((self.state / f"{bad_id}.json").exists())
+
+        # 5. Activating a planned lane with --specifier-session attaches when absent, refuses conflict.
+        code, _out, err = self.run_cli(
+            "start", "sess-legacy", "--create", "--specifier-session", bare_id, "--json",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.record("sess-legacy")["specifier"]["session"], bare_id)
+
+        code, _out, err = self.run_cli(
+            "start", "sess-bare", "--create", "--specifier-session", "other-session-id",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("differs", err)
+
+        # 6. queue.toml specifier_session works with next --start (drop one lane to stay under cap=3).
+        self.lane("drop", "sess-bare")
+        qfile = self.tmp / "queue-sess.toml"
+        self.env["LANEFATHER_QUEUE"] = str(qfile)
+        qfile.write_text(
+            f'[[lane]]\nid = "q-sess"\nticket = 305\nclaims = ["docs/qsess.md"]\n'
+            f'specifier = "{note}"\nspecifier_session = "{uri}"\n',
+            encoding="utf-8",
+        )
+        self.lane("next", "--start")
+        self.assertEqual(self.record("q-sess")["specifier"]["session"], uri)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2128,6 +2128,70 @@ class ReviewRecord:
         )
 
     @classmethod
+    def record_external_delta(
+        cls,
+        store: state.Store,
+        label: str,
+        payload: dict[str, Any],
+        *,
+        base: str,
+        tip: str,
+        tree: str,
+        finished: str | None = None,
+        record: Record | None = None,
+    ) -> ReviewRecord:
+        """Record a finished delta review performed outside lanefather (`review --record` on a Stale receipt)."""
+        lane_created = state.lane_created_of(record)
+
+        def _build(existing: Receipt | None) -> Receipt:
+            assert existing is not None
+            raw_prev: Any = existing.get("delta")
+            prev_dict = cast(Receipt, raw_prev) if isinstance(raw_prev, dict) else None
+            if prev_dict is not None and receipt_phase(prev_dict) is ReceiptPhase.RUNNING:
+                prev_pid = prev_dict.get("pid")
+                if prev_pid != os.getpid():
+                    raise LaneError(
+                        f"delta review {label}: already running (pid {prev_pid})"
+                    )
+            primary_nums = [
+                int(f["n"])
+                for f in extract_findings(existing)
+                if isinstance(f.get("n"), int) and not isinstance(f.get("n"), bool)
+            ]
+            offset = max(primary_nums, default=0)
+            delta_entry: Receipt = {
+                "kind": "delta",
+                "base": base,
+                "tip": tip,
+                "tree": tree,
+                **payload,
+                "status": ReceiptPhase.FINISHED.value,
+                "recorded": True,
+            }
+            if offset > 0:
+                renumbered: list[dict[str, Any]] = []
+                for f in extract_findings(delta_entry):
+                    raw_n = f.get("n")
+                    if isinstance(raw_n, int) and not isinstance(raw_n, bool):
+                        renumbered.append({**f, "n": raw_n + offset})
+                    else:
+                        renumbered.append(dict(f))
+                delta_entry["findings"] = renumbered
+            delta_entry.setdefault("fallback", None)
+            delta_entry.setdefault("seconds", 0.0)
+            delta_entry["finished"] = finished or str(delta_entry.get("finished") or journal.now())
+            return {**existing, "delta": delta_entry}
+
+        return cls._transition(
+            store,
+            label,
+            ReviewEvent.DELTA_FINISH,
+            _build,
+            lane_created=lane_created,
+            record=record,
+        )
+
+    @classmethod
     def fail_delta(
         cls,
         store: state.Store,

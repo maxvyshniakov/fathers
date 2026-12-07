@@ -50,6 +50,7 @@ class PromotionLeaseTests(LaneCase):
                         REAL_SLOT_CALLS=str(self.calls))
         # Record invocations, but delegate all admission, queue files, ancestry and cleanup to the real CLI.
         wrapper = self.tmp / "bin" / "slotfather"
+        wrapper.unlink(missing_ok=True)
         wrapper.write_text(f"#!{sys.executable}\n" + r'''import json, os, sys
 with open(os.environ["REAL_SLOT_CALLS"], "a") as out:
     out.write(json.dumps(sys.argv[1:]) + "\n")
