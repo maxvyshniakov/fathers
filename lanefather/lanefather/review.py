@@ -2,7 +2,7 @@
 promote --ship, whose findings become one ticket.
 
 The reviewer is the `review` role of the shared models.toml (mastack): today Carbon (`gemini-4-carbon`) on
-Antigravity (`agy`) or Fable (`claude-fable-5-2`) on `claude -p`, cross-family against the implementer. The lane
+Antigravity (`agy`) or Fable (`claude-fable-5-2`) on `claude -p`. The lane
 review gets the lane's diff against the last integration commit it merged, its accepted scope (fathers#192: its
 tickets without their comments, its decisions, its specs at the base) and the coding standards, never the lane's
 report, in a checkout detached at the lane tip. A failed reviewer run or an empty answer falls back to the next
@@ -31,7 +31,6 @@ import time
 import tomllib
 from typing import Any, cast
 
-from fathers_common import agents as _common_agents
 from fathers_common.reviews import delta_label
 
 from . import (
@@ -44,7 +43,6 @@ from . import (
     lanes,
     lifecycle,
     postmerge,
-    receipts,
     review_class,
     review_gate,
     review_record,
@@ -73,36 +71,6 @@ def asked_reviewers(args: Any, project: config.Config = config.DEFAULT) -> tuple
     if asked == "both":
         return project.review_panel or ("carbon", "fable")
     return (asked,)
-
-
-# The family of a harness that runs one family only (lanefather.events.actor), for the role's `not_family`. T3 Code
-# runs Claude, Codex or Antigravity, so only its recorded model tells (fathers#201).
-FAMILIES = _common_agents.HARNESS_FAMILIES
-MODEL_FAMILIES = _common_agents.MODEL_FAMILIES
-_agent_family = _common_agents.agent_family
-
-
-def implementer_family(store: state.Store, lane_id: str) -> str | None:
-    """The implementer's model family: that of the agent whose `check` wrote the lane's receipt (its recorded model
-    first, then a single-family harness), else of the lane's latest agent that tells; None unknown."""
-    record = state.read_json(store.record_path(lane_id)) or {}
-    check_data = receipts.read(store, lane_id, record=record) or {}
-    checker = str(check_data.get("agent") or "")
-    raw_agents: list[Any] = record.get("agents") or []
-    agents = [cast(dict[str, Any], e) for e in reversed(raw_agents) if isinstance(e, dict)]
-    if checker:
-        for entry in agents:
-            if str(entry.get("kind") or "") == checker:
-                family = _agent_family(checker, str(entry.get("model") or ""))
-                if family:
-                    return family
-        if checker in FAMILIES:
-            return FAMILIES[checker]
-    for entry in agents:
-        family = _agent_family(str(entry.get("kind") or ""), str(entry.get("model") or ""))
-        if family:
-            return family
-    return None
 
 
 def steering(project: config.Config = config.DEFAULT) -> tuple[str, ...]:
@@ -176,7 +144,6 @@ def perform_review(
     tip: str,
     subject: str,
     finalize: Callable[[dict[str, Any]], None] | None = None,
-    family: str | None = None,
     reviewers: tuple[str, ...] = (),
     *,
     force: bool = False,
@@ -214,7 +181,7 @@ def perform_review(
             answer = runner.run(
                 label,
                 checkout,
-                reviewer.Request(standards, subject, base, tip, family, reviewers, tuple(paths)),
+                reviewer.Request(standards, subject, base, tip, reviewers, tuple(paths)),
                 output,
                 log,
             )
@@ -812,7 +779,6 @@ def perform_delta_review(
                     subject,
                     reviewed_tip,
                     landed_tip,
-                    implementer_family(store, lane_id),
                     reviewers,
                 ),
                 output,
@@ -1457,7 +1423,6 @@ def audit_lane(args: Any, store: state.Store) -> int:
         resolved = scope.resolve(record, base, store.project)
         completed = perform_review(
             store, label, fields, main, base, tip, scope.prompt_text(resolved),
-            family=implementer_family(store, args.id),
             reviewers=asked_reviewers(args, store.project),
             force=bool(args.force_reason),
         )
@@ -1859,7 +1824,6 @@ def review_lane(args: Any, store: state.Store) -> int:
             base,
             tip,
             scope.prompt_text(resolved),
-            family=implementer_family(store, args.id),
             reviewers=chosen_reviewers,
             force=bool(args.force_reason),
             project_override=project_override,

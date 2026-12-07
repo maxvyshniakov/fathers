@@ -12,6 +12,8 @@ import unittest
 
 from support import FIXTURES, MODELS_TABLE, NO_FINDINGS, TWO_FINDINGS, LaneCase
 
+from lanefather import config, reviewer
+
 FABLE_FINDINGS = textwrap.dedent("""\
     ```json
     {"findings": [
@@ -195,10 +197,13 @@ class PanelTests(ReviewCase):
         self.assertEqual(self.codex_calls(), [])
         self.assertFalse(json.loads(self.lane("findings", self.tip(), "--json", ok=None))["held"])
 
-    def test_a_same_family_member_stays_on_the_panel_with_the_tables_note(self):
-        self.table(MODELS_TABLE)
+    def test_a_panel_member_keeps_an_explicit_choice_note_and_adds_no_synthetic_note(self):
+        note = "secondary reviewer: fresh context"
+        self.models_table("carbon fable", textwrap.dedent(f"""\
+              {{ model = "carbon", effort = "medium" }},
+              {{ model = "fable", effort = "high", note = "{note}" }},
+            """))
         self.panel()
-        note = "same family as the implementer: fresh context only"
         self.landed("own", "lib/own.txt", "baz\n", agent="claude-code")
         output = self.lane("review", "own")
         self.assertEqual(self.members("own"), [("carbon", "finished"), ("fable", "finished")])
@@ -207,34 +212,19 @@ class PanelTests(ReviewCase):
         self.assertNotIn("note", self.review("own")["panel"][0])
         self.assertIn(f"note: {note}", output)
         self.assertIn(f"note: {note}", self.lane("review", "own", "--compare"))
-        self.with_role()
+        self.with_role(pathlib.Path(self.env["LANEFATHER_MODELS"]).read_text())
         self.landed("role", "lib/role.txt", "baz\n", agent="claude-code")
         self.lane("review", "role")
         self.assertEqual(self.members("role"), [("carbon", "finished"), ("fable", "finished")])
         self.assertEqual(self.review("role")["panel"][1]["note"], note)
 
-    def test_a_google_implementer_keeps_carbon_on_the_panel_with_and_without_role(self):
-        self.table(textwrap.dedent("""\
-            schema = 1
-            [models.carbon]
-            id = "gemini-4-carbon"
-            family = "google"
-            cli = "antigravity"
-            [models.fable]
-            id = "claude-fable-5-2"
-            family = "anthropic"
-            cli = "claude"
-            [roles.review]
-            choices = [
-              { model = "carbon", effort = "medium", when = { not_family = true } },
-              { model = "fable", effort = "high" },
-            ]
-            """))
+    def test_panel_members_run_regardless_of_implementer_agent_with_and_without_role(self):
+        self.table(MODELS_TABLE)
         self.panel()
         self.landed("own", "lib/own.txt", "baz\n", agent="antigravity")
         self.lane("review", "own")
         self.assertEqual(self.members("own"), [("carbon", "finished"), ("fable", "finished")])
-        self.assertEqual(self.review("own")["panel"][0]["note"], "same family as the implementer (google)")
+        self.assertNotIn("note", self.review("own")["panel"][0])
         self.with_role()
         self.landed("role", "lib/role.txt", "baz\n", agent="antigravity")
         self.lane("review", "role")
@@ -253,9 +243,9 @@ class PanelTests(ReviewCase):
             for name in models.split()) + "[roles.review]\nchoices = [\n" + choices + "]\n"
         self.table(text)
 
-    def test_a_same_family_member_takes_its_first_choice_that_holds_in_order(self):
+    def test_a_panel_member_takes_its_first_choice_that_holds_in_order(self):
         self.models_table("carbon fable", textwrap.dedent("""\
-              { model = "carbon", effort = "low", when = { not_family = true } },
+              { model = "carbon", effort = "low" },
               { model = "carbon", effort = "medium" },
               { model = "fable", effort = "high" },
             """))
@@ -264,15 +254,15 @@ class PanelTests(ReviewCase):
         self.lane("review", "a")
         self.assertEqual(self.members("a"), [("carbon", "finished"), ("fable", "finished")])
         carbon = self.review("a")["panel"][0]
-        self.assertEqual((carbon["effort"], carbon["note"]), ("medium", "same family as the implementer (google)"))
+        self.assertEqual(carbon["effort"], "low")
+        self.assertNotIn("note", carbon)
 
-    def test_a_replacement_comes_from_the_panels_own_family_policy(self):
-        """With both Antigravity members lacking their CLI, Opus, whose only choice asks for another family,
-        still stands in for an Anthropic implementer's panel."""
+    def test_a_replacement_stands_in_when_panel_members_lack_their_cli(self):
+        """With both Antigravity members lacking their CLI, Opus stands in for Carbon and Neon is skipped."""
         self.models_table("carbon neon opus", textwrap.dedent("""\
               { model = "carbon", effort = "medium" },
               { model = "neon", effort = "medium" },
-              { model = "opus", effort = "medium", when = { not_family = true } },
+              { model = "opus", effort = "medium" },
             """))
         self.configure('panel = ["carbon", "neon"]\n')
         self.env["LANEFATHER_ANTIGRAVITY"] = ""
@@ -281,11 +271,11 @@ class PanelTests(ReviewCase):
         panel = self.review("a")["panel"]
         self.assertEqual([(e["member"], e["reviewer"], e["status"]) for e in panel],
                          [("carbon", "opus", "finished"), ("neon", "neon", "skipped")])
-        self.assertEqual(panel[0]["note"], "same family as the implementer (anthropic)")
+        self.assertNotIn("note", panel[0])
 
-    def test_a_replacement_of_another_family_carries_no_family_note(self):
+    def test_a_replacement_carries_no_note_when_the_choice_defines_none(self):
         self.models_table("carbon opus sonnet", textwrap.dedent("""\
-              { model = "carbon", effort = "medium", when = { not_family = true } },
+              { model = "carbon", effort = "medium" },
               { model = "opus", effort = "medium" },
             """))
         self.configure('panel = ["carbon", "sonnet"]\n')
@@ -297,13 +287,12 @@ class PanelTests(ReviewCase):
                          [("carbon", "opus", "finished"), ("sonnet", "sonnet", "finished")])
         self.assertNotIn("note", panel[0])
 
-    def test_the_single_reviewer_still_skips_its_own_familys_choice(self):
+    def test_the_single_reviewer_picks_choices_in_order_regardless_of_implementer_agent(self):
         self.table(MODELS_TABLE)
         self.landed(agent="antigravity")
         self.lane("review", "a")
         receipt = self.review("a")
-        self.assertEqual(receipt["reviewer"], "fable")
-        self.assertIn("same family as the implementer (google)", receipt["fallback"])
+        self.assertEqual((receipt["reviewer"], receipt["fallback"]), ("carbon", None))
         self.assertNotIn("panel", receipt)
 
     def test_a_panel_member_role_chose_runs_with_roles_model_and_effort(self):
@@ -357,7 +346,7 @@ class PanelTests(ReviewCase):
 
 
 class RoleTests(ReviewCase):
-    def test_role_picks_carbon_for_an_anthropic_implementer(self):
+    def test_role_invokes_review_json_without_family_flag(self):
         log = self.with_role()
         self.env["CLAUDE_CODE_SESSION_ID"] = "implementer-session"
         self.landed()
@@ -365,35 +354,51 @@ class RoleTests(ReviewCase):
         self.assertEqual(json.loads((self.state / "a.receipt.json").read_text())["agent"], "claude-code")
         self.lane("review", "a")
         calls = self.role_calls(log)
-        self.assertEqual(calls[0]["argv"], ["review", "--implementer-family", "anthropic", "--json"])
+        self.assertEqual(calls[0]["argv"], ["review", "--json"])
         self.assertEqual(calls[0]["models"], str(self.tmp / "mastack" / "models.toml"))
         receipt = self.review("a")
         self.assertEqual((receipt["reviewer"], receipt["model"], receipt["fallback"]),
                          ("carbon", "gemini-4-carbon", None))
+        self.assertEqual(set(receipt["role"]), {"command", "chose", "skipped", "note"})
         self.assertEqual(self.codex_calls(), [])
         self.assertEqual(len(self.antigravity_calls()), 1)
 
-    def test_a_google_implementer_with_role_picks_fable_cross_family(self):
-        log = self.with_role()
+    def test_role_skips_inactive_family_and_records_skip_reason(self):
+        log = self.with_role(
+            'schema = 1\n'
+            'active_families = ["anthropic"]\n'
+            '[models.carbon]\n'
+            'id = "gemini-4-carbon"\n'
+            'family = "google"\n'
+            'cli = "antigravity"\n'
+            '[models.fable]\n'
+            'id = "claude-fable-5-2"\n'
+            'family = "anthropic"\n'
+            'cli = "claude"\n'
+            '[roles.review]\n'
+            'choices = [\n'
+            '  { model = "carbon", effort = "medium" },\n'
+            '  { model = "fable", effort = "high" },\n'
+            ']\n'
+        )
         self.env["ANTIGRAVITY_CONVERSATION_ID"] = "agy-conv"
         self.landed()
         del self.env["ANTIGRAVITY_CONVERSATION_ID"]
         self.assertEqual(json.loads((self.state / "a.receipt.json").read_text())["agent"], "antigravity")
         self.lane("review", "a")
-        self.assertEqual(self.role_calls(log)[0]["argv"], ["review", "--implementer-family", "google", "--json"])
+        self.assertEqual(self.role_calls(log)[0]["argv"], ["review", "--json"])
         receipt = self.review("a")
         self.assertEqual((receipt["reviewer"], receipt["model"]), ("fable", "claude-fable-5-2"))
-        self.assertEqual(receipt["fallback"], "carbon: same family as the implementer (google)")
+        self.assertEqual(receipt["fallback"], "carbon: family google is not in active_families")
 
-    def test_an_unknown_implementer_leaves_the_family_out_and_shows_roles_caution(self):
+    def test_role_with_no_recorded_agent_invokes_review_json_cleanly(self):
         log = self.with_role()
         self.landed()
-        output = self.lane("review", "a")
+        self.lane("review", "a")
         self.assertEqual(self.role_calls(log)[0]["argv"], ["review", "--json"])
-        self.assertIn("implementer family not given", output)
         receipt = self.review("a")
-        self.assertEqual(receipt["reviewer"], "fable")
-        self.assertIn("implementer family not given", receipt["role"]["caution"])
+        self.assertEqual(receipt["reviewer"], "carbon")
+        self.assertNotIn("caution", receipt["role"])
 
     def test_a_role_that_fails_leaves_the_choice_to_the_models_file_as_before(self):
         self.with_role()
@@ -415,8 +420,7 @@ class RoleTests(ReviewCase):
                 else:
                     self.table(table_text)
                 lane_id = f"case{index}"
-                agent = {"anthropic": "claude-code", "google": "antigravity"}[case["family"]]
-                self.landed(lane_id, f"lib/{lane_id}.txt", "baz\n", agent=agent)
+                self.landed(lane_id, f"lib/{lane_id}.txt", "baz\n")
                 self.lane("review", lane_id)
                 self.assertEqual(self.review(lane_id)["reviewer"], case["expect"])
                 self.assertEqual(self.codex_calls(), [])
@@ -514,6 +518,21 @@ class ChosenReviewerTests(ReviewCase):
         receipt = self.review("failed")
         self.assertEqual((receipt["status"], receipt["reviewer"]), ("finished", "carbon"))
         self.assertIn("the Fable run failed (exit 1)", receipt["fallback"])
+
+    def test_panel_candidates_include_earlier_role_skipped_choices_as_stand_ins(self):
+        carbon, fable = reviewer.DEFAULTS
+        role = reviewer.Role(fable, {"carbon": "carbon: cooldown"})
+        conditions = reviewer.Conditions(config.DEFAULT, role)
+        conditions.claude = "/usr/bin/true"
+        conditions.antigravity = "/usr/bin/true"
+        ordered, skipped = reviewer._candidates(  # pyright: ignore[reportPrivateUsage]
+            [carbon, fable],
+            conditions,
+            role,
+            panel=True,
+        )
+        self.assertEqual([m.alias for m in ordered], ["fable", "carbon"])
+        self.assertEqual(skipped, ["carbon: cooldown"])
 
 
 class DesignQuestionTests(ReviewCase):

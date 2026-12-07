@@ -1150,13 +1150,21 @@ class ParallelRunnerTests(unittest.TestCase):
                 }}}),
                 encoding="utf-8",
             )
-            dispatched: list[str] = []
+            submitted_indices: list[int] = []
+            real_submit = checks.ThreadPoolExecutor.submit
+
+            def recording_submit(
+                pool: object, fn: object, *args: object, **kwargs: object,
+            ) -> object:
+                if args and isinstance(args[0], int):
+                    submitted_indices.append(args[0])
+                return real_submit(pool, fn, *args, **kwargs)  # type: ignore[arg-type]
 
             def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                dispatched.append(argv[-1])
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Ran 1 test in 0.010s\n\nOK\n")
 
-            with mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
+            with mock.patch.object(checks.ThreadPoolExecutor, "submit", recording_submit), \
+                    mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
                     mock.patch("sys.stdout", new_callable=io.StringIO), \
                     mock.patch("sys.stderr", new_callable=io.StringIO):
                 code = checks.run_unittest_parallel(
@@ -1164,7 +1172,8 @@ class ParallelRunnerTests(unittest.TestCase):
                     timings_path=timings_path, package="sample",
                 )
             self.assertEqual(0, code)
-            self.assertEqual(["test_a_small.py", "test_b_large.py"], dispatched)
+            # Sorted discovered files are [test_a_small.py (0), test_b_large.py (1)]; recorded timings put 0 first.
+            self.assertEqual([0, 1], submitted_indices)
 
     def test_elastic_workers_scale_up_as_sibling_verify_steps_finish(self) -> None:
         with mock.patch.object(checks.os, "cpu_count", return_value=10):

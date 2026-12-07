@@ -132,8 +132,9 @@ and `land`/`promote` can start background reviews on forced lands (`--force-reas
 audit samples. [Configure the reviewer](docs/reference.md#reviewer-configuration) before using those commands.
 
 A project can set a review panel (`[review] panel = ["carbon", "fable"]`) to have several reviewers read the same diff at
-once and compare them (`review ID --compare`); a panel member of the implementer's own model family still reviews,
-marked with a note, while a single reviewer is chosen from another family when the models file asks for it.
+once and compare them (`review ID --compare`). Single reviewers are chosen in order from `[roles.review]` via Mastack's
+`bin/role review --json` (or directly from the models file when `bin/role` is absent), preserving any explicit `note`
+defined on a choice.
 
 `review.start` defaults to `manual`, so forced lands, stale delta reviews, post-hoc audit samples, and `promote --ship`
 overall reviews print the review command instead of spawning a background reviewer (set `LANEFATHER_REVIEW_START=auto`,

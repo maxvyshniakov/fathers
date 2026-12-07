@@ -509,50 +509,45 @@ print(json.dumps({"event": "result", "result": {
 meet("antigravity")
 '''
 
-# A stand-in for Mastack's `bin/role` (fathers#150, fathers#272), installed beside a models file by LaneCase.with_role:
-# it logs its argv and the MASTACK_ variables and answers from the review role of the models file MASTACK_MODELS names,
-# its choices in order (active_families, when.not_family). FIXTURE_ROLE_EFFORT overrides its choice's effort;
-# FIXTURE_ROLE_EXIT=2 fails it as an unreadable table does. The shared cases also run Mastack's own bin/role
-# (test_review_panel.REAL_ROLE, when present).
+# A stand-in for Mastack's `bin/role` (fathers#150, fathers#272, fathers#299), installed beside a models file by
+# LaneCase.with_role: it logs its argv and MASTACK_MODELS, rejects unknown flags cleanly, and answers from the review
+# role of the models file MASTACK_MODELS names, its choices in order (active_families). FIXTURE_ROLE_EFFORT overrides
+# its choice's effort; FIXTURE_ROLE_EXIT=2 fails it as an unreadable table does. The shared cases also run Mastack's
+# own bin/role (test_review_panel.REAL_ROLE, when present).
 FAKE_ROLE = r'''#!/usr/bin/env python3
-import json, os, sys, tomllib
+import argparse, json, os, sys, tomllib
 args = sys.argv[1:]
 with open(os.environ["FIXTURE_ROLE_LOG"], "a") as handle:
     handle.write(json.dumps({"argv": args, "models": os.environ.get("MASTACK_MODELS")}) + "\n")
 if os.environ.get("FIXTURE_ROLE_EXIT"):
     print("role: cannot read the table", file=sys.stderr)
     sys.exit(int(os.environ["FIXTURE_ROLE_EXIT"]))
+parser = argparse.ArgumentParser(prog="role")
+parser.add_argument("role")
+parser.add_argument("--json", action="store_true")
+parsed = parser.parse_args(args)
 with open(os.environ["MASTACK_MODELS"]) as handle:
     table = tomllib.loads(handle.read())
-family = args[args.index("--implementer-family") + 1] if "--implementer-family" in args else None
 active = set(table.get("active_families") or ())
-unknown = "implementer family not given (pass --implementer-family)"
 skipped = []
-for choice in table["roles"]["review"]["choices"]:
+for choice in table["roles"][parsed.role]["choices"]:
     name = choice["model"]
     model = table["models"][name]
-    when = choice.get("when") or {}
     reason = None
     if active and model.get("family") not in active:
         reason = f"family {model.get('family')} is not in active_families"
-    elif when.get("not_family") and family is None:
-        reason = unknown
-    elif when.get("not_family") and model.get("family") == family:
-        reason = f"same family as the implementer ({family})"
     if reason:
         skipped.append({"model": name, "reason": f"{name}: {reason}"})
         continue
-    caution = (unknown + ": choices that need another family were skipped, so a note about the family may not apply"
-               if any(s["reason"].endswith(unknown) for s in skipped) else None)
-    print(json.dumps({"role": "review", "model": name, "id": model["id"], "family": model.get("family"),
+    print(json.dumps({"role": parsed.role, "model": name, "id": model["id"], "family": model.get("family"),
                       "cli": model["cli"], "effort": os.environ.get("FIXTURE_ROLE_EFFORT") or choice.get("effort", "medium"),
-                      "argv": {}, "note": choice.get("note"), "caution": caution, "skipped": skipped, "quotas": {}}))
+                      "argv": {}, "note": choice.get("note"), "skipped": skipped, "quotas": {}}))
     sys.exit(0)
-print(json.dumps({"role": "review", "error": "no choice qualifies", "skipped": skipped, "quotas": {}}))
+print(json.dumps({"role": parsed.role, "error": "no choice qualifies", "skipped": skipped, "quotas": {}}))
 sys.exit(1)
 '''
 
-# The two-family review role as Mastack's models.toml has it (fathers#272).
+# The two-family review role as Mastack's models.toml has it (fathers#272, fathers#299).
 MODELS_TABLE = textwrap.dedent("""\
     schema = 1
     active_families = ["anthropic", "google"]
@@ -566,9 +561,8 @@ MODELS_TABLE = textwrap.dedent("""\
     cli = "claude"
     [roles.review]
     choices = [
-      { model = "carbon", effort = "medium", when = { not_family = true } },
-      { model = "fable", effort = "high", when = { not_family = true } },
-      { model = "fable", effort = "high", note = "same family as the implementer: fresh context only" },
+      { model = "carbon", effort = "medium" },
+      { model = "fable", effort = "high" },
     ]
     """)
 NO_FINDINGS = "No findings.\n\n```json\n{\"findings\": []}\n```\n"
@@ -1112,7 +1106,8 @@ class LaneCase(unittest.TestCase):
             role.symlink_to(real)
             (self.tmp / "mastack-config").mkdir(exist_ok=True)
             self.env.update(MASTACK_HOOK_STATE=str(self.tmp / "mastack-state"),
-                            MASTACK_CONFIG=str(self.tmp / "mastack-config"))
+                            MASTACK_CONFIG=str(self.tmp / "mastack-config"),
+                            MASTACK_ROLE_PINS=str(self.tmp / "mastack-config" / "role-pins.json"))
         else:
             role.write_text(FAKE_ROLE)
             role.chmod(0o755)
