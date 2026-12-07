@@ -140,7 +140,7 @@ def _proc_environ(pid: int, cmd: str, names: Sequence[str], proc_root: str = "/p
 
 def working_dirs(uid: int, pids: Iterable[int] | None = None) -> dict[int, str]:
     """This user's processes' working directories (one lsof call); {} when lsof cannot be asked."""
-    return working_dirs_or_none(uid, pids) or {}
+    return (working_dirs_or_none(uid) if pids is None else working_dirs_or_none(uid, pids)) or {}
 
 
 def _lsof_pids(target: list[int]) -> dict[int, str] | None:
@@ -180,9 +180,20 @@ def working_dirs_or_none(uid: int, pids: Iterable[int] | None = None) -> dict[in
                     table = Table.read()
                 except ProcError:
                     return None
-                recent: set[int] = set()
+                ancestors: set[int] = {p for p in (os.getpid(), os.getppid()) if p > 0}
+                cursor = os.getppid()
+                while cursor > 1:
+                    proc = table.procs.get(cursor)
+                    if proc is None or proc.ppid <= 1 or proc.ppid in ancestors:
+                        break
+                    ancestors.add(proc.ppid)
+                    cursor = proc.ppid
+                recent: set[int] = set(ancestors)
                 for proc in table.procs.values():
                     if proc.uid != uid:
+                        continue
+                    if proc.pid in ancestors:
+                        recent.add(proc.pid)
                         continue
                     started = started_at(proc.start)
                     if started is None or started >= since:

@@ -147,6 +147,20 @@ class UncleanedMkdtempTests(unittest.TestCase):
             "import tempfile\ndef test_leak():\n    d = tempfile.mkdtemp()\n",
             "from tempfile import mkdtemp\ndef test_leak():\n    d = mkdtemp(dir=None)\n",
             "import tempfile\nROOT = tempfile.mkdtemp()\n",
+            (
+                "import tempfile, unittest\n"
+                "LEAK = tempfile.mkdtemp()\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_x(self):\n"
+                "        self.addCleanup(lambda: None)\n"
+            ),
+            (
+                "import tempfile, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    LEAK = tempfile.mkdtemp()\n"
+                "    def test_x(self):\n"
+                "        self.addCleanup(lambda: None)\n"
+            ),
         ):
             with self.subTest(source=source):
                 self.assertEqual(1, len(self.lines(source)))

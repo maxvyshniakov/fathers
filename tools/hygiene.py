@@ -357,12 +357,14 @@ def _has_non_none_dir_kwarg(node: ast.Call) -> bool:
 
 
 def _body_has_cleanup(nodes: Sequence[ast.AST]) -> bool:
-    for root in nodes:
-        for node in ast.walk(root):
-            if isinstance(node, ast.Try) and node.finalbody:
-                return True
-            if not isinstance(node, ast.Call):
-                continue
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Try) and node.finalbody:
+            return True
+        if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id in ("addCleanup", "addClassCleanup", "rmtree"):
                 return True
@@ -371,6 +373,7 @@ def _body_has_cleanup(nodes: Sequence[ast.AST]) -> bool:
                     return True
                 if func.attr == "register" and isinstance(func.value, ast.Name) and func.value.id == "atexit":
                     return True
+        stack.extend(ast.iter_child_nodes(node))
     return False
 
 
@@ -381,9 +384,10 @@ def uncleaned_mkdtemp(text: str, filename: str = "<unknown>") -> list[tuple[int,
     found: list[tuple[int, str]] = []
 
     module_teardown_bodies: list[ast.AST] = [
-        stmt
+        body_stmt
         for stmt in tree.body
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "tearDownModule"
+        for body_stmt in stmt.body
     ]
 
     def visit(node: ast.AST, enclosing_body: Sequence[ast.AST], sibling_teardowns: Sequence[ast.AST]) -> None:
@@ -397,11 +401,12 @@ def uncleaned_mkdtemp(text: str, filename: str = "<unknown>") -> list[tuple[int,
         ):
             found.append((node.lineno, raw[node.lineno - 1].strip()))
         if isinstance(node, ast.ClassDef):
-            class_teardowns = [
-                stmt
+            class_teardowns: list[ast.AST] = [
+                body_stmt
                 for stmt in node.body
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and stmt.name in ("tearDown", "tearDownClass")
+                for body_stmt in stmt.body
             ]
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):

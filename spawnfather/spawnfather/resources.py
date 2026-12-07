@@ -835,13 +835,47 @@ def inside_stoppable(store: Store, path: str, table: _procs.Table | None, cwds: 
     return _safety.signallable(found, table)
 
 
+def _descendants(table: _procs.Table, roots: set[int]) -> set[int]:
+    if not roots:
+        return set()
+    by_ppid: dict[int, list[int]] = {}
+    for proc in table.procs.values():
+        by_ppid.setdefault(proc.ppid, []).append(proc.pid)
+    seen = set(roots)
+    stack = list(roots)
+    while stack:
+        current = stack.pop()
+        for child in by_ppid.get(current, ()):
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return seen
+
+
 def stop_inside(store: Store, path: str, grace: float, actor: dict[str, Any] | None, reason: str,
-                *, pids: Iterable[int] | None = None) -> dict[str, Any]:
+                *, pids: Iterable[int] | None = None,
+                known_pids: Iterable[int] | None = None) -> dict[str, Any]:
     """Stop what `inside_stoppable` finds in `path` (pid, start time and command checked before each signal, reap.stop),
     each with an unowned.reaped event. {"stopped": [descriptions], "error": why} (error only when a stop failed or
     the processes cannot be told)."""
     table = _table()
-    found = inside_stoppable(store, path, table, _procs.working_dirs_or_none(os.getuid(), pids))
+    if table is None:
+        return {"stopped": [], "error": "which processes work inside it cannot be told; nothing was stopped"}
+    uid = os.getuid()
+    scoped: set[int] | None = None
+    if pids is not None:
+        base = {int(p) for p in pids}
+        scoped = _descendants(table, base)
+        if known_pids is not None:
+            known = set(known_pids)
+            scoped.update(
+                proc.pid for proc in table.procs.values()
+                if proc.uid == uid and proc.pid not in known
+            )
+            if not scoped:
+                return {"stopped": []}
+    cwds = _procs.working_dirs_or_none(uid) if scoped is None else _procs.working_dirs_or_none(uid, scoped)
+    found = inside_stoppable(store, path, table, cwds)
     if found is None:
         return {"stopped": [], "error": "which processes work inside it cannot be told; nothing was stopped"}
     stopped: list[str] = []
@@ -916,8 +950,13 @@ def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: di
                 checked = {**resource, "_exclude": [*as_list(resource.get("_exclude")), *(p.pid for p in found)]}
                 pre_error = kind.check(checked) if kind is not None else None
             if pre_error is None:
-                first = stop_inside(store, path, grace, actor, reason,
-                                    pids=[p.pid for p in found] if found is not None else None)
+                first = stop_inside(
+                    store, path, grace, actor, reason,
+                    pids=[p.pid for p in found] if found is not None else None,
+                    known_pids=(
+                        current_table.procs.keys() if found is not None and current_table is not None else None
+                    ),
+                )
         if pre_error is not None:
             outcome: dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
         elif first.get("error"):
@@ -993,8 +1032,11 @@ def reap_worktree(store: Store, given: str, reason: str, grace: float, evidence:
             checked = {**resource, "_exclude": [p.pid for p in listed]}
             pre_error = KINDS["worktree"].check(checked)
         if pre_error is None:
-            first = stop_inside(store, path, grace, actor, reason,
-                                pids=[p.pid for p in listed] if listed is not None else None)
+            first = stop_inside(
+                store, path, grace, actor, reason,
+                pids=[p.pid for p in listed] if listed is not None else None,
+                known_pids=current.procs.keys() if listed is not None and current is not None else None,
+            )
     if pre_error is not None:
         outcome: dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
     elif first.get("error"):

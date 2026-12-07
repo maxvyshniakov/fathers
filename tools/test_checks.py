@@ -626,6 +626,73 @@ def _call_name(call: ast.Call) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _extract_target_names(target: ast.AST) -> set[str] | None:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for elt in target.elts:
+            sub = _extract_target_names(elt)
+            if sub is None:
+                return None
+            names.update(sub)
+        return names or None
+    return None
+
+
+def _is_bool_assert_message(node: ast.AST, call: ast.Call) -> bool:
+    recv, name = _call_name(call)
+    if recv != "self" or name not in ("assertTrue", "assertFalse"):
+        return False
+    if len(call.args) >= 2 and call.args[1] is node:
+        return True
+    return any(kw.arg == "msg" and kw.value is node for kw in call.keywords)
+
+
+def _use_feeds_data_only_call(
+    use: ast.AST,
+    parents: dict[ast.AST, ast.AST],
+    local_call_helpers: set[str],
+) -> bool:
+    child: ast.AST = use
+    cursor = parents.get(use)
+    while cursor is not None:
+        if isinstance(cursor, ast.keyword):
+            child = cursor
+            cursor = parents.get(cursor)
+            continue
+        if isinstance(cursor, ast.Call):
+            if _is_data_only_call(cursor, local_call_helpers):
+                return True
+            arg = child.value if isinstance(child, ast.keyword) else child
+            return _is_bool_assert_message(arg, cursor)
+        if isinstance(cursor, (ast.Tuple, ast.List)):
+            child = cursor
+            cursor = parents.get(cursor)
+            continue
+        return False
+    return False
+
+
+def _for_loop_uses_are_data_only(
+    loop: ast.For,
+    parents: dict[ast.AST, ast.AST],
+    local_call_helpers: set[str],
+) -> bool:
+    target_names = _extract_target_names(loop.target)
+    if not target_names:
+        return False
+    target_uses = [
+        n
+        for stmt in (*loop.body, *loop.orelse)
+        for n in ast.walk(stmt)
+        if isinstance(n, ast.Name) and n.id in target_names and isinstance(n.ctx, ast.Load)
+    ]
+    return bool(target_uses) and all(
+        _use_feeds_data_only_call(t_use, parents, local_call_helpers) for t_use in target_uses
+    )
+
+
 def _is_data_only_call(call: ast.Call, local_call_helpers: set[str]) -> bool:
     recv, name = _call_name(call)
     if name in DATA_ONLY_CALLEES:
@@ -721,9 +788,8 @@ def _is_non_executed_string(
                     and all(
                         isinstance(parents.get(use), ast.For)
                         and parents[use].iter is use  # type: ignore[attr-defined]
-                        and any(
-                            isinstance(n, ast.Call) and _is_data_only_call(n, local_call_helpers)
-                            for n in ast.walk(parents[use])
+                        and _for_loop_uses_are_data_only(
+                            parents[use], parents, local_call_helpers  # type: ignore[arg-type]
                         )
                         for use in uses
                     )
@@ -1226,6 +1292,70 @@ class ParallelRunnerTests(unittest.TestCase):
                 with self.subTest(pid=pid), self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
 
+    def test_stage_b_ignores_preexisting_process_reparented_mid_suite(self) -> None:
+        import contextlib
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            parent = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    (
+                        "import signal, subprocess, sys, threading; "
+                        "child = subprocess.Popen("
+                        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
+                        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                        "print(child.pid, flush=True); "
+                        "stop = threading.Event(); "
+                        "signal.signal(signal.SIGTERM, lambda *_: stop.set()); "
+                        "stop.wait(60)"
+                    ),
+                ],
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert parent.stdout is not None
+            child_pid = int(parent.stdout.readline().strip())
+            parent.stdout.close()
+
+            def _cleanup() -> None:
+                with contextlib.suppress(OSError):
+                    os.kill(child_pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    parent.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    parent.wait(timeout=5)
+
+            self.addCleanup(_cleanup)
+
+            (tests / "test_reparent.py").write_text(
+                "import os, signal, subprocess, threading, unittest\n"
+                "class Reparent(unittest.TestCase):\n"
+                "    def test_reparent_parent_exits(self):\n"
+                f"        os.kill({parent.pid}, signal.SIGTERM)\n"
+                "        for _ in range(100):\n"
+                f"            cmd = ['ps', '-o', 'ppid=', '-p', {str(child_pid)!r}]\n"
+                "            out = subprocess.check_output(cmd, text=True)\n"
+                "            if out.strip() == '1':\n"
+                "                break\n"
+                "            threading.Event().wait(0.02)\n"
+                "        self.assertEqual('1', out.strip())\n"
+            )
+            (tests / "test_peer.py").write_text(
+                "import unittest\nclass Peer(unittest.TestCase):\n    def test_ok(self): pass\n"
+            )
+
+            result = self._run_parallel_helper(root, workers=2)
+            self.assertEqual(0, result.returncode, result.stderr)
+            # Pre-existing process reparented to PID 1 mid-suite must still be alive.
+            os.kill(child_pid, 0)
+
 
 class RepositoryRuleTests(unittest.TestCase):
     """One lint gate for the four packages: the same file, the same pinned tools, the shared Ruff rules."""
@@ -1406,6 +1536,20 @@ class RepositoryRuleTests(unittest.TestCase):
         self.assertEqual(1, len(find_embedded_shell_sleeps('cmd = "sleep 1.5"\n')))
         self.assertEqual([], find_embedded_shell_sleeps('cmd = "sleep 1.5"  # sleep-ok: intentional\n'))
         self.assertEqual([], find_embedded_shell_sleeps('cmd = "sleep 600"\n'))
+        self.assertEqual(
+            1,
+            len(
+                find_embedded_shell_sleeps(
+                    "import subprocess, unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_x(self):\n"
+                    '        xs = ("sleep 1.5",)\n'
+                    "        for s in xs:\n"
+                    '            r = subprocess.run(["sh", "-c", s])\n'
+                    "            self.assertEqual(0, r.returncode)\n"
+                )
+            ),
+        )
 
 
 if __name__ == "__main__":

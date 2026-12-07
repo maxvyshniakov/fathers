@@ -60,7 +60,72 @@ class WorkingDirsScopingTests(unittest.TestCase):
         self.assertEqual(1, len(captured))
         pid_arg = captured[0][captured[0].index("-p") + 1]
         pid_set = {int(item) for item in pid_arg.split(",")}
-        self.assertEqual({200, os.getpid()}, pid_set)
+        self.assertEqual({200, os.getpid(), os.getppid()}, pid_set)
+
+    def test_since_epoch_includes_older_parent_and_ancestors_in_lsof_target(self) -> None:
+        uid = os.getuid()
+        ppid = os.getppid()
+        grandparent = 99998 if ppid != 99998 else 99997
+        table = procs.Table({
+            ppid: procs.Proc(pid=ppid, ppid=grandparent, pgid=ppid, uid=uid, tty="??",
+                             start="Wed Jan  1 00:00:00 2020", cmd="old-parent"),
+            grandparent: procs.Proc(pid=grandparent, ppid=1, pgid=grandparent, uid=uid, tty="??",
+                                    start="Wed Jan  1 00:00:00 2020", cmd="old-grandparent"),
+            100: procs.Proc(pid=100, ppid=1, pgid=100, uid=uid, tty="??",
+                            start="Wed Jan  1 00:00:00 2020", cmd="unrelated-old"),
+        })
+        captured: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            captured.append(argv)
+            stdout = f"p{os.getpid()}\nn/here\np{ppid}\nn/worktree\np{grandparent}\nn/gp\n"
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+        with mock.patch.dict(os.environ, {"SPAWNFATHER_TEST_SINCE_EPOCH": "1767225600"}), \
+                mock.patch.object(procs.Table, "read", return_value=table), \
+                mock.patch.object(common_proc, "run", side_effect=fake_run):
+            result = procs.working_dirs_or_none(uid)
+
+        self.assertEqual({os.getpid(): "/here", ppid: "/worktree", grandparent: "/gp", 100: "/"}, result)
+        pid_arg = captured[0][captured[0].index("-p") + 1]
+        pid_set = {int(item) for item in pid_arg.split(",")}
+        self.assertEqual({os.getpid(), ppid, grandparent}, pid_set)
+
+    def test_stop_inside_includes_newly_forked_pids_in_working_dirs_query(self) -> None:
+        from pathlib import Path
+        import tempfile
+
+        from spawnfather import resources
+        from spawnfather.state import Store
+
+        uid = os.getuid()
+        fresh_table = procs.Table({
+            100: procs.Proc(pid=100, ppid=1, pgid=100, uid=uid, tty="??",
+                            start="Mon Dec  7 00:00:00 2026", cmd="worker"),
+            101: procs.Proc(pid=101, ppid=100, pgid=100, uid=uid, tty="??",
+                            start="Mon Dec  7 00:00:01 2026", cmd="forked-child"),
+            202: procs.Proc(pid=202, ppid=1, pgid=202, uid=uid, tty="??",
+                            start="Mon Dec  7 00:00:01 2026", cmd="new-sibling"),
+            300: procs.Proc(pid=300, ppid=1, pgid=300, uid=uid, tty="??",
+                            start="Wed Jan  1 00:00:00 2020", cmd="preexisting"),
+        })
+        queried: list[set[int]] = []
+
+        def fake_working_dirs_or_none(_uid: int, pids: object = None) -> dict[int, str]:
+            assert pids is not None
+            queried.append(set(pids))  # type: ignore[arg-type]
+            return {100: "/other", 101: "/other", 202: "/other"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            with mock.patch.object(resources, "_table", return_value=fresh_table), \
+                    mock.patch.object(procs, "working_dirs_or_none", side_effect=fake_working_dirs_or_none):
+                out = resources.stop_inside(
+                    store, "/tmp/target-wt", 0.1, None, "test",
+                    pids=[100], known_pids={100, 300},
+                )
+        self.assertEqual({"stopped": []}, out)
+        self.assertEqual([{100, 101, 202}], queried)
 
     def test_unscoped_production_call_uses_user_wide_working_dirs(self) -> None:
         env = {k: v for k, v in os.environ.items() if k != "SPAWNFATHER_TEST_SINCE_EPOCH"}

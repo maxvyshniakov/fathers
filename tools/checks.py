@@ -800,10 +800,11 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
     package_key = package or directory.name
     schedule = schedule_test_files(directory, files, load_test_timings(resolved_timings_path, package_key))
     started = time.monotonic()
+    suite_started_epoch = time.time()
     detect_orphans = subprocess.run is _REAL_SUBPROCESS_RUN
     uid = os.getuid()
-    before_ppid1 = (
-        {(proc.pid, proc.lstart) for proc in _list_user_procs(uid) if proc.ppid == 1}
+    before_procs = (
+        {(proc.pid, proc.lstart) for proc in _list_user_procs(uid)}
         if detect_orphans else set()
     )
 
@@ -863,7 +864,9 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
     if detect_orphans:
         new_ppid1 = [
             proc for proc in _list_user_procs(uid)
-            if proc.ppid == 1 and (proc.pid, proc.lstart) not in before_ppid1
+            if proc.ppid == 1
+            and (proc.pid, proc.lstart) not in before_procs
+            and (proc.started_epoch is None or proc.started_epoch >= suite_started_epoch - 2.0)
         ]
         if new_ppid1:
             pkg_root = str(directory.resolve())
