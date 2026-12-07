@@ -1371,11 +1371,12 @@ class ParallelRunnerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Ran 1 test in 0.010s\n\nOK\n")
 
             out = io.StringIO()
+            env = {k: v for k, v in os.environ.items() if k != "FATHERS_VERIFY_RUNNING_DIR"}
             with mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
                     mock.patch("sys.stdout", out), \
                     mock.patch("sys.stderr", new_callable=io.StringIO):
                 code = checks.run_unittest_parallel(
-                    root, ["-s", "tests", "-p", "test_*.py"], dict(os.environ),
+                    root, ["-s", "tests", "-p", "test_*.py"], env,
                     workers=2, max_workers=6, timings_path=root / "timings.json",
                     package="gated", ceiling_fn=ceiling_fn,
                 )
