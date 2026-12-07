@@ -715,6 +715,7 @@ class SweepTests(WorktreeCase):
         self.make_idle(lane)
         records = self.tmp / "no-lanefather" / "fathers" / "lanes"
         records.mkdir(parents=True)
+        (self.tmp / "no-lanefather" / "projects.json").write_text(json.dumps({"v": 1, "projects": []}))
         (records / "x.json").write_text(json.dumps({"id": "x", "worktree": str(lane), "status": "active"}))
         report = self.run_sweep()
         self.assertEqual([str(gone)], [i["id"] for i in report["worktrees"]["removed"]])

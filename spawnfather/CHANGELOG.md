@@ -4,18 +4,6 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ## Unreleased
 
-### Fixed
-
-- `spawnfather sweep` now removes stale `.git/worktrees/*` admin entries individually for unowned, unlocked, missing
-  worktrees under the repository's managed `.claude/worktrees/` and `.codex/worktrees/` directories instead of calling
-  repo-wide `git worktree prune`, leaving broken-symlink worktrees and external unlocked missing worktrees intact
-  (fathers#286).
-- Internal ownership checks (`reap --pid`, `reap --pid --force`, `reap --pid --started`, `leftovers`, `--stop-inside`,
-  and foreground `agent-browser` adoption) now share a single read-only `active_members` helper that includes
-  unpersisted `.pid`-backed `agent-browser` daemons and their descendants without calling `lsof`, closing the window
-  where a Chromium child of an unsupervised `adopt` daemon could be treated as unowned before the next sweep
-  (fathers#293).
-
 ### Added
 
 - `list --json` and `status --json` rows now include `started` (leader UTC epoch seconds, or `null` for `starting` /
@@ -154,6 +142,15 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `spawnfather sweep` now removes stale `.git/worktrees/*` admin entries individually for unowned, unlocked, missing
+  worktrees under the repository's managed `.claude/worktrees/` and `.codex/worktrees/` directories instead of calling
+  repo-wide `git worktree prune`, leaving broken-symlink worktrees and external unlocked missing worktrees intact
+  (fathers#286).
+- Internal ownership checks (`reap --pid`, `reap --pid --force`, `reap --pid --started`, `leftovers`, `--stop-inside`,
+  and foreground `agent-browser` adoption) now share a single read-only `active_members` helper that includes
+  unpersisted `.pid`-backed `agent-browser` daemons and their descendants without calling `lsof`, closing the window
+  where a Chromium child of an unsupervised `adopt` daemon could be treated as unowned before the next sweep
+  (fathers#293).
 - `spawnfather reap` now accepts `--keep-branch` (advertised in `capabilities --json` under `lifetimes.reap`) so
   callers like `lanefather gc` can remove a worktree without deleting its branch, and `worktrees.listing` now parses
   `git -c core.quotePath=false worktree list --porcelain -z` via the shared `fathers_common.worktrees` parser so
