@@ -790,5 +790,21 @@ class ActiveMembersTests(Case):
 
             self.assertTrue(browser._daemon_already_held(self.store, 350, here))  # pyright: ignore[reportPrivateUsage]
 
+            # Exercise reap_unowned ownership check too (6th active_members call site).
+            (self.store.root / "unowned.json").write_text(
+                json.dumps({"v": 1, "items": [{"pid": 351, "start": B, "cmd": "/opt/chromium --headless"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(Refused) as unowned_raised:
+                reap.reap_unowned(self.store, 351, here, True, "test")
+            self.assertIn("an entry owns it now", str(unowned_raised.exception))
+
+        # Dry-run reap previews unpersisted daemon + descendant PIDs without mutating the entry on disk.
+        with mock.patch.dict(os.environ, {"SPAWNFATHER_AGENT_BROWSER": str(browser_dir)}), \
+                mock.patch.object(browser, "sockets", return_value={}):
+            preview = reap.reap(self.store, "jtest", "test", dry_run=True, table=here)
+            self.assertEqual("would-stop", preview["result"])
+            self.assertEqual([200, 350, 351], preview["pids"])
+
         after_raw = (self.store.root / "entries" / "jtest.json").read_text(encoding="utf-8")
         self.assertEqual(before_raw, after_raw, "active_members must not mutate store on disk")

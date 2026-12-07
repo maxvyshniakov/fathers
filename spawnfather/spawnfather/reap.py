@@ -327,7 +327,11 @@ def _process_target(store: Store, entry: Entry, reason: str, grace: float, force
                     stopper: Stopper, actor: dict[str, Any] | None, reader: Callable[[], _procs.Table],
                     lifecycle: Lifecycle | None, dry_run: bool) -> Target:
     entry_id = str(entry["id"])
-    if not dry_run:
+    if dry_run:
+        extra = daemons_started(entry, table)
+        if extra:
+            entry = _entry.with_daemons(entry, extra)
+    else:
         entry = join_daemons(store, entry, table)
     protect_background = lifecycle == Lifecycle.SUBAGENT_STOP
     initial_targets, initial_how = targets_of(store, entry, table, force=force, protect_background=protect_background)

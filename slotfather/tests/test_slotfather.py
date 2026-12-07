@@ -34,31 +34,43 @@ from slotfather import platform as sf_platform
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOL = str(ROOT / "slotfather")
 WORK = (
-    '[ -n "${WORK_PIDS:-}" ] && echo "$$" >> "$WORK_PIDS"; '
+    '[ -n "${WORK_PIDS:-}" ] && printf "%s\\t%s\\n" "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$WORK_PIDS"; '
     'echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done; echo "end $1" >> "$LOG"'
 )
 
 
-def recorded_work_pids(work_pids_file: pathlib.Path) -> list[int]:
-    """PIDs recorded by WORK shells started in a test (each runs in its own session/pgid)."""
+def recorded_work_pids(work_pids_file: pathlib.Path) -> list[tuple[int, str]]:
+    """`(pid, lstart)` pairs recorded by WORK shells started in a test (each runs in its own session/pgid)."""
     if not work_pids_file.is_file():
         return []
-    found: list[int] = []
+    found: list[tuple[int, str]] = []
     for line in work_pids_file.read_text().splitlines():
-        token = line.strip()
+        parts = line.split("\t", 1)
+        token = parts[0].strip()
         if token.isdigit():
-            found.append(int(token))
+            lstart = " ".join(parts[1].split()) if len(parts) > 1 else ""
+            found.append((int(token), lstart))
     return found
 
 
-def is_work_process(pid: int, release_dir: pathlib.Path) -> bool:
-    """Whether `pid` is still a live WORK shell scoped to this test's `release_dir`."""
+def is_work_process(pid: int, release_dir: pathlib.Path, lstart: str = "") -> bool:
+    """Whether `pid` is still the exact live WORK shell recorded by this test."""
     if pid <= 1:
         return False
+    env = {**os.environ, "LC_ALL": "C"}
+    if lstart:
+        try:
+            found = subprocess.run(
+                ["ps", "-o", "lstart=", "-p", str(pid)],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return found.returncode == 0 and " ".join(found.stdout.split()) == lstart
     try:
         found = subprocess.run(
             ["ps", "-ww", "-o", "command=", "-p", str(pid)],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5,
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -97,8 +109,12 @@ def reap_test_processes(
         if process.stderr:
             process.stderr.close()
     killed: list[int] = []
-    for pid in dict.fromkeys(recorded_work_pids(work_pids_file)):
-        if is_work_process(pid, release_dir):
+    seen_pids: set[int] = set()
+    for pid, lstart in recorded_work_pids(work_pids_file):
+        if pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        if is_work_process(pid, release_dir, lstart):
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(pid, signal.SIGKILL)
             with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -626,12 +642,16 @@ class StaleLeaseTests(SlotCase):
         self.started("orphan-work")
         pids = recorded_work_pids(self.work_pids)
         self.assertEqual(1, len(pids))
-        work_pid = pids[0]
-        self.assertTrue(is_work_process(work_pid, self.release_dir))
+        work_pid, work_lstart = pids[0]
+        self.assertTrue(work_lstart)
+        self.assertTrue(is_work_process(work_pid, self.release_dir, work_lstart))
         shutil.rmtree(self.release_dir)
         os.kill(crashed.pid, signal.SIGKILL)
         crashed.wait()
-        self.assertTrue(is_work_process(work_pid, self.release_dir), "WORK shell should survive as PPID=1 orphan")
+        self.assertTrue(
+            is_work_process(work_pid, self.release_dir, work_lstart),
+            "WORK shell should survive as PPID=1 orphan",
+        )
         self.stop_all()
         with self.assertRaises(ProcessLookupError):
             os.kill(work_pid, 0)

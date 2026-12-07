@@ -283,29 +283,31 @@ def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str],
         locked = admin / "locked"
         if locked.is_symlink() or locked.exists():
             continue
+        gitdir_file = admin / "gitdir"
+        if gitdir_file.is_symlink() or not gitdir_file.is_file():
+            continue
         try:
-            raw = (admin / "gitdir").read_text(encoding="utf-8", errors="replace").strip()
+            raw = os.fsdecode(gitdir_file.read_bytes()).rstrip("\r\n")
         except OSError:
             continue
-        if not raw:
+        if not raw or "\n" in raw or "\r" in raw or "\x00" in raw:
             continue
         gitdir_path = Path(raw) if os.path.isabs(raw) else (admin / raw)
-        norm_gitdir = os.path.normpath(str(gitdir_path))
-        if os.path.basename(norm_gitdir) != ".git":
+        if gitdir_path.name != ".git" or gitdir_path.parent.name in ("", ".", ".."):
             continue
-        worktree_path = os.path.dirname(norm_gitdir)
+        worktree_path = str(gitdir_path.parent)
         if os.path.lexists(worktree_path):
             continue  # existing worktree or broken symlink: never prune
-        parent = os.path.dirname(worktree_path)
+        parent = str(gitdir_path.parent.parent)
         if not os.path.isdir(parent):
             continue  # missing/unmounted parent volume: never prune
         real_parent = os.path.realpath(parent)
         if not any(real_parent == root or real_parent.startswith(root + "/") for root in managed_roots):
             continue  # external worktree outside managed agent roots: never prune
-        resolved_wt = os.path.join(real_parent, os.path.basename(worktree_path))
+        resolved_wt = os.path.join(real_parent, gitdir_path.parent.name)
         if f"worktree:{resolved_wt}" in owned or f"worktree:{worktree_path}" in owned:
             continue
-        if resolved_wt in lanes.paths or worktree_path in lanes.paths:
+        if lanes.holds(resolved_wt) or lanes.holds(worktree_path):
             continue
         if not dry_run:
             try:

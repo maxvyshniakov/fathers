@@ -440,7 +440,7 @@ for 24 hours of quiet (its folder, HEAD, index and HEAD log unchanged), and a `r
 has no `entry` follows. This and agent-browser's leftover sessions are the two things spawnfather deletes that no
 entry owns (owner-approved). The rest are reported in `unowned_resources` (`kind: "worktree"`, `repo`, `branch`,
 `age`, `size` in bytes, measured when first reported, and `why`; `status --json` shows them too), once each in
-`unowned.reported`. `git worktree prune` then drops the entries whose folder is gone. `removed: [{kind, id, repo,
+`unowned.reported`. Stale `.git/worktrees/*` admin entries for unowned, unlocked, missing worktrees under `.claude/worktrees/` and `.codex/worktrees/` are then removed individually (without running repo-wide `git worktree prune`). `removed: [{kind, id, repo,
 common, branch, size, delete_branch, result}]`, `pruned`, `notes`; `sweep --dry-run` prints the plan (`would remove worktree ...`, `would prune ...`) and changes nothing.
 
 **CPU report** (report only; `cpu` in `sweep.json` and in `status --json`). The sweep's one `ps` call reads `%cpu`

@@ -820,6 +820,56 @@ class SweepTests(WorktreeCase):
         self.assertTrue((admin_root / "external-missing").is_dir(), "external missing admin dir must stay intact")
         self.assertTrue(broken_link.is_symlink())
 
+    def test_prune_stale_worktrees_guards_unreadable_lanes_symlink_gitdir_and_dotdot_traversal(self) -> None:
+        """fathers#286: unreadable Lanefather registry keeps `.claude/worktrees/*` admin entries (while pruning
+        `.codex/worktrees/*`), symlinked `gitdir` files are skipped, and symlink/`..` paths are not lexically
+        collapsed before `lexists`."""
+        claude_missing = self.repo / ".claude" / "worktrees" / "claude-missing"
+        claude_missing.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.repo, "worktree", "add", "-q", "-b", "claude-missing", str(claude_missing), "main")
+        shutil.rmtree(claude_missing)
+
+        codex_missing = self.repo / ".codex" / "worktrees" / "codex-missing"
+        codex_missing.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.repo, "worktree", "add", "-q", "-b", "codex-missing", str(codex_missing), "main")
+        shutil.rmtree(codex_missing)
+
+        admin_root = self.repo / ".git" / "worktrees"
+        # Symlinked gitdir admin entry must be skipped.
+        sym_admin = admin_root / "sym-gitdir"
+        sym_admin.mkdir()
+        target_file = self.tmp / "fake-gitdir"
+        target_file.write_text(str(self.repo / ".codex" / "worktrees" / "gone" / ".git") + "\n")
+        (sym_admin / "gitdir").symlink_to(target_file)
+
+        # Symlink + '..' traversal pointing to a live external worktree must NOT be collapsed lexically into
+        # `<repo>/.codex/worktrees/live-ext`.
+        ext_root = self.tmp / "ext-base"
+        ext_sub = ext_root / "sub"
+        ext_sub.mkdir(parents=True)
+        ext_wt = ext_root / ".codex" / "worktrees" / "live-ext"
+        ext_wt.mkdir(parents=True)
+        repo_link = self.repo / "ext-link"
+        repo_link.symlink_to(ext_sub)
+        dotdot_admin = admin_root / "dotdot-live"
+        dotdot_admin.mkdir()
+        (dotdot_admin / "gitdir").write_text(f"{repo_link}/../.codex/worktrees/live-ext/.git\n")
+
+        pruned, notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+            str(self.repo),
+            str(self.repo / ".git"),
+            {},
+            worktrees.Lanes([], known=False),
+            dry_run=False,
+        )
+        self.assertEqual([], notes)
+        self.assertEqual(1, len(pruned), pruned)
+        self.assertIn("codex-missing", pruned[0])
+        self.assertFalse((admin_root / "codex-missing").exists())
+        self.assertTrue((admin_root / "claude-missing").is_dir(), "known=False must protect .claude/worktrees/*")
+        self.assertTrue(sym_admin.is_dir(), "symlinked gitdir must not be pruned")
+        self.assertTrue(dotdot_admin.is_dir(), "live symlink/.. external worktree must not be pruned")
+
 
 if __name__ == "__main__":
     unittest.main()
