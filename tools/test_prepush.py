@@ -205,6 +205,26 @@ class PushTests(unittest.TestCase):
         self.assertIn("already passed its checks", again.stdout)
         self.assertNotIn("unit ran", again.stdout)
 
+    def test_prepush_cleans_only_own_stale_worktrees_without_pruning_external_entries(self) -> None:
+        base_dir = self.root.parent
+        external = base_dir / "external-lane"
+        broken = base_dir / "broken-link"
+        stale = base_dir / "fathers-pre-push-stale"
+        for wt in (external, broken, stale):
+            self.git("worktree", "add", "--quiet", "--detach", str(wt), "HEAD")
+        shutil.rmtree(external)
+        shutil.rmtree(broken)
+        broken.symlink_to(base_dir / "nonexistent-target")
+        shutil.rmtree(stale)
+
+        pushed = self.push("main")
+        self.assertEqual(0, pushed.returncode, pushed.stderr)
+        listed = self.worktrees()
+        self.assertEqual(3, len(listed), listed)
+        self.assertTrue(any(line.endswith(f"/{external.name}") for line in listed), listed)
+        self.assertTrue(any(line.endswith(f"/{broken.name}") for line in listed), listed)
+        self.assertFalse(any("fathers-pre-push-" in line for line in listed), listed)
+
 
 def _pending(root: Path, env: dict[str, str], sha: str) -> set[str] | None:
     """prepush.pending as the fixture's own hook computes it (its tools/ on the path, its stub checks.py)."""

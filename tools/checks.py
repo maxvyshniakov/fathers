@@ -23,9 +23,8 @@ everything.
 """
 from __future__ import annotations
 
-import calendar
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import contextlib
 from dataclasses import dataclass, field
@@ -44,16 +43,20 @@ import tempfile
 import time
 from urllib.parse import quote
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import verify as runner  # tools/verify.py: the step runner, its lease and cache
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "common"))
+
+from fathers_common import proc as common_proc  # noqa: E402
+import verify as runner  # noqa: E402  # tools/verify.py: the step runner, its lease and cache
+
 PACKAGES = ("slotfather", "lanefather", "spawnfather", "godfather", "tokenfather")
 # Packages whose test files use isolated tempdirs and can run in parallel across workers (fathers#209, #219, #263).
 PARALLEL_TEST_PACKAGES = frozenset(PACKAGES)
 MAX_DEFAULT_TEST_WORKERS = 4
 MAX_SOLO_TEST_WORKERS = 8
+SLOTFATHER_AVAILABLE_TIMEOUT = 1.5
+SLOTFATHER_AVAILABLE_TTL = 2.0
 ORPHAN_TOKEN_ENV = "FATHERS_TEST_FILE_TOKEN"
 _REAL_SUBPROCESS_RUN = subprocess.run
 TEST_TIMINGS_RECORD = "fathers-test-timings.json"
@@ -346,6 +349,43 @@ def _positive_int(raw: str) -> int | None:
     return value if value > 0 else None
 
 
+def _has_slotfather_lease(environment: Mapping[str, str]) -> bool:
+    return (
+        _positive_int(environment.get("SLOTFATHER_SLOTS", "")) is not None
+        or (
+            bool(environment.get("SLOTFATHER_LEASE"))
+            and _positive_int(environment.get("SLOTFATHER_COUNT", "")) is not None
+        )
+    )
+
+
+def _slotfather_available(environment: Mapping[str, str], *, timeout: float = SLOTFATHER_AVAILABLE_TIMEOUT) -> int:
+    """Free Slotfather slots right now; fails closed to 0 on missing binary, error, timeout or bad output."""
+    exe = (
+        shutil.which("slotfather", path=environment.get("PATH"))
+        if "PATH" in environment else shutil.which("slotfather")
+    )
+    if not exe:
+        return 0
+    try:
+        completed = _REAL_SUBPROCESS_RUN(
+            [exe, "available"],
+            env={**os.environ, **environment},
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if completed.returncode != 0:
+        return 0
+    try:
+        return max(0, int(completed.stdout.strip()))
+    except ValueError:
+        return 0
+
+
 def _leased_slots(environment: Mapping[str, str]) -> int | None:
     slots = _positive_int(environment.get("SLOTFATHER_SLOTS", ""))
     if slots is None and environment.get("SLOTFATHER_LEASE"):
@@ -376,7 +416,7 @@ def test_workers(environment: Mapping[str, str] | None = None) -> int:
     return min(MAX_DEFAULT_TEST_WORKERS, cpus)
 
 
-def max_test_workers(environment: Mapping[str, str] | None = None) -> int:
+def max_test_workers(environment: Mapping[str, str] | None = None, *, available_slots: int | None = None) -> int:
     """Elastic worker ceiling when a test suite runs alone (or once sibling verify steps finish)."""
     env = os.environ if environment is None else environment
     if env.get("FATHERS_TEST_WORKERS", "").strip():
@@ -384,6 +424,10 @@ def max_test_workers(environment: Mapping[str, str] | None = None) -> int:
     cpus = os.cpu_count() or 1
     slots = _leased_slots(env)
     if slots is not None:
+        if _has_slotfather_lease(env):
+            avail = _slotfather_available(env) if available_slots is None else max(0, available_slots)
+            base = test_workers(env)
+            return min(cpus, MAX_SOLO_TEST_WORKERS, max(base, min(slots * 3, slots + avail)))
         return min(cpus, MAX_SOLO_TEST_WORKERS, max(MAX_DEFAULT_TEST_WORKERS, slots * 3))
     return max(1, min(MAX_SOLO_TEST_WORKERS, cpus if cpus <= 4 else cpus - 2))
 
@@ -577,13 +621,6 @@ class _ProcInfo:
     cmd: str
 
 
-def _parse_utc_lstart(text: str) -> float | None:
-    try:
-        return float(calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
-    except ValueError:
-        return None
-
-
 def _list_user_procs(uid: int) -> list[_ProcInfo]:
     """Non-zombie processes owned by `uid` (excluding this process), read via `ps` in C/UTC."""
     try:
@@ -612,41 +649,17 @@ def _list_user_procs(uid: int) -> list[_ProcInfo]:
         if puid != uid or pid == me or stat.startswith("Z"):
             continue
         lstart = " ".join(parts[5:10])
+        parsed_epoch = common_proc.parse_lstart(lstart, "utc")
         found.append(_ProcInfo(
             pid=pid, ppid=int(ppid_s), pgid=int(pgid_s), uid=puid, stat=stat,
-            lstart=lstart, started_epoch=_parse_utc_lstart(lstart), cmd=parts[10],
+            lstart=lstart, started_epoch=None if parsed_epoch is None else float(parsed_epoch), cmd=parts[10],
         ))
     return found
 
 
 def _read_proc_cwds(pids: Iterable[int]) -> dict[int, str]:
     """Working directory for each live pid in `pids` (`/proc/<pid>/cwd` on Linux, `lsof -p` elsewhere)."""
-    targets = sorted({int(p) for p in pids if int(p) > 0})
-    if not targets:
-        return {}
-    if sys.platform.startswith("linux"):
-        cwds: dict[int, str] = {}
-        for pid in targets:
-            with contextlib.suppress(OSError):
-                cwds[pid] = os.readlink(f"/proc/{pid}/cwd")
-        return cwds
-    try:
-        completed = _REAL_SUBPROCESS_RUN(
-            ["lsof", "-w", "-n", "-P", "-Fpn", "-a", "-d", "cwd", "-p", ",".join(map(str, targets))],
-            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    cwds = {}
-    current: int | None = None
-    for line in completed.stdout.splitlines():
-        tag, value = line[:1], line[1:]
-        if tag == "p":
-            current = int(value) if value.isdigit() else None
-        elif tag == "n" and current is not None:
-            cwds[current] = value
-    return cwds
+    return common_proc.pid_working_dirs(pids, timeout=15, strict=False, runner=_REAL_SUBPROCESS_RUN)
 
 
 def _read_proc_tokens(procs: Iterable[_ProcInfo], token_name: str = ORPHAN_TOKEN_ENV) -> dict[int, str]:
@@ -654,44 +667,17 @@ def _read_proc_tokens(procs: Iterable[_ProcInfo], token_name: str = ORPHAN_TOKEN
     items = list(procs)
     if not items:
         return {}
-    prefix = f"{token_name}="
+    env_map = common_proc.environments(
+        {proc.pid: proc.cmd for proc in items},
+        (token_name,),
+        timeout=15,
+        verify_cmd=False,
+        runner=_REAL_SUBPROCESS_RUN,
+    )
     found: dict[int, str] = {}
-    if sys.platform.startswith("linux"):
-        for proc in items:
-            try:
-                data = Path(f"/proc/{proc.pid}/environ").read_bytes()
-            except OSError:
-                continue
-            for entry in data.split(b"\0"):
-                text = entry.decode("utf-8", "replace")
-                if text.startswith(prefix):
-                    found[proc.pid] = text[len(prefix):]
-                    break
-        return found
-    if sys.platform != "darwin":
-        return found
-    try:
-        completed = _REAL_SUBPROCESS_RUN(
-            ["ps", "-E", "-ww", "-o", "pid=,command=", "-p", ",".join(str(p.pid) for p in items)],
-            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return found
-    by_pid: dict[int, str] = {}
-    for line in completed.stdout.splitlines():
-        first, _, rest = line.strip().partition(" ")
-        if first.isdigit():
-            by_pid[int(first)] = rest.strip()
-    for proc in items:
-        raw = by_pid.get(proc.pid)
-        if not raw:
-            continue
-        tail = raw[len(proc.cmd):] if proc.cmd and raw.startswith(proc.cmd) else raw
-        for word in tail.split():
-            if word.startswith(prefix):
-                found[proc.pid] = word[len(prefix):]
-                break
+    for pid, values in env_map.items():
+        if values and token_name in values and values[token_name]:
+            found[pid] = values[token_name][0]
     return found
 
 
@@ -780,7 +766,7 @@ def _format_orphan_report(label: str, orphans: list[tuple[_ProcInfo, str]]) -> s
 
 def run_unittest_parallel(directory: Path, discover_args: list[str], environment: dict[str, str],
                           workers: int, *, max_workers: int | None = None, timings_path: Path | None = None,
-                          package: str | None = None) -> int:
+                          package: str | None = None, ceiling_fn: Callable[[], int] | None = None) -> int:
     """Run independent unittest files across a bounded subprocess pool with deterministic output and exit code."""
     files, top_level = discover_test_files(directory, discover_args)
     ceiling = min(max(workers, max_workers or workers), len(files)) if files else 0
@@ -849,6 +835,8 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
     with ThreadPoolExecutor(max_workers=ceiling) as pool:
         while pending or in_flight:
             limit = target_test_workers(base, ceiling, running_dir)
+            if limit > base and ceiling_fn is not None:
+                limit = min(limit, max(base, ceiling_fn()))
             while pending and len(in_flight) < limit:
                 in_flight.add(pool.submit(run_one, pending.popleft()))
             peak_workers = max(peak_workers, len(in_flight))
@@ -925,11 +913,31 @@ def run(name: str) -> int:
     environment.setdefault("FATHERS_HOOKS_PATH_CHECKED", str(ROOT.resolve()))
     if owner in PARALLEL_TEST_PACKAGES and kind == "tests":
         workers = test_workers(environment)
-        ceiling = (max_test_workers(environment)
-                   if environment.get("FATHERS_VERIFY_RUNNING_DIR") or _leased_slots(environment) is None
-                   else workers)
+        ceiling_fn: Callable[[], int] | None = None
+        if not environment.get("FATHERS_TEST_WORKERS", "").strip() and _has_slotfather_lease(environment):
+            leased = _leased_slots(environment) or workers
+            potential = min(os.cpu_count() or 1, MAX_SOLO_TEST_WORKERS, max(workers, leased * 3))
+            cached_at = 0.0
+            cached_ceiling: int | None = None
+
+            def _cached_ceiling() -> int:
+                nonlocal cached_at, cached_ceiling
+                now = time.monotonic()
+                if cached_ceiling is None or now - cached_at >= SLOTFATHER_AVAILABLE_TTL:
+                    cached_ceiling = max_test_workers(environment)
+                    cached_at = now
+                return cached_ceiling
+
+            ceiling_fn = _cached_ceiling
+            ceiling = potential if environment.get("FATHERS_VERIFY_RUNNING_DIR") else _cached_ceiling()
+        else:
+            ceiling = (max_test_workers(environment)
+                       if environment.get("FATHERS_VERIFY_RUNNING_DIR") or _leased_slots(environment) is None
+                       else workers)
         if max(workers, ceiling) > 1:
-            return run_unittest_parallel(ROOT / owner, TESTS[owner], environment, workers, max_workers=ceiling)
+            return run_unittest_parallel(
+                ROOT / owner, TESTS[owner], environment, workers, max_workers=ceiling, ceiling_fn=ceiling_fn,
+            )
     directory, argvs = commands(name)
     for argv in argvs:
         print("+", " ".join(argv), flush=True)

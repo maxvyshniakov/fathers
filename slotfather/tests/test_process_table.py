@@ -10,9 +10,11 @@ import sys as _path_sys
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 from collections.abc import Callable
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from typing import Any
@@ -100,7 +102,22 @@ class ProcessTableTests(unittest.TestCase):
         bins = self.dir / "bin"
         bins.mkdir()
         done = self.dir / "ps-done"
-        (bins / "ps").write_text(f'#!/bin/sh\nsleep 10\necho done > "{done}"\n')
+        pid_file = self.dir / "ps.pid"
+
+        def _kill_leaked_ps() -> None:
+            if pid_file.exists():
+                with contextlib.suppress(ProcessLookupError, ValueError, OSError):
+                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+
+        self.addCleanup(_kill_leaked_ps)
+        (bins / "ps").write_text(
+            f"#!{_path_sys.executable}\n"
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(10)\n"
+            f"pathlib.Path({str(done)!r}).write_text('done', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
         (bins / "ps").chmod(0o755)
         with (
             mock.patch.dict(os.environ, {"PATH": f"{bins}{os.pathsep}{os.environ.get('PATH', '')}"}),
@@ -109,6 +126,10 @@ class ProcessTableTests(unittest.TestCase):
         ):
             sf_process.processes()
         self.assertFalse(done.exists(), "ps was terminated on timeout before completing its sleep")
+        if pid_file.exists():
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
     def test_no_look_reaps_on_a_bad_table_and_the_next_good_table_reaps(self) -> None:
         read_only: dict[str, Callable[[], Any]] = {

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 import os
-from pathlib import Path
 import sys
 from typing import Any
 
@@ -86,83 +85,15 @@ def environments(cmds: Mapping[int, str], names: Sequence[str] = LINK_NAMES, pro
     cannot be read. Apple's own programs hide their environment from ps, so theirs reads as empty. Elsewhere none
     can be read.
     """
-    if not cmds:
-        return {}
-    if sys.platform.startswith("linux"):
-        return {pid: _proc_environ(pid, cmd, names, proc_root) for pid, cmd in cmds.items()}
-    if sys.platform != "darwin":
-        return {pid: None for pid in cmds}
-    try:
-        result = _proc.run(["ps", "-E", "-ww", "-o", "pid=,command=", "-p", ",".join(map(str, sorted(cmds)))],
-                           env=_proc.environment("utc"), timeout=PS_TIMEOUT)
-    except ProcError:
-        return {pid: None for pid in cmds}
-    lines: dict[int, str] = {}
-    for line in result.stdout.splitlines():
-        first, _, rest = line.strip().partition(" ")
-        if first.isdigit():
-            lines[int(first)] = rest.strip()
-    found: dict[int, dict[str, list[str]] | None] = {}
-    for pid, cmd in cmds.items():
-        line = lines.get(pid)
-        if line is None or not cmd or not (line == cmd or line.startswith(cmd + " ")):
-            found[pid] = None
-            continue
-        values: dict[str, list[str]] = {}
-        for word in line[len(cmd):].split(" "):
-            name, equals, value = word.partition("=")
-            if equals and name in names:
-                values.setdefault(name, []).append(value)
-        found[pid] = values
-    return found
-
-
-def _proc_environ(pid: int, cmd: str, names: Sequence[str], proc_root: str = "/proc"
-                  ) -> dict[str, list[str]] | None:
-    if not cmd:
-        return None
-    root = Path(proc_root, str(pid))
-    try:
-        raw_cmd = (root / "cmdline").read_bytes()
-        live_cmd = " ".join(part.decode("utf-8", "replace") for part in raw_cmd.split(b"\0") if part).strip()
-        if live_cmd != cmd:
-            return None
-        data = (root / "environ").read_bytes()
-    except OSError:
-        return None
-    values: dict[str, list[str]] = {}
-    for item in data.split(b"\0"):
-        name, equals, value = item.decode("utf-8", "replace").partition("=")
-        if equals and name in names:
-            values.setdefault(name, []).append(value)
-    return values
+    return _proc.environments(
+        cmds, names, timeout=PS_TIMEOUT, verify_cmd=True,
+        use_proc=sys.platform.startswith("linux"), proc_root=proc_root,
+    )
 
 
 def working_dirs(uid: int, pids: Iterable[int] | None = None) -> dict[int, str]:
     """This user's processes' working directories (one lsof call); {} when lsof cannot be asked."""
     return (working_dirs_or_none(uid) if pids is None else working_dirs_or_none(uid, pids)) or {}
-
-
-def _lsof_pids(target: list[int]) -> dict[int, str] | None:
-    """Query `lsof` for working directories of `target` PIDs; None when `lsof` errors or prints nothing."""
-    try:
-        result = _proc.run(
-            ["lsof", "-w", "-n", "-P", "-Fpn", "-a", "-d", "cwd", "-p", ",".join(map(str, target))],
-            env=_proc.environment("utc"), timeout=PS_TIMEOUT, ok=(0, 1),
-        )
-    except ProcError:
-        return None
-    if not result.stdout.strip():
-        return None
-    found: dict[int, str] = {}
-    current: int | None = None
-    for line in result.stdout.splitlines():
-        tag, value = line[:1], line[1:]
-        if tag == "p":
-            current = int(value) if value.isdigit() else None
-        elif tag == "n" and current is not None:
-            found[current] = value
-    return found or None
 
 
 def working_dirs_or_none(uid: int, pids: Iterable[int] | None = None) -> dict[int, str] | None:
@@ -203,8 +134,9 @@ def working_dirs_or_none(uid: int, pids: Iterable[int] | None = None) -> dict[in
                 pids = recent
     if pids is not None:
         target = sorted({int(p) for p in pids if int(p) > 0} | {os.getpid()})
-        found = _lsof_pids(target)
-        if found is None:
+        try:
+            found = _proc.pid_working_dirs(target, timeout=PS_TIMEOUT, strict=True)
+        except ProcError:
             return None
         for pid in older_pids:
             found.setdefault(pid, "/")

@@ -18,7 +18,8 @@ class WorkingDirsScopingTests(unittest.TestCase):
             captured.append(argv)
             return subprocess.CompletedProcess(argv, 0, stdout=f"p{os.getpid()}\nn/tmp\n", stderr="")
 
-        with mock.patch.object(common_proc, "run", side_effect=fake_run):
+        with mock.patch("sys.platform", "darwin"), \
+                mock.patch.object(common_proc, "run", side_effect=fake_run):
             result = procs.working_dirs_or_none(os.getuid(), pids=[])
 
         self.assertIsNotNone(result)
@@ -29,11 +30,13 @@ class WorkingDirsScopingTests(unittest.TestCase):
         self.assertEqual(str(os.getpid()), captured[0][captured[0].index("-p") + 1])
 
     def test_pids_scoping_returns_none_when_lsof_errors_or_outputs_nothing(self) -> None:
-        with mock.patch.object(common_proc, "run", side_effect=procs.ProcError("lsof missing")):
+        with mock.patch("sys.platform", "darwin"), \
+                mock.patch.object(common_proc, "run", side_effect=procs.ProcError("lsof missing")):
             self.assertIsNone(procs.working_dirs_or_none(os.getuid(), pids=[12345]))
 
         empty = subprocess.CompletedProcess(["lsof"], 1, stdout="", stderr="")
-        with mock.patch.object(common_proc, "run", return_value=empty):
+        with mock.patch("sys.platform", "darwin"), \
+                mock.patch.object(common_proc, "run", return_value=empty):
             self.assertIsNone(procs.working_dirs_or_none(os.getuid(), pids=[12345]))
 
     def test_since_epoch_env_filters_table_to_recent_user_pids(self) -> None:
@@ -51,7 +54,8 @@ class WorkingDirsScopingTests(unittest.TestCase):
             captured.append(argv)
             return subprocess.CompletedProcess(argv, 0, stdout=f"p200\nn/work\np{os.getpid()}\nn/here\n", stderr="")
 
-        with mock.patch.dict(os.environ, {"SPAWNFATHER_TEST_SINCE_EPOCH": "1767225600"}), \
+        with mock.patch("sys.platform", "darwin"), \
+                mock.patch.dict(os.environ, {"SPAWNFATHER_TEST_SINCE_EPOCH": "1767225600"}), \
                 mock.patch.object(procs.Table, "read", return_value=table), \
                 mock.patch.object(common_proc, "run", side_effect=fake_run):
             result = procs.working_dirs_or_none(uid)
@@ -81,7 +85,8 @@ class WorkingDirsScopingTests(unittest.TestCase):
             stdout = f"p{os.getpid()}\nn/here\np{ppid}\nn/worktree\np{grandparent}\nn/gp\n"
             return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
-        with mock.patch.dict(os.environ, {"SPAWNFATHER_TEST_SINCE_EPOCH": "1767225600"}), \
+        with mock.patch("sys.platform", "darwin"), \
+                mock.patch.dict(os.environ, {"SPAWNFATHER_TEST_SINCE_EPOCH": "1767225600"}), \
                 mock.patch.object(procs.Table, "read", return_value=table), \
                 mock.patch.object(common_proc, "run", side_effect=fake_run):
             result = procs.working_dirs_or_none(uid)
