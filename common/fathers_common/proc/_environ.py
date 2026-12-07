@@ -5,27 +5,10 @@ Imports only os, subprocess, sys and typing, matching fathers_common.proc's fast
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from typing import Mapping, Sequence
 
-from ._ps import ProcTableError, Runner, environment, run
-
-
-def _run(
-    argv: Sequence[str],
-    *,
-    env: Mapping[str, str] | None = None,
-    timeout: float,
-    ok: Sequence[int] | None = None,
-    runner: Runner | None = None,
-) -> subprocess.CompletedProcess[str]:
-    if runner is not None:
-        return run(argv, env=env, timeout=timeout, ok=ok, runner=runner)
-    pkg = sys.modules.get(__package__ or "")
-    pkg_run = getattr(pkg, "run", run) if pkg is not None else run
-    result: subprocess.CompletedProcess[str] = pkg_run(argv, env=env, timeout=timeout, ok=ok)
-    return result
+from ._ps import ProcTableError, Runner, environment, package_run
 
 
 def environments(
@@ -81,7 +64,7 @@ def environments(
     if sys.platform != "darwin":
         return {pid: None for pid in cmds}
     try:
-        result = _run(
+        result = package_run(
             ["ps", "-E", "-ww", "-o", "pid=,command=", "-p", ",".join(map(str, sorted(cmds)))],
             env=environment("utc"),
             timeout=timeout,

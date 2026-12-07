@@ -103,22 +103,29 @@ class ProcessTableTests(unittest.TestCase):
         bins.mkdir()
         done = self.dir / "ps-done"
         pid_file = self.dir / "ps.pid"
+        pid_tmp = self.dir / "ps.pid.tmp"
+        fake_ps = bins / "ps"
 
         def _kill_leaked_ps() -> None:
             if pid_file.exists():
-                with contextlib.suppress(ProcessLookupError, ValueError, OSError):
-                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.kill(int(raw), signal.SIGKILL)
 
         self.addCleanup(_kill_leaked_ps)
-        (bins / "ps").write_text(
+        fake_ps.write_text(
             f"#!{_path_sys.executable}\n"
-            "import os, pathlib, time\n"
-            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "import os, time\n"
+            f"with open({str(pid_tmp)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r})\n"
             "time.sleep(10)\n"
-            f"pathlib.Path({str(done)!r}).write_text('done', encoding='utf-8')\n",
+            f"with open({str(done)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write('done')\n",
             encoding="utf-8",
         )
-        (bins / "ps").chmod(0o755)
+        fake_ps.chmod(0o755)
         with (
             mock.patch.dict(os.environ, {"PATH": f"{bins}{os.pathsep}{os.environ.get('PATH', '')}"}),
             mock.patch.object(sf_config, "PS_TIMEOUT", 0.1),
@@ -127,9 +134,13 @@ class ProcessTableTests(unittest.TestCase):
             sf_process.processes()
         self.assertFalse(done.exists(), "ps was terminated on timeout before completing its sleep")
         if pid_file.exists():
-            pid = int(pid_file.read_text(encoding="utf-8").strip())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+            raw = pid_file.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                check = subprocess.run(
+                    ["ps", "-p", raw, "-o", "args="],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotIn(str(fake_ps), check.stdout)
 
     def test_no_look_reaps_on_a_bad_table_and_the_next_good_table_reaps(self) -> None:
         read_only: dict[str, Callable[[], Any]] = {

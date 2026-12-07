@@ -427,7 +427,12 @@ def max_test_workers(environment: Mapping[str, str] | None = None, *, available_
         if _has_slotfather_lease(env):
             avail = _slotfather_available(env) if available_slots is None else max(0, available_slots)
             base = test_workers(env)
-            return min(cpus, MAX_SOLO_TEST_WORKERS, max(base, min(slots * 3, slots + avail)))
+            lease_cores = _positive_int(env.get("SLOTFATHER_LEASE_CORES", ""))
+            if lease_cores is not None and lease_cores >= cpus:
+                return max(base, min(cpus, MAX_SOLO_TEST_WORKERS, slots * 3, lease_cores))
+            cores_per_slot = max(1, lease_cores // slots) if lease_cores is not None else 3
+            over_cap = max(base, int(lease_cores * 1.5)) if lease_cores is not None else slots * 3
+            return max(base, min(cpus, MAX_SOLO_TEST_WORKERS, slots * 3, over_cap, base + avail * cores_per_slot))
         return min(cpus, MAX_SOLO_TEST_WORKERS, max(MAX_DEFAULT_TEST_WORKERS, slots * 3))
     return max(1, min(MAX_SOLO_TEST_WORKERS, cpus if cpus <= 4 else cpus - 2))
 
@@ -778,6 +783,8 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
     base = min(workers, ceiling)
     running_dir = environment.get("FATHERS_VERIFY_RUNNING_DIR") or None
     initial_workers = target_test_workers(base, ceiling, running_dir)
+    if initial_workers > base and ceiling_fn is not None:
+        initial_workers = min(initial_workers, max(base, ceiling_fn()))
     worker_label = f"{initial_workers}..{ceiling} workers" if ceiling > initial_workers else f"{ceiling} workers"
     print(f"+ {sys.executable} -m unittest discover {' '.join(discover_args)} "
           f"({len(files)} files, {worker_label})", flush=True)
@@ -929,7 +936,7 @@ def run(name: str) -> int:
                 return cached_ceiling
 
             ceiling_fn = _cached_ceiling
-            ceiling = potential if environment.get("FATHERS_VERIFY_RUNNING_DIR") else _cached_ceiling()
+            ceiling = potential
         else:
             ceiling = (max_test_workers(environment)
                        if environment.get("FATHERS_VERIFY_RUNNING_DIR") or _leased_slots(environment) is None

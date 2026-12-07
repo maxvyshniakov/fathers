@@ -6,11 +6,10 @@ A listing that cannot be read is never "no process is in there": strict readers 
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
-from typing import Callable, Iterable, Mapping, NamedTuple, Sequence
+from typing import Callable, Iterable, Mapping, NamedTuple
 
-from ._ps import ProcTableError, Runner, environment, run
+from ._ps import ProcTableError, Runner, environment, package_run
 
 DELETED = " (deleted)"
 
@@ -33,22 +32,6 @@ class Cwds(NamedTuple):
 
 def _proc(root: str, *parts: str) -> str:
     return os.path.join(root, *parts)
-
-
-def _run(
-    argv: Sequence[str],
-    *,
-    env: Mapping[str, str] | None = None,
-    timeout: float,
-    ok: Sequence[int] | None = None,
-    runner: Runner | None = None,
-) -> subprocess.CompletedProcess[str]:
-    if runner is not None:
-        return run(argv, env=env, timeout=timeout, ok=ok, runner=runner)
-    pkg = sys.modules.get(__package__ or "")
-    pkg_run = getattr(pkg, "run", run) if pkg is not None else run
-    result: subprocess.CompletedProcess[str] = pkg_run(argv, env=env, timeout=timeout, ok=ok)
-    return result
 
 
 def pid_working_dirs(
@@ -85,7 +68,7 @@ def pid_working_dirs(
             raise ProcTableError("cannot read working directories from /proc", "no readable /proc/<pid>/cwd")
         return found
     try:
-        result = _run(
+        result = package_run(
             ["lsof", "-w", "-n", "-P", "-Fpn", "-a", "-d", "cwd", "-p", ",".join(map(str, targets))],
             env=environment("utc"),
             timeout=timeout,
@@ -174,7 +157,7 @@ def working_dirs(
         return Cwds(found, foreign, notes, True)
     flags = "-Fpin" if check_removed is not None else "-Fpn"
     try:
-        result = run(["lsof", "-nP", "-a", "-d", "cwd", "-u", str(uid), flags], timeout=timeout, runner=runner)
+        result = package_run(["lsof", "-nP", "-a", "-d", "cwd", "-u", str(uid), flags], timeout=timeout, runner=runner)
     except ProcTableError as error:
         if strict:
             raise ProcTableError(f"cannot read working directories: {error.detail}", error.detail) from None

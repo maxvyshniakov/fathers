@@ -404,6 +404,16 @@ class WorkingDirTests(unittest.TestCase):
         self.assertEqual(proc.Cwd("/old", True), found.paths[400])
         self.assertEqual([("/old", 77)], seen)
 
+    def test_working_dirs_respects_package_run_patch(self) -> None:
+        def fake_lsof(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, f"p500\nn{self.work}\n", "")
+
+        with mock.patch.object(proc, "run", side_effect=fake_lsof) as patched:
+            found = proc.working_dirs({}, self.uid, use_proc=False)
+        patched.assert_called_once()
+        self.assertEqual({500: proc.Cwd(str(self.work), None)}, found.paths)
+        self.assertTrue(found.complete)
+
 
 class PidWorkingDirsTests(unittest.TestCase):
     def setUp(self) -> None:
