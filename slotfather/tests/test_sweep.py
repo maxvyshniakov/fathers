@@ -18,6 +18,7 @@ import plistlib
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from typing import Any
@@ -361,6 +362,183 @@ class PlanTests(unittest.TestCase):
         self.assertEqual("sf-live-det", found[620]["spawnfather_entry"])
         self.assertEqual("spared", found[630]["action"])
         self.assertEqual("sf-live-adp", found[630]["spawnfather_entry"])
+
+    def test_spawnfather_exact_started_group_and_daemons_macos_and_linux(self):
+        # Detached leader recycled +10 s inside created+20 s window -> rejected by exact started.
+        # Adopted leader recycled -10 s before created -> rejected by exact started.
+        # Live leader within +/-1 s btime slack -> spared.
+        # Non-bool group (0, "false") with pid == pgid -> pid + child spared, sibling NOT spared.
+        # Detached daemons (ppid=1 and Linux systemd --user) + Chromium children -> spared even after leader exit
+        # and even when processes is None; recycled daemon PID and wrong-uid daemon -> NOT spared.
+        procs = [
+            SHELL,
+            proc(1182, 1, "/usr/lib/systemd/systemd --user", age=80000.0, pgid=1182),
+            proc(700, 1, "tail -f /tmp/recycled-det-10s.log", age=35990.0, pgid=700),
+            proc(701, 1, "tail -f /tmp/recycled-det-sibling.log", age=35990.0, pgid=700),
+            proc(710, 1, "tail -f /tmp/recycled-adp-10s.log", age=36010.0, pgid=710),
+            proc(720, 1, "tail -f /tmp/btime-slack.log", age=36000.0, pgid=720),
+            proc(730, 1, "tail -f /tmp/bad-started.log", age=36000.0, pgid=730),
+            proc(740, 1, "tail -f /tmp/group-zero-leader.log", age=36000.0, pgid=740),
+            proc(741, 740, "tail -f /tmp/group-zero-child.log", age=36000.0, pgid=740),
+            proc(742, 1, "tail -f /tmp/group-zero-sibling.log", age=36000.0, pgid=740),
+            # Detached daemon under launchd (ppid=1) + Chromium child, leader 800 exited
+            proc(801, 1, "/opt/bin/agent-browser-darwin-arm64", age=20000.0, pgid=801),
+            proc(802, 801, "/opt/chromium/chrome --headless", age=20000.0, pgid=801),
+            # Detached daemon under Linux systemd --user (ppid=1182) + Chromium child, processes=None
+            proc(811, 1182, "/opt/bin/agent-browser-linux-x64", age=20000.0, pgid=811),
+            proc(812, 811, "/opt/chromium/chrome --headless", age=20000.0, pgid=811),
+            # Recycled daemon PID (started mismatch) + child -> NOT spared
+            proc(821, 1, "/opt/bin/agent-browser-darwin-arm64", age=19900.0, pgid=821),
+            proc(822, 821, "/opt/chromium/chrome --headless", age=19900.0, pgid=821),
+        ]
+        spawned = [
+            {"id": "sf-det-recycled", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 700, "pgid": 700, "started": NOW - 36000.0, "group": True, "processes": 1},
+            {"id": "sf-adp-recycled", "state": "running", "mode": "adopted", "at": NOW, "age": 36000.0,
+             "pid": 710, "pgid": 710, "started": NOW - 36000.0, "group": True, "processes": 1},
+            {"id": "sf-btime", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 720, "pgid": 720, "started": NOW - 36001.0, "group": True, "processes": 1},
+            {"id": "sf-bad-started", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 730, "pgid": 730, "started": False, "group": True, "processes": 1},
+            {"id": "sf-group-zero", "state": "running", "mode": "adopted", "at": NOW, "age": 36000.0,
+             "pid": 740, "pgid": 740, "started": NOW - 36000.0, "group": 0, "processes": 2},
+            {"id": "sf-daemon-macos", "state": "running", "mode": "detached", "at": NOW, "age": 36000.0,
+             "pid": 800, "pgid": 800, "started": NOW - 36000.0, "group": True, "processes": 2,
+             "daemons": [
+                 {"pid": 801, "started": NOW - 20001.0},  # within 1 s slack
+                 {"pid": 821, "started": NOW - 20000.0},  # recycled (+100 s)
+             ]},
+            {"id": "sf-daemon-linux", "state": "running", "mode": "detached",
+             "pid": 810, "pgid": 810, "started": None, "group": True, "processes": None,
+             "daemons": [{"pid": 811, "started": NOW - 19999.0}]},
+        ]
+        with unittest.mock.patch.object(sweep_plan, "LINUX", True):
+            s = snap(procs)
+            for live, stop_action in ((False, "would-stop"), (True, "stop")):
+                with self.subTest(live=live):
+                    found = plan(s, live=live, spawned=spawned)
+                    for pid in (700, 701, 710, 730, 742, 821):
+                        self.assertEqual(stop_action, found[pid]["action"], (pid, found[pid]))
+                        self.assertNotIn("spawnfather_entry", found[pid])
+                    self.assertEqual(("spared", "sf-btime"), (found[720]["action"], found[720]["spawnfather_entry"]))
+                    self.assertEqual(("spared", "sf-group-zero"),
+                                     (found[740]["action"], found[740]["spawnfather_entry"]))
+                    self.assertEqual(("spared", "sf-daemon-macos"),
+                                     (found[801]["action"], found[801]["spawnfather_entry"]))
+                    self.assertEqual(("spared", "sf-daemon-linux"),
+                                     (found[811]["action"], found[811]["spawnfather_entry"]))
+
+    def test_spawnfather_cross_package_listing_to_sweep_and_outside(self):
+        """End-to-end fathers#281 contract: real Spawnfather Store + dashboard.listing -> Slotfather sweep & outside."""
+        if not (SPAWNFATHER / "spawnfather" / "dashboard.py").is_file():
+            self.skipTest("needs this repository's spawnfather")
+        sf_outside = importlib.import_module("slotfather.outside")
+        sf_disk = importlib.import_module("slotfather.sweep_disk")
+        sf_proc_mod = importlib.import_module("fathers_common.proc")
+
+        sp_root = str(SPAWNFATHER)
+        added = sp_root not in sys.path
+        if added:
+            sys.path.insert(0, sp_root)
+            self.addCleanup(lambda: sys.path.remove(sp_root) if sp_root in sys.path else None)
+        sp_dashboard = importlib.import_module("spawnfather.dashboard")
+        sp_procs = importlib.import_module("spawnfather.procs")
+        sp_state = importlib.import_module("spawnfather.state")
+
+        tmp_obj = tempfile.TemporaryDirectory(prefix="sf-cross-281-")
+        self.addCleanup(tmp_obj.cleanup)
+        store = sp_state.Store(pathlib.Path(tmp_obj.name))
+
+        lstart_orig = "Thu Nov 12 01:00:00 2026"
+        lstart_recycled = "Thu Nov 12 01:00:10 2026"
+        lstart_daemon = "Thu Nov 12 01:05:00 2026"
+        t_orig = sp_procs.started_at(lstart_orig)
+        t_recycled = sp_procs.started_at(lstart_recycled)
+        t_daemon = sp_procs.started_at(lstart_daemon)
+        assert t_orig is not None and t_recycled is not None and t_daemon is not None
+        now = t_orig + 36000.0
+        uid = os.geteuid()
+
+        base: dict[str, Any] = {
+            "v": 1, "argv": ["tail", "-f", "/tmp/x"], "cwd": "/tmp", "created": t_orig,
+            "ttl": 72000.0, "expires": t_orig + 72000.0, "keep": "owner", "owner": {},
+            "state": "running", "supervisor": None, "log": None,
+        }
+        # 1. Recycled detached leader (entry started at t_orig, OS pid 900 now started at t_recycled = t_orig + 10s)
+        store.save({**base, "id": "j000900", "label": "recycled", "mode": "detached", "pid": 900, "pgid": 900,
+                    "start": lstart_orig, "seen": "tail -f /tmp/x", "group": True, "known": [[900, lstart_orig]]})
+        # 2. Non-leader adopted entry (group: False, pid == pgid == 910) -> must not claim sibling 911
+        store.save({**base, "id": "j000910", "label": "nogroup", "mode": "adopted", "pid": 910, "pgid": 910,
+                    "start": lstart_orig, "seen": "tail -f /tmp/nogroup", "group": False,
+                    "known": [[910, lstart_orig]]})
+        # 3. Live detached daemon (921) + recycled daemon (922) under entry whose leader 920 exited
+        store.save({**base, "id": "j000920", "label": "browser-e2e", "mode": "detached", "pid": 920, "pgid": 920,
+                    "start": lstart_orig, "seen": "node runner.js", "group": True, "known": [],
+                    "daemons": [
+                        [921, lstart_daemon, "/opt/bin/agent-browser-darwin-arm64"],
+                        [922, lstart_orig, "/opt/bin/agent-browser-darwin-arm64"],
+                    ]})
+
+        sp_table = sp_procs.Table({
+            900: sp_procs.Proc(900, 1, 900, uid, "", lstart_recycled, "tail -f /tmp/recycled", 0.0),
+            910: sp_procs.Proc(910, 1, 910, uid, "", lstart_orig, "tail -f /tmp/nogroup", 0.0),
+            911: sp_procs.Proc(911, 1, 910, uid, "", lstart_orig, "tail -f /tmp/sibling", 0.0),
+            921: sp_procs.Proc(921, 1, 921, uid, "", lstart_daemon, "/opt/bin/agent-browser-darwin-arm64", 0.0),
+            923: sp_procs.Proc(923, 921, 921, uid, "", lstart_daemon, "/opt/chromium/chrome --headless", 0.0),
+            922: sp_procs.Proc(922, 1, 922, uid, "", lstart_recycled, "/opt/bin/agent-browser-darwin-arm64", 0.0),
+        })
+        with unittest.mock.patch.object(sp_procs, "read_or_none", return_value=sp_table), \
+                unittest.mock.patch.object(sp_dashboard.time, "time", return_value=now):
+            raw_json = json.dumps(sp_dashboard.listing(store))
+
+        fake_run = subprocess.CompletedProcess(["spawnfather", "list", "--json"], 0, stdout=raw_json, stderr="")
+
+        def fake_run_fn(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return fake_run
+
+        spawned = sf_disk.spawnfather_entries(run=fake_run_fn)
+
+        sf_procs = [
+            sweep_plan.Proc(900, 1, uid, 1024, "", lstart_recycled, t_recycled, "tail -f /tmp/recycled", pgid=900),
+            sweep_plan.Proc(910, 1, uid, 1024, "", lstart_orig, t_orig, "tail -f /tmp/nogroup", pgid=910),
+            sweep_plan.Proc(911, 1, uid, 1024, "", lstart_orig, t_orig, "tail -f /tmp/sibling", pgid=910),
+            sweep_plan.Proc(921, 1, uid, 1024, "", lstart_daemon, t_daemon, "/opt/bin/agent-browser-darwin-arm64",
+                            pgid=921),
+            sweep_plan.Proc(923, 921, uid, 1024, "", lstart_daemon, t_daemon, "/opt/chromium/chrome --headless",
+                            pgid=921),
+            sweep_plan.Proc(922, 1, uid, 1024, "", lstart_recycled, t_recycled, "/opt/bin/agent-browser-darwin-arm64",
+                            pgid=922),
+        ]
+        s = sweep_plan.Snapshot({p.pid: p for p in sf_procs}, moment=now, uid=uid, me=(99999,))
+        found = {i["pid"]: i for i in sweep_plan.plan(s, SETTINGS, live=True, spawned=spawned)}
+        self.assertEqual("stop", found[900]["action"], "recycled leader rejected by exact started")
+        self.assertEqual(("spared", "j000910"), (found[910]["action"], found[910]["spawnfather_entry"]))
+        self.assertEqual("stop", found[911]["action"], "group: false never claims sibling pgid member")
+        self.assertEqual(("spared", "j000920"), (found[921]["action"], found[921]["spawnfather_entry"]))
+        self.assertEqual("stop", found[922]["action"], "recycled daemon pid not spared")
+
+        out_procs = {
+            900: sf_proc_mod.Proc(900, 1, 900, uid, "", lstart_recycled, "tail -f /tmp/recycled", 60.0,
+                                  epoch=int(t_recycled)),
+            910: sf_proc_mod.Proc(910, 1, 910, uid, "", lstart_orig, "tail -f /tmp/nogroup", 60.0, epoch=int(t_orig)),
+            911: sf_proc_mod.Proc(911, 1, 910, uid, "", lstart_orig, "tail -f /tmp/sibling", 60.0, epoch=int(t_orig)),
+            921: sf_proc_mod.Proc(921, 1, 921, uid, "", lstart_daemon, "/opt/bin/agent-browser-darwin-arm64", 1.0,
+                                  epoch=int(t_daemon)),
+            923: sf_proc_mod.Proc(923, 921, 921, uid, "", lstart_daemon, "/opt/chromium/chrome --headless", 120.0,
+                                  epoch=int(t_daemon)),
+            922: sf_proc_mod.Proc(922, 1, 922, uid, "", lstart_recycled, "/opt/bin/agent-browser-darwin-arm64", 60.0,
+                                  epoch=int(t_recycled)),
+        }
+        def no_markers(pids: Iterable[int], _paths: Any) -> tuple[dict[int, set[str]], list[int]]:
+            return {p: set() for p in pids}, []
+
+        measured = sf_outside.measure(out_procs, [], markers=no_markers, spawned=lambda: spawned)
+        assert measured is not None
+        rows = {(row["family"], row["owner"]): row["processes"] for row in measured["top"]}
+        self.assertEqual(1, rows[("chrome", "spawnfather browser-e2e")])
+        self.assertEqual(1, rows[("tail", "spawnfather nogroup")])
+        self.assertEqual(2, rows[("tail", None)])  # 900 recycled + 911 sibling
+        self.assertEqual(1, rows[("agent-browser-darwin-arm64", None)])  # 922 recycled daemon
 
 
 class SessionTests(unittest.TestCase):

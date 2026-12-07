@@ -495,6 +495,68 @@ class SweepSettingsBytesTests(FakeCLICase):
         self.assertEqual(1, len(entries))
         self.assertEqual(NOW - 3600.0, entries[0]["created"])
         self.assertEqual(NOW, entries[0]["at"])
+        self.assertNotIn("started", entries[0])
+        self.assertNotIn("group", entries[0])
+        self.assertNotIn("daemons", entries[0])
+
+    def test_spawnfather_entries_validates_started_group_and_daemons(self) -> None:
+        payload = json.dumps({
+            "v": 1,
+            "at": NOW,
+            "entries": [
+                {
+                    "id": "sf-valid", "state": "running", "mode": "detached", "age": 100.0,
+                    "pid": 600, "pgid": 600, "started": int(NOW - 100), "group": True, "processes": 2,
+                    "daemons": [
+                        {"pid": 700, "started": int(NOW - 50)},
+                        {"pid": 700, "started": NOW - 40.0},  # duplicate pid dropped
+                        {"pid": True, "started": NOW - 50.0},
+                        {"pid": "701", "started": NOW - 50.0},
+                        {"pid": 1, "started": NOW - 50.0},
+                        {"pid": 702},  # missing started
+                        {"pid": 703, "started": None},
+                        {"pid": 704, "started": False},
+                        {"pid": 705, "started": "1800000000"},
+                        "not-a-dict",
+                    ],
+                },
+                {
+                    "id": "sf-null-started", "state": "starting", "pid": None, "pgid": None,
+                    "started": None, "group": False, "daemons": "not-a-list",
+                },
+                {
+                    "id": "sf-corrupt-group-zero", "state": "running", "pid": 601, "pgid": 601,
+                    "started": "bad-str", "group": 0, "daemons": [],
+                },
+                {
+                    "id": "sf-corrupt-group-str", "state": "running", "pid": 602, "pgid": 602,
+                    "started": False, "group": "false",
+                },
+                {
+                    "id": "sf-corrupt-group-none", "state": "running", "pid": 603, "pgid": 603,
+                    "group": None,
+                },
+            ],
+        })
+        fake = subprocess.CompletedProcess(["spawnfather", "list", "--json"], 0, stdout=payload, stderr="")
+        by_id = {e["id"]: e for e in sf_disk.spawnfather_entries(run=lambda *_args, **_kw: fake)}
+
+        valid = by_id["sf-valid"]
+        self.assertEqual(float(int(NOW - 100)), valid["started"])
+        self.assertIsInstance(valid["started"], float)
+        self.assertIs(True, valid["group"])
+        self.assertEqual([{"pid": 700, "started": float(int(NOW - 50))}], valid["daemons"])
+        self.assertIsInstance(valid["daemons"][0]["started"], float)
+
+        self.assertIsNone(by_id["sf-null-started"]["started"])
+        self.assertIs(False, by_id["sf-null-started"]["group"])
+        self.assertEqual([], by_id["sf-null-started"]["daemons"])
+
+        self.assertEqual("bad-str", by_id["sf-corrupt-group-zero"]["started"])
+        self.assertIs(False, by_id["sf-corrupt-group-zero"]["group"])
+        self.assertIs(False, by_id["sf-corrupt-group-str"]["started"])
+        self.assertIs(False, by_id["sf-corrupt-group-str"]["group"])
+        self.assertIs(False, by_id["sf-corrupt-group-none"]["group"])
 
 
 if __name__ == "__main__":

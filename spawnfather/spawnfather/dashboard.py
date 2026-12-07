@@ -3,11 +3,14 @@
 gain fields."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+import math
 import os
 import time
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from . import __version__
+from . import browser as _browser
 from . import cpu as _cpu
 from . import entry as _entry
 from . import events as _events
@@ -22,6 +25,12 @@ from .state import Store, as_dict, as_list, read_json
 from .text import duration, iso
 
 STATUS_VERSION = 2  # 2: `cpu`, the last sweep's CPU report (fathers#98)
+
+
+class DaemonRow(TypedDict):
+    """One detached daemon owned by an entry (`list --json` and `status --json`)."""
+    pid: int
+    started: float
 
 
 class _Row(TypedDict):
@@ -42,6 +51,9 @@ class _Row(TypedDict):
     keep: str | None
     pid: int | None
     pgid: int | None
+    started: float | None
+    group: bool
+    daemons: list[DaemonRow]
     processes: int | None
     label: str | None
     mode: str | None
@@ -103,21 +115,88 @@ class Status(TypedDict):
     errors: list[str]
 
 
-def row(entry: Entry, table: _procs.Table | None, now: float) -> Row:
+def _daemon_rows(
+    entry: Entry,
+    table: _procs.Table | None,
+    member_pids: set[int] | None,
+) -> list[DaemonRow]:
+    raw_daemons: Any = entry.get("daemons")
+    if not isinstance(raw_daemons, list):
+        return []
+    found: list[DaemonRow] = []
+    seen: set[int] = set()
+    for raw_item in cast(list[Any], raw_daemons):
+        if not isinstance(raw_item, (list, tuple)):
+            continue
+        item = cast(Sequence[Any], raw_item)
+        if len(item) < 2:
+            continue
+        d_pid: Any = item[0]
+        d_start: Any = item[1]
+        if not isinstance(d_pid, int) or isinstance(d_pid, bool) or d_pid <= 1 or d_pid in seen:
+            continue
+        if not isinstance(d_start, str) or not d_start:
+            continue
+        d_started = _procs.started_at(d_start)
+        if d_started is None or not math.isfinite(d_started):
+            continue
+        if table is not None and member_pids is not None:
+            if d_pid not in member_pids:
+                continue
+            proc = table.get(d_pid)
+            if proc is None or proc.start != _procs.norm(d_start):
+                continue
+            d_cmd: Any = item[2] if len(item) >= 3 else None
+            if isinstance(d_cmd, str) and d_cmd and not _procs.command_matches(proc.cmd, d_cmd):
+                continue
+        seen.add(d_pid)
+        found.append({"pid": d_pid, "started": d_started})
+    return found
+
+
+def row(entry: Entry, table: _procs.Table | None, now: float, survey: _browser.Survey | None = None) -> Row:
     """One entry as `list --json` and `status --json` show it."""
     alive = None
-    resource = entry.get("resource") if entry.get("mode") == "resource" else None
-    if table is not None and entry.get("state") in _entry.ACTIVE and resource is None:
-        alive = len(_reap.members(entry, table)[0])
+    state = entry.get("state")
+    is_resource = entry.get("mode") == "resource"
+    resource = entry.get("resource") if is_resource else None
+    effective = entry
+    member_pids: set[int] | None = None
+    if table is not None and state in _entry.ACTIVE and not is_resource:
+        members = _reap.members(entry, table)[0]
+        if survey is not None and state != _entry.STARTING and members:
+            extra = survey.daemons_below(members)
+            if extra:
+                effective = _entry.with_daemons(entry, extra)
+                members = _reap.members(effective, table)[0]
+        alive = len(members)
+        member_pids = {p.pid for p in members}
+    raw_start = entry.get("start")
+    started = (
+        _procs.started_at(raw_start)
+        if not is_resource and state != _entry.STARTING and isinstance(raw_start, str) and raw_start
+        else None
+    )
+    if started is not None and not math.isfinite(started):
+        started = None
+    raw_group: Any = entry.get("group")
+    group = False if is_resource else (isinstance(raw_group, bool) and raw_group)
+    if is_resource or state == _entry.STARTING:
+        daemons: list[DaemonRow] = []
+    elif table is not None and state in _entry.ACTIVE:
+        daemons = _daemon_rows(effective, table, member_pids)
+    else:
+        daemons = _daemon_rows(entry, None, None)
     owner = entry.get("owner") or {}
     found: Row = {
-        "id": entry["id"], "state": entry.get("state"), "owner": _owner.describe(owner),
+        "id": entry["id"], "state": state, "owner": _owner.describe(owner),
         "session": owner.get("session"), "agent": owner.get("agent"), "agent_type": owner.get("agent_type"),
         "lane": owner.get("lane"), "owner_kind": owner.get("kind"), "lane_project": owner.get("lane_project"),
-        "owner_alive": _owner.alive(owner, table) if entry.get("state") in _entry.ACTIVE else None,
+        "owner_alive": _owner.alive(owner, table) if state in _entry.ACTIVE else None,
         "age": now - float(entry.get("created") or now), "ttl": entry.get("ttl"),
         "ttl_left": float(entry.get("expires") or now) - now, "keep": entry.get("keep"),
-        "pid": entry.get("pid"), "pgid": entry.get("pgid"), "processes": alive, "label": entry.get("label"),
+        "pid": entry.get("pid"), "pgid": entry.get("pgid"), "started": started, "group": group, "daemons": daemons,
+        "processes": alive, "label": entry.get("label"),
         "mode": entry.get("mode"), "cwd": entry.get("cwd"), "argv": entry.get("argv"), "log": entry.get("log"),
         "end": entry.get("end"), "exit": entry.get("exit"),
         "resource": {k: resource.get(k) for k in ("kind", "id", "name")} if isinstance(resource, dict) else None,
@@ -131,7 +210,15 @@ def row(entry: Entry, table: _procs.Table | None, now: float) -> Row:
 
 def rows(store: Store, table: _procs.Table | None, now: float, everything: bool = False) -> list[Row]:
     """The active entries' rows (with `everything`, finished ones too)."""
-    return [row(e, table, now) for e in store.entries() if everything or e.get("state") in _entry.ACTIVE]
+    selected = [e for e in store.entries() if everything or e.get("state") in _entry.ACTIVE]
+    survey: _browser.Survey | None = None
+    if (
+        table is not None
+        and any(e.get("state") in _entry.ACTIVE and e.get("mode") != "resource" for e in selected)
+        and any(_browser.is_browser(p) for p in table.procs.values())
+    ):
+        survey = _browser.Survey(table, cached=True, socket_reader=lambda _: {})
+    return [row(e, table, now, survey=survey) for e in selected]
 
 
 def listing(store: Store, everything: bool = False) -> dict[str, Any]:

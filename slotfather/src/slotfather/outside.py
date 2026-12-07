@@ -68,18 +68,21 @@ def spawn_owners(
     spawned: Sequence[Any],
     procs: Mapping[int, Proc] | None = None,
     *,
+    uid: int | None = None,
     moment: float | None = None,
 ) -> tuple[dict[int, str], dict[int, str]]:
-    """Spawnfather entries as owners: their verified pids and owned process groups, each -> "spawnfather LABEL"."""
+    """Spawnfather entries as owners: their verified pids, detached daemons, and owned process groups,
+    each -> "spawnfather LABEL"."""
     by_pid: dict[int, str] = {}
     by_group: dict[int, str] = {}
     now = time.time() if (procs is not None and moment is None) else moment
+    resolved_uid = (os.geteuid() if uid is None else uid) if procs is not None else uid
     for raw in spawned:
         if not isinstance(raw, Mapping):
             continue
         entry = cast(Mapping[str, Any], raw)
-        matched_pid, matched_pgid, *_ = _sweep_plan.spawnfather_entry_match(entry, procs, moment=now)
-        if matched_pid is None and matched_pgid is None:
+        match = _sweep_plan.spawnfather_entry_match(entry, procs, uid=resolved_uid, moment=now)
+        if match.pid is None and match.pgid is None and not match.daemons:
             continue
         raw_label = entry.get("label")
         raw_id = entry.get("id")
@@ -87,10 +90,12 @@ def spawn_owners(
             raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else ""
         )
         name = clip(f"spawnfather {tag}".strip(), OWNER_MAX)
-        if matched_pid is not None:
-            by_pid.setdefault(matched_pid, name)
-        if matched_pgid is not None:
-            by_group.setdefault(matched_pgid, name)
+        if match.pid is not None:
+            by_pid.setdefault(match.pid, name)
+        for daemon_pid in match.daemons:
+            by_pid.setdefault(daemon_pid, name)
+        if match.pgid is not None:
+            by_group.setdefault(match.pgid, name)
     return by_pid, by_group
 
 
