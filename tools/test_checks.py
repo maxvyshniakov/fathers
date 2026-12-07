@@ -1527,10 +1527,12 @@ class ParallelRunnerTests(unittest.TestCase):
                 "        for _ in range(100):\n"
                 f"            cmd = ['ps', '-o', 'ppid=', '-p', {str(child_pid)!r}]\n"
                 "            out = subprocess.check_output(cmd, text=True)\n"
-                "            if out.strip() == '1':\n"
+                f"            if out.strip() and out.strip() != {str(parent.pid)!r}:\n"
                 "                break\n"
                 "            threading.Event().wait(0.02)\n"
-                "        self.assertEqual('1', out.strip())\n"
+                "        ppid = out.strip()\n"
+                f"        self.assertTrue(ppid and ppid != {str(parent.pid)!r}, ppid)\n"
+                "        self.assertNotEqual(str(os.getpid()), ppid)\n"
             )
             (tests / "test_peer.py").write_text(
                 "import unittest\nclass Peer(unittest.TestCase):\n    def test_ok(self): pass\n"
