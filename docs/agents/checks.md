@@ -70,7 +70,7 @@ The installed commands use only Python's standard library (3.11+: each package's
 
 ## Review
 
-- Reviewer: the `review` role of Mastack's `models.toml`, of another family than the implementer.
+- Reviewer: the `review` role of Mastack's `models.toml` (`bin/role review --json`).
 - Project rules on top of the coding standards: installed code imports only the standard library and runs on the
   package's Python floor; state, event and snapshot formats stay readable by older installs (each package's
   `docs/agents/domain.md`); a change a user would notice adds an entry under `## Unreleased` in that package's
