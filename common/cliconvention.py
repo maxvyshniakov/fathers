@@ -21,11 +21,14 @@ Only the standard library; Python 3.11 and later, like the tools it checks.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import contextlib
 from dataclasses import dataclass
+import io
 import json
 import os
 import re
 import subprocess
+import sys
 from typing import Callable, cast
 import unittest
 
@@ -56,7 +59,8 @@ class Command:
 @dataclass(frozen=True)
 class Tool:
     """`name` is the command name the error line starts with; `argv` runs the tool; `env` is the whole environment
-    (None: this process's, with NO_COLOR=1)."""
+    (None: this process's, with NO_COLOR=1). When `main` is provided, cases other than `--version` run in-process
+    with isolated stdio, argv, cwd and environment (`--version` always exercises `argv` in a real subprocess)."""
 
     name: str
     argv: Sequence[str]
@@ -64,6 +68,7 @@ class Tool:
     env: Mapping[str, str] | None = None
     cwd: str | None = None
     timeout: float = 60.0
+    main: Callable[[list[str]], int | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -82,9 +87,55 @@ class Case:
     shows: str | None = None  # text both command lines must print instead
 
 
+def _clear_known_caches() -> None:
+    claims = sys.modules.get("lanefather.claims")
+    clear = getattr(claims, "clear_caches", None) if claims is not None else None
+    if callable(clear):
+        clear()
+
+
+def _run_in_process(tool: Tool, argv: Sequence[str], environment: dict[str, str]) -> Run:
+    assert tool.main is not None
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_argv = sys.argv
+    saved_stdin = sys.stdin
+    saved_env = dict(os.environ)
+    saved_cwd = os.getcwd()
+    try:
+        sys.argv = [tool.name, *argv]
+        sys.stdin = io.StringIO("")
+        os.environ.clear()
+        os.environ.update(environment)
+        if tool.cwd is not None:
+            os.chdir(tool.cwd)
+        _clear_known_caches()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                returned = tool.main(list(argv))
+                code = 0 if returned is None else int(returned)
+            except SystemExit as exc:
+                if exc.code is None:
+                    code = 0
+                elif isinstance(exc.code, int):
+                    code = exc.code
+                else:
+                    stderr.write(f"{exc.code}\n")
+                    code = 1
+    finally:
+        _clear_known_caches()
+        os.chdir(saved_cwd)
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.stdin = saved_stdin
+        sys.argv = saved_argv
+    return Run(code, stdout.getvalue(), stderr.getvalue())
+
+
 def run(tool: Tool, argv: Sequence[str]) -> Run:
     environment = dict(os.environ if tool.env is None else tool.env)
     environment.setdefault("NO_COLOR", "1")
+    if tool.main is not None and tuple(argv) != ("--version",):
+        return _run_in_process(tool, argv, environment)
     done = subprocess.run([*tool.argv, *argv], cwd=tool.cwd, env=environment, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=tool.timeout, check=False)
     return Run(done.returncode, done.stdout, done.stderr)

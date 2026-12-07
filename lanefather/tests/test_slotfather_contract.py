@@ -261,6 +261,59 @@ class SlotfatherFixtureContractTests(unittest.TestCase):
             self.assertEqual((fallback["cap"], fallback["cap_source"], fallback["warnings"]),
                              (6, "derived", ["invalid_cap_override"]))
 
+    def test_sweep_and_history_export_match_real_slotfather(self) -> None:
+        my_pid = os.getpid()
+        real_sweep = self.json_cli(self.real_bin, self.real_env, "sweep", "--json", "--no-log", "--pid", str(my_pid))
+        fake_sweep = self.json_cli(self.fake_bin, self.fake_env, "sweep", "--json", "--no-log", "--pid", str(my_pid))
+        for reply in (real_sweep, fake_sweep):
+            self.assertEqual(reply["v"], 1)
+            self.assertIs(reply["live"], False)
+            self.assertEqual(reply["only"], [my_pid])
+            self.assertIsInstance(reply["items"], list)
+            self.assertIsInstance(reply["live_refused"], bool)
+            self.assertIsInstance(reply["failed"], int)
+        self.assertEqual(
+            {"v", "live", "only", "items", "live_refused", "failed"} <= set(real_sweep),
+            True,
+        )
+        self.assertEqual(
+            {"v", "live", "only", "items", "live_refused", "failed"},
+            set(fake_sweep),
+        )
+
+        # Verify FAKE_SLOTFATHER_SWEEP_STOP item keys match real slotfather sweep item keys.
+        stop_env = {**self.fake_env, "FAKE_SLOTFATHER_SWEEP_STOP": "."}
+        fake_stopped = self.json_cli(self.fake_bin, stop_env, "sweep", "--json", "--no-log", "--pid", str(my_pid))
+        self.assertEqual(len(fake_stopped["items"]), 1)
+        expected_item_keys = {"pid", "class", "kind", "tree", "cmd", "reason", "action"}
+        self.assertEqual(set(fake_stopped["items"][0]), expected_item_keys)
+        self.assertEqual(fake_stopped["items"][0]["action"], "would-stop")
+
+        # Empty-state `history export` exits 0 with empty stdout on both real and fake.
+        real_empty = self.run_cli(self.real_bin, self.real_env, "history", "export")
+        fake_empty = self.run_cli(self.fake_bin, self.fake_env, "history", "export")
+        self.assertEqual(real_empty.stdout, "")
+        self.assertEqual(fake_empty.stdout, "")
+
+        # After one recorded run on real slotfather, `history export` outputs valid JSONL.
+        self.run_cli(self.real_bin, self.real_env, "run", "-n", "1", "--label", "contract-history", "--",
+                     sys.executable, "-c", "pass")
+        real_exported = self.run_cli(self.real_bin, self.real_env, "history", "export").stdout
+        real_lines = [line for line in real_exported.splitlines() if line.strip()]
+        self.assertGreaterEqual(len(real_lines), 1)
+        real_record = json.loads(real_lines[0])
+        self.assertIsInstance(real_record, dict)
+
+        # Seeded FAKE_SLOTFATHER_HISTORY outputs valid JSONL matching the real format.
+        history_file = self.tmp / "fake-history.jsonl"
+        history_file.write_text(real_lines[0] + "\n", encoding="utf-8")
+        fake_exported = self.run_cli(
+            self.fake_bin, {**self.fake_env, "FAKE_SLOTFATHER_HISTORY": str(history_file)}, "history", "export",
+        ).stdout
+        fake_lines = [line for line in fake_exported.splitlines() if line.strip()]
+        self.assertEqual(len(fake_lines), 1)
+        self.assertEqual(json.loads(fake_lines[0]), real_record)
+
 
 if __name__ == "__main__":
     unittest.main()

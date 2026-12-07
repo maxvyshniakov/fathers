@@ -10,7 +10,10 @@ ignore_hangup (true: a call that outlives the dashboard's terminal), ignore_term
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import contextlib
 import hashlib
+import io
 import json
 import math
 import os
@@ -43,11 +46,14 @@ MINIMUMS = {"safety": 1.0, "limit": 0.0, "fallback": 0.0, "overrun": 0.0, "inter
             "memory_share": 0.0, "memory_default_mb": 0.0}
 MODES = ("automatic", "fixed", "memory", "lower")
 UNKNOWN = "the machine's memory is unknown here; save a count instead (slotfather slots N)"
-PATH = os.environ.get("FAKE_SLOTFATHER_STATE", "")
+
+
+def _state_path() -> str:
+    return os.environ.get("FAKE_SLOTFATHER_STATE", "")
 
 
 def load() -> dict[str, Any]:
-    with open(PATH, encoding="utf-8") as handle:
+    with open(_state_path(), encoding="utf-8") as handle:
         state = json.load(handle)
     state.setdefault("cores", 12)
     state.setdefault("memory_gib", 64)
@@ -60,10 +66,11 @@ def load() -> dict[str, Any]:
 
 
 def save(state: dict[str, Any]) -> None:
-    pending = PATH + ".pending"
+    path = _state_path()
+    pending = path + ".pending"
     with open(pending, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
-    os.replace(pending, PATH)
+    os.replace(pending, path)
 
 
 def memory_slots(gib: Any, per_slot: float) -> int | None:
@@ -370,8 +377,9 @@ def action(state: dict[str, Any], argv: list[str]) -> int:
              "subject": subject,
              "actor": {"type": "process", "pid": os.getpid(), **({"via": actor.split("/")[0]} if actor else {})},
              "details": details}
-    append_event(Path(PATH).resolve().parent / "events.jsonl", event)
-    with open(PATH + ".env", "a", encoding="utf-8") as handle:
+    path = _state_path()
+    append_event(Path(path).resolve().parent / "events.jsonl", event)
+    with open(path + ".env", "a", encoding="utf-8") as handle:
         handle.write(json.dumps({"argv": argv, "GODFATHER_ACTOR": actor}) + "\n")
     return 0
 
@@ -399,8 +407,10 @@ def main(argv: list[str]) -> int:
                           "snapshot": {"argv": ["status", "--json", "--full"], "versions": [2], "poll": 1},
                           "settings": {"versions": [1]}, "actions": state.get("actions") or ["reprioritize"],
                           # EVENTS' log (fathers#84), beside the state file: tests' LiveCase.queue() writes it
-                          "events": {"path": os.path.join(os.path.dirname(os.path.abspath(PATH)), "events.jsonl"),
-                                     "versions": [1]}}})
+                          "events": {
+                              "path": os.path.join(os.path.dirname(os.path.abspath(_state_path())), "events.jsonl"),
+                              "versions": [1],
+                          }}})
     if argv == ["status", "--json", "--full"]:
         return reply(state.get("snapshot") or idle_snapshot(state))
     if command in ("reprioritize", "ask-yield"):  # fathers#88: as Slotfather does, its event's actor.via from
@@ -460,6 +470,24 @@ def main(argv: list[str]) -> int:
         return reply(settings(state))
     print("fake slotfather: unknown settings command " + " ".join(argv), file=sys.stderr)
     return 2
+
+
+def run_in_process(argv: list[str], env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
+    """Run `main(argv)` in-process with isolated stdout/stderr and optional `env` overlay."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_env: dict[str, str] | None = None
+    if env is not None:
+        saved_env = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(env)
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(list(argv))
+    finally:
+        if saved_env is not None:
+            os.environ.clear()
+            os.environ.update(saved_env)
+    return code, stdout.getvalue(), stderr.getvalue()
 
 
 if __name__ == "__main__":

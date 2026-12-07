@@ -25,6 +25,7 @@ class SpawnfatherContractTests(LaneCase):
     def setUp(self) -> None:
         super().setUp()
         self.spawn_state = self.use_real_spawnfather()
+        self.env["SPAWNFATHER_TEST_SINCE_EPOCH"] = str(int(time.time()) - 5)
 
     # Helpers
 

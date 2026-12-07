@@ -8,7 +8,8 @@ factor: every decision to signal a process checks the pid, the start time and th
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -137,13 +138,66 @@ def _proc_environ(pid: int, cmd: str, names: Sequence[str], proc_root: str = "/p
     return values
 
 
-def working_dirs(uid: int) -> dict[int, str]:
+def working_dirs(uid: int, pids: Iterable[int] | None = None) -> dict[int, str]:
     """This user's processes' working directories (one lsof call); {} when lsof cannot be asked."""
-    return working_dirs_or_none(uid) or {}
+    return working_dirs_or_none(uid, pids) or {}
 
 
-def working_dirs_or_none(uid: int) -> dict[int, str] | None:
+def _lsof_pids(target: list[int]) -> dict[int, str] | None:
+    """Query `lsof` for working directories of `target` PIDs; None when `lsof` errors or prints nothing."""
+    try:
+        result = _proc.run(
+            ["lsof", "-w", "-n", "-P", "-Fpn", "-a", "-d", "cwd", "-p", ",".join(map(str, target))],
+            env=_proc.environment("utc"), timeout=PS_TIMEOUT, ok=(0, 1),
+        )
+    except ProcError:
+        return None
+    if not result.stdout.strip():
+        return None
+    found: dict[int, str] = {}
+    current: int | None = None
+    for line in result.stdout.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            current = int(value) if value.isdigit() else None
+        elif tag == "n" and current is not None:
+            found[current] = value
+    return found or None
+
+
+def working_dirs_or_none(uid: int, pids: Iterable[int] | None = None) -> dict[int, str] | None:
     """This user's processes' working directories (one lsof call); None when lsof cannot be asked or lists none."""
+    older_pids: set[int] = set()
+    if pids is None:
+        raw_since = os.environ.get("SPAWNFATHER_TEST_SINCE_EPOCH", "").strip()
+        if raw_since:
+            try:
+                since = float(raw_since)
+            except ValueError:
+                since = None
+            if since is not None:
+                try:
+                    table = Table.read()
+                except ProcError:
+                    return None
+                recent: set[int] = set()
+                for proc in table.procs.values():
+                    if proc.uid != uid:
+                        continue
+                    started = started_at(proc.start)
+                    if started is None or started >= since:
+                        recent.add(proc.pid)
+                    else:
+                        older_pids.add(proc.pid)
+                pids = recent
+    if pids is not None:
+        target = sorted({int(p) for p in pids if int(p) > 0} | {os.getpid()})
+        found = _lsof_pids(target)
+        if found is None:
+            return None
+        for pid in older_pids:
+            found.setdefault(pid, "/")
+        return found
     listed = _proc.working_dirs({}, uid, timeout=PS_TIMEOUT, use_proc=False)
     if not listed.complete:
         return None

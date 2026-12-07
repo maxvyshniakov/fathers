@@ -4,6 +4,7 @@ EXPECTED lists the cases that fail today, each with its ticket: none since fathe
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -13,17 +14,22 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import cliconvention  # common/cliconvention.py
 from cliconvention import Command
 
+from godfather import app as godfather_app
+
 PACKAGE = Path(__file__).resolve().parents[1]
+
 HOST = "test-host"
 
 # `events` runs against a minimal fixture log (prepare()), so `--json` (JSON Lines) and `--source=slotfather` are
 # checked on real events rather than empty output.
 TOOL = cliconvention.Tool("godfather", (sys.executable, str(PACKAGE / "godfather")),
-                          (Command("events", json=(), jsonl=True, option=("--source", "slotfather")),))
+                          (Command("events", json=(), jsonl=True, option=("--source", "slotfather")),),
+                          main=godfather_app.main)
 EXPECTED: dict[str, str] = {}
 
 
@@ -58,7 +64,7 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
         _write_fixture(fixtures)
         environment = dict(os.environ, XDG_CONFIG_HOME=str(root), XDG_STATE_HOME=str(root),
                            GODFATHER_FIXTURES=str(fixtures), NO_COLOR="1", PATH=str(root))
-        return cliconvention.Tool(tool.name, tool.argv, tool.commands, environment, str(root))
+        return dataclasses.replace(tool, env=environment, cwd=str(root))
 
 
 if __name__ == "__main__":

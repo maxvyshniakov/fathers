@@ -33,13 +33,14 @@ import re
 import subprocess
 import sys
 
-RULES = ("fixed-sleep", "timing-assert", "git-quoted-paths")
+RULES = ("fixed-sleep", "timing-assert", "git-quoted-paths", "empty-test-file", "uncleaned-mkdtemp")
 TESTS = ("test/**/*.py", "tests/**/*.py", "**/test_*.py", "**/*_test.py", "test-*.py", "{scripts,tools}/**/test-*.py")
 EXCLUDE = ("**/node_modules/**", "**/dist/**", "**/fixtures/**")
 PERF_SUITE = ("**/perf/**", "**/test_perf_*.py", "**/*.perf.test.*")
 FLOOR_SECONDS = 30
 NUMBER = r"(\d[\d_]*(?:\.\d+)?|\.\d+)"
 SLEEP_OK = re.compile(r"sleep-ok:\s*\S+")
+MKDTEMP_OK = re.compile(r"mkdtemp-ok:\s*\S+")
 LOAD_TOLERANT = re.compile(r"load-tolerant:\s*\S+(?:\s+\S+){2,}")
 COMMENT_LINE = re.compile(r"^\s*(?://|#|/?\*)")
 SLEEPS = (
@@ -145,9 +146,35 @@ def number(text: str) -> float:
     return float(text.replace("_", ""))
 
 
+def _is_numeric_literal(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
+
+
+def _sleep_arg(call: ast.Call) -> ast.expr | None:
+    if call.args:
+        return call.args[0]
+    for keyword in call.keywords:
+        if keyword.arg in ("delay", "seconds"):
+            return keyword.value
+    return None
+
+
+def _is_sleep_call(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id == "sleep"
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "sleep"
+        and isinstance(func.value, ast.Name)
+        and func.value.id in ("time", "asyncio")
+    )
+
+
 def fixed_sleeps(text: str) -> list[tuple[int, str]]:
     raw = text.split("\n")
     found: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
     for index, line in enumerate(raw):
         stripped = code(line)
         for pattern, counts in SLEEPS:
@@ -156,8 +183,22 @@ def fixed_sleeps(text: str) -> list[tuple[int, str]]:
                 continue
             if not marked(raw, index, SLEEP_OK):
                 found.append((index + 1, line.strip()))
+                seen_lines.add(index + 1)
             break
-    return found
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return found
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _is_sleep_call(node):
+            continue
+        arg = _sleep_arg(node)
+        if arg is None or _is_numeric_literal(arg):
+            continue
+        if node.lineno not in seen_lines and not marked(raw, node.lineno - 1, SLEEP_OK):
+            found.append((node.lineno, raw[node.lineno - 1].strip()))
+            seen_lines.add(node.lineno)
+    return sorted(found)
 
 
 def seconds(text: str, deadlines: dict[str, float | None] | None = None) -> float | None:
@@ -282,6 +323,107 @@ def quoted_paths(text: str, filename: str = "<unknown>") -> list[tuple[int, str]
     return sorted(found)
 
 
+def empty_test_file(text: str, filename: str = "<unknown>") -> list[tuple[int, str]]:
+    """Flag a test file that defines no test* functions, load_tests, or conformance() suite."""
+    tree = ast.parse(text, filename=filename)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test") or node.name == "load_tests":
+                return []
+        elif isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                if not isinstance(base, ast.Call):
+                    continue
+                func = base.func
+                if (isinstance(func, ast.Name) and func.id == "conformance") or (
+                    isinstance(func, ast.Attribute) and func.attr == "conformance"
+                ):
+                    return []
+    return [(1, "test file defines no test* functions, load_tests, or conformance() suite")]
+
+
+def _is_mkdtemp_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id == "mkdtemp"
+    return isinstance(func, ast.Attribute) and func.attr == "mkdtemp"
+
+
+def _has_non_none_dir_kwarg(node: ast.Call) -> bool:
+    for keyword in node.keywords:
+        if keyword.arg == "dir":
+            return not (isinstance(keyword.value, ast.Constant) and keyword.value.value is None)
+    return False
+
+
+def _body_has_cleanup(nodes: Sequence[ast.AST]) -> bool:
+    for root in nodes:
+        for node in ast.walk(root):
+            if isinstance(node, ast.Try) and node.finalbody:
+                return True
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in ("addCleanup", "addClassCleanup", "rmtree"):
+                return True
+            if isinstance(func, ast.Attribute):
+                if func.attr in ("addCleanup", "addClassCleanup", "rmtree"):
+                    return True
+                if func.attr == "register" and isinstance(func.value, ast.Name) and func.value.id == "atexit":
+                    return True
+    return False
+
+
+def uncleaned_mkdtemp(text: str, filename: str = "<unknown>") -> list[tuple[int, str]]:
+    """Flag tempfile.mkdtemp() calls in test files without cleanup, managed dir=, or `# mkdtemp-ok: <reason>`."""
+    raw = text.split("\n")
+    tree = ast.parse(text, filename=filename)
+    found: list[tuple[int, str]] = []
+
+    module_teardown_bodies: list[ast.AST] = [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "tearDownModule"
+    ]
+
+    def visit(node: ast.AST, enclosing_body: Sequence[ast.AST], sibling_teardowns: Sequence[ast.AST]) -> None:
+        if (
+            isinstance(node, ast.Call)
+            and _is_mkdtemp_call(node)
+            and not marked(raw, node.lineno - 1, MKDTEMP_OK)
+            and not _has_non_none_dir_kwarg(node)
+            and not _body_has_cleanup(enclosing_body)
+            and not _body_has_cleanup(sibling_teardowns)
+        ):
+            found.append((node.lineno, raw[node.lineno - 1].strip()))
+        if isinstance(node, ast.ClassDef):
+            class_teardowns = [
+                stmt
+                for stmt in node.body
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and stmt.name in ("tearDown", "tearDownClass")
+            ]
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit(child, child.body, [*class_teardowns, *sibling_teardowns])
+                else:
+                    visit(child, node.body, [*class_teardowns, *sibling_teardowns])
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.iter_child_nodes(node):
+                visit(child, node.body, sibling_teardowns)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, enclosing_body, sibling_teardowns)
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit(stmt, stmt.body, module_teardown_bodies)
+        else:
+            visit(stmt, tree.body, module_teardown_bodies)
+    return sorted(found)
+
+
 def calls_perf_helper(text: str) -> bool:
     """Whether a file calls the perf helper (and not only defines it)."""
     return any(HELPER.search(code(line)) and not DEFINITION.search(line) for line in text.split("\n"))
@@ -330,6 +472,14 @@ def scan(root: Path, files: Iterable[str] | None = None) -> tuple[list[Finding],
         scanned += 1
         findings += [Finding("fixed-sleep", file, line, found) for line, found in fixed_sleeps(text)]
         findings += [Finding("timing-assert", file, line, found) for line, found in timing_asserts(text)]
+        findings += [
+            Finding("empty-test-file", file, line, found)
+            for line, found in empty_test_file(text, filename=file)
+        ]
+        findings += [
+            Finding("uncleaned-mkdtemp", file, line, found)
+            for line, found in uncleaned_mkdtemp(text, filename=file)
+        ]
         if not in_perf_suite(file) and calls_perf_helper(text):
             unrun.append(file)
     return findings, unrun, scanned
@@ -355,6 +505,12 @@ def main(root: Path | None = None) -> int:
     if "git-quoted-paths" in rules:
         print("Git quotes a path with an unusual byte in --name-only and --name-status output: pass "
               "`-c core.quotePath=false` before the subcommand, or `-z` and split on NUL.", file=sys.stderr)
+    if "empty-test-file" in rules:
+        print("Remove empty test files or define at least one test* function, load_tests, or conformance() suite.",
+              file=sys.stderr)
+    if "uncleaned-mkdtemp" in rules:
+        print("Use tempfile.TemporaryDirectory(), register cleanup (addCleanup/rmtree/try...finally/atexit), pass "
+              "dir=<managed>, or mark with `# mkdtemp-ok: <reason>`.", file=sys.stderr)
     if findings or unrun:
         return 1
     print(f"test-hygiene: ok ({', '.join(RULES)}; {scanned} test files)")

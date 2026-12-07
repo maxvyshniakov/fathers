@@ -28,7 +28,7 @@ unowned processes working inside, see `stop_inside`).
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import copy
 import json
 import os
@@ -835,13 +835,13 @@ def inside_stoppable(store: Store, path: str, table: _procs.Table | None, cwds: 
     return _safety.signallable(found, table)
 
 
-def stop_inside(store: Store, path: str, grace: float, actor: dict[str, Any] | None, reason: str
-                ) -> dict[str, Any]:
+def stop_inside(store: Store, path: str, grace: float, actor: dict[str, Any] | None, reason: str,
+                *, pids: Iterable[int] | None = None) -> dict[str, Any]:
     """Stop what `inside_stoppable` finds in `path` (pid, start time and command checked before each signal, reap.stop),
     each with an unowned.reaped event. {"stopped": [descriptions], "error": why} (error only when a stop failed or
     the processes cannot be told)."""
     table = _table()
-    found = inside_stoppable(store, path, table, _procs.working_dirs_or_none(os.getuid()))
+    found = inside_stoppable(store, path, table, _procs.working_dirs_or_none(os.getuid(), pids))
     if found is None:
         return {"stopped": [], "error": "which processes work inside it cannot be told; nothing was stopped"}
     stopped: list[str] = []
@@ -916,7 +916,8 @@ def reap_target(store: Store, entry: Entry, reason: str, grace: float, actor: di
                 checked = {**resource, "_exclude": [*as_list(resource.get("_exclude")), *(p.pid for p in found)]}
                 pre_error = kind.check(checked) if kind is not None else None
             if pre_error is None:
-                first = stop_inside(store, path, grace, actor, reason)
+                first = stop_inside(store, path, grace, actor, reason,
+                                    pids=[p.pid for p in found] if found is not None else None)
         if pre_error is not None:
             outcome: dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
         elif first.get("error"):
@@ -992,7 +993,8 @@ def reap_worktree(store: Store, given: str, reason: str, grace: float, evidence:
             checked = {**resource, "_exclude": [p.pid for p in listed]}
             pre_error = KINDS["worktree"].check(checked)
         if pre_error is None:
-            first = stop_inside(store, path, grace, actor, reason)
+            first = stop_inside(store, path, grace, actor, reason,
+                                pids=[p.pid for p in listed] if listed is not None else None)
     if pre_error is not None:
         outcome: dict[str, Any] = {"result": "failed", "steps": [], "error": pre_error}
     elif first.get("error"):
