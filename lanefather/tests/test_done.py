@@ -462,6 +462,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
             if land_proc.poll() is None:
                 land_proc.kill()
                 land_proc.wait(timeout=10)
+            hold.touch()
 
         self.assertIn("post-merge killed", self.lane("list"))
         self.assertIn("post-merge killed", self.lane("status"))
@@ -591,6 +592,7 @@ class PostMergeSmokeLifecycleTests(LaneCase):
             if recheck_proc.poll() is None:
                 recheck_proc.kill()
                 recheck_proc.wait(timeout=10)
+            hold.touch()
             if recheck_proc.stdout is not None:
                 recheck_proc.stdout.close()
 
