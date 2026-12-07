@@ -540,6 +540,77 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(2, rows[("tail", None)])  # 900 recycled + 911 sibling
         self.assertEqual(1, rows[("agent-browser-darwin-arm64", None)])  # 922 recycled daemon
 
+    def test_dst_fallback_second_fold_utc_started_spared_and_attributed(self) -> None:
+        """fathers#293: sweep_os.table() and process.outside_snapshot() run ps in UTC so second-fold DST fall-back
+        processes match Spawnfather's unambiguous UTC `started` instead of shifting 3600 s to the first fold."""
+        from fathers_common import proc as fc_proc
+        from slotfather import outside as sf_outside
+
+        first_fold = 1_793_511_000   # 2026-11-01 01:30:00 EDT = 2026-11-01 05:30:00 UTC
+        second_fold = 1_793_514_600  # 2026-11-01 01:30:00 EST = 2026-11-01 06:30:00 UTC
+        moment = float(second_fold + 36000)
+        uid = os.geteuid()
+        caller_pid = os.getpid()
+
+        def fake_ps(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            raw_env: dict[str, str] | None = kwargs.get("env")
+            clock: Any = "utc" if (raw_env and raw_env.get("TZ") == "UTC") else "local"
+            spec = argv[-1]
+            l_caller = fc_proc.render(first_fold, clock, padded=True)
+            l_first = fc_proc.render(first_fold, clock, padded=True)
+            l_second = fc_proc.render(second_fold, clock, padded=True)
+            if spec == sf_process.SWEEP:
+                lines = [
+                    f"{caller_pid:5d}     1 {caller_pid:5d} {uid:5d}   1024 ??       {l_caller} python3 slotfather",
+                    f"  700     1   700 {uid:5d}  10240 ??       {l_second} tail -f /tmp/second-fold",
+                    f"  701     1   701 {uid:5d}  10240 ??       {l_first} tail -f /tmp/first-fold",
+                ]
+            else:
+                self.assertEqual(sf_process.OUTSIDE, spec)
+                lines = [
+                    f"{caller_pid:5d}     1 {caller_pid:5d} {uid:5d}   0.0 {l_caller} python3 slotfather",
+                    f"  700     1   700 {uid:5d} 120.0 {l_second} tail -f /tmp/second-fold",
+                    f"  701     1   701 {uid:5d} 110.0 {l_first} tail -f /tmp/first-fold",
+                ]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(lines) + "\n", "")
+
+        before_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+        time.tzset()
+        try:
+            # Sanity check: both folds format identically in local time (ambiguous without UTC).
+            self.assertEqual(fc_proc.render(first_fold, "local"), fc_proc.render(second_fold, "local"))
+            with unittest.mock.patch.object(sf_process.subprocess, "run", side_effect=fake_ps):
+                sf_procs = sweep_os.table()
+                out_procs = sf_process.outside_snapshot()
+        finally:
+            if before_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = before_tz
+            time.tzset()
+
+        self.assertEqual(float(second_fold), sf_procs[700].started)
+        self.assertEqual(float(first_fold), sf_procs[701].started)
+        spawned: list[dict[str, Any]] = [
+            {"id": "sf-dst", "label": "dst", "state": "running", "mode": "detached",
+             "pid": 700, "pgid": 700, "started": float(second_fold), "group": True, "processes": 1},
+            {"id": "sf-wrong-fold", "label": "wrong", "state": "running", "mode": "detached",
+             "pid": 701, "pgid": 701, "started": float(second_fold), "group": True, "processes": 1},
+        ]
+        s = sweep_plan.Snapshot(sf_procs, moment=moment, uid=uid, me=(caller_pid,))
+        found = {i["pid"]: i for i in sweep_plan.plan(s, SETTINGS, live=True, spawned=spawned)}
+        self.assertEqual(("spared", "sf-dst"), (found[700]["action"], found[700]["spawnfather_entry"]))
+        self.assertEqual("stop", found[701]["action"], "first-fold process must not match second-fold UTC started")
+
+        assert out_procs is not None
+        self.assertEqual(float(second_fold), out_procs[700].started)
+        measured = sf_outside.measure(out_procs, [], spawned=lambda: spawned)
+        assert measured is not None
+        rows = {(row["family"], row["owner"]): row["processes"] for row in measured["top"]}
+        self.assertEqual(1, rows[("tail", "spawnfather dst")])
+        self.assertEqual(1, rows[("tail", None)])
+
 
 class SessionTests(unittest.TestCase):
     CLAUDE = ("/Users/m/Library/Application Support/Claude/claude-code/2.1/x/claude.app/Contents/MacOS/claude "

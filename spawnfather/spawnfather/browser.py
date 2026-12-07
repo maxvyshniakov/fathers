@@ -912,14 +912,16 @@ def _find_new_daemon(
 
 def _daemon_already_held(store: Store, daemon_pid: int, table: _procs.Table) -> bool:
     from . import reap as _reap
-    for other in store.entries():
+    entries = store.entries()
+    by_entry = _reap.active_members(entries, table)
+    for other in entries:
         if other.get("state") not in _entry.ACTIVE or other.get("mode") == "resource":
             continue
         if other.get("pid") == daemon_pid:
             return True
         if any(len(item) >= 1 and item[0] == daemon_pid for item in other.get("daemons") or []):
             return True
-        if daemon_pid in {p.pid for p in _reap.members(other, table)[0]}:
+        if daemon_pid in {p.pid for p in by_entry.get(other["id"], ())}:
             return True
     return False
 

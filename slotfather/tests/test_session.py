@@ -67,7 +67,9 @@ class SessionTests(SlotCase):
         return found
 
     def inside(self, name: str, label: str, *command: str, background: bool = False) -> Any:
-        argv = [TOOL, "run", "--session", name, "--", *(command or ("sh", "-c", WORK, "work", label))]
+        self.labels.append(label)
+        argv = [TOOL, "run", "--session", name, "--",
+                *(command or ("sh", "-c", WORK, "work", label, str(self.release_dir)))]
         if background:
             return self.spawn(argv)
         return subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=20)
@@ -166,13 +168,15 @@ exec /bin/ps "$@"
         self.assertEqual(0, self.inside("perf", "x", "sh", "-c", "exit 3").returncode - 3, "its exit status")
 
     def lock_holder(self, lock: str) -> subprocess.Popen[str]:
-        holder = self.spawn([TOOL, "lock", lock, "--", "sh", "-c", WORK, "work", "holder"])
+        self.labels.append("holder")
+        holder = self.spawn([TOOL, "lock", lock, "--", "sh", "-c", WORK, "work", "holder", str(self.release_dir)])
         self.started("holder")
         return holder
 
     def lock_waiter(self, lock: str, label: str = "locked") -> subprocess.Popen[str]:
+        self.labels.append(label)
         waiting = self.inside("perf", label, TOOL, "lock", lock, "--", "sh", "-c", WORK, "work", label,
-                              background=True)
+                              str(self.release_dir), background=True)
         def marked() -> bool:
             current: dict[str, Any] = self.session("perf") or {}
             return current.get("lock") == lock
@@ -326,8 +330,10 @@ wait "$reader"'''
         lock = str(self.tmp / "cache.lock")
         holder = self.lock_holder(lock)
         self.start("perf", "--idle", "60")
-        command = 'sh -c "$1" work child & exec "$2" lock "$3" -- true'
-        process = self.inside("perf", "shell", "sh", "-c", command, "shell", WORK, TOOL, lock, background=True)
+        command = 'sh -c "$1" work child "$4" & exec "$2" lock "$3" -- true'
+        self.labels.append("child")
+        process = self.inside("perf", "shell", "sh", "-c", command, "shell", WORK, TOOL, lock,
+                              str(self.release_dir), background=True)
         self.started("child")
         self.wait_for(lambda: self.session("perf").get("lock") == lock, "the exec lock to be noted")
         self.assertEqual("held", self.session("perf")["phase"])
@@ -347,8 +353,9 @@ wait "$reader"'''
         with second_lock.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             inherited = f"SLOTFATHER_LEASE={self.session('perf')['lease']}"
+            self.labels.append("competing")
             second = self.spawn(["env", inherited, TOOL, "lock", str(second_lock), "--",
-                                 "sh", "-c", WORK, "work", "competing"])
+                                 "sh", "-c", WORK, "work", "competing", str(self.release_dir)])
             self.assertIn("waiting for lock", self.output_line(second))
         def resumed_or_started() -> bool:
             return ("start competing" in self.events() or
@@ -423,7 +430,8 @@ wait "$reader"'''
         expected = time.mktime(time.strptime(late["est_start"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
         self.assertAlmostEqual(began + 3600, expected, delta=60)
         self.assertIn("perf", self.status())
-        waiting.kill()
+        waiting.terminate()
+        waiting.wait(timeout=10)
 
     def test_stop_waits_for_running_work_and_admits_no_more(self):
         self.start("perf", "--idle", "60")

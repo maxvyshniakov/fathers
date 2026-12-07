@@ -21,7 +21,7 @@ baseline or weaken the configuration to make a change pass. After fixing debt, `
 --shrink-baseline` removes its budget and refuses new diagnostics; `--initialize-baseline` is only for initial
 adoption.
 
-For a focused change, run its test file before the full gate. Tests use isolated directories
+For a focused change, run its test file before the full gate. Changing `process.py` column sets also runs `python3 -m unittest common/tests/test_agents.py`. Tests use isolated directories
 and child processes; they must not modify the live queue. See [testing](../testing.md) for
 Linux-container and media acceptance. Remote installation acceptance must compare local and
 remote `slotfather version` and preserve active leases.

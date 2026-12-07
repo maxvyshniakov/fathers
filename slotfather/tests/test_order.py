@@ -614,6 +614,7 @@ class MixedVersionTests(SlotCase):
         self.old.chmod(0o755)
 
     def old_request(self, label: str, count: int | str) -> subprocess.Popen[str]:
+        self.labels.append(label)
         argv = [str(self.old), "run", "-n", str(count), "--label", label, "--", "sh", "-c", WORK, "work", label]
         process = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    start_new_session=True)

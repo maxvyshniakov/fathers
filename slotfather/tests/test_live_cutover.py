@@ -8,7 +8,6 @@ runs that real code and the checkout's code in their own processes on the same q
 from __future__ import annotations
 
 from collections.abc import Callable
-import contextlib
 import gzip
 import hashlib
 import importlib.util
@@ -17,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
 import tarfile
@@ -26,10 +24,11 @@ import time
 from typing import Any
 import unittest
 
+from test_slotfather import WORK, reap_test_processes
+
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests/fixtures/upgrade/slotfather-fd422b00.tar.gz"
 FIXTURE_SHA256 = "d7e5945497a18eafe2ea11ae59169c595777eb5fc5d86203e543a33a17ef750c"  # of the uncompressed tar
-WORK = 'echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done; echo "end $1" >> "$LOG"'
 MOMENT = 1762821000.0  # 2026-11-11T00:30:00Z, a little after the entries below were queued
 
 # Runs inside a client's own interpreter: argv = package root, queue directory, action. Prints JSON.
@@ -127,7 +126,10 @@ class CutoverCase(unittest.TestCase):
         self.release_dir.mkdir()
         self.log = self.tmp / "log"
         self.log.touch()
+        self.work_pids = self.tmp / "work-pids"
+        self.work_pids.touch()
         self.processes: list[subprocess.Popen[str]] = []
+        self.labels: list[str] = ["sleeper"]
         self.addCleanup(self.stop_all)
 
     def environment(self, state: Path) -> dict[str, str]:
@@ -135,16 +137,11 @@ class CutoverCase(unittest.TestCase):
         env.update(SLOTFATHER_DIR=str(state), SLOTFATHER_LEGACY_DIRS="", SLOTFATHER_POLL="0.05",
                    SLOTFATHER_POLL_MAX="0.2", SLOTFATHER_OVERTAKE_WINDOW="0", SLOTFATHER_CORES="12",
                    SLOTFATHER_MEMORY_GIB="64", SLOTFATHER_MEMORY_FILE=str(self.memory), SLOTFATHER_LOADAVG="0",
-                   LOG=str(self.log), RELEASE=str(self.release_dir))
+                   LOG=str(self.log), RELEASE=str(self.release_dir), WORK_PIDS=str(self.work_pids))
         return env
 
     def stop_all(self) -> None:
-        (self.release_dir / "sleeper").touch()
-        for process in self.processes:
-            if process.poll() is None:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            process.communicate(timeout=10)
+        reap_test_processes(self.processes, self.release_dir, self.work_pids, self.labels)
 
     def sleeper(self) -> tuple[int, str]:
         """A live process to stand for a client: (pid, its ps start time)."""
@@ -306,14 +303,15 @@ class RealClientsTests(CutoverCase):
         shutil.copytree(ROOT / "src", source / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         env = {**self.environment(state), "HOME": str(home)}
         work = ("--", "sh", "-c", WORK, "work")
+        self.labels.extend(("old-holder", "old-batch", "old-interactive", "old-late", "new-client"))
 
         holder = self.old_client(env, "run", "-n", "all", "--label", "old-holder", "--priority", "interactive",
-                                 "--ticket", "11", "--meta", "lane=a", *work, "old-holder")
+                                 "--ticket", "11", "--meta", "lane=a", *work, "old-holder", str(self.release_dir))
         self.wait_for(lambda: "start old-holder" in self.log.read_text(), "the old holder to start")
         batch = self.old_client(env, "run", "-n", "1", "--label", "old-batch", "--priority", "batch",
-                                "--ticket", "12", *work, "old-batch")
+                                "--ticket", "12", *work, "old-batch", str(self.release_dir))
         early = self.old_client(env, "run", "-n", "1", "--label", "old-interactive", "--priority", "interactive",
-                                "--meta", "lane=c", *work, "old-interactive")
+                                "--meta", "lane=c", *work, "old-interactive", str(self.release_dir))
         self.wait_for(lambda: {"old-batch", "old-interactive"} <= set(self.entries(state)), "the old waiters to queue")
         before = self.entries(state)
         self.assertTrue(all("class" in e["meta"] for e in before.values()), "the old client mirrors its priority")
@@ -347,11 +345,11 @@ class RealClientsTests(CutoverCase):
 
         # Still-running old code queues again after the install: an old-format entry beside converted ones.
         late = self.old_client(env, "run", "-n", "1", "--label", "old-late", "--priority", "interactive",
-                               "--ticket", "14", *work, "old-late")
+                               "--ticket", "14", *work, "old-late", str(self.release_dir))
         self.wait_for(lambda: "old-late" in self.entries(state), "the late old client to queue")
         self.assertEqual({"class": "interactive", "ticket": "14"}, self.entries(state)["old-late"]["meta"])
         current = self.new_client(new, env, "run", "-n", "1", "--label", "new-client", "--priority", "normal",
-                                  "--ticket", "15", *work, "new-client")
+                                  "--ticket", "15", *work, "new-client", str(self.release_dir))
         self.wait_for(lambda: "new-client" in self.entries(state), "the new client to queue")
         status = json.loads(subprocess.run([str(new), "status", "--json"], env=env, capture_output=True, text=True,
                                            timeout=20, check=True).stdout)

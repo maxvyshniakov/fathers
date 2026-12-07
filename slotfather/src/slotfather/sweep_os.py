@@ -28,20 +28,20 @@ class SweepError(Exception):
 
 
 def table() -> dict[int, Proc]:
-    """Every process: one ps over the machine in the C locale (lstart in the words every client writes). A ps that
-    fails, times out or leaves out the sweep gives no table (process.table(), fathers#121): this sweep stops
-    nothing."""
+    """Every process: one ps over the machine in the C locale and UTC (unambiguous across DST fall-back repeated
+    hours, matching Spawnfather's UTC epochs; fathers#293). A ps that fails, times out or leaves out the sweep gives
+    no table (process.table(), fathers#121): this sweep stops nothing."""
     try:
-        rows = _process.table(["-ax", "-ww", "-o", _process.SWEEP], env=_platform.c_locale(), timeout=TIMEOUT)
+        rows = _process.table(["-ax", "-ww", "-o", _process.SWEEP], env=_proc.environment("utc"), timeout=TIMEOUT)
     except _process.PsError as error:
         raise SweepError(str(error)) from None
-    return parse_table("\n".join(rows))
+    return parse_table("\n".join(rows), clock="utc")
 
 
-def parse_table(text: str) -> dict[int, Proc]:
-    """`ps -o SWEEP` lines (local lstart) as the sweep's Procs, through the shared reader (fathers_common.proc)."""
+def parse_table(text: str, clock: _proc.Clock = "local") -> dict[int, Proc]:
+    """`ps -o SWEEP` lines as the sweep's Procs, through the shared reader (fathers_common.proc)."""
     return {pid: Proc(pid, proc.ppid, proc.uid, proc.rss, proc.tty, proc.start, proc.started, proc.cmd, proc.pgid)
-            for pid, proc in _proc.parse(text, _process.SWEEP, "local").items()}
+            for pid, proc in _proc.parse(text, _process.SWEEP, clock).items()}
 
 
 def working_dirs(procs: dict[int, Proc], uid: int) -> tuple[dict[int, Cwd], list[str]]:
@@ -202,8 +202,8 @@ def memory_report(facts: Mapping[str, Any], snap: Snapshot, settings: Mapping[st
 # Acting
 
 def identities(pids: list[int]) -> dict[int, tuple[str, bool]]:
-    """pid -> (lstart in the C locale, a zombie) for those of `pids` still in the process table."""
-    return _process.starts(pids, timeout=TIMEOUT)
+    """pid -> (lstart in the C locale and UTC, a zombie) for those of `pids` still in the process table."""
+    return _process.starts(pids, timeout=TIMEOUT, clock="utc")
 
 
 Look = Callable[[list[int]], Mapping[int, "tuple[str, bool]"]]
