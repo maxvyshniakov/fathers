@@ -273,6 +273,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `slotfather sweep` (`sweep_os.table()` / `sweep_os.identities()`) and `outside` sampling (`process.outside_snapshot()`)
+  now read `ps -o lstart` in UTC (`TZ=UTC`), eliminating the 3600 s mismatch during DST fall-back repeated hours when
+  comparing process start epochs against Spawnfather's UTC `started` timestamps while keeping `queue/*.json` local
+  `lstart` compatibility unchanged (fathers#293).
 - `slotfather/install.py` now quarantines and skips NUL-corrupted lines in `history.jsonl` and `history.jsonl.1`
   (such as zeroed blocks left by hard reboots) under `~/.local/state/slotfather-migrations/<id>/history/` with a
   warning on stderr instead of aborting upgrades, recovering any valid JSON record appended after a leading NUL

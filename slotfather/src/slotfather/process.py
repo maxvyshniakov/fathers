@@ -356,20 +356,22 @@ _USER_BROWSER_PROFILE_SUBSTRINGS = (
 )
 
 
-def snapshot(spec: str, timeout: float = 5) -> dict[int, _proc.Proc] | None:
-    """One full-table ps of the columns `spec` names, with whole commands, as pid -> Proc in local time. None when ps
-    fails, times out, or omits its caller (unavailable inspection, never an empty result)."""
+def snapshot(spec: str, timeout: float = 5, *, clock: _proc.Clock = "local") -> dict[int, _proc.Proc] | None:
+    """One full-table ps of the columns `spec` names, with whole commands, as pid -> Proc in `clock` time. None when
+    ps fails, times out, or omits its caller (unavailable inspection, never an empty result)."""
+    env = _proc.environment(clock) if clock == "utc" else _platform.c_locale()
     try:
-        rows = table(["-axww", "-o", spec], env=_platform.c_locale(), timeout=timeout)
+        rows = table(["-axww", "-o", spec], env=env, timeout=timeout)
     except PsError:
         return None
-    return _proc.parse(rows, spec, "local")
+    return _proc.parse(rows, spec, clock)
 
 
 def outside_snapshot(timeout: float = 5) -> dict[int, _proc.Proc] | None:
-    """The machine's processes with their group, CPU share and whole command, for what a machine sample stores of
-    the use outside leases (outside.py, fathers#239); None when ps cannot give them."""
-    return snapshot(OUTSIDE, timeout)
+    """The machine's processes with their group, CPU share and whole command, in UTC (unambiguous across DST
+    fall-back repeated hours; fathers#293), for what a machine sample stores of the use outside leases (outside.py,
+    fathers#239); None when ps cannot give them."""
+    return snapshot(OUTSIDE, timeout, clock="utc")
 
 
 def helper_snapshot(timeout: float = 5) -> ProcessContext | None:
@@ -673,22 +675,24 @@ def group_starts(pgid: int, *, uid: int | None = None, since: float | None = Non
     return found
 
 
-def starts(pids: Iterable[int], timeout: float | None = None, strict: bool = False) -> dict[int, tuple[str, bool]]:
-    """pid -> (lstart in the C locale, a zombie) for those of `pids` still in the process table, from one targeted
-    ps. When ps gives no answer: {} (the sweep's check before a signal), or with `strict` PsError (running(): a pid
-    that cannot be re-checked is never read as gone)."""
+def starts(pids: Iterable[int], timeout: float | None = None, strict: bool = False, *,
+           clock: _proc.Clock = "local") -> dict[int, tuple[str, bool]]:
+    """pid -> (lstart in the C locale and `clock`, a zombie) for those of `pids` still in the process table, from one
+    targeted ps. When ps gives no answer: {} (the sweep's check before a signal), or with `strict` PsError (running():
+    a pid that cannot be re-checked is never read as gone)."""
     wanted = list(pids)
     if not wanted:
         return {}
+    env = _proc.environment(clock) if clock == "utc" else _platform.c_locale()
     try:
-        result = run(["-o", STARTS, "-p", ",".join(map(str, wanted))], env=_platform.c_locale(), timeout=timeout)
+        result = run(["-o", STARTS, "-p", ",".join(map(str, wanted))], env=env, timeout=timeout)
     except PsError:
         if strict:
             raise
         return {}
     if strict and (result.returncode not in (0, 1) or (result.returncode and result.stderr.strip())):
         raise PsError(f"ps exited {result.returncode}: {result.stderr.strip()[:200]}", f"ps exited {result.returncode}")
-    return {pid: (proc.start, proc.zombie) for pid, proc in _proc.parse(result.stdout, STARTS, "local").items()}
+    return {pid: (proc.start, proc.zombie) for pid, proc in _proc.parse(result.stdout, STARTS, clock).items()}
 
 
 def running(identities: Mapping[int, str], timeout: float | None = 5) -> set[int]:

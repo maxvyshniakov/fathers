@@ -61,9 +61,18 @@ PATH_ARG_KEYS = (
     "AbsolutePath",
 )
 HOME_IGNORED_RE = re.compile(
-    r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$))"
+    r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$)|mastack(?:/|$))"
 )
-HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config")
+HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config", "mastack")
+READ_ONLY_TOOLS = frozenset({
+    "read_file",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "Read",
+    "Grep",
+    "Glob",
+})
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
@@ -214,18 +223,28 @@ def _extract_command_path(cmd: str) -> str:
     return ""
 
 
-def _extract_text_workspace(content: str) -> str:
+def _first_str(*values: Any) -> str:
+    for val in values:
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _extract_text_workspace(content: str) -> tuple[str, bool]:
+    """Return `(path, is_pinned)`: explicit `Worktree:` headers and worktree/review-checkout paths pin `explicit_cwd`;
+    ambient `<user_information>` main checkouts update fallback `cwd` without shadowing per-turn `read_cwd`."""
     wt = WORKTREE_HEADER_RE.search(content)
     if wt:
         candidate = _clean_extracted_path(wt.group(1))
         if not _is_ignored_path(candidate):
-            return candidate
+            return candidate, True
     ws = WORKSPACE_RE.search(content)
     if ws:
         candidate = _clean_extracted_path(ws.group(1))
         if not _is_ignored_path(candidate):
-            return candidate
-    return ""
+            pinned = bool(WORKTREE_PATH_RE.match(candidate) or extract_review_checkout_root(candidate))
+            return candidate, pinned
+    return "", False
 
 
 def _load_full_steps(path: Path, needed_steps: set[int]) -> dict[int, dict[str, Any]]:
@@ -300,39 +319,69 @@ class AntigravityAdapter:
         cursor: dict[str, Any],
         host: str,
     ) -> list[RequestRecord]:
-        conv_id = str(cursor.get("conv_id") or _conversation_id_from_path(path))
+        raw_conv_id = cursor.get("conv_id")
+        conv_id = raw_conv_id if isinstance(raw_conv_id, str) and raw_conv_id else _conversation_id_from_path(path)
         t3_info = self._get_t3_index(path).lookup(conv_id)
         meta = _read_sibling_metadata(path)
-        session_id = str(
-            (t3_info.thread_id if t3_info is not None and t3_info.thread_id else "")
-            or cursor.get("session_id")
-            or conv_id
-        )
+        t3_thread_id = t3_info.thread_id if t3_info is not None and t3_info.thread_id else ""
+        raw_session_id = cursor.get("session_id")
+        cursor_session_id = raw_session_id if isinstance(raw_session_id, str) and raw_session_id else ""
+        session_id = t3_thread_id or cursor_session_id or conv_id
 
         raw_seen = as_list(cursor.get("seen_ids")) or []
-        seen_order: list[str] = [str(s) for s in raw_seen]
+        seen_order: list[str] = [s for s in raw_seen if isinstance(s, str) and s]
         seen_ids: set[str] = set(seen_order)
         line_offset = _as_int(cursor.get("line_offset"))
-        prev_time_str: str | None = cursor.get("prev_time")
+        raw_prev_time = cursor.get("prev_time")
+        prev_time_str: str | None = raw_prev_time if isinstance(raw_prev_time, str) and raw_prev_time else None
         prev_time = parse_timestamp(prev_time_str) if prev_time_str else None
-        prev_model: str | None = cursor.get("prev_model")
+        raw_prev_model = cursor.get("prev_model")
+        prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
 
         t3_workspace = t3_info.workspace if t3_info is not None and not _is_ignored_path(t3_info.workspace) else ""
-        meta_cwd = str(meta.get("cwd") or meta.get("workspace") or "")
+        raw_meta_cwd = meta.get("cwd")
+        raw_meta_ws = meta.get("workspace")
+        meta_cwd = (
+            raw_meta_cwd
+            if isinstance(raw_meta_cwd, str) and raw_meta_cwd
+            else (raw_meta_ws if isinstance(raw_meta_ws, str) and raw_meta_ws else "")
+        )
         if _is_ignored_path(meta_cwd):
             meta_cwd = ""
-        explicit_cwd = str(cursor.get("explicit_cwd") or "")
-        cwd = str(explicit_cwd or t3_workspace or cursor.get("cwd") or meta_cwd or "")
+        raw_explicit_cwd = cursor.get("explicit_cwd")
+        explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
+        if not explicit_cwd and t3_workspace and (
+            WORKTREE_PATH_RE.match(t3_workspace) or extract_review_checkout_root(t3_workspace)
+        ):
+            explicit_cwd = t3_workspace
+        raw_cursor_cwd = cursor.get("cwd")
+        cursor_cwd = raw_cursor_cwd if isinstance(raw_cursor_cwd, str) and raw_cursor_cwd else ""
+        cwd = explicit_cwd or t3_workspace or cursor_cwd or meta_cwd
 
         if t3_info is not None:
             agent_role = "subagent" if t3_info.is_subagent else "main"
         else:
-            agent_role = str(cursor.get("agent_role") or meta.get("agent_role") or "main")
-            meta_role = str(meta.get("role", "")).lower()
-            if "subagent" in meta_role or "sub-agent" in meta_role:
-                agent_role = "subagent"
-        agent_type = str(cursor.get("agent_type") or meta.get("agent_type") or "antigravity")
+            raw_cursor_role = cursor.get("agent_role")
+            raw_meta_agent_role = meta.get("agent_role")
+            if isinstance(raw_cursor_role, str) and raw_cursor_role in ("main", "subagent"):
+                agent_role = raw_cursor_role
+            elif isinstance(raw_meta_agent_role, str) and raw_meta_agent_role in ("main", "subagent"):
+                agent_role = raw_meta_agent_role
+            else:
+                agent_role = "main"
+            raw_meta_role = meta.get("role")
+            if isinstance(raw_meta_role, str):
+                meta_role = raw_meta_role.lower()
+                if "subagent" in meta_role or "sub-agent" in meta_role:
+                    agent_role = "subagent"
+        raw_cursor_type = cursor.get("agent_type")
+        raw_meta_type = meta.get("agent_type")
+        agent_type = (
+            raw_cursor_type
+            if isinstance(raw_cursor_type, str) and raw_cursor_type
+            else (raw_meta_type if isinstance(raw_meta_type, str) and raw_meta_type else "antigravity")
+        )
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")
@@ -352,8 +401,8 @@ class AntigravityAdapter:
             if raw_last_rec is not None and valid_daily_row(raw_last_rec) is not None
             else None
         )
-        compacted = bool(cursor.get("compacted", False))
-        prefix_mutated = bool(cursor.get("prefix_mutated", False))
+        compacted = cursor.get("compacted") is True
+        prefix_mutated = cursor.get("prefix_mutated") is True
 
         parsed_lines: list[tuple[int, dict[str, Any], set[str]]] = []
         needed_steps: set[int] = set()
@@ -419,10 +468,11 @@ class AntigravityAdapter:
                     if full_obj is not None and isinstance(full_obj.get("content"), str):
                         content = full_obj["content"]
                 if isinstance(content, str):
-                    extracted_ws = _extract_text_workspace(content)
+                    extracted_ws, is_pinned = _extract_text_workspace(content)
                     if extracted_ws:
-                        explicit_cwd = extracted_ws
                         cwd = extracted_ws
+                        if is_pinned:
+                            explicit_cwd = extracted_ws
                     if t3_info is None and SUBAGENT_HEADER_RE.search(content):
                         agent_role = "subagent"
                     if step_type == "USER_INPUT" and not first_user_seen and content.strip():
@@ -478,8 +528,8 @@ class AntigravityAdapter:
             ts_str = format_timestamp(moment)
             day = ts_str[:10]
 
-            model = str(obj.get("model") or meta.get("model") or "")
-            effort = str(obj.get("thought_level") or obj.get("effort") or meta.get("thought_level") or "")
+            model = _first_str(obj.get("model"), meta.get("model"))
+            effort = _first_str(obj.get("thought_level"), obj.get("effort"), meta.get("thought_level"))
             if not effort and model:
                 suffix = EFFORT_SUFFIX_RE.search(model)
                 if suffix:
@@ -495,7 +545,8 @@ class AntigravityAdapter:
 
             tools: list[str] = []
             shell_cmds: list[str] = []
-            inferred_cwd = ""
+            write_or_cmd_cwd = ""
+            read_cwd = ""
             truncation_spill_reads = 0
             same_path_rewrites = 0
             headless_ui_calls = 0
@@ -527,23 +578,32 @@ class AntigravityAdapter:
                             if norm_write_path not in written_paths:
                                 written_paths.add(norm_write_path)
                                 written_order.append(norm_write_path)
+                    is_read_only = name in READ_ONLY_TOOLS
                     cmd = args.get("CommandLine") or args.get("command") or ""
                     if isinstance(cmd, str) and cmd:
                         shell_cmds.append(cmd)
-                        if not inferred_cwd:
+                        if not write_or_cmd_cwd:
                             cmd_path = _extract_command_path(cmd)
                             if cmd_path:
-                                inferred_cwd = _infer_repo_root(cmd_path, root_cache)
-                    if not inferred_cwd:
+                                write_or_cmd_cwd = _infer_repo_root(cmd_path, root_cache)
+                    if (is_read_only and not read_cwd) or (not is_read_only and not write_or_cmd_cwd):
                         for arg_key in PATH_ARG_KEYS:
                             val = args.get(arg_key)
                             if isinstance(val, str) and val.startswith("/"):
                                 candidate = _infer_repo_root(val, root_cache)
                                 if candidate:
-                                    inferred_cwd = candidate
+                                    if is_read_only:
+                                        read_cwd = candidate
+                                    else:
+                                        write_or_cmd_cwd = candidate
                                     break
 
-            turn_cwd = inferred_cwd or cwd
+            if write_or_cmd_cwd:
+                turn_cwd = write_or_cmd_cwd
+            elif explicit_cwd:
+                turn_cwd = explicit_cwd
+            else:
+                turn_cwd = read_cwd or cwd
 
             buckets = {"default": cache_write} if cache_write > 0 else {}
             gap_seconds: float | None = None

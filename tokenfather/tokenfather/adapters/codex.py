@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from ..pricing import policy_for_provider
@@ -17,6 +18,10 @@ from ..schema import (
     format_timestamp,
     parse_timestamp,
 )
+from .t3 import SUBAGENT_HEADER_RE, T3ThreadInfo, T3WorkspaceIndex, resolve_t3_db_path
+
+CODEX_T3_PROVIDERS: tuple[str, ...] = ("codex",)
+ROLLOUT_ID_RE = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)$")
 
 
 def _as_int(value: Any) -> int:
@@ -57,10 +62,29 @@ def _extract_codex_message_text(payload: dict[str, Any]) -> str:
 class CodexAdapter:
     name = "codex"
 
-    def __init__(self, *, cache_policy: ProviderCachePolicy | None = None):
+    def __init__(
+        self,
+        *,
+        t3_db_path: Path | None = None,
+        cache_policy: ProviderCachePolicy | None = None,
+    ):
+        self._t3_db_path = t3_db_path
+        self._home: Path | None = None
+        self._t3_cache: dict[Path, T3WorkspaceIndex] = {}
         self.cache_policy = cache_policy or policy_for_provider(self.name)
 
+    def _get_t3_index(self, transcript_path: Path) -> T3WorkspaceIndex:
+        db_path = resolve_t3_db_path(self._t3_db_path, transcript_path, self._home)
+        if db_path is None:
+            return T3WorkspaceIndex()
+        cached = self._t3_cache.get(db_path)
+        if cached is None:
+            cached = T3WorkspaceIndex.from_sqlite(db_path, providers=CODEX_T3_PROVIDERS)
+            self._t3_cache[db_path] = cached
+        return cached
+
     def discover(self, home: Path) -> list[Path]:
+        self._home = home
         sessions_dir = home / ".codex" / "sessions"
         if not sessions_dir.is_dir():
             return []
@@ -74,26 +98,34 @@ class CodexAdapter:
         host: str,
     ) -> list[RequestRecord]:
         raw_seen = as_list(cursor.get("seen_ids")) or []
-        seen_order: list[str] = [str(s) for s in raw_seen]
+        seen_order: list[str] = [s for s in raw_seen if isinstance(s, str) and s]
         seen_ids: set[str] = set(seen_order)
         line_offset = _as_int(cursor.get("line_offset"))
         raw_tc = as_list(cursor.get("emitted_tc")) or []
         emitted_tc: list[dict[str, Any]] = [
             d for item in raw_tc if (d := as_dict(item)) is not None
         ]
-        prev_time_str: str | None = cursor.get("prev_time")
+        raw_prev_time = cursor.get("prev_time")
+        prev_time_str: str | None = raw_prev_time if isinstance(raw_prev_time, str) and raw_prev_time else None
         prev_time = parse_timestamp(prev_time_str) if prev_time_str else None
-        prev_model: str | None = cursor.get("prev_model")
+        raw_prev_model = cursor.get("prev_model")
+        prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
-        compacted = bool(cursor.get("compacted", False))
-        cwd = str(cursor.get("cwd") or "")
-        session_id = str(cursor.get("session_id") or path.stem)
-        model = str(cursor.get("model") or "")
-        effort = str(cursor.get("effort") or "")
-        has_usage_records = bool(cursor.get("has_usage_records", False))
+        compacted = cursor.get("compacted") is True
+        raw_cwd = cursor.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) else ""
+        raw_session_id = cursor.get("session_id")
+        session_id = raw_session_id if isinstance(raw_session_id, str) and raw_session_id else path.stem
+        raw_model = cursor.get("model")
+        model = raw_model if isinstance(raw_model, str) else ""
+        raw_effort = cursor.get("effort")
+        effort = raw_effort if isinstance(raw_effort, str) else ""
+        has_usage_records = cursor.get("has_usage_records") is True
         last_total_tokens = _as_int(cursor.get("last_total_tokens"))
-        pending_tools: list[str] = list(cursor.get("pending_tools") or [])
-        pending_cmds: list[str] = list(cursor.get("pending_cmds") or [])
+        raw_pending_tools = as_list(cursor.get("pending_tools")) or []
+        pending_tools: list[str] = [t for t in raw_pending_tools if isinstance(t, str) and t]
+        raw_pending_cmds = as_list(cursor.get("pending_cmds")) or []
+        pending_cmds: list[str] = [c for c in raw_pending_cmds if isinstance(c, str)]
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")
@@ -102,6 +134,29 @@ class CodexAdapter:
             if isinstance(raw_first_user, bool)
             else bool(task_role or seen_ids or prev_time is not None)
         )
+
+        t3_index = self._get_t3_index(path)
+        stem_match = ROLLOUT_ID_RE.match(path.stem)
+        stem_native_id = stem_match.group(1) if stem_match else ""
+
+        def _lookup_t3(sid: str) -> T3ThreadInfo | None:
+            info = t3_index.lookup(sid)
+            if info is not None:
+                return info
+            if stem_native_id and stem_native_id != sid:
+                return t3_index.lookup(stem_native_id)
+            return None
+
+        t3_info = _lookup_t3(session_id)
+        if t3_info is not None:
+            agent_role = "subagent" if t3_info.is_subagent else "main"
+        else:
+            raw_agent_role = cursor.get("agent_role")
+            agent_role = (
+                raw_agent_role
+                if isinstance(raw_agent_role, str) and raw_agent_role in ("main", "subagent")
+                else "main"
+            )
 
         # Pre-scan batch to see if token_usage_record exists (modern Codex emits both token_usage_record and
         # event_msg:token_count for the same request; prefer token_usage_record when present to avoid double counting).
@@ -128,11 +183,14 @@ class CodexAdapter:
 
             if rec_type == "session_meta":
                 if isinstance(payload.get("session_id"), str) and payload["session_id"]:
-                    session_id = str(payload["session_id"])
+                    session_id = payload["session_id"]
                 elif isinstance(payload.get("id"), str) and payload["id"]:
-                    session_id = str(payload["id"])
+                    session_id = payload["id"]
                 if isinstance(payload.get("cwd"), str) and payload["cwd"]:
-                    cwd = str(payload["cwd"])
+                    cwd = payload["cwd"]
+                t3_info = _lookup_t3(session_id)
+                if t3_info is not None:
+                    agent_role = "subagent" if t3_info.is_subagent else "main"
                 continue
 
             if rec_type == "turn_context":
@@ -169,6 +227,8 @@ class CodexAdapter:
                     user_text = _extract_codex_message_text(payload)
                     if user_text.strip() and not _is_codex_preamble(user_text):
                         first_user_seen = True
+                        if t3_info is None and SUBAGENT_HEADER_RE.search(user_text):
+                            agent_role = "subagent"
                         parsed_role = extract_task_role(user_text)
                         if parsed_role:
                             task_role = parsed_role
@@ -178,6 +238,8 @@ class CodexAdapter:
                 msg_text = payload.get("message")
                 if isinstance(msg_text, str) and msg_text.strip():
                     first_user_seen = True
+                    if t3_info is None and SUBAGENT_HEADER_RE.search(msg_text):
+                        agent_role = "subagent"
                     parsed_role = extract_task_role(msg_text)
                     if parsed_role:
                         task_role = parsed_role
@@ -275,7 +337,7 @@ class CodexAdapter:
                 cache_read_tokens=cache_read,
                 cache_write_tokens=cache_write,
                 cache_write_ttl_buckets=buckets,
-                agent_role="main",
+                agent_role=agent_role,
                 gap_seconds=gap_seconds,
                 prev_model=prev_model,
                 model=model,
@@ -294,7 +356,7 @@ class CodexAdapter:
                 project=cwd,
                 session_id=session_id,
                 agent_id=session_id,
-                agent_role="main",
+                agent_role=agent_role,
                 agent_type="codex",
                 transcript_path=str(path),
                 model=model,
@@ -337,6 +399,7 @@ class CodexAdapter:
         cursor["last_total_tokens"] = last_total_tokens
         cursor["pending_tools"] = pending_tools[-64:]
         cursor["pending_cmds"] = pending_cmds[-64:]
+        cursor["agent_role"] = agent_role
         cursor["task_role"] = task_role
         cursor["first_user_seen"] = first_user_seen
         return records
