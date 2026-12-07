@@ -1,11 +1,18 @@
-"""Shared NUL-delimited `git worktree list --porcelain -z` parser (fathers#283).
+"""Shared Git worktree helpers: NUL-delimited porcelain parser (fathers#283) and scoped `.git/worktrees/<admin>`
+pruner (fathers#300).
 
-Used by both Spawnfather and Lanefather so lock/prunable reasons containing blank lines (`\\n\\n`) and paths
-containing spaces, quotes, UTF-8 or newlines parse identically across tools.
+Used by Spawnfather, Lanefather, and `tools/prepush.py` so lock/prunable reasons, non-UTF-8 or weird paths, symlink
+and FIFO guards, and isolation invariants behave identically across tools.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+import errno
+import os
+from pathlib import Path
+import shutil
+import stat
 
 PORCELAIN_Z_ARGS: tuple[str, ...] = ("-c", "core.quotePath=false", "worktree", "list", "--porcelain", "-z")
 
@@ -87,3 +94,161 @@ def parse_worktree_porcelain_z(text: str) -> list[PorcelainWorktree]:
 
     flush()
     return found
+
+
+WorktreeAdminPredicate = Callable[[str, str], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class PrunedWorktreeAdmin:
+    """One stale `.git/worktrees/<admin_name>` entry matched (and removed unless `dry_run=True`)."""
+
+    admin_name: str
+    admin_dir: Path
+    worktree_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorktreeAdminPruneError:
+    """An `OSError` raised while removing a matched stale `.git/worktrees/<admin_name>` entry."""
+
+    admin_name: str
+    admin_dir: Path
+    worktree_path: str
+    error: OSError
+
+
+@dataclass(frozen=True, slots=True)
+class WorktreeAdminPruneResult:
+    """Outcome of `prune_worktree_admin_entries`."""
+
+    pruned: tuple[PrunedWorktreeAdmin, ...] = ()
+    errors: tuple[WorktreeAdminPruneError, ...] = ()
+
+
+def _confirmed_absent(path: str | os.PathLike[str]) -> bool:
+    """True only when `os.lstat` confirms `ENOENT` or `ENOTDIR`; other `OSError`s (`EACCES`, `EIO`, `ELOOP`) fail
+    closed so unreadable or circular-symlink paths are never treated as missing."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        return exc.errno in (errno.ENOENT, errno.ENOTDIR)
+    return False
+
+
+def prune_worktree_admin_entries(
+    common_dir: str | os.PathLike[str],
+    predicate: WorktreeAdminPredicate,
+    *,
+    dry_run: bool = False,
+) -> WorktreeAdminPruneResult:
+    """Inspect `<common_dir>/worktrees/*` and remove stale admin entries matched by `predicate`.
+
+    Never follows symlinked `worktrees/` or `<admin>` directories, honours dangling-symlink `locked` markers,
+    reads `gitdir` only when it is a regular file (`lstat` + `S_ISREG`), preserves `symlink/..` segments for
+    kernel traversal, and evaluates `predicate(admin_name, wt_path)` before `os.lstat(wt_path)` so unrelated
+    external mounts and `ELOOP` loops are never probed.
+    """
+    worktrees_dir = Path(common_dir) / "worktrees"
+    if worktrees_dir.is_symlink() or not worktrees_dir.is_dir():
+        return WorktreeAdminPruneResult()
+    try:
+        entries = sorted(worktrees_dir.iterdir())
+    except OSError:
+        return WorktreeAdminPruneResult()
+
+    pruned: list[PrunedWorktreeAdmin] = []
+    errors: list[WorktreeAdminPruneError] = []
+    for admin_dir in entries:
+        if admin_dir.is_symlink() or not admin_dir.is_dir():
+            continue
+        if not _confirmed_absent(admin_dir / "locked"):
+            continue
+        gitdir_file = admin_dir / "gitdir"
+        try:
+            st = os.lstat(gitdir_file)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            raw_gitdir = os.fsdecode(gitdir_file.read_bytes()).rstrip("\r\n")
+        except OSError:
+            continue
+        if not raw_gitdir or "\n" in raw_gitdir or "\r" in raw_gitdir or "\x00" in raw_gitdir:
+            continue
+        gitdir_path = Path(raw_gitdir) if os.path.isabs(raw_gitdir) else (admin_dir / raw_gitdir)
+        if gitdir_path.name != ".git" or gitdir_path.parent.name in ("", ".", ".."):
+            continue
+        wt_path = os.fsdecode(gitdir_path.parent)
+        if not predicate(admin_dir.name, wt_path):
+            continue
+        if not _confirmed_absent(wt_path):
+            continue
+        if not dry_run:
+            try:
+                shutil.rmtree(admin_dir)
+            except OSError as exc:
+                if not _confirmed_absent(admin_dir):
+                    errors.append(WorktreeAdminPruneError(admin_dir.name, admin_dir, wt_path, exc))
+                    continue
+        pruned.append(PrunedWorktreeAdmin(admin_dir.name, admin_dir, wt_path))
+    return WorktreeAdminPruneResult(pruned=tuple(pruned), errors=tuple(errors))
+
+
+def _build_target_matchers(*target_paths: str | os.PathLike[str]) -> tuple[set[str], set[str]]:
+    names: set[str] = set()
+    candidates: set[str] = set()
+    for target_path in target_paths:
+        raw = os.fsdecode(target_path)
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.name in ("", ".", ".."):
+            continue
+        names.add(p.name)
+        p_str = os.fsdecode(p)
+        candidates.add(p_str)
+        try:
+            real_parent = os.path.realpath(os.fsdecode(p.parent))
+        except OSError:
+            continue
+        candidates.add(os.path.join(real_parent, p.name))
+    return names, candidates
+
+
+def _predicate_from_matchers(names: set[str], candidates: set[str]) -> WorktreeAdminPredicate:
+    def _matches(_admin_name: str, wt_path: str) -> bool:
+        wt_p = Path(wt_path)
+        if wt_p.name not in names:
+            return False
+        if wt_path in candidates:
+            return True
+        try:
+            real_parent = os.path.realpath(os.fsdecode(wt_p.parent))
+        except OSError:
+            return False
+        return os.path.join(real_parent, wt_p.name) in candidates
+
+    return _matches
+
+
+def worktree_target_predicate(*target_paths: str | os.PathLike[str]) -> WorktreeAdminPredicate:
+    """Return a `WorktreeAdminPredicate` matching only admin entries whose worktree path equals one of `target_paths`.
+
+    Uses a pure-string basename gate before `realpath` so unrelated `ELOOP` or external entries incur zero syscalls.
+    """
+    names, candidates = _build_target_matchers(*target_paths)
+    return _predicate_from_matchers(names, candidates)
+
+
+def prune_worktree_admin_for_paths(
+    common_dir: str | os.PathLike[str],
+    *target_paths: str | os.PathLike[str],
+    dry_run: bool = False,
+) -> WorktreeAdminPruneResult:
+    """Remove stale `.git/worktrees/<admin>` entries pointing to any of `target_paths`."""
+    names, candidates = _build_target_matchers(*target_paths)
+    if not candidates:
+        return WorktreeAdminPruneResult()
+    return prune_worktree_admin_entries(common_dir, _predicate_from_matchers(names, candidates), dry_run=dry_run)

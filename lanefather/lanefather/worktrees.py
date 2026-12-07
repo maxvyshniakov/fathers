@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 from typing import Any
@@ -25,6 +24,7 @@ from fathers_common.reviews import (
     review_checkout_glob,
     review_checkout_name,
 )
+from fathers_common.worktrees import prune_worktree_admin_for_paths
 
 from . import config, review_record, state
 from .errors import LaneError
@@ -192,41 +192,8 @@ def linked_worktree_paths(worktree: Any) -> set[str]:
 
 def _prune_admin_entry(common: str, *target_paths: str | Path) -> None:
     """Remove only the `.git/worktrees/<entry>` admin dir whose `gitdir` points strictly to one of `target_paths`.
-    Never `stat()`s unrelated worktree paths and spares locked entries."""
-    admin_root = Path(common) / "worktrees"
-    if not admin_root.is_dir():
-        return
-    targets: set[str] = set()
-    for target_path in target_paths:
-        raw = os.fsdecode(target_path)
-        if not raw:
-            continue
-        targets.add(os.path.normpath(raw))
-        targets.add(os.path.join(os.path.realpath(os.path.dirname(raw)), os.path.basename(raw)))
-    if not targets:
-        return
-    try:
-        entries = list(admin_root.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        if os.path.lexists(entry / "locked"):
-            continue
-        gitdir_file = entry / "gitdir"
-        try:
-            st = os.lstat(gitdir_file)
-        except OSError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        try:
-            recorded = os.fsdecode(gitdir_file.read_bytes()).strip()
-        except OSError:
-            continue
-        if not recorded:
-            continue
-        if os.path.normpath(os.path.dirname(recorded)) in targets:
-            shutil.rmtree(entry, ignore_errors=True)
+    Never `stat()`s unrelated worktree paths and spares locked or live entries."""
+    prune_worktree_admin_for_paths(common, *target_paths)
 
 
 def remove_checkout(worktree: Any, path: Path) -> None:

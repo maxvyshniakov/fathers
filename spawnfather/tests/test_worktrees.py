@@ -3,6 +3,7 @@ that keep one (dirty, unique commits, ignored files, a nested repository, a proc
 the owner's end, and the sweep's pass over unowned worktrees with its dry run and `git worktree prune`."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import sys
 import time
 from typing import Any
 import unittest
+from unittest import mock
 
 from support import ROOT, Case, eventcheck
 
@@ -870,6 +872,128 @@ class SweepTests(WorktreeCase):
         self.assertTrue((admin_root / "claude-missing").is_dir(), "known=False must protect .claude/worktrees/*")
         self.assertTrue(sym_admin.is_dir(), "symlinked gitdir must not be pruned")
         self.assertTrue(dotdot_admin.is_dir(), "live symlink/.. external worktree must not be pruned")
+
+    def test_prune_stale_worktrees_guards_dangling_lock_non_utf8_eloop_dry_run_and_rmtree_error(self) -> None:
+        """fathers#300: dangling-symlink locked, non-UTF-8 gitdir, ELOOP external entry (0 lexists probes),
+        dry_run/live report parity, and rmtree failure -> notes parity."""
+        managed_root = self.repo / ".codex" / "worktrees"
+        managed_root.mkdir(parents=True, exist_ok=True)
+        admin_root = self.repo / ".git" / "worktrees"
+        admin_root.mkdir(parents=True, exist_ok=True)
+
+        # Dangling-symlink locked entry under managed root must be preserved.
+        locked_admin = admin_root / "01-locked"
+        locked_admin.mkdir()
+        (locked_admin / "gitdir").write_text(f"{managed_root / 'gone-locked' / '.git'}\n", encoding="utf-8")
+        (locked_admin / "locked").symlink_to(self.tmp / "missing-lock-target")
+
+        # Non-UTF-8 gitdir entry under external path must be skipped cleanly.
+        non_utf8_admin = admin_root / "02-non-utf8"
+        non_utf8_admin.mkdir()
+        (non_utf8_admin / "gitdir").write_bytes(b"/tmp/wt-\xff/.git\n")
+
+        # Self-referential symlink directory outside managed roots (even containing /.codex/worktrees/):
+        # must never be probed by realpath or lstat.
+        loop_dir = self.tmp / "loop"
+        loop_dir.symlink_to(loop_dir)
+        loop_wt = f"{loop_dir}/.codex/worktrees/ext-wt"
+        loop_admin = admin_root / "03-loop"
+        loop_admin.mkdir()
+        (loop_admin / "gitdir").write_text(f"{loop_wt}/.git\n", encoding="utf-8")
+
+        # Valid stale managed entry + one using '..' under .codex/.
+        stale_admin = admin_root / "04-stale"
+        stale_admin.mkdir()
+        (stale_admin / "gitdir").write_text(f"{managed_root / 'gone-stale' / '.git'}\n", encoding="utf-8")
+        (self.repo / ".codex" / "sub").mkdir(parents=True, exist_ok=True)
+        dotdot_managed = admin_root / "05-dotdot-managed"
+        dotdot_managed.mkdir()
+        (dotdot_managed / "gitdir").write_text(
+            f"{self.repo / '.codex' / 'sub'}/../worktrees/gone-dotdot/.git\n", encoding="utf-8",
+        )
+
+        # Symlinked .claude/worktrees -> offload dir must still protect entries when lanes.known is False.
+        offload_claude = self.tmp / "offload-claude"
+        offload_claude.mkdir()
+        (self.repo / ".claude").mkdir(exist_ok=True)
+        (self.repo / ".claude" / "worktrees").symlink_to(offload_claude)
+        claude_offload_admin = admin_root / "06-claude-offload"
+        claude_offload_admin.mkdir()
+        (claude_offload_admin / "gitdir").write_text(f"{offload_claude / 'gone-lane' / '.git'}\n", encoding="utf-8")
+
+        probed_lstat: list[str] = []
+        probed_realpath: list[str] = []
+        real_lstat = os.lstat
+        real_realpath = os.path.realpath
+
+        def spy_lstat(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            *,
+            dir_fd: int | None = None,
+        ) -> os.stat_result:
+            probed_lstat.append(os.fsdecode(path))
+            return real_lstat(path, dir_fd=dir_fd)
+
+        def spy_realpath(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> str:
+            text = os.fsdecode(path)
+            probed_realpath.append(text)
+            return real_realpath(text)
+
+        unknown_lanes = worktrees.Lanes([], known=False)
+        with mock.patch("os.lstat", side_effect=spy_lstat), mock.patch("os.path.realpath", side_effect=spy_realpath):
+            unknown_pruned, _ = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+                str(self.repo), str(self.repo / ".git"), {}, unknown_lanes, dry_run=True,
+            )
+        self.assertEqual(
+            [
+                f"{self.repo}: Removing worktrees/04-stale: gitdir file points to non-existent location",
+                f"{self.repo}: Removing worktrees/05-dotdot-managed: gitdir file points to non-existent location",
+            ],
+            unknown_pruned,
+        )
+        self.assertFalse(any(str(loop_dir) in p for p in probed_lstat))
+        self.assertFalse(any(str(loop_dir) in p for p in probed_realpath))
+
+        lanes = worktrees.Lanes([], known=True)
+        dry_pruned, dry_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+            str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=True,
+        )
+        expected_lines = [
+            f"{self.repo}: Removing worktrees/04-stale: gitdir file points to non-existent location",
+            f"{self.repo}: Removing worktrees/05-dotdot-managed: gitdir file points to non-existent location",
+            f"{self.repo}: Removing worktrees/06-claude-offload: gitdir file points to non-existent location",
+        ]
+        self.assertEqual(expected_lines, dry_pruned)
+        self.assertEqual([], dry_notes)
+        self.assertTrue(stale_admin.is_dir(), "dry_run must not remove admin dir")
+
+        boom = PermissionError(errno.EACCES, "denied")
+        with mock.patch("shutil.rmtree", side_effect=boom):
+            err_pruned, err_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+                str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=False,
+            )
+        self.assertEqual([], err_pruned)
+        self.assertEqual(
+            [
+                f"{self.repo}: cannot prune worktrees/04-stale: {boom}",
+                f"{self.repo}: cannot prune worktrees/05-dotdot-managed: {boom}",
+                f"{self.repo}: cannot prune worktrees/06-claude-offload: {boom}",
+            ],
+            err_notes,
+        )
+        self.assertTrue(stale_admin.is_dir())
+
+        live_pruned, live_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+            str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=False,
+        )
+        self.assertEqual(dry_pruned, live_pruned)
+        self.assertEqual([], live_notes)
+        self.assertFalse(stale_admin.exists())
+        self.assertFalse(dotdot_managed.exists())
+        self.assertFalse(claude_offload_admin.exists())
+        self.assertTrue(locked_admin.is_dir())
+        self.assertTrue(non_utf8_admin.is_dir())
+        self.assertTrue(loop_admin.is_dir())
 
 
 if __name__ == "__main__":
