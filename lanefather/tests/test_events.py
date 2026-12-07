@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import pathlib
+import shutil
 import sys
 import tempfile
 from typing import Any
@@ -84,6 +85,7 @@ class WriterTests(unittest.TestCase):
     def setUp(self):
         from lanefather import state
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="lanefather-events-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.log = self.tmp / "events.jsonl"
         patched = mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(self.log)})
         patched.start()
@@ -143,6 +145,7 @@ class WriterTests(unittest.TestCase):
 
     def test_journal_override_appends_the_entry_and_writes_the_warn_ledger_line(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="lanefather-override-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         record: dict[str, Any] = {"id": "x"}
         entry = journal.override("land", record, "urgent", ["a", "b"], directory=directory)
         self.assertEqual(record["overrides"], [entry])
@@ -154,6 +157,27 @@ class WriterTests(unittest.TestCase):
         lines = [line.split(" ", 1)[1] for line in (directory / "ledger.log").read_text().splitlines()]
         self.assertEqual(lines, ["override land x: urgent (a; b)", "override land x onto dev unreviewed: why (no review)",
                                  "override done x: gone (c)"])
+
+    def test_claims_clear_caches_resets_all_five_caches(self):
+        from lanefather import claims
+
+        claims.expand_braces("a/{b,c}.py")
+        claims.segments_overlap(("a",), ("a",))
+        claims.paths_overlap(("a", "**"), ("a", "b"))
+        claims._head_kinds[("/tmp/fake", "a")] = "blob"  # pyright: ignore[reportPrivateUsage]
+        claims._merge_attrs[("/tmp/fake", "a")] = "union"  # pyright: ignore[reportPrivateUsage]
+        self.assertGreater(claims.expand_braces.cache_info().currsize, 0)
+        self.assertGreater(claims.segments_overlap.cache_info().currsize, 0)
+        self.assertGreater(claims.paths_overlap.cache_info().currsize, 0)
+        self.assertTrue(claims._head_kinds)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(claims._merge_attrs)  # pyright: ignore[reportPrivateUsage]
+
+        claims.clear_caches()
+        self.assertEqual(claims.expand_braces.cache_info().currsize, 0)
+        self.assertEqual(claims.segments_overlap.cache_info().currsize, 0)
+        self.assertEqual(claims.paths_overlap.cache_info().currsize, 0)
+        self.assertEqual(claims._head_kinds, {})  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(claims._merge_attrs, {})  # pyright: ignore[reportPrivateUsage]
 
 
 if __name__ == "__main__":

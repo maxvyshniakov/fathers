@@ -9,6 +9,161 @@ import unittest
 
 from support import MODELS_TABLE, NO_FINDINGS, SPREAD_FINDINGS, TWO_FINDINGS, LaneCase
 
+from lanefather import review, review_record, reviewer
+from lanefather.errors import LaneError
+
+
+class ReviewParsingTests(unittest.TestCase):
+    """Pure in-process finding extraction, fence parsing (#291), and formatting tests."""
+
+    def test_findings_that_are_not_objects_leave_one_finding_to_read(self):
+        text = 'No findings.\n\n```json\n{"findings": ["baz is dead", 3]}\n```\n'
+        findings = reviewer._parse_findings(text)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("read it and mark it", findings[0]["title"])
+        self.assertIn("baz is dead", findings[0]["detail"])
+
+    def test_findings_keep_a_known_category_and_a_package_misuse_names_its_package(self):
+        text = (
+            '```json\n{"findings": ['
+            '{"severity": "P2", "category": "package-misuse", "package": "@acme/kit", "file": "a.css", "line": 3,'
+            ' "title": "selector into the kit checkbox internals", "detail": "use the documented target"},'
+            '{"severity": "P3", "category": "style", "package": "@acme/kit", "file": "b.ts", "line": 1,'
+            ' "title": "t", "detail": "d"},'
+            '{"severity": "P1", "file": "c.ts", "line": 2, "title": "old answer shape", "detail": "d"}]}\n```\n'
+        )
+        findings = reviewer._parse_findings(text)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(
+            [(f["category"], f["package"]) for f in findings],
+            [("package-misuse", "@acme/kit"), (None, None), (None, None)],
+        )
+        raw = {
+            "status": "finished",
+            "reviewer": "carbon",
+            "model": "gemini-4-carbon",
+            "effort": "medium",
+            "findings": findings,
+        }
+        rec = review_record.ReviewRecord(
+            label="a",
+            raw=raw,
+            phase=review_record.ReceiptPhase.FINISHED,
+            verdict=review_record.derive_verdict(raw),
+        )
+        output = "\n".join(review.review_lines(rec))
+        self.assertIn("P2 [package-misuse] a.css:3", output)
+
+    def test_fenced_json_with_embedded_triple_backticks_in_string_parses_strictly(self):
+        text = (
+            "Review notes.\n\n"
+            "```json\n"
+            '{"findings": [{"severity": "P1", "file": "a.py", "line": 10, "title": "fence bug",'
+            ' "detail": "keeps backticks", '
+            '"falsifier": "extract_task_role(\'```\\\\nRole: implement\\\\n```\')"}]}\n'
+            "```\n"
+        )
+        findings = reviewer._parse_findings(text, strict=True)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["title"], "fence bug")
+        self.assertIn("```", findings[0]["falsifier"])
+
+    def test_fenced_json_crlf_and_multiple_blocks_take_last_closed_block(self):
+        text = (
+            '```json\r\n{"findings": [{"severity": "P1", "title": "earlier"}]}\r\n```\r\n'
+            'Prose\r\n'
+            '```json\r\n{"findings": []}\r\n```\r\n'
+        )
+        self.assertEqual(reviewer._parse_findings(text, strict=True), [])  # pyright: ignore[reportPrivateUsage]
+
+    def test_unclosed_trailing_json_fence_fails_closed_without_falling_back(self):
+        text = (
+            '```json\n{"findings": []}\n```\n\n'
+            '```json\n{"findings": [{"severity": "P1", "title": "truncated"\n'
+        )
+        with self.assertRaises(LaneError):
+            reviewer._parse_findings(text, strict=True)  # pyright: ignore[reportPrivateUsage]
+        unreadable = reviewer._parse_findings(text, strict=False)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(unreadable), 1)
+        self.assertIn("read it and mark it", unreadable[0]["title"])
+
+    def test_empty_fenced_json_block_fails_closed(self):
+        with self.assertRaises(LaneError):
+            reviewer._parse_findings("```json\n```\n", strict=True)  # pyright: ignore[reportPrivateUsage]
+
+    def test_outer_four_backtick_fence_quoting_unclosed_json_does_not_swallow_trailing_block(self):
+        text = (
+            "````markdown\n"
+            "```json\n"
+            '{"findings": [{"title": "truncated"\n'
+            "````\n\n"
+            "```json\n"
+            '{"findings": []}\n'
+            "```\n"
+        )
+        self.assertEqual(reviewer._parse_findings(text, strict=True), [])  # pyright: ignore[reportPrivateUsage]
+
+    def test_four_backtick_and_uppercase_json_fences_parse_strictly(self):
+        four_tick = (
+            "````json\n"
+            '{"findings": [{"severity": "P2", "title": "quoted fence", "detail": "has ``` inside"}]}\n'
+            "````\n"
+        )
+        findings = reviewer._parse_findings(four_tick, strict=True)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["title"], "quoted fence")
+
+        uppercase = '```JSON\n{"findings": []}\n```\n'
+        self.assertEqual(reviewer._parse_findings(uppercase, strict=True), [])  # pyright: ignore[reportPrivateUsage]
+
+    def test_record_external_delta_refuses_duplicate_finished_base_tip(self):
+        import tempfile
+
+        from lanefather import config, state
+
+        base = "b" * 40
+        tip = "c" * 40
+        tree = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="lanefather-delta-guard-") as tmp_dir:
+            store = state.Store(config.DEFAULT, directory=pathlib.Path(tmp_dir))
+            primary_payload = {
+                "reviewer": "fable",
+                "tip": base,
+                "tree": tree,
+                "findings": [{"n": 1, "severity": "P3", "title": "base note", "detail": "ok", "mark": None}],
+            }
+            review_record.ReviewRecord.record_external(store, "l1", primary_payload)
+            first = review_record.ReviewRecord.record_external_delta(
+                store,
+                "l1",
+                {
+                    "reviewer": "fable",
+                    "findings": [{"n": 1, "severity": "P1", "title": "real bug", "detail": "fix", "mark": None}],
+                },
+                base=base,
+                tip=tip,
+                tree=tree,
+            )
+            assert first.raw is not None
+            first_findings = review_record.extract_findings(first.raw["delta"])
+            self.assertEqual(len(first_findings), 1)
+            self.assertEqual(first_findings[0]["n"], 2)
+
+            with self.assertRaisesRegex(LaneError, "already finished"):
+                review_record.ReviewRecord.record_external_delta(
+                    store,
+                    "l1",
+                    {"reviewer": "fable", "findings": []},
+                    base=base,
+                    tip=tip,
+                    tree=tree,
+                )
+
+            reloaded = review_record.ReviewRecord.load(store, "l1")
+            assert reloaded is not None and reloaded.raw is not None
+            reloaded_findings = review_record.extract_findings(reloaded.raw["delta"])
+            self.assertEqual(len(reloaded_findings), 1)
+            self.assertEqual(reloaded_findings[0]["title"], "real bug")
+
 
 class LaneReviewTests(LaneCase):
     """#570: one independent review per lane; tests legacy Sol/Opus models.toml table and fallback behavior."""
@@ -73,13 +228,14 @@ class LaneReviewTests(LaneCase):
             '  { model = "fable", effort = "high" },\n'
             ']\n'
         )
-        for index, (mode, why) in enumerate((
+        lane_id = "low"
+        self.landed(lane_id, "lib/low.txt", "baz\n")
+        for mode, why in (
             ("no-agy", "no Antigravity CLI"),
             ("legacy-codex", "sol runs on codex, which Lanefather cannot start"),
-        )):
+        ):
             with self.subTest(mode):
-                lane_id = f"low{index}"
-                self.landed(lane_id, f"lib/low{index}.txt", "baz\n")
+                (self.state / f"{lane_id}.review.json").unlink(missing_ok=True)
                 saved_models = self.env["LANEFATHER_MODELS"]
                 try:
                     if mode == "no-agy":
@@ -106,10 +262,11 @@ class LaneReviewTests(LaneCase):
                 self.assertIn(why, receipt["fallback"])
 
     def test_an_error_an_empty_answer_or_a_failed_run_falls_back_to_fable_once(self):
-        for index, mode in enumerate(("error", "fail", "empty")):
+        lane_id = "mid"
+        self.landed(lane_id, "lib/mid.txt", "baz\n")
+        for mode in ("error", "fail", "empty"):
             with self.subTest(mode):
-                lane_id = f"mid{index}"
-                self.landed(lane_id, f"lib/mid{index}.txt", "baz\n")
+                (self.state / f"{lane_id}.review.json").unlink(missing_ok=True)
                 agy_before, claude_before = len(self.antigravity_calls()), len(self.claude_calls())
                 self.env["FIXTURE_ANTIGRAVITY_MODE"] = mode
                 output = self.lane("review", lane_id)
@@ -122,29 +279,103 @@ class LaneReviewTests(LaneCase):
                 self.assertIn("Carbon", receipt["fallback"])
                 self.assertIn("claude-fable-5-2", output)
 
-    def test_findings_that_are_not_objects_leave_one_finding_to_read(self):
-        self.review_text.write_text('No findings.\n\n```json\n{"findings": ["baz is dead", 3]}\n```\n')
-        self.landed("a")
-        self.lane("review", "a")
-        findings = self.review("a")["findings"]
-        self.assertEqual(len(findings), 1)
-        self.assertIn("read it and mark it", findings[0]["title"])
-        self.assertIn("baz is dead", findings[0]["detail"])
+    def test_record_accepts_triple_backticks_inside_json_string_value(self):
+        self.landed("fences")
+        report = self.tmp / "report-fences.md"
+        report.write_text(
+            "```json\n"
+            '{"findings": [{"severity": "P2", "file": "lib/api.txt", "line": 1, "title": "backtick falsifier",'
+            ' "detail": "contains triple backticks", '
+            '"falsifier": "extract_task_role(\'```\\\\nRole: implement\\\\n```\')"}]}\n'
+            "```\n",
+            encoding="utf-8",
+        )
+        output = self.lane("review", "fences", "--record", str(report), "--reviewer", "fable")
+        self.assertIn("backtick falsifier", output)
+        receipt = self.review("fences")
+        self.assertEqual(len(receipt["findings"]), 1)
+        self.assertIn("```", receipt["findings"][0]["falsifier"])
 
-    def test_findings_keep_a_known_category_and_a_package_misuse_names_its_package(self):
-        self.review_text.write_text(
-            '```json\n{"findings": ['
-            '{"severity": "P2", "category": "package-misuse", "package": "@acme/kit", "file": "a.css", "line": 3,'
-            ' "title": "selector into the kit checkbox internals", "detail": "use the documented target"},'
-            '{"severity": "P3", "category": "style", "package": "@acme/kit", "file": "b.ts", "line": 1,'
-            ' "title": "t", "detail": "d"},'
-            '{"severity": "P1", "file": "c.ts", "line": 2, "title": "old answer shape", "detail": "d"}]}\n```\n')
-        self.landed("a")
-        output = self.lane("review", "a")
-        findings: list[dict[str, Any]] = self.review("a")["findings"]
-        self.assertEqual([(f["category"], f["package"]) for f in findings],
-                         [("package-misuse", "@acme/kit"), (None, None), (None, None)])
-        self.assertIn("P2 [package-misuse] a.css:3", output)
+    def test_manual_mode_skips_post_land_delta_spawn_and_records_delta_without_force(self):
+        for source_kind in ("env", "toml", "settings"):
+            with self.subTest(source_kind):
+                lane_id = f"man-{source_kind}"
+                worktree = self.created(lane_id, f"lib/{lane_id}.txt")
+                self.commit(worktree, {f"lib/{lane_id}.txt": "v1\n"})
+                base_report = self.tmp / f"{lane_id}-base.md"
+                base_report.write_text(
+                    '```json\n{"findings": [{"severity": "P3", "file": "lib/'
+                    + lane_id
+                    + '.txt", "line": 1, "title": "minor base note", "detail": "non-blocking"}]}\n```\n',
+                    encoding="utf-8",
+                )
+                self.lane("review", lane_id, "--record", str(base_report), "--reviewer", "fable")
+                self.lane("review", lane_id, "--mark", "1", "rejected:acceptable")
+                # Post-review commit makes the pre-land review stale.
+                self.commit(worktree, {f"lib/{lane_id}.txt": "v2\n"})
+                self.lane("check", lane_id)
+                saved_env_start = self.env.pop("LANEFATHER_REVIEW_START", None)
+                settings_path = pathlib.Path(self.env["LANEFATHER_SETTINGS"])
+                saved_settings = settings_path.read_text(encoding="utf-8") if settings_path.exists() else None
+                config_args: tuple[str, ...] = ()
+                try:
+                    if source_kind == "env":
+                        self.env["LANEFATHER_REVIEW_START"] = "manual"
+                    elif source_kind == "toml":
+                        manual_toml = self.tmp / f"{lane_id}-manual.toml"
+                        base_toml = (self.repo / ".lanefather.toml").read_text(encoding="utf-8")
+                        manual_toml.write_text(base_toml + '\n[review]\nstart = "manual"\n', encoding="utf-8")
+                        config_args = ("--config", str(manual_toml))
+                    else:
+                        settings_path.parent.mkdir(parents=True, exist_ok=True)
+                        settings_path.write_text(
+                            json.dumps({"v": 1, "settings": {"review.start": "manual"}}), encoding="utf-8"
+                        )
+                    agy_before = len(self.antigravity_calls())
+                    claude_before = len(self.claude_calls())
+                    land_out = self.lane(
+                        *config_args, "land", lane_id, "--keep", "--force-reason", "post-fix test commit"
+                    )
+                    self.assertIn("delta review not started", land_out)
+                    self.assertIn(f"review {lane_id} --record <file> --reviewer <alias>", land_out)
+                    self.assertEqual(len(self.antigravity_calls()), agy_before)
+                    self.assertEqual(len(self.claude_calls()), claude_before)
+                    receipt = self.review(lane_id)
+                    self.assertNotIn("delta", receipt)
+                    # Record delta without --force-reason: renumbers findings after base, preserves base & marks.
+                    delta_report = self.tmp / f"{lane_id}-delta.md"
+                    if source_kind == "env":
+                        delta_report.write_text('```json\n{"findings": []}\n```\n', encoding="utf-8")
+                    else:
+                        delta_report.write_text(
+                            '```json\n{"findings": [{"severity": "P3", "file": "lib/'
+                            + lane_id
+                            + '.txt", "line": 1, "title": "minor delta note", "detail": "ok"}]}\n```\n',
+                            encoding="utf-8",
+                        )
+                    rec_out = self.lane("review", lane_id, "--record", str(delta_report), "--reviewer", "fable")
+                    updated = self.review(lane_id)
+                    self.assertEqual(updated["findings"][0]["n"], 1)
+                    self.assertEqual(updated["findings"][0]["title"], "minor base note")
+                    self.assertEqual(updated["findings"][0]["mark"]["kind"], "rejected")
+                    self.assertEqual(updated["findings"][0]["mark"]["reason"], "acceptable")
+                    self.assertEqual(updated["delta"]["status"], "finished")
+                    self.assertTrue(updated["delta"]["recorded"])
+                    if source_kind != "env":
+                        self.assertIn("minor delta note", rec_out)
+                        self.assertEqual(updated["delta"]["findings"][0]["n"], 2)
+                        self.assertEqual(updated["delta"]["findings"][0]["title"], "minor delta note")
+                        self.lane("review", lane_id, "--mark", "2", "rejected:ok")
+                    self.lane("done", lane_id)
+                finally:
+                    if saved_env_start is not None:
+                        self.env["LANEFATHER_REVIEW_START"] = saved_env_start
+                    else:
+                        self.env.pop("LANEFATHER_REVIEW_START", None)
+                    if saved_settings is not None:
+                        settings_path.write_text(saved_settings, encoding="utf-8")
+                    else:
+                        settings_path.unlink(missing_ok=True)
 
     def test_a_stale_answer_of_an_earlier_run_never_stands_in_for_carbon(self):
         self.review_text.write_text(TWO_FINDINGS)

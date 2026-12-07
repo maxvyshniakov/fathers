@@ -13,7 +13,7 @@ import unittest.mock
 
 from support import FIXTURE_CONFIG
 
-from lanefather import config, lifetimes, promote, reviewer, slots, state, verify
+from lanefather import config, lifetimes, promote, reviewer, settings, slots, state, verify
 from lanefather.errors import LaneError
 
 
@@ -153,10 +153,62 @@ class ConfigTests(ConfigCase):
                             ('[promote]\nafer = ["x"]\n', "[promote] has unknown keys afer"),
                             ('projcet = "x"\n', "has unknown keys projcet"),
                             ('[[promote.install]]\nname = "i"\nargv = ["x"]\nenvv = {}\n',
-                             "[promote.install] has unknown keys envv")):
+                             "[promote.install] has unknown keys envv"),
+                            ('[review]\nstart = "always"\n', "[review] start must be 'auto' or 'manual'"),
+                            ('[review]\nstart = 1\n', "[review] start must be 'auto' or 'manual'"),
+                            ('[review]\nstart = ""\n', "[review] start must be 'auto' or 'manual'")):
             with self.subTest(text), self.assertRaises(LaneError) as raised:
                 self.use(text)
             self.assertIn(words, str(raised.exception))
+
+    def test_review_start_in_toml_overrides_saved_settings_and_is_read_only(self):
+        os.environ["LANEFATHER_SETTINGS"] = str(self.tmp / "settings.json")
+        manual_cfg = self.use('[review]\nstart = "manual"\n')
+        doc = settings.document(manual_cfg)
+        review_rows = {
+            item["key"]: item
+            for section in doc["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+        }
+        row = review_rows["review.start"]
+        self.assertEqual(row["value"], "manual")
+        self.assertEqual(row["source"], f"{config.CONFIG_NAME} [review] start")
+        self.assertFalse(row["writable"])
+
+        with self.assertRaises(settings.SettingError) as raised:
+            settings.knob_for("review.start", manual_cfg)
+        self.assertEqual(raised.exception.code, settings.READ_ONLY)
+        self.assertIn(f"{config.CONFIG_NAME} [review] start", str(raised.exception))
+
+        # Environment variable still takes precedence over [review] start in .lanefather.toml.
+        os.environ["LANEFATHER_REVIEW_START"] = "auto"
+        env_doc = settings.document(manual_cfg)
+        env_row = next(
+            item
+            for section in env_doc["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+            if item["key"] == "review.start"
+        )
+        self.assertEqual(env_row["value"], "auto")
+        self.assertEqual(env_row["source"], "env LANEFATHER_REVIEW_START")
+        self.assertFalse(env_row["writable"])
+
+        # Without [review] start or env, the setting remains writable.
+        del os.environ["LANEFATHER_REVIEW_START"]
+        default_cfg = self.use("")
+        default_row = next(
+            item
+            for section in settings.document(default_cfg)["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+            if item["key"] == "review.start"
+        )
+        self.assertEqual(default_row["value"], "auto")
+        self.assertEqual(default_row["source"], "default")
+        self.assertTrue(default_row["writable"])
+        self.assertEqual(settings.knob_for("review.start", default_cfg).key, "review.start")
 
     def test_gc_patterns_default_to_agent_lane_claude_and_codex_worktrees(self):
         default = config.Config()

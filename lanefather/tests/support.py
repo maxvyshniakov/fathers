@@ -627,6 +627,52 @@ def project(repo: pathlib.Path) -> Iterator[Any]:
 
 
 _TEMPLATE: list[pathlib.Path] = []
+_TEMPLATE_INTEGRATED: list[pathlib.Path] = []
+_TEMPLATE_BIN: list[pathlib.Path] = []
+
+
+def _fast_shebang() -> str:
+    """Use `sys.executable -S` (skipping site.py/.pth scanning) when the interpreter path has no whitespace."""
+    if sys.executable and not any(ch.isspace() for ch in sys.executable):
+        return f"#!{sys.executable} -S\n"
+    return "#!/usr/bin/env python3\n"
+
+
+def _with_fast_shebang(text: str) -> str:
+    if text.startswith("#!/usr/bin/env python3\n"):
+        return _fast_shebang() + text[len("#!/usr/bin/env python3\n"):]
+    return text
+
+
+def _template_bin() -> pathlib.Path:
+    """Process-cached read-only directory of stand-in executables symlinked into each test's `bin/`."""
+    if _TEMPLATE_BIN:
+        return _TEMPLATE_BIN[0]
+    root = pathlib.Path(tempfile.mkdtemp(prefix="lane-bin-")) / "bin"
+    atexit.register(shutil.rmtree, root.parent, True)
+    root.mkdir()
+    scripts: dict[str, str] = {
+        "gh": FAKE_GH,
+        "codex": FAKE_CODEX,
+        "claude": FAKE_CLAUDE,
+        "agy": FAKE_ANTIGRAVITY,
+        "antigravity": FAKE_ANTIGRAVITY,
+        "slotfather": (FIXTURES / "slotfather").read_text(encoding="utf-8"),
+        "spawnfather": (FIXTURES / "spawnfather").read_text(encoding="utf-8"),
+    }
+    for name, text in scripts.items():
+        stub = root / name
+        stub.write_text(_with_fast_shebang(text), encoding="utf-8")
+        stub.chmod(0o555)
+    _TEMPLATE_BIN.append(root)
+    return root
+
+
+def _link_stubs(dest_bin: pathlib.Path, names: tuple[str, ...]) -> None:
+    src_bin = _template_bin()
+    dest_bin.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        os.symlink(src_bin / name, dest_bin / name)
 
 
 def template_repository() -> pathlib.Path:
@@ -650,7 +696,7 @@ def template_repository() -> pathlib.Path:
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-    (repo / "verify.sh").write_text(FAKE_VERIFY)
+    (repo / "verify.sh").write_text(_with_fast_shebang(FAKE_VERIFY))
     (repo / "verify.sh").chmod(0o755)
     # The real stamp tooling, which verify.py runs after a green full gate.
     for name in ("tools/verified-tree.sh", "tools/verified-tree-ledger.py"):
@@ -659,6 +705,37 @@ def template_repository() -> pathlib.Path:
     git("commit", "-qm", "base")
     _TEMPLATE.append(repo)
     return repo
+
+
+def _template_integrated_repository() -> pathlib.Path:
+    """Template repository with the `integrate/q` worktree pre-created once per test process."""
+    if _TEMPLATE_INTEGRATED:
+        return _TEMPLATE_INTEGRATED[0]
+    repo = pathlib.Path(tempfile.mkdtemp(prefix="lane-template-int-")) / "straylight"
+    atexit.register(shutil.rmtree, repo.parent, True)
+    shutil.copytree(template_repository(), repo, symlinks=True)
+    integration = repo / ".claude" / "worktrees" / "integrate-q"
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "integrate/q", str(integration)],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        env=environment,
+    )
+    _TEMPLATE_INTEGRATED.append(repo)
+    return repo
+
+
+def copy_integrated_repository(dest: pathlib.Path) -> pathlib.Path:
+    """Copy the pre-built integrated template repository to `dest` and retarget its two worktree pointer files."""
+    shutil.copytree(_template_integrated_repository(), dest, symlinks=True)
+    dest_real = dest.resolve()
+    integration = dest_real / ".claude" / "worktrees" / "integrate-q"
+    admin = dest_real / ".git" / "worktrees" / "integrate-q"
+    (integration / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "gitdir").write_text(f"{integration / '.git'}\n", encoding="utf-8")
+    return dest / ".claude" / "worktrees" / "integrate-q"
 
 
 class InProcessTimeout(Exception):
@@ -691,7 +768,7 @@ def run_in_process_streams(argv: list[str], cwd: Any, env: dict[str, str],
             os.chdir(cwd)
             os.dup2(outputs[0].fileno(), 1)
             os.dup2(outputs[1].fileno(), 2)
-            claims._head_kinds.clear()  # pyright: ignore[reportPrivateUsage]
+            claims.clear_caches()
             try:
                 code = cli.main(argv)
             except SystemExit as error:
@@ -717,6 +794,7 @@ def run_in_process_streams(argv: list[str], cwd: Any, env: dict[str, str],
             os.environ.clear()
             os.environ.update(saved_env)
             sys.path[:] = saved_path
+            claims.clear_caches()
             # A project hook's sibling modules come from that test's scratch repository: none stays cached for the next.
             for name in set(sys.modules) - saved_modules:
                 origin = str(getattr(sys.modules[name], "__file__", None) or "")
@@ -756,13 +834,14 @@ class ScratchCase(unittest.TestCase):
     process_cli = False
 
     def setUp(self) -> None:
+        from lanefather import claims
+
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="lane-scratch-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(claims.clear_caches)
         self.state = self.tmp / "state" / "lanes"
         self.events = self.tmp / "machine" / "events.jsonl"
-        (self.tmp / "bin").mkdir()
-        shutil.copy2(FIXTURES / "slotfather", self.tmp / "bin" / "slotfather")
-        shutil.copy2(FIXTURES / "spawnfather", self.tmp / "bin" / "spawnfather")
+        _link_stubs(self.tmp / "bin", ("slotfather", "spawnfather"))
         self.env: dict[str, str] = {
             k: v for k, v in os.environ.items()
             if not k.startswith(("STRAYLIGHT_", "LANEFATHER_", "SLOTFATHER_", "GIT_", "FIXTURE_",
@@ -813,8 +892,11 @@ class ScratchCase(unittest.TestCase):
 
 class LaneCase(unittest.TestCase):
     def setUp(self):
+        from lanefather import claims
+
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="lane-tool-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(claims.clear_caches)
         self.repo = self.tmp / "straylight"
         self.state = self.tmp / "state" / "lanes"
         self.cache = self.tmp / "cache"
@@ -822,22 +904,13 @@ class LaneCase(unittest.TestCase):
         self.verify_log.touch()
         self.comments = self.tmp / "comments.json"
         self.comments.write_text(json.dumps([{"body": "RED -> GREEN", "createdAt": "2999-01-01T00:00:00Z"}]))
+        # The reviewers (#570, fathers#201), slotfather (#619), and spawnfather (fathers#171) are read-only
+        # stand-ins symlinked from `_template_bin()` first on PATH; no real model runs.
+        _link_stubs(
+            self.tmp / "bin",
+            ("gh", "codex", "claude", "agy", "antigravity", "slotfather", "spawnfather"),
+        )
         gh = self.tmp / "bin" / "gh"
-        gh.parent.mkdir()
-        gh.write_text(FAKE_GH)
-        gh.chmod(0o755)
-        # The reviewers (#570, fathers#201) are stand-ins first on PATH; no real model runs. An empty CODEX_HOME keeps the
-        # ChatGPT app's CLI (CODEX_CLI_PATH in ~/.codex/config.toml) out of the tests.
-        for name, text in (("codex", FAKE_CODEX), ("claude", FAKE_CLAUDE), ("agy", FAKE_ANTIGRAVITY),
-                           ("antigravity", FAKE_ANTIGRAVITY)):
-            stub = self.tmp / "bin" / name
-            stub.write_text(text)
-            stub.chmod(0o755)
-        # The stand-in slotfather (#619): no test reaches the machine's queue; it reports 4 free slots. The stand-in
-        # spawnfather (fathers#171) owns and removes the lanes' worktrees and folders without reading the process
-        # table; test_spawnfather_contract.py runs the real one.
-        shutil.copy2(FIXTURES / "slotfather", self.tmp / "bin" / "slotfather")
-        shutil.copy2(FIXTURES / "spawnfather", self.tmp / "bin" / "spawnfather")
         (self.tmp / "codex-home").mkdir()
         self.review_text = self.tmp / "review.md"
         self.review_text.write_text(NO_FINDINGS)
@@ -869,11 +942,8 @@ class LaneCase(unittest.TestCase):
                         FAKE_SLOTFATHER_LOG=str(self.tmp / "slotfather.log"),
                         FAKE_SPAWNFATHER_LOG=str(self.tmp / "spawnfather.log"),
                         FRICTION_JOURNAL="off")
-        # The base repository is built once per test process and copied for each test (fathers#95): a copy is a
-        # fraction of git init, the fixture files and a commit.
-        shutil.copytree(template_repository(), self.repo, symlinks=True)
-        self.integration = self.repo / ".claude" / "worktrees" / "integrate-q"
-        self.git(self.repo, "worktree", "add", "-q", "-b", "integrate/q", str(self.integration))
+        # The base repository + integrate-q worktree are built once per test process and copied (fathers#95, #288).
+        self.integration = copy_integrated_repository(self.repo)
 
     # Helpers
 

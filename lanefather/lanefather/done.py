@@ -613,7 +613,6 @@ def remove(record: Record, store: state.Store, spawnfather: lifetimes.Spawnfathe
     for path in reaped.removed:
         freed += sizes.get(path, 0)
         removed.append(path)
-    git(main, "worktree", "prune")
     holdings = (holding,) if isinstance(holding, str) else tuple(h for h in (holding or ()) if h)
     for branch in branches:
         if not git_ok(main, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch):

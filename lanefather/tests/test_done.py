@@ -640,6 +640,85 @@ class PostMergeSmokeLifecycleTests(LaneCase):
             self.assertEqual(store.load("e2")["post_merge"]["status"], "red")
             self.assertEqual(postmerge.live_phase(store.load("e2")), (postmerge.PostMergePhase.RED, "red"))
 
+    def test_done_and_smoke_checkout_preserve_broken_symlink_and_missing_external_worktrees(self) -> None:
+        """fathers#286: neither `done` nor `smoke_checkout` runs repo-wide `git worktree prune`; broken-symlink and
+        unlocked missing external worktrees keep their `.git/worktrees/*` admin entries while missing `smoke-*` is
+        cleaned up."""
+        import os
+        import shutil
+
+        from lanefather import config, worktrees
+
+        # 1. Create a broken-symlink worktree registered in git.
+        real_target = self.tmp / "sym-real"
+        real_target.mkdir()
+        link_wt = self.tmp / "ext-symlink-wt"
+        os.symlink(real_target, link_wt)
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(link_wt / "wt"), "HEAD")
+        shutil.rmtree(real_target)  # link_wt is now a broken symlink
+
+        # 2. Create an unlocked missing external worktree (simulating an unmounted volume).
+        missing_ext = self.tmp / "ext-missing-wt"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(missing_ext), "HEAD")
+        shutil.rmtree(missing_ext)
+
+        # 3. Create a missing smoke-9 worktree under the managed worktrees root (SHOULD be pruned by smoke_checkout).
+        smoke_missing = self.repo / ".claude" / "worktrees" / "smoke-9"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(smoke_missing), "HEAD")
+        shutil.rmtree(smoke_missing)
+
+        admin_root = self.repo / ".git" / "worktrees"
+        self.assertTrue((admin_root / "wt").is_dir())
+        self.assertTrue((admin_root / "ext-missing-wt").is_dir())
+        self.assertTrue((admin_root / "smoke-9").is_dir())
+
+        # Land and finish a lane via `done`.
+        self._checked("p286", "lib/p286.txt")
+        self.lane("land", "p286", "--keep", "--force-reason", "test")
+        self.lane("done", "p286")
+
+        # Run smoke_checkout directly.
+        cfg = config.load(self.repo / ".lanefather.toml")
+        head_sha = self.git(self.repo, "rev-parse", "HEAD")
+        with worktrees.smoke_checkout(str(self.repo / ".git"), head_sha, cfg) as checkout:
+            self.assertTrue(pathlib.Path(checkout).is_dir())
+
+        # Broken symlink and unlocked missing external worktree admin dirs MUST remain intact; smoke-9 is gone.
+        self.assertTrue((admin_root / "wt").is_dir(), "broken-symlink worktree admin dir was pruned")
+        self.assertTrue((admin_root / "ext-missing-wt").is_dir(), "missing external worktree admin dir was pruned")
+        self.assertFalse((admin_root / "smoke-9").exists(), "stale smoke-9 admin dir should be cleaned up")
+
+    def test_smoke_checkout_skips_broken_symlink_slot_and_preserves_locked_missing_smoke(self) -> None:
+        """fathers#286 review F1: smoke_checkout inspects slot paths with lstat (skipping broken symlinks without
+        creating outside targets) and never prunes locked missing smoke-* admin entries."""
+        import os
+        import shutil
+
+        from lanefather import config, worktrees
+
+        worktrees_dir = self.repo / ".claude" / "worktrees"
+        worktrees_dir.mkdir(parents=True, exist_ok=True)
+        outside_victim = self.tmp / "outside-victim"
+        os.symlink(outside_victim, worktrees_dir / "smoke-0")
+
+        locked_smoke = worktrees_dir / "smoke-9"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(locked_smoke), "HEAD")
+        self.git(self.repo, "worktree", "lock", str(locked_smoke))
+        shutil.rmtree(locked_smoke)
+
+        admin_root = self.repo / ".git" / "worktrees"
+        self.assertTrue((admin_root / "smoke-9").is_dir())
+
+        cfg = config.load(self.repo / ".lanefather.toml")
+        head_sha = self.git(self.repo, "rev-parse", "HEAD")
+        with worktrees.smoke_checkout(str(self.repo / ".git"), head_sha, cfg) as checkout:
+            self.assertEqual(pathlib.Path(checkout).name, "smoke-1")
+            self.assertTrue(pathlib.Path(checkout).is_dir())
+
+        self.assertFalse(outside_victim.exists(), "broken symlink target outside worktrees_root must not be created")
+        self.assertTrue((worktrees_dir / "smoke-0").is_symlink(), "broken symlink slot must remain untouched")
+        self.assertTrue((admin_root / "smoke-9").is_dir(), "locked missing smoke-9 admin dir must be preserved")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,7 +83,7 @@ class Command:
 COMMANDS: dict[str, Command] = {
     "start": Command("register a lane, or activate a planned lane with --create",
                      "<id> --ticket N --claims GLOB... [--ticket N|--partial N...] [--decision URL...] "
-                     "[--spec PATH...] [--specifier PATH|--no-specifier REASON] "
+                     "[--spec PATH...] [--specifier PATH [--specifier-session ID]|--no-specifier REASON] "
                      "[--review none|evidence|full|double] [--gate NAME] "
                      "[--review-decision TEXT] [--review-reason TEXT] [--base REF] [--branch NAME] "
                      "[--after ID...] [--scratch DIR...] [--fix-of ID,ID] [--agent KIND] "
@@ -355,6 +355,8 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
                    help="a spec file the lane answers to, relative to the repository (repeatable)")
     p.add_argument("--specifier", metavar="PATH",
                    help="pre-lane specifier note copied to <scratch>/specifier.md (UTF-8, <= 32 KiB)")
+    p.add_argument("--specifier-session", dest="specifier_session", metavar="ID",
+                   help="session or thread id/URI of the specifier run (stored under specifier.session)")
     p.add_argument("--no-specifier", metavar="REASON",
                    help="waive the pre-lane specifier note with a reason (at least 10 characters)")
     claims_arg = p.add_argument(

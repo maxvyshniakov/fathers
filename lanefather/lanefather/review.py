@@ -611,15 +611,21 @@ def review_lines(
 
 
 def review_start_manual(project: config.Config = config.DEFAULT) -> bool:
-    """LANEFATHER_REVIEW_START when set, else this machine's `review.start` setting."""
+    """LANEFATHER_REVIEW_START when set, else `[review] start`, else this machine's `review.start` setting."""
     found = project.env("REVIEW_START")
-    return found == "manual" if found else settings.value("review.start") == "manual"
+    if found:
+        return found == "manual"
+    if project.review_start is not None:
+        return project.review_start == "manual"
+    return settings.value("review.start") == "manual"
 
 
 def review_start_source(project: config.Config = config.DEFAULT) -> str:
     """What made land skip the review, for its message."""
     if project.env("REVIEW_START"):
         return f"{project.env_names('REVIEW_START')}=manual"
+    if project.review_start == "manual":
+        return f"{config.CONFIG_NAME} [review] start=manual"
     return "lanefather settings review.start=manual"
 
 
@@ -901,7 +907,8 @@ def start_lane_review(store: state.Store, record: Record, *, force_fresh: bool =
             if review_start_manual(store.project):
                 return (
                     f"delta review not started ({review_start_source(store.project)}): "
-                    f"run {store.prog} review {lane_id}"
+                    f"run {store.prog} review {lane_id} or "
+                    f"{store.prog} review {lane_id} --record <file> --reviewer <alias>"
                 )
             started = spawn_delta_review(store, record, verdict.reviewed_tip, verdict.landed_tip)
             delta_raw = started.delta_raw or {}
@@ -1257,6 +1264,97 @@ def _record_external_review(
     return completed
 
 
+def _record_external_delta_review(
+    store: state.Store,
+    record: Record,
+    *,
+    reviewed_tip: str,
+    landed_tip: str,
+    report_path: str | bool,
+    alias: str,
+    given: RecordedVerdict | None = None,
+) -> review_record.ReviewRecord:
+    lane_id = str(record["id"])
+    main = main_checkout(record["common_dir"])
+    tree = git(main, "rev-parse", landed_tip + "^{tree}")
+    given = given or RecordedVerdict()
+    text, findings, meta = _read_external_report(
+        report_path, alias, store.project, expected_tip=landed_tip, expected_tree=tree, given=given,
+    )
+    source_file = str(Path(report_path).resolve()) if isinstance(report_path, str) and report_path else None
+    reviews = store.reviews_dir
+    reviews.mkdir(parents=True, exist_ok=True)
+    output = reviews / f"{lane_id}.delta.md"
+    output.write_text(text, encoding="utf-8")
+    finished_at = journal.now()
+    payload: dict[str, Any] = {
+        **meta,
+        "output": str(output),
+        "source_file": source_file,
+        **given.fields(),
+        "findings": findings,
+        "seconds": 0.0,
+        "fallback": None,
+        "finished": finished_at,
+    }
+    completed = review_record.ReviewRecord.record_external_delta(
+        store,
+        lane_id,
+        payload,
+        base=reviewed_tip,
+        tip=landed_tip,
+        tree=tree,
+        finished=finished_at,
+        record=record,
+    )
+    delta_raw = completed.delta_raw or {}
+    delta_findings = review_record.extract_findings(delta_raw)
+    meta_reviewer = meta.get("reviewer")
+    friction.log_review_findings(
+        delta_findings,
+        label=delta_label(lane_id),
+        tip=landed_tip,
+        main=main,
+        reviewer_name=meta_reviewer if isinstance(meta_reviewer, str) else None,
+        store=store,
+    )
+    counts = " ".join(
+        f"{s.lower()}={sum(1 for f in delta_findings if f.get('severity') == s)}" for s in SEVERITIES
+    )
+    journal.ledger(
+        f"review {lane_id} delta finished reviewer={delta_raw.get('reviewer', '-')} "
+        f"model={delta_raw.get('model', '-')} effort={delta_raw.get('effort', '-')} "
+        f"seconds=0 findings={len(delta_findings)} {counts} (recorded)",
+        kind="review.finished",
+        level="info",
+        lane=record,
+        details={
+            "kind": "delta",
+            "base": reviewed_tip,
+            "tip": landed_tip,
+            "status": "finished",
+            "recorded": True,
+            "source_file": payload["source_file"],
+            **given.fields(),
+            "reviewer": delta_raw.get("reviewer"),
+            "provider": delta_raw.get("provider"),
+            "cli": delta_raw.get("cli"),
+            "model": delta_raw.get("model"),
+            "effort": delta_raw.get("effort"),
+            "options": delta_raw.get("options"),
+            "seconds": 0.0,
+            "findings": len(delta_findings),
+            "severities": {
+                s.lower(): sum(1 for f in delta_findings if f.get("severity") == s) for s in SEVERITIES
+            },
+            "fallback": None,
+            "error": None,
+        },
+        store=store,
+    )
+    return completed
+
+
 def _report_audit_findings(
     store: state.Store,
     record: Record,
@@ -1468,6 +1566,28 @@ def record_lane_review(args: Any, store: state.Store) -> int:
         or elsewhere
     )
     if isinstance(verdict, review_record.Stale) and not args.force_reason:
+        if lifecycle.landed(record) and _can_delta_review(record, verdict.reviewed_tip, verdict.landed_tip):
+            if isinstance(verdict.delta, review_record.Running) and verdict.delta.pid != os.getpid():
+                raise LaneError(
+                    f"review refused: delta review for lane {args.id} is already running (pid {verdict.delta.pid})"
+                )
+            completed = _record_external_delta_review(
+                store,
+                record,
+                reviewed_tip=verdict.reviewed_tip,
+                landed_tip=verdict.landed_tip,
+                report_path=args.record,
+                alias=str(alias),
+                given=given,
+            )
+            print("\n".join(review_lines(completed, record=record, prog=store.prog)))
+            double_ok = (
+                eff_cls != "double"
+                or review_class.double_review_problem(completed.raw, label=args.id, prog=store.prog) is None
+            )
+            if completed.allows_promote and double_ok:
+                done.settle_lane(store, args.id, mode=postmerge.CompletionMode.AUTO_AFTER_REVIEW)
+            return 0
         # The same rule as a review lanefather ran (fathers#256): replacing a review of an older tip is logged.
         raise LaneError(f"review refused: lane {args.id}'s {existing.summary(prog=store.prog)[1]}; record the review "
                         f"of the current tip with {store.prog} review {args.id} --record ... --force-reason <why>")

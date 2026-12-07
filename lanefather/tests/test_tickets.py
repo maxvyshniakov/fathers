@@ -71,7 +71,9 @@ class TicketCase(LaneCase):
     def setUp(self):
         super().setUp()
         gh = self.tmp / "bin" / "gh"
+        gh.unlink(missing_ok=True)
         gh.write_text(FAKE_TICKETS_GH)
+        gh.chmod(0o755)
         # gh is found on PATH, as in a project's shell.
         del self.env["LANEFATHER_GH"]
         self.gh_state = self.tmp / "tickets.json"

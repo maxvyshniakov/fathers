@@ -41,6 +41,7 @@ class AdmissionWireTests(ScratchCase):
         cfg = self.write(self.tmp, ".lanefather.toml", FIXTURE_CONFIG + '\n[admission]\nprovider="slotfather"\n')
         self.env["LANEFATHER_CONFIG"] = str(cfg)
         binary = self.tmp / "bin" / "slotfather"
+        binary.unlink(missing_ok=True)
         binary.write_text(script or PROVIDER_SCRIPT)
         binary.chmod(0o755)
 
@@ -144,6 +145,7 @@ class AdmissionTests(LaneCase):
         path = self.integration / ".lanefather.toml"
         path.write_text(path.read_text() + '\n[admission]\nprovider="slotfather"\n')
         binary = self.tmp / "bin" / "slotfather"
+        binary.unlink(missing_ok=True)
         binary.write_text(script or PROVIDER_SCRIPT)
         binary.chmod(0o755)
 
@@ -289,7 +291,9 @@ class AdmissionTests(LaneCase):
             for name, script in scripts.items():
                 with self.subTest(name=name):
                     binary = self.tmp / "bin" / "slotfather"
+                    binary.unlink(missing_ok=True)
                     binary.write_text("#!/usr/bin/env python3\n" + script + "\n")
+                    binary.chmod(0o755)
                     output = self.lane("start", name, "--ticket", "404", "--base", "integrate/q", "--claims", "src/**",
                                        "--force-reason", "override", ok=False, timeout=10)
                     self.assertIn("lifetime admission unavailable", output)

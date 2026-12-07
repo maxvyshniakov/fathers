@@ -195,6 +195,12 @@ def row(knob: Knob, values: dict[str, Any], rev: str, project: config.Config | N
             found["value"] = parse(knob, env[1], environment=True)
         except SettingError as error:
             found.update(value=env[1], error=str(error))
+    elif knob.key == "review.start" and project is not None and project.review_start is not None:
+        found.update(
+            value=project.review_start,
+            source=f"{config.CONFIG_NAME} [review] start",
+            writable=False,
+        )
     if knob.key == MIN_DISK:
         # What start applies here, and the derived floor auto stands for (fathers#163), for Godfather's row.
         floor = floor_here(project)
@@ -268,6 +274,11 @@ def knob_for(key: str | None, project: config.Config | None = None) -> Knob:
     if env:
         raise SettingError(f"{knob.key} is set by {env[0]} in the environment; unset it to change the saved value",
                            READ_ONLY)
+    if knob.key == "review.start" and project is not None and project.review_start is not None:
+        raise SettingError(
+            f"{knob.key} is set by {config.CONFIG_NAME} [review] start; remove it there to change the saved value",
+            READ_ONLY,
+        )
     return knob
 
 

@@ -17,7 +17,7 @@ import time
 from typing import Any
 import unittest
 
-from support import SPAWNFATHER, TWO_FINDINGS, LaneCase, run_in_process
+from support import SPAWNFATHER, TWO_FINDINGS, LaneCase, copy_integrated_repository, run_in_process
 
 
 @unittest.skipUnless((SPAWNFATHER / "spawnfather" / "cli.py").is_file(), "needs this repository's spawnfather")
@@ -235,11 +235,7 @@ class SpawnfatherContractTests(LaneCase):
 
     def test_two_projects_with_the_same_lane_id_never_cross(self):
         other = self.tmp / "other"
-        subprocess.run(["git", "clone", "-q", str(self.repo), str(other)], check=True, capture_output=True)
-        self.git(other, "config", "user.name", "Lane Test")
-        self.git(other, "config", "user.email", "lane@example.com")
-        other_integration = other / ".claude" / "worktrees" / "integrate-q"
-        self.git(other, "worktree", "add", "-q", "-b", "integrate/q", str(other_integration), "origin/integrate/q")
+        other_integration = copy_integrated_repository(other)
         other_state = self.tmp / "other-state"
         env = {**self.env, "LANEFATHER_STATE": str(other_state)}
         code, output = run_in_process(["start", "a", "--ticket", "404", "--base", "integrate/q", "--claims",
