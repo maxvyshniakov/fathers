@@ -11,6 +11,21 @@ from fathers_common.reviews import candidate_lane_ids_from_review_label, parse_r
 
 from .schema import RequestRecord, as_dict, as_list
 
+T3_THREAD_REF_PREFIX = "t3-thread://"
+
+
+def _extract_thread_id_from_ref(ref: Any) -> str:
+    """Extract the T3 thread ID after the final '/' of a `t3-thread://v2/<ws>/<id>` URI."""
+    if not isinstance(ref, str):
+        return ""
+    stripped = ref.strip()
+    if not stripped.startswith(T3_THREAD_REF_PREFIX):
+        return ""
+    tail = stripped[len(T3_THREAD_REF_PREFIX) :].rstrip("/")
+    if "/" not in tail:
+        return ""
+    return tail.rsplit("/", 1)[-1].strip()
+
 
 @dataclass(frozen=True)
 class LaneMeta:
@@ -21,6 +36,7 @@ class LaneMeta:
     agents: tuple[dict[str, Any], ...]
     review_sessions: tuple[str, ...] = ()
     review_checkouts: tuple[str, ...] = ()
+    specifier_sessions: tuple[str, ...] = ()
 
 
 def _project_from_common_dir(common_dir: str) -> str:
@@ -31,13 +47,20 @@ def _project_from_common_dir(common_dir: str) -> str:
 
 
 def _collect_review_entries(data: dict[str, Any], sessions: list[str], checkouts: list[str]) -> None:
-    """Collect reviewer session IDs and checkout paths from a review receipt (including delta and panel)."""
-    sess = data.get("session")
-    if isinstance(sess, str) and sess.strip():
-        sessions.append(sess.strip())
+    """Collect reviewer session IDs, T3 thread refs, and checkout paths from a review receipt."""
+    for key in ("session", "thread_id"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            sessions.append(val.strip())
+    ref_tid = _extract_thread_id_from_ref(data.get("ref"))
+    if ref_tid:
+        sessions.append(ref_tid)
     co = data.get("checkout")
     if isinstance(co, str) and co.strip():
         checkouts.append(co.strip())
+    recorded = as_dict(data.get("recorded"))
+    if recorded is not None:
+        _collect_review_entries(recorded, sessions, checkouts)
     panel = as_list(data.get("panel"))
     if panel is not None:
         for raw_member in panel:
@@ -154,8 +177,21 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
             )
             project = str(data.get("project") or _project_from_common_dir(str(data.get("common_dir") or "")))
             rev_sessions, rev_checkouts = reviews.get(lane_id, ([], []))
+            spec_sessions: list[str] = []
+            spec_dict = as_dict(data.get("specifier"))
+            if spec_dict is not None:
+                for key in ("session", "session_id", "thread_id"):
+                    val = spec_dict.get(key)
+                    if isinstance(val, str) and val.strip():
+                        stripped_val = val.strip()
+                        ref_tid = _extract_thread_id_from_ref(stripped_val)
+                        spec_sessions.append(ref_tid or stripped_val)
+                spec_ref = _extract_thread_id_from_ref(spec_dict.get("ref"))
+                if spec_ref:
+                    spec_sessions.append(spec_ref)
             unique_sessions = tuple(dict.fromkeys(rev_sessions))
             unique_checkouts = tuple(dict.fromkeys(rev_checkouts))
+            unique_spec_sessions = tuple(dict.fromkeys(spec_sessions))
             found.append(LaneMeta(
                 lane_id=lane_id,
                 project=project,
@@ -164,6 +200,7 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
                 agents=agents,
                 review_sessions=unique_sessions,
                 review_checkouts=unique_checkouts,
+                specifier_sessions=unique_spec_sessions,
             ))
     return found
 
@@ -206,6 +243,9 @@ class LaneIndex:
             for rev_sess in lane.review_sessions:
                 if rev_sess:
                     session_claims.setdefault(rev_sess, {})[lane_key] = lane
+            for spec_sess in lane.specifier_sessions:
+                if spec_sess:
+                    session_claims.setdefault(spec_sess, {})[lane_key] = lane
             if lane.worktree:
                 wt_key = (lane.worktree, lane.project, lane.lane_id)
                 if wt_key not in seen_worktrees:

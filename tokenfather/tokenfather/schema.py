@@ -22,6 +22,7 @@ class ProviderCachePolicy:
     subagent_ttl_seconds: float = LONG_TTL_SECONDS
     short_bucket_ttl_seconds: float = SHORT_TTL_SECONDS
     long_bucket_ttl_seconds: float = LONG_TTL_SECONDS
+    implicit_cache: bool = False
 
 
 DEFAULT_CACHE_POLICY = ProviderCachePolicy()
@@ -261,6 +262,8 @@ def detect_cache_miss(
         if agent_role == "main" and gap_seconds > policy.main_ttl_seconds:
             return True, "resume"
         return True, "wake_after_ttl"
+    if policy.implicit_cache and cache_write_tokens == 0 and gap_seconds is not None and gap_seconds <= ttl:
+        return True, "implicit_eviction"
     return True, "unknown"
 
 

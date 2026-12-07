@@ -61,9 +61,18 @@ PATH_ARG_KEYS = (
     "AbsolutePath",
 )
 HOME_IGNORED_RE = re.compile(
-    r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$))"
+    r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$)|mastack(?:/|$))"
 )
-HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config")
+HOME_IGNORED_REL_PREFIXES = (".t3", ".gemini", ".claude/skills", ".agents", ".config", "mastack")
+READ_ONLY_TOOLS = frozenset({
+    "read_file",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "Read",
+    "Grep",
+    "Glob",
+})
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
@@ -332,6 +341,8 @@ class AntigravityAdapter:
             meta_cwd = ""
         raw_explicit_cwd = cursor.get("explicit_cwd")
         explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
+        if not explicit_cwd and t3_workspace and WORKTREE_PATH_RE.match(t3_workspace):
+            explicit_cwd = t3_workspace
         raw_cursor_cwd = cursor.get("cwd")
         cursor_cwd = raw_cursor_cwd if isinstance(raw_cursor_cwd, str) and raw_cursor_cwd else ""
         cwd = explicit_cwd or t3_workspace or cursor_cwd or meta_cwd
@@ -521,7 +532,8 @@ class AntigravityAdapter:
 
             tools: list[str] = []
             shell_cmds: list[str] = []
-            inferred_cwd = ""
+            write_or_cmd_cwd = ""
+            read_cwd = ""
             truncation_spill_reads = 0
             same_path_rewrites = 0
             headless_ui_calls = 0
@@ -553,23 +565,32 @@ class AntigravityAdapter:
                             if norm_write_path not in written_paths:
                                 written_paths.add(norm_write_path)
                                 written_order.append(norm_write_path)
+                    is_read_only = name in READ_ONLY_TOOLS
                     cmd = args.get("CommandLine") or args.get("command") or ""
                     if isinstance(cmd, str) and cmd:
                         shell_cmds.append(cmd)
-                        if not inferred_cwd:
+                        if not write_or_cmd_cwd:
                             cmd_path = _extract_command_path(cmd)
                             if cmd_path:
-                                inferred_cwd = _infer_repo_root(cmd_path, root_cache)
-                    if not inferred_cwd:
+                                write_or_cmd_cwd = _infer_repo_root(cmd_path, root_cache)
+                    if (is_read_only and not read_cwd) or (not is_read_only and not write_or_cmd_cwd):
                         for arg_key in PATH_ARG_KEYS:
                             val = args.get(arg_key)
                             if isinstance(val, str) and val.startswith("/"):
                                 candidate = _infer_repo_root(val, root_cache)
                                 if candidate:
-                                    inferred_cwd = candidate
+                                    if is_read_only:
+                                        read_cwd = candidate
+                                    else:
+                                        write_or_cmd_cwd = candidate
                                     break
 
-            turn_cwd = inferred_cwd or cwd
+            if write_or_cmd_cwd:
+                turn_cwd = write_or_cmd_cwd
+            elif explicit_cwd:
+                turn_cwd = explicit_cwd
+            else:
+                turn_cwd = read_cwd or cwd
 
             buckets = {"default": cache_write} if cache_write > 0 else {}
             gap_seconds: float | None = None

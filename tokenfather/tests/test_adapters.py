@@ -336,9 +336,9 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual("subagent", r1[0].agent_role)
         self.assertEqual("conv-sub:step:1", r1[0].request_id)
         self.assertEqual("conv-sub:step:2", r2[0].request_id)
-        # 10m gap is within Google's 60m subagent TTL -> honest "unknown" (not Anthropic's 5m TTL).
+        # 10m gap is within Google's 60m subagent TTL with cache_write=0 -> "implicit_eviction".
         self.assertTrue(r2[0].cache_miss)
-        self.assertEqual("unknown", r2[0].cache_miss_reason)
+        self.assertEqual("implicit_eviction", r2[0].cache_miss_reason)
         # 65m gap exceeds Google's 60m subagent TTL -> "wake_after_ttl".
         self.assertTrue(r2[1].cache_miss)
         self.assertEqual("wake_after_ttl", r2[1].cache_miss_reason)

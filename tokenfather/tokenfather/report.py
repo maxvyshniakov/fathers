@@ -33,6 +33,18 @@ def _iso_week(day_str: str) -> str:
     return f"{iso.year}-W{iso.week:02d}"
 
 
+def _is_synthetic_quota_row(rec: RequestRecord) -> bool:
+    """Return True for zero-token `<synthetic>` quota/limit sentinel rows."""
+    return (
+        rec.model == "<synthetic>"
+        and rec.input_tokens == 0
+        and rec.output_tokens == 0
+        and rec.cache_read_tokens == 0
+        and rec.cache_write_tokens == 0
+        and rec.reasoning_tokens == 0
+    )
+
+
 def build_report(
     records: list[RequestRecord],
     pricing: PricingTable,
@@ -77,6 +89,7 @@ def build_report(
     default_priced_models: set[str] = set()
     default_priced_requests = 0
     default_priced_wu = 0.0
+    quota_limit_hits = 0
 
     wait_turns = 0
     wait_by_tool: dict[str, int] = {}
@@ -213,7 +226,9 @@ def build_report(
             unattributed_requests += 1
             unattributed_wu += comp["total"]
 
-        if pricing.uses_default(rec.model):
+        if _is_synthetic_quota_row(rec):
+            quota_limit_hits += 1
+        elif pricing.uses_default(rec.model):
             default_priced_models.add(rec.model or "unknown")
             default_priced_requests += 1
             default_priced_wu += comp["total"]
@@ -428,6 +443,7 @@ def build_report(
             "default_priced_models": default_models_sorted,
             "default_priced_requests": default_priced_requests,
             "default_priced_wu_pct": _pct(default_priced_wu, w_total),
+            "quota_limit_hits": quota_limit_hits,
             "warnings": health_warnings,
         },
     }
@@ -488,12 +504,14 @@ def format_report(report: dict[str, Any]) -> str:
     if "health" in report:
         health = report["health"]
         default_models = ", ".join(health["default_priced_models"]) if health["default_priced_models"] else "none"
+        quota_hits = health.get("quota_limit_hits", 0)
+        quota_suffix = f", quota limit hits: {quota_hits}" if quota_hits else ""
         lines.append(
             f"Health: unattributed {health['unattributed_wu_pct']}% WU "
             f"({health['unattributed_requests']}/{totals['requests']} reqs), "
             f"unknown cache misses {health['unknown_cache_misses']}/{misses['count']} "
             f"({health['unknown_cache_miss_pct']}%), "
-            f"default-priced models: {default_models}"
+            f"default-priced models: {default_models}{quota_suffix}"
         )
         for warning in health["warnings"]:
             lines.append(f"  warning: {warning}")
