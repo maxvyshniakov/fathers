@@ -13,7 +13,7 @@ import unittest.mock
 
 from support import FIXTURE_CONFIG
 
-from lanefather import config, lifetimes, promote, reviewer, settings, slots, state, verify
+from lanefather import config, lifetimes, promote, review, reviewer, settings, slots, state, verify
 from lanefather.errors import LaneError
 
 
@@ -62,6 +62,8 @@ class ConfigTests(ConfigCase):
                           current.cache_depfiles, current.target_label, current.toolchain_name),
                          (("dev", "main"), ".claude/worktrees", (), "", ("debug/*.d", "release/*.d"),
                           "Cargo target", "Rust toolchain"))
+        self.assertEqual(current.specifier, "required")
+        self.assertIsNone(current.review_start)
         self.assertEqual(state.Store(current).prog, "lanefather")
 
     def test_project_policy_keys_override_defaults_and_reject_invalid_values(self):
@@ -205,10 +207,57 @@ class ConfigTests(ConfigCase):
             for item in section["settings"]
             if item["key"] == "review.start"
         )
-        self.assertEqual(default_row["value"], "auto")
+        self.assertEqual(default_row["value"], "manual")
         self.assertEqual(default_row["source"], "default")
         self.assertTrue(default_row["writable"])
+        self.assertTrue(review.review_start_manual(default_cfg))
         self.assertEqual(settings.knob_for("review.start", default_cfg).key, "review.start")
+
+        # [review] start = "auto" overrides the "manual" default and is read-only.
+        auto_cfg = self.use('[review]\nstart = "auto"\n')
+        auto_row = next(
+            item
+            for section in settings.document(auto_cfg)["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+            if item["key"] == "review.start"
+        )
+        self.assertEqual(auto_row["value"], "auto")
+        self.assertEqual(auto_row["source"], f"{config.CONFIG_NAME} [review] start")
+        self.assertFalse(auto_row["writable"])
+        self.assertFalse(review.review_start_manual(auto_cfg))
+
+        # Whitespace-padded " auto " agrees between settings.document and review_start_manual.
+        os.environ["LANEFATHER_REVIEW_START"] = " auto "
+        padded_row = next(
+            item
+            for section in settings.document(manual_cfg)["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+            if item["key"] == "review.start"
+        )
+        self.assertEqual(padded_row["value"], "auto")
+        self.assertEqual(padded_row["source"], "env LANEFATHER_REVIEW_START")
+        self.assertFalse(review.review_start_manual(manual_cfg))
+
+        # Blank env behaves as unset in both settings.document and review_start_manual/source.
+        os.environ["LANEFATHER_REVIEW_START"] = "   "
+        blank_row = next(
+            item
+            for section in settings.document(auto_cfg)["sections"]
+            if section["id"] == "review"
+            for item in section["settings"]
+            if item["key"] == "review.start"
+        )
+        self.assertEqual(blank_row["value"], "auto")
+        self.assertEqual(blank_row["source"], f"{config.CONFIG_NAME} [review] start")
+        self.assertFalse(review.review_start_manual(auto_cfg))
+        self.assertEqual(review.review_start_source(default_cfg), "lanefather settings review.start=manual")
+
+        # Invalid env does not silently override [review] start = "auto" or claim =manual.
+        os.environ["LANEFATHER_REVIEW_START"] = "automatic"
+        self.assertFalse(review.review_start_manual(auto_cfg))
+        self.assertEqual(review.review_start_source(default_cfg), "lanefather settings review.start=manual")
 
     def test_gc_patterns_default_to_agent_lane_claude_and_codex_worktrees(self):
         default = config.Config()

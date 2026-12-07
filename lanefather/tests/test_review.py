@@ -297,7 +297,7 @@ class LaneReviewTests(LaneCase):
         self.assertIn("```", receipt["findings"][0]["falsifier"])
 
     def test_manual_mode_skips_post_land_delta_spawn_and_records_delta_without_force(self):
-        for source_kind in ("env", "toml", "settings"):
+        for source_kind in ("default", "env", "toml", "settings"):
             with self.subTest(source_kind):
                 lane_id = f"man-{source_kind}"
                 worktree = self.created(lane_id, f"lib/{lane_id}.txt")
@@ -319,7 +319,9 @@ class LaneReviewTests(LaneCase):
                 saved_settings = settings_path.read_text(encoding="utf-8") if settings_path.exists() else None
                 config_args: tuple[str, ...] = ()
                 try:
-                    if source_kind == "env":
+                    if source_kind == "default":
+                        settings_path.unlink(missing_ok=True)
+                    elif source_kind == "env":
                         self.env["LANEFATHER_REVIEW_START"] = "manual"
                     elif source_kind == "toml":
                         manual_toml = self.tmp / f"{lane_id}-manual.toml"
@@ -411,7 +413,7 @@ class LaneReviewTests(LaneCase):
     def test_land_starts_the_review_in_the_background_and_keeps_the_lane_until_it_is_marked(self):
         self.review_text.write_text(TWO_FINDINGS)
         hold = self.tmp / "release-review"
-        self.env.update(FIXTURE_REVIEW_HOLD=str(hold), LANEFATHER_REVIEW_START="")
+        self.env.update(FIXTURE_REVIEW_HOLD=str(hold), LANEFATHER_REVIEW_START="auto")
         worktree = self.landed("a")
         receipt = self.review("a")
         self.assertEqual(receipt["status"], "running", "land does not wait for the review")
@@ -432,7 +434,7 @@ class LaneReviewTests(LaneCase):
         self.assertEqual(self.record("a")["status"], "done")
 
     def test_a_docs_only_lane_and_a_fix_lane_get_no_review(self):
-        self.env["LANEFATHER_REVIEW_START"] = ""
+        self.env["LANEFATHER_REVIEW_START"] = "auto"
         worktree = self.landed("docs", "docs/guide.md", "words\n")
         receipt = self.review("docs")
         self.assertEqual(receipt["status"], "exempt")
@@ -782,7 +784,7 @@ class ReviewGateTests(ReviewGateCase):
         self.lane("review", "a")
         main, tip = self.git(self.repo, "rev-parse", "main"), self.tip()
         self.review_text.write_text(TWO_FINDINGS)
-        self.env["LANEFATHER_REVIEW_START"] = ""
+        self.env["LANEFATHER_REVIEW_START"] = "auto"
         output = self.lane("promote", tip, "--ship", "--no-push", "--wait", "0")
         self.assertIn("overall review", output)
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip, "the review does not hold the ship")
@@ -830,7 +832,7 @@ class ReviewFixRoundTests(ReviewGateCase):
         self.landed("a", "lib/api.txt", "foo\nbaz\n")
         self.lane("review", "a")
         main, tip = self.git(self.repo, "rev-parse", "main"), self.tip()
-        self.env.update(LANEFATHER_REVIEW_START="", FIXTURE_ANTIGRAVITY_MODE="fail", FIXTURE_CLAUDE_FAIL="1")
+        self.env.update(LANEFATHER_REVIEW_START="auto", FIXTURE_ANTIGRAVITY_MODE="fail", FIXTURE_CLAUDE_FAIL="1")
         self.ship(tip)
         self.assertEqual(self.wait_review(f"ship-{tip[:12]}")["status"], "failed")
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
@@ -845,7 +847,7 @@ class ReviewFixRoundTests(ReviewGateCase):
         self.lane("review", "a")
         tip = self.tip()
         self.review_text.write_text(TWO_FINDINGS)
-        self.env.update(LANEFATHER_REVIEW_START="", FAKE_GH_FAIL_CREATE="1")
+        self.env.update(LANEFATHER_REVIEW_START="auto", FAKE_GH_FAIL_CREATE="1")
         self.ship(tip)
         receipt = self.wait_review(f"ship-{tip[:12]}")
         self.assertIn("HTTP 502", receipt["issue_error"])
@@ -984,7 +986,6 @@ class ReviewFixRoundTests(ReviewGateCase):
         self.lane("review", "a")
         tip = self.tip()
         del self.env["LANEFATHER_REVIEW_START"]
-        self.lane("settings", "set", "review.start", "manual")
         out = self.lane("promote", tip, "--ship", "--no-push", "--wait", "0")
         self.assertIn("overall review not started (lanefather settings review.start=manual):", out)
         self.assertNotIn("LANEFATHER_REVIEW_START=manual", out)

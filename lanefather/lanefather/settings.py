@@ -10,7 +10,8 @@ Godfather's Settings section reads and writes them through.
 Exit codes: 0 done, 2 invalid, 3 conflict (a stale --revision: the reply is the current settings), 5 read-only.
 
 The knobs, each below the environment, which wins and makes its row read-only:
-  review.start               auto | manual: whether land starts the review in the background (LANEFATHER_REVIEW_START)
+  review.start               manual | auto (default manual): whether land starts the review in the background
+                             (LANEFATHER_REVIEW_START)
   rerun.wait                 seconds a red check's rerun waits for its lease (LANEFATHER_RERUN_WAIT)
   slots.priority.<phase>     project | interactive | normal | batch: this machine's slot priority of a phase, above
                              the project's `[slots.priority]` (LANEFATHER_PRIORITY_<PHASE>, LANEFATHER_PRIORITY)
@@ -69,7 +70,7 @@ def priority_knob(phase: str) -> Knob:
 
 
 KNOBS: tuple[Knob, ...] = (
-    Knob("review.start", "Review start", "choice", "auto", ("REVIEW_START",),
+    Knob("review.start", "Review start", "choice", "manual", ("REVIEW_START",),
          "Whether land starts the lane's review in the background; manual waits for lanefather review ID.",
          (("auto", "Automatic"), ("manual", "Manual"))),
     Knob("rerun.wait", "Rerun waits", "duration", DEFAULT_RERUN_WAIT, ("RERUN_WAIT",),
@@ -172,7 +173,7 @@ def environment(knob: Knob, project: config.Config | None = None) -> tuple[str, 
             # readable, with the environment's own LANEFATHER_ name.
             value = os.environ.get(f"LANEFATHER_{setting}")
             found = (f"LANEFATHER_{setting}", value) if value else None
-        if found and found[1]:
+        if found and found[1].strip():
             return found
     return None
 

@@ -33,7 +33,7 @@
 │    settings     /fake/config/lanefather/settings.json                        │
 │    events       /fake/state/lanefather/events.jsonl                          │
 │    projects     2 registered in /fake/state/lanefather/projects.json         │
-│    Review start              Automatic                                       │
+│    Review start              Manual                                          │
 │    Rerun waits               55m                                             │
 │    check priority            Batch  env LANEFATHER_PRIORITY_CHECK            │
 │    post-merge priority       Project                                         │

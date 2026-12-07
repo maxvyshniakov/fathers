@@ -143,7 +143,7 @@ class Config:
     target_label: str = "Cargo target"
     cache_partitions: str = ""
     cache_depfiles: tuple[str, ...] = ("debug/*.d", "release/*.d")
-    specifier: str = "optional"
+    specifier: str = "required"
     stamp_tool: str = ""
     stamp_file: str = "verified-trees"
     pre_push_hook: str = ".githooks/pre-push"

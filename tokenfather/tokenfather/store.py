@@ -12,6 +12,7 @@ from fathers_common.atomic import atomic_write
 
 from . import events
 from .adapters import ProviderAdapter, default_adapters
+from .adapters.t3 import load_t3_session_aliases
 from .attribution import LaneIndex, discover_lane_dirs, load_lanes
 from .schema import RequestRecord, as_dict, as_list, host_name, nonneg_int, valid_daily_row
 
@@ -243,7 +244,10 @@ class RollupStore:
                 host = host_name()
 
                 discovered_lane_dirs = discover_lane_dirs(root_home, lane_dirs)
-                lane_index = LaneIndex(load_lanes(discovered_lane_dirs))
+                lane_index = LaneIndex(
+                    load_lanes(discovered_lane_dirs),
+                    session_aliases=load_t3_session_aliases(root_home),
+                )
 
                 files_scanned = 0
                 files_updated = 0

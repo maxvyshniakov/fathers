@@ -1005,7 +1005,7 @@ class SectionTests(PanelCase):
         self.assertIn("Saved · Rerun waits 1h", settings.text(idle(), height=60))
         settings.select(("lanefather", "review.start"))
         settings.key("\r", "\r")  # a choice: the next value, then Enter saves it
-        self.assertEqual("manual", self.lane.read()["values"]["review.start"])
+        self.assertEqual("auto", self.lane.read()["values"]["review.start"])
         self.assertEqual([], self.writes(), "Slotfather is not asked")
 
     def test_a_conflict_shows_the_current_value_and_saves_nothing(self) -> None:
@@ -1067,10 +1067,10 @@ class SectionTests(PanelCase):
         before = reads()
         settings.tick(1)
         self.assertEqual(before, reads())
-        self.lane.update(values={"review.start": "manual"})
+        self.lane.update(values={"review.start": "auto"})
         settings.tick(1)
         self.assertEqual(before + 1, reads())
-        self.assertRegex(settings.text(idle(), height=60), r"Review start +Manual")
+        self.assertRegex(settings.text(idle(), height=60), r"Review start +Automatic")
 
 
 class ModelTests(unittest.TestCase):
