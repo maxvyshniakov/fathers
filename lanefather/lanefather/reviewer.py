@@ -68,8 +68,6 @@ class Request:
     subject: str
     base: str
     tip: str
-    # The implementer's model family (anthropic, openai, google) for `not_family`; None when not known.
-    family: str | None = None
     # `review --reviewer` (fathers#155): the reviewers this review must run; () chooses.
     reviewers: tuple[str, ...] = ()
     # `review --overall --paths/--areas` (fathers#155): restrict the diff to matched repo-relative file paths.
@@ -85,16 +83,14 @@ class Answer:
 @dataclass(frozen=True)
 class Model:
     """One review choice: the model's alias in the models file, its id, CLI (claude or antigravity) and effort,
-    its family, `when.not_family`, the choice's `note` for the person reading the review ("same family as the
-    implementer: fresh context only"), its provider option name (`effort`, `thought_level`; the receipt's `options`
-    key, which for Antigravity is Mastack's `thought_level` while `agy` takes `--effort`), and an optional
-    `[cli.antigravity].review` command template."""
+    its family, the choice's optional `note` for the person reading the review, its provider option name (`effort`,
+    `thought_level`; the receipt's `options` key, which for Antigravity is Mastack's `thought_level` while `agy`
+    takes `--effort`), and an optional `[cli.antigravity].review` command template."""
     alias: str
     id: str
     cli: str
     effort: str
     family: str | None = None
-    not_family: bool = False
     note: str | None = None
     option: str | None = None
     review_argv: tuple[str, ...] = ()
@@ -196,7 +192,7 @@ def _resolve_reviewer(spec: str, models: dict[str, Model], choices: list[Model])
     base = (_resolve_reviewer(target, models, choices) if target != raw else None)
     if base is not None:
         return Model(base.alias, base.id, base.cli, effort_override or base.effort,
-                     base.family, base.not_family, base.note, base.option, base.review_argv)
+                     base.family, base.note, base.option, base.review_argv)
 
     if provider_prefix in ("antigravity", "google", "agy") or target.lower().startswith("gemini-"):
         model_id = target if target.lower() not in ("antigravity", "google", "agy") else "gemini-4-neon"
@@ -222,24 +218,22 @@ class Role:
 
 class Conditions:
     """Whether a model may review now, the one evaluation of the single reviewer and every panel member: its CLI,
-    then (unless forced) role's skip reason and `not_family` against a known implementer family."""
+    then (unless forced) `active_families` and role's skip reason."""
 
     def __init__(
         self,
         project: Config,
-        family: str | None,
         role: Role | None,
         active_families: tuple[str, ...] | None = None,
     ):
-        self.project, self.family, self.role = project, family, role
+        self.project, self.role = project, role
         self.active_families = active_families
         self.claude = _claude_cli(project)
         self.antigravity = _antigravity_cli(project)
 
     def reason(self, model: Model, forced: bool = False, panel: bool = False) -> str | None:
-        """Why the model may not review now, or None. A panel member (`panel`) is never kept off for its family
-        (owner decision 2026-11-16, fathers#151: the panel compares reviewers on the same diff): only its CLI and
-        `active_families` count, so role's skip reasons, which include family, are not read for it."""
+        """Why the model may not review now, or None. For a panel member (`panel`), only its CLI and
+        `active_families` count, so role's single-reviewer skip reasons are not read for it."""
         if model.cli == "claude" and not self.claude:
             return f"no claude CLI on PATH ({self.project.env_names('CLAUDE')})"
         if model.cli == "antigravity" and not self.antigravity and not model.review_argv:
@@ -254,8 +248,6 @@ class Conditions:
             return f"family {model.family or 'unknown'} is not in active_families"
         if not panel and self.role is not None and model.alias in self.role.skipped:
             return self.role.skipped[model.alias]
-        if not panel and model.not_family and self.family and model.family == self.family:
-            return f"same family as the implementer ({self.family})"
         return None
 
 
@@ -309,8 +301,8 @@ class Reviewer:
             evidence["forced"] = {"by": "flag", "reviewers": list(request.reviewers)}
         try:
             forced = bool(request.reviewers)
-            role = None if forced else _role(self.project, request.family, evidence)
-            conditions = Conditions(self.project, request.family, role, self.active_families)
+            role = None if forced else _role(self.project, evidence)
+            conditions = Conditions(self.project, role, self.active_families)
             models = dict(self.models)
             if role is not None:
                 models[role.chosen.alias] = role.chosen
@@ -339,8 +331,7 @@ class Reviewer:
     def _panel(self, panel: tuple[str, ...], models: dict[str, Model], ordered: list[Model],
                conditions: Conditions, forced: bool) -> list[Slot]:
         """Each member, or what reviews in its place. A configured member reviews on its first choice whose
-        conditions hold under the panel's family policy (_pick: a member of the implementer's family stays, on the
-        table's choice for that case); one with none (no CLI or inactive family) is replaced by the first
+        conditions hold (_pick); one with none (no CLI or inactive family) is replaced by the first
         candidate (role's choice when role answered), or skipped when that is on the panel already (fathers#151). A
         forced member (`--reviewer`) runs directly, or fails. Each entry's note is its actual reviewer's.
         Unless forced, the members that run share one pool of stand-ins, the candidates not on the panel, in order: a
@@ -363,14 +354,14 @@ class Reviewer:
                 model, why = _pick(self.choices, known, conditions, panel=True)
             entry: dict[str, Any] = {"member": alias, "reviewer": resolved_alias, "status": "pending", "reason": None}
             if why is None and model is not None:
-                slots.append(Slot(_noted(entry, model, conditions.family), [model]))
+                slots.append(Slot(_noted(entry, model), [model]))
                 continue
             taken = set(panel) | {s.entry["reviewer"] for s in slots}
             if forced:
                 entry.update(status="failed", error=why, numbers=[])
             elif stand_in is not None and stand_in.alias not in taken:
                 entry.update(reviewer=stand_in.alias, reason=f"{why}: {stand_in.alias} reviews in its place")
-                slots.append(Slot(_noted(entry, stand_in, conditions.family), [stand_in]))
+                slots.append(Slot(_noted(entry, stand_in), [stand_in]))
                 continue
             else:
                 entry.update(status="skipped", numbers=[],
@@ -425,7 +416,7 @@ class Reviewer:
                     slot.entry.update(reviewer=model.alias, model=model.id, effort=model.effort,
                                       provider=model.provider, cli=model.cli, options=model.options)
                     if slot.entry.get("member"):
-                        _noted(slot.entry, model, request.family)
+                        _noted(slot.entry, model)
                     why = slot.entry.get("fallback") or slot.entry.get("reason")
                     print(f"lane: review {label}: {model.id} {model.effort}"
                           + (f" ({why})" if why else "")
@@ -552,30 +543,26 @@ class Reviewer:
         return Job(_agy_argv(self.antigravity(), model), message, Path(f"{stem}.ndjson"), log, _agy_result), answer
 
 
-def _pick(choices: list[Model], model: Model, conditions: Conditions, panel: bool) -> tuple[Model | None, str | None]:
+def _pick(
+    choices: list[Model], model: Model, conditions: Conditions, panel: bool = False
+) -> tuple[Model | None, str | None]:
     """The model's first review choice whose conditions hold, in the review role's order (the model itself when the
-    role lists it nowhere), and else why its choices do not hold. Under the panel's family policy (owner decision
-    2026-11-16, fathers#151) a second pass drops `not_family`: a member of the implementer's family still reviews,
-    on the first of its choices that holds without that condition, preferring one that asks for nothing about the
-    family (Mastack's same-family Opus) because the first pass takes those."""
+    role lists it nowhere), and else why its choices do not hold."""
     own = [c for c in choices if c.alias == model.alias] or [model]
     why: str | None = None
-    for lenient in (False, True) if panel else (False,):
-        why = None
-        for choice in own:
-            reason = conditions.reason(choice, panel=lenient)
-            if reason is None:
-                return choice, None
-            why = why or reason
+    for choice in own:
+        reason = conditions.reason(choice, panel=panel)
+        if reason is None:
+            return choice, None
+        why = why or reason
     return None, why
 
 
-def _noted(entry: dict[str, Any], model: Model, family: str | None) -> dict[str, Any]:
-    """The entry with the note of the reviewer that actually reviews: a reviewer of the implementer's family gives
-    its choice's note, else "same family as the implementer (F)"; any other reviewer gives none."""
+def _noted(entry: dict[str, Any], model: Model) -> dict[str, Any]:
+    """The entry with the explicit note of the choice that actually reviews, if any."""
     entry.pop("note", None)
-    if family and model.family == family:
-        entry["note"] = model.note or f"same family as the implementer ({family})"
+    if model.note:
+        entry["note"] = model.note
     return entry
 
 
@@ -597,10 +584,10 @@ def _candidates(choices: list[Model], conditions: Conditions, role: Role | None,
                 panel: bool = False) -> tuple[list[Model], list[str]]:
     """The review role's choices whose conditions hold, in order and one per model: role's choice first when role
     answered (it stays authoritative), then the choices after it; and why each choice before the first was skipped
-    (fathers#155). When `role` chose a model whose local CLI cannot run (e.g. `role` evaluated quota/family without
+    (fathers#155). When `role` chose a model whose local CLI cannot run (e.g. `role` evaluated cooldowns/pins without
     checking the reviewer's binary), its reason is recorded in `skipped` and the choices after it in the table take
-    over. Under the panel's family policy (`panel`), a model no choice admits on the strict conditions may
-    still stand in on its own family's choice (_pick), after every model the strict conditions admit."""
+    over. For a panel (`panel`), choices skipped only by single-reviewer `role` reasons may still stand in (_pick),
+    after every model the strict conditions admit."""
     ordered: list[Model] = []
     skipped: list[str] = []
     start = 0
@@ -621,7 +608,7 @@ def _candidates(choices: list[Model], conditions: Conditions, role: Role | None,
         elif not ordered:
             skipped.append(why)
     if panel:
-        for choice in choices[start:]:
+        for choice in choices:
             if not any(c.alias == choice.alias for c in ordered):
                 found, _ = _pick(choices, choice, conditions, panel=True)
                 if found is not None:
@@ -831,10 +818,9 @@ def _models(project: Config) -> tuple[dict[str, Model], list[Model], tuple[str, 
         choices: list[Model] = []
         for choice in data["roles"]["review"]["choices"]:
             base = found[choice["model"]]
-            when: dict[str, Any] = choice.get("when") or {}
             note = choice.get("note")
             choices.append(Model(base.alias, base.id, base.cli, str(choice.get("effort", "medium")),
-                                 base.family, bool(when.get("not_family")), note if isinstance(note, str) else None,
+                                 base.family, note if isinstance(note, str) else None,
                                  base.option, base.review_argv))
         if not choices:
             raise ValueError("the review role lists no choices")
@@ -855,15 +841,14 @@ def _role_command(project: Config) -> tuple[str, Path] | None:
     return (str(command), path) if command.is_file() and os.access(command, os.X_OK) else None
 
 
-def _role(project: Config, family: str | None, evidence: dict[str, Any]) -> Role | None:
-    """`role review [--implementer-family F] --json` (fathers#150): its choice and its skip reasons, also in
-    evidence["role"]; None without the command, or when it gives no choice (evidence["role_error"] says why), so the
-    review role read here decides."""
+def _role(project: Config, evidence: dict[str, Any]) -> Role | None:
+    """`role review --json` (fathers#150): its choice and its skip reasons, also in evidence["role"]; None without
+    the command, or when it gives no choice (evidence["role_error"] says why), so the review role read here decides."""
     found = _role_command(project)
     if found is None:
         return None
     command, models = found
-    argv = [command, "review", *(["--implementer-family", family] if family else []), "--json"]
+    argv = [command, "review", "--json"]
     env = normalize_tmpdir(dict(os.environ, MASTACK_MODELS=str(models)))
     try:
         done = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=ROLE_TIMEOUT,
@@ -887,12 +872,9 @@ def _role(project: Config, family: str | None, evidence: dict[str, Any]) -> Role
     skips = [cast(dict[str, Any], s) for s in raw if isinstance(s, dict)]
     skipped = {str(s.get("model")): str(s.get("reason")) for s in skips if s.get("model") != alias}
     reasons = [str(s.get("reason")) for s in skips]
-    evidence["role"] = {"command": command, "family": family, "chose": alias, "skipped": reasons,
-                        "caution": chosen.get("caution"), "note": chosen.get("note")}
-    if skips or chosen.get("caution"):
-        print(f"lane: review: role review chose {alias}"
-              + (f"; skipped {'; '.join(reasons)}" if skips else "")
-              + (f"; {chosen['caution']}" if chosen.get("caution") else ""), flush=True)
+    evidence["role"] = {"command": command, "chose": alias, "skipped": reasons, "note": chosen.get("note")}
+    if skips:
+        print(f"lane: review: role review chose {alias}; skipped {'; '.join(reasons)}", flush=True)
     note = chosen.get("note")
     cli = _normalize_cli(str(chosen.get("cli") or ""))
     chosen_family = chosen.get("family") if isinstance(chosen.get("family"), str) else CLI_FAMILIES.get(cli)

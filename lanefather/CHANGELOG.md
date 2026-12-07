@@ -432,6 +432,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- Lanefather now invokes `bin/role review --json` without the retired `--implementer-family` flag and retires
+  `when.not_family` cross-family filtering from `lanefather.reviewer` and `lanefather.review`, picking `[roles.review]`
+  choices in order (`fathers#299`).
 - Flipped two policy defaults (`fathers#298`): `[lane] specifier` now defaults to `"required"` (keeping explicit
   `[lane] specifier = "optional"` and `--no-specifier REASON` as opt-outs, with `--fix-of` and `review --fix-lane`
   still exempt), and machine setting `review.start` now defaults to `"manual"` so background reviewers are never
