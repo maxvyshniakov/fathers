@@ -1,6 +1,7 @@
 """Tokenfather's command line against the CLI convention (docs/cli.md, common/cliconvention.py)."""
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 import shutil
@@ -9,9 +10,12 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cliconvention
 from cliconvention import Command
+
+from tokenfather import cli as tokenfather_cli
 
 PACKAGE = Path(__file__).resolve().parents[1]
 
@@ -25,6 +29,7 @@ TOOL = cliconvention.Tool(
         Command("report", json=("--no-collect",)),
         Command("status", json=()),
     ),
+    main=tokenfather_cli.main,
 )
 EXPECTED: dict[str, str] = {}
 
@@ -43,7 +48,7 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
             PYTHONPATH=str(PACKAGE),
             NO_COLOR="1",
         )
-        return cliconvention.Tool(tool.name, tool.argv, tool.commands, environment, str(root))
+        return dataclasses.replace(tool, env=environment, cwd=str(root))
 
 
 if __name__ == "__main__":

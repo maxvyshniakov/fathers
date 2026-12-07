@@ -82,6 +82,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(package("slotfather") | ALWAYS, self.selected(".github/workflows/slotfather.yml"))
         self.assertEqual(package("common") | ALWAYS, self.selected(".github/workflows/common.yml", "install.py"))
         self.assertEqual(ALWAYS, self.selected(".github/workflows/package.yml"))
+        self.assertEqual(ALWAYS, self.selected(".github/workflows/tools.yml"))
 
     def test_documentation_selects_only_the_cheap_root_checks(self) -> None:
         plan = checks.select(["AGENTS.md", "docs/agents/checks.md", "notes/sha-map.md", "LICENSE"])
@@ -559,6 +560,14 @@ class WorkflowTests(unittest.TestCase):
             uncovered_workflow_inputs("slotfather", negated, slotfather_inputs),
         )
 
+    def test_tools_workflow_runs_unfiltered_on_push_and_pull_request(self) -> None:
+        text = (WORKFLOWS / "tools.yml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"(?m)^  push:$")
+        self.assertRegex(text, r"(?m)^  pull_request:$")
+        self.assertEqual({"push": [], "pull_request": []}, parse_workflow_event_paths(text))
+        self.assertIn('python tools/checks.py run "tools"', text)
+        self.assertIn('python tools/checks.py run "test hygiene"', text)
+
 
 RECURSIVE_CHECK_OK_RE = re.compile(r"#[ \t]*recursive-check-ok:[ \t]*\S+")
 COPY_OK_RE = re.compile(r"#[ \t]*copy-ok:[ \t]*\S+")
@@ -567,19 +576,15 @@ SHELL_SLEEP_RE = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?|\.\d+)\b")
 TOKEN_RE = re.compile(r"\w+|\S")
 NEAR_COPY_THRESHOLD = 0.85
 PACKAGE_NAME_RE = re.compile(r"(?i)\b(?:" + "|".join(checks.PACKAGES) + r")\b")
-# Shrink-only ratchet for embedded shell sleeps (0.2s <= s < 30s) in test string literals (fathers#219).
+# Shrink-only ratchet for embedded shell sleeps (0.2s <= s < 30s) in executed test scripts (fathers#219, #289).
 EMBEDDED_SHELL_SLEEP_BASELINE: dict[str, int] = {
-    "spawnfather/tests/test_background.py": 6,
-    "spawnfather/tests/test_browser.py": 1,
     "lanefather/tests/test_checks.py": 1,
-    "slotfather/tests/test_contract.py": 1,
-    "slotfather/tests/test_membership.py": 1,
     "slotfather/tests/test_process_table.py": 1,
     "slotfather/tests/test_session.py": 1,
-    "slotfather/tests/test_sweep.py": 15,
     "slotfather/tests/test_usage.py": 1,
-    "tokenfather/tests/test_adapters.py": 1,
 }
+DATA_ONLY_CALLEES = frozenset({"proc", "Proc", "_replace", "new_request", "markers", "self_matching", "owns_itself"})
+EQUALITY_ASSERTS = frozenset({"assertEqual", "assertNotEqual"})
 
 
 def find_recursive_checks_run_violations(source: str) -> list[str]:
@@ -610,16 +615,208 @@ def find_recursive_checks_run_violations(source: str) -> list[str]:
     return violations
 
 
+def _call_name(call: ast.Call) -> tuple[str | None, str | None]:
+    """(receiver_name_or_none, callee_name) for an ast.Call."""
+    func = call.func
+    if isinstance(func, ast.Name):
+        return None, func.id
+    if isinstance(func, ast.Attribute):
+        recv = func.value.id if isinstance(func.value, ast.Name) else None
+        return recv, func.attr
+    return None, None
+
+
+def _extract_target_names(target: ast.AST) -> set[str] | None:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for elt in target.elts:
+            sub = _extract_target_names(elt)
+            if sub is None:
+                return None
+            names.update(sub)
+        return names or None
+    return None
+
+
+def _is_bool_assert_message(node: ast.AST, call: ast.Call) -> bool:
+    recv, name = _call_name(call)
+    if recv != "self" or name not in ("assertTrue", "assertFalse"):
+        return False
+    if len(call.args) >= 2 and call.args[1] is node:
+        return True
+    return any(kw.arg == "msg" and kw.value is node for kw in call.keywords)
+
+
+def _use_feeds_data_only_call(
+    use: ast.AST,
+    parents: dict[ast.AST, ast.AST],
+    local_call_helpers: set[str],
+) -> bool:
+    child: ast.AST = use
+    cursor = parents.get(use)
+    while cursor is not None:
+        if isinstance(cursor, ast.keyword):
+            child = cursor
+            cursor = parents.get(cursor)
+            continue
+        if isinstance(cursor, ast.Call):
+            if _is_data_only_call(cursor, local_call_helpers):
+                return True
+            arg = child.value if isinstance(child, ast.keyword) else child
+            return _is_bool_assert_message(arg, cursor)
+        if isinstance(cursor, (ast.Tuple, ast.List)):
+            child = cursor
+            cursor = parents.get(cursor)
+            continue
+        return False
+    return False
+
+
+def _for_loop_uses_are_data_only(
+    loop: ast.For,
+    parents: dict[ast.AST, ast.AST],
+    local_call_helpers: set[str],
+) -> bool:
+    target_names = _extract_target_names(loop.target)
+    if not target_names:
+        return False
+    target_uses = [
+        n
+        for stmt in (*loop.body, *loop.orelse)
+        for n in ast.walk(stmt)
+        if isinstance(n, ast.Name) and n.id in target_names and isinstance(n.ctx, ast.Load)
+    ]
+    return bool(target_uses) and all(
+        _use_feeds_data_only_call(t_use, parents, local_call_helpers) for t_use in target_uses
+    )
+
+
+def _is_data_only_call(call: ast.Call, local_call_helpers: set[str]) -> bool:
+    recv, name = _call_name(call)
+    if name in DATA_ONLY_CALLEES:
+        return True
+    if name in EQUALITY_ASSERTS and recv == "self":
+        return True
+    return name == "call" and recv != "subprocess" and "call" in local_call_helpers
+
+
+def _dict_string_keys(node: ast.Dict) -> set[str]:
+    return {k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+
+
+def _is_non_executed_string(
+    node: ast.Constant,
+    parents: dict[ast.AST, ast.AST],
+    local_call_helpers: set[str],
+    tree: ast.AST,
+) -> bool:
+    parent = parents.get(node)
+    # 1. Dict keys, or "command" values inside JSON-fixture dicts containing "type"/"input" (or nested under "input").
+    if isinstance(parent, ast.Dict):
+        if any(key is node for key in parent.keys):
+            return True
+        for key, value in zip(parent.keys, parent.values, strict=False):
+            if value is node and isinstance(key, ast.Constant) and key.value == "command":
+                keys = _dict_string_keys(parent)
+                if "type" in keys or "input" in keys:
+                    return True
+                grand = parents.get(parent)
+                if isinstance(grand, ast.Dict):
+                    grand_keys = _dict_string_keys(grand)
+                    if "type" in grand_keys and any(
+                        isinstance(gk, ast.Constant) and gk.value == "input" and gv is parent
+                        for gk, gv in zip(grand.keys, grand.values, strict=False)
+                    ):
+                        return True
+    # 2. Direct or keyword argument to a provably non-executed constructor / classifier / equality assert.
+    cursor: ast.AST | None = parent
+    while cursor is not None:
+        if isinstance(cursor, ast.keyword):
+            cursor = parents.get(cursor)
+            continue
+        if isinstance(cursor, ast.Call) and _is_data_only_call(cursor, local_call_helpers):
+            return True
+        if isinstance(cursor, (ast.Tuple, ast.List)):
+            cursor = parents.get(cursor)
+            continue
+        break
+    # 3. Assigned to a local variable `x = "...{}..."` whose only uses are `x.format(...)` inside a data-only call,
+    #    or inside a tuple/list `xs = (...)` whose only use is `for item in xs:` feeding a data-only call.
+    assign = parent
+    in_collection = False
+    if isinstance(assign, (ast.Tuple, ast.List)):
+        assign = parents.get(assign)
+        in_collection = True
+    if isinstance(assign, ast.Assign) and len(assign.targets) == 1:
+        target = assign.targets[0]
+        if isinstance(target, ast.Name):
+            var_name = target.id
+            enclosing: ast.AST | None = assign
+            scope_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)
+            while enclosing is not None and not isinstance(enclosing, scope_types):
+                enclosing = parents.get(enclosing)
+            if enclosing is not None:
+                uses = [
+                    n for n in ast.walk(enclosing)
+                    if isinstance(n, ast.Name) and n.id == var_name and isinstance(n.ctx, ast.Load)
+                ]
+                if uses and not in_collection and assign.value is node:
+                    all_data_only = True
+                    for use in uses:
+                        use_parent = parents.get(use)
+                        if (
+                            isinstance(use_parent, ast.Attribute)
+                            and use_parent.attr == "format"
+                            and isinstance(parents.get(use_parent), ast.Call)
+                        ):
+                            fmt_call = parents[use_parent]
+                            outer = parents.get(fmt_call)
+                            if isinstance(outer, ast.keyword):
+                                outer = parents.get(outer)
+                            if isinstance(outer, ast.Call) and _is_data_only_call(outer, local_call_helpers):
+                                continue
+                        all_data_only = False
+                        break
+                    if all_data_only:
+                        return True
+                if (
+                    uses
+                    and in_collection
+                    and assign.value is parent
+                    and all(
+                        isinstance(parents.get(use), ast.For)
+                        and parents[use].iter is use  # type: ignore[attr-defined]
+                        and _for_loop_uses_are_data_only(
+                            parents[use], parents, local_call_helpers  # type: ignore[arg-type]
+                        )
+                        for use in uses
+                    )
+                ):
+                    return True
+    return False
+
+
 def find_embedded_shell_sleeps(source: str) -> list[tuple[int, str]]:
     """String literals in `source` with embedded shell `sleep <0.2..29.9>` without `# sleep-ok: <reason>`."""
     lines = source.splitlines()
     tree = ast.parse(source)
+    parents: dict[ast.AST, ast.AST] = {}
+    local_call_helpers: set[str] = set()
+    for parent in ast.walk(tree):
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.name == "call":
+            local_call_helpers.add("call")
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
             continue
         secs = [float(match.group(1)) for match in SHELL_SLEEP_RE.finditer(node.value)]
         if not any(0.2 <= value < 30.0 for value in secs):
+            continue
+        if _is_non_executed_string(node, parents, local_call_helpers, tree):
             continue
         start = node.lineno
         end = getattr(node, "end_lineno", start) or start
@@ -654,10 +851,8 @@ def find_near_copy_test_files(
             entries.append((pkg, rel_path, tokens, len(tokens), Counter(tokens)))
 
     violations: list[tuple[str, str, float]] = []
-    for index, (pkg_a, path_a, tok_a, len_a, cnt_a) in enumerate(entries):
-        for pkg_b, path_b, tok_b, len_b, cnt_b in entries[index + 1 :]:
-            if pkg_a == pkg_b:
-                continue
+    for index, (_pkg_a, path_a, tok_a, len_a, cnt_a) in enumerate(entries):
+        for _pkg_b, path_b, tok_b, len_b, cnt_b in entries[index + 1 :]:
             total = len_a + len_b
             if total == 0 or 2 * min(len_a, len_b) <= threshold * total:
                 continue
@@ -972,6 +1167,195 @@ class ParallelRunnerTests(unittest.TestCase):
             self.assertEqual(0, code)
             self.assertEqual(["test_a_small.py", "test_b_large.py"], dispatched)
 
+    def test_elastic_workers_scale_up_as_sibling_verify_steps_finish(self) -> None:
+        with mock.patch.object(checks.os, "cpu_count", return_value=10):
+            self.assertEqual(6, checks.max_test_workers({"SLOTFATHER_SLOTS": "2"}))
+            self.assertEqual(8, checks.max_test_workers({"SLOTFATHER_SLOTS": "3"}))
+            self.assertEqual(8, checks.max_test_workers({}))
+            self.assertEqual(3, checks.max_test_workers({"FATHERS_TEST_WORKERS": "3", "SLOTFATHER_SLOTS": "2"}))
+        with mock.patch.object(checks.os, "cpu_count", return_value=4):
+            self.assertEqual(4, checks.max_test_workers({}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            running_dir = root / "running"
+            running_dir.mkdir()
+            for marker in ("0", "1", "2"):
+                (running_dir / marker).write_text("")
+            self.assertEqual(2, checks.target_test_workers(2, 6, str(running_dir)))
+            (running_dir / "2").unlink()
+            self.assertEqual(4, checks.target_test_workers(2, 6, str(running_dir)))
+            (running_dir / "1").unlink()
+            self.assertEqual(6, checks.target_test_workers(2, 6, str(running_dir)))
+            self.assertEqual(6, checks.target_test_workers(2, 6, None))
+
+            # Verify run_unittest_parallel scales concurrency from 2 -> 6 when sibling markers disappear.
+            for idx in range(8):
+                (tests / f"test_{idx:02d}.py").write_text(
+                    "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n"
+                )
+            for marker in ("0", "1", "2"):
+                (running_dir / marker).write_text("")
+
+            import threading
+            lock = threading.Lock()
+            active = 0
+            max_seen = 0
+            started_count = 0
+            gate = threading.Event()
+            reached_six = threading.Event()
+
+            def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal active, max_seen, started_count
+                with lock:
+                    active += 1
+                    started_count += 1
+                    max_seen = max(max_seen, active)
+                    seq = started_count
+                    if active >= 6:
+                        reached_six.set()
+                if seq == 1:
+                    # Drop sibling markers while the first two workers are active -> pool should scale to 6.
+                    (running_dir / "1").unlink(missing_ok=True)
+                    (running_dir / "2").unlink(missing_ok=True)
+                    reached_six.wait(timeout=5.0)
+                    gate.set()
+                else:
+                    gate.wait(timeout=5.0)
+                with lock:
+                    active -= 1
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Ran 1 test in 0.010s\n\nOK\n")
+
+            env = {**os.environ, "FATHERS_VERIFY_RUNNING_DIR": str(running_dir)}
+            with mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                code = checks.run_unittest_parallel(
+                    root, ["-s", "tests", "-p", "test_*.py"], env, workers=2, max_workers=6,
+                    timings_path=root / "timings.json", package="elastic",
+                )
+            self.assertEqual(0, code)
+            self.assertGreaterEqual(max_seen, 6, f"expected scale-up to 6 workers, observed max={max_seen}")
+
+    def test_parallel_runner_fails_and_reaps_leaked_background_child(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            pid_env_file = root / "leaked-env.pid"
+            pid_scrub_file = root / "leaked-scrub.pid"
+            (tests / "test_leak_env.py").write_text(
+                "import pathlib, subprocess, sys, unittest\n"
+                "class LeakEnv(unittest.TestCase):\n"
+                "    def test_leak(self):\n"
+                "        p = subprocess.Popen(\n"
+                "            [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+                "            start_new_session=True,\n"
+                "            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                "        )\n"
+                f"        pathlib.Path({str(pid_env_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+            )
+            (tests / "test_leak_scrubbed.py").write_text(
+                "import pathlib, subprocess, sys, tempfile, unittest\n"
+                "class LeakScrubbed(unittest.TestCase):\n"
+                "    def test_leak(self):\n"
+                "        sub = tempfile.mkdtemp()  # mkdtemp-ok: cleaned by runner file_tmp\n"
+                "        p = subprocess.Popen(\n"
+                "            [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+                "            cwd=sub, env={}, start_new_session=True,\n"
+                "            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                "        )\n"
+                f"        pathlib.Path({str(pid_scrub_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+            )
+
+            def _cleanup_pids() -> None:
+                import contextlib
+                import signal
+                for pf in (pid_env_file, pid_scrub_file):
+                    if pf.exists():
+                        with contextlib.suppress(OSError, ValueError):
+                            os.kill(int(pf.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+
+            self.addCleanup(_cleanup_pids)
+
+            result = self._run_parallel_helper(root, workers=2)
+            self.assertNotEqual(0, result.returncode, result.stderr)
+            pid_env = int(pid_env_file.read_text(encoding="utf-8").strip())
+            pid_scrub = int(pid_scrub_file.read_text(encoding="utf-8").strip())
+            self.assertIn("tests/test_leak_env.py", result.stderr)
+            self.assertIn("tests/test_leak_scrubbed.py", result.stderr)
+            self.assertIn(f"pid={pid_env}", result.stderr)
+            self.assertIn(f"pid={pid_scrub}", result.stderr)
+            for pid in (pid_env, pid_scrub):
+                with self.subTest(pid=pid), self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    def test_stage_b_ignores_preexisting_process_reparented_mid_suite(self) -> None:
+        import contextlib
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            parent = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    (
+                        "import signal, subprocess, sys, threading; "
+                        "child = subprocess.Popen("
+                        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
+                        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                        "print(child.pid, flush=True); "
+                        "stop = threading.Event(); "
+                        "signal.signal(signal.SIGTERM, lambda *_: stop.set()); "
+                        "stop.wait(60)"
+                    ),
+                ],
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert parent.stdout is not None
+            child_pid = int(parent.stdout.readline().strip())
+            parent.stdout.close()
+
+            def _cleanup() -> None:
+                with contextlib.suppress(OSError):
+                    os.kill(child_pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    parent.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    parent.wait(timeout=5)
+
+            self.addCleanup(_cleanup)
+
+            (tests / "test_reparent.py").write_text(
+                "import os, signal, subprocess, threading, unittest\n"
+                "class Reparent(unittest.TestCase):\n"
+                "    def test_reparent_parent_exits(self):\n"
+                f"        os.kill({parent.pid}, signal.SIGTERM)\n"
+                "        for _ in range(100):\n"
+                f"            cmd = ['ps', '-o', 'ppid=', '-p', {str(child_pid)!r}]\n"
+                "            out = subprocess.check_output(cmd, text=True)\n"
+                "            if out.strip() == '1':\n"
+                "                break\n"
+                "            threading.Event().wait(0.02)\n"
+                "        self.assertEqual('1', out.strip())\n"
+            )
+            (tests / "test_peer.py").write_text(
+                "import unittest\nclass Peer(unittest.TestCase):\n    def test_ok(self): pass\n"
+            )
+
+            result = self._run_parallel_helper(root, workers=2)
+            self.assertEqual(0, result.returncode, result.stderr)
+            # Pre-existing process reparented to PID 1 mid-suite must still be alive.
+            os.kill(child_pid, 0)
+
 
 class RepositoryRuleTests(unittest.TestCase):
     """One lint gate for the four packages: the same file, the same pinned tools, the shared Ruff rules."""
@@ -1070,6 +1454,10 @@ class RepositoryRuleTests(unittest.TestCase):
             path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
             for path in checks.discover_test_files(ROOT, ["-s", "common/tests"])[0]
         }
+        files_by_package["tools"] = {
+            path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+            for path in checks.discover_test_files(ROOT, ["-s", "tools", "-p", "test_*.py"])[0]
+        }
 
         violations = find_near_copy_test_files(files_by_package)
         self.assertEqual(
@@ -1084,6 +1472,24 @@ class RepositoryRuleTests(unittest.TestCase):
             "spawnfather": {"spawnfather/tests/test_dup.py": sample_b},
         }
         self.assertEqual(1, len(find_near_copy_test_files(synthetic)))
+        same_pkg = {
+            "slotfather": {
+                "slotfather/tests/test_dup_a.py": sample_a,
+                "slotfather/tests/test_dup_b.py": sample_a,
+            }
+        }
+        self.assertEqual(1, len(find_near_copy_test_files(same_pkg)))
+        self.assertEqual(
+            [],
+            find_near_copy_test_files(
+                {
+                    "slotfather": {
+                        "slotfather/tests/test_dup_a.py": "# copy-ok: intentional sibling\n" + sample_a,
+                        "slotfather/tests/test_dup_b.py": sample_a,
+                    }
+                }
+            ),
+        )
         self.assertEqual(
             1,
             len(
@@ -1121,9 +1527,29 @@ class RepositoryRuleTests(unittest.TestCase):
             over_budget,
             "new embedded shell sleep in test string; use `# sleep-ok: <reason>` if needed",
         )
+        stale = [
+            f"{rel}: {counts.get(rel, 0)} < baseline {base}"
+            for rel, base in sorted(EMBEDDED_SHELL_SLEEP_BASELINE.items())
+            if counts.get(rel, 0) < base
+        ]
+        self.assertEqual([], stale, "shrink EMBEDDED_SHELL_SLEEP_BASELINE when embedded shell sleeps are removed")
         self.assertEqual(1, len(find_embedded_shell_sleeps('cmd = "sleep 1.5"\n')))
         self.assertEqual([], find_embedded_shell_sleeps('cmd = "sleep 1.5"  # sleep-ok: intentional\n'))
         self.assertEqual([], find_embedded_shell_sleeps('cmd = "sleep 600"\n'))
+        self.assertEqual(
+            1,
+            len(
+                find_embedded_shell_sleeps(
+                    "import subprocess, unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_x(self):\n"
+                    '        xs = ("sleep 1.5",)\n'
+                    "        for s in xs:\n"
+                    '            r = subprocess.run(["sh", "-c", s])\n'
+                    "            self.assertEqual(0, r.returncode)\n"
+                )
+            ),
+        )
 
 
 if __name__ == "__main__":

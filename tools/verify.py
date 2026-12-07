@@ -351,6 +351,7 @@ class Reaper:
 @dataclass
 class _Running:
     step: Step
+    index: int
     process: subprocess.Popen[bytes]
     started: float
     deadline: float
@@ -387,6 +388,7 @@ def run(steps: Sequence[Step], *, memory: float = math.inf, keep_going: bool = F
     halted = False
     interrupted: tuple[int, float] | None = None
     groups = Reaper() if reaper else None
+    running_dir = tempfile.mkdtemp(prefix="fathers-verify-running-")
     began = clock()
 
     def write(handle: _Running, text: str) -> None:
@@ -408,18 +410,26 @@ def run(steps: Sequence[Step], *, memory: float = math.inf, keep_going: bool = F
     def start(step: Step, index: int) -> None:
         say(f"  start {step.name} ({clock() - began:.1f}s)")
         now = clock()
+        marker = Path(running_dir) / str(index)
+        with _quiet():
+            marker.touch()
         try:
-            process = subprocess.Popen(step.argv, cwd=step.cwd, env={**environment, "FATHERS_STEP": f"{index}"},
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
+            process = subprocess.Popen(
+                step.argv, cwd=step.cwd,
+                env={**environment, "FATHERS_STEP": f"{index}", "FATHERS_VERIFY_RUNNING_DIR": running_dir},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         except OSError as error:
+            with _quiet():
+                marker.unlink(missing_ok=True)
             say(f"[{step.name}] {error}")
             results.append(Result(step.name, "fail", 0.0))
             if not halted and not keep_going:
                 halt(signal.SIGTERM)
             return
         deadline = now + step.timeout * 60 if step.timeout > 0 else math.inf
-        running[step.name] = _Running(step, process, now, deadline)
+        running[step.name] = _Running(step, index, process, now, deadline)
         if groups:
             groups.add(process.pid)
         threading.Thread(target=read, args=(step.name, process), daemon=True).start()
@@ -437,6 +447,8 @@ def run(steps: Sequence[Step], *, memory: float = math.inf, keep_going: bool = F
 
     def finish(handle: _Running) -> None:
         del running[handle.step.name]
+        with _quiet():
+            (Path(running_dir) / str(handle.index)).unlink(missing_ok=True)
         if groups:
             groups.remove(handle.process.pid)
         passed = handle.code == 0 and not handle.timed_out and not handle.stopped
@@ -503,6 +515,7 @@ def run(steps: Sequence[Step], *, memory: float = math.inf, keep_going: bool = F
                     launch()
     finally:
         _restore(previous)
+        shutil.rmtree(running_dir, ignore_errors=True)
     if groups:
         groups.done()
     for result in results:

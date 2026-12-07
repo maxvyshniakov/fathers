@@ -1,0 +1,46 @@
+name: tools
+
+# Root gate (fathers#289): runs `tools` and `test hygiene` on every push to main and every pull request without a
+# paths filter, so root-only, doc, workflow and hygiene changes are always verified in CI.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tools-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: tools (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: '3.11'
+          - os: ubuntu-latest
+            python: '3.15'
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the pinned development tools
+        run: python -m pip install -r common/requirements-dev.txt
+      - name: Root tools checks
+        run: python tools/checks.py run "tools"
+      - name: Test hygiene
+        run: python tools/checks.py run "test hygiene"

@@ -4,6 +4,7 @@ A case Lanefather fails would be listed in EXPECTED with its ticket; none is.
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 import shutil
@@ -12,9 +13,12 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cliconvention  # common/cliconvention.py
 from cliconvention import Command
+
+from lanefather import cli as lanefather_cli
 
 PACKAGE = Path(__file__).resolve().parents[1]
 
@@ -28,7 +32,7 @@ TOOL = cliconvention.Tool("lanefather", (sys.executable, "-m", "lanefather"), (
     Command("results"), Command("stamp"), Command("stats"), Command("list"), Command("wait"), Command("drop"), Command("park"),
     Command("unpark"), Command("abandon"), Command("recheck"), Command("smoke"), Command("keep"), Command("scope"),
     Command("help"), Command("version", json=()),
-))
+), main=lanefather_cli.main)
 # fathers#175 gave the usage errors the convention's two lines; nothing is expected to fail.
 EXPECTED: dict[str, str] = {}
 
@@ -43,7 +47,7 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
                            LANEFATHER_REGISTRY=str(root / "projects.json"),
                            LANEFATHER_SETTINGS=str(root / "settings.json"), HOME=str(root), PYTHONPATH=str(PACKAGE),
                            GIT_CEILING_DIRECTORIES=str(root.parent), NO_COLOR="1")
-        return cliconvention.Tool(tool.name, tool.argv, tool.commands, environment, str(root))
+        return dataclasses.replace(tool, env=environment, cwd=str(root))
 
 
 if __name__ == "__main__":

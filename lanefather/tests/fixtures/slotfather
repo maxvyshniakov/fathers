@@ -200,8 +200,8 @@ def main(argv):
         if history_file and os.path.exists(history_file):
             with open(history_file, encoding="utf-8") as handle:
                 sys.stdout.write(handle.read())
-            return 0
-    print("usage: fake slotfather run|yield|advise|slots|status|available|capabilities", file=sys.stderr)
+        return 0
+    print("usage: fake slotfather run|yield|advise|slots|status|sweep|available|capabilities|history", file=sys.stderr)
     return 2
 
 

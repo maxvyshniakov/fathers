@@ -28,9 +28,18 @@ class SleepTests(unittest.TestCase):
                 self.assertEqual([1], self.lines(source))
 
     def test_short_computed_and_quoted_sleeps_and_methods_are_not(self) -> None:
-        for source in ("time.sleep(0.19)", "time.sleep(delay)", "clock.sleep(5)", "x.sleep(5)", "s = 'time.sleep(5)'",
+        for source in ("time.sleep(0.19)", "clock.sleep(5)", "x.sleep(5)", "s = 'time.sleep(5)'",
                        "# time.sleep(9)", "time.sleep(0.1); time.sleep(5)", "asleep(5)"):
             with self.subTest(source=source):
+                self.assertEqual([], self.lines(source))
+
+    def test_dynamic_sleeps_are_found_unless_marked(self) -> None:
+        for source in ("time.sleep(delay)", "sleep(x + 1)", "asyncio.sleep(delay=d)", "time.sleep(seconds=s)"):
+            with self.subTest(source=source):
+                self.assertEqual([1], self.lines(source))
+        for source in ("time.sleep(delay)  # sleep-ok: dynamic backoff test",
+                       "# sleep-ok: dynamic\ntime.sleep(delay)"):
+            with self.subTest(marked=source):
                 self.assertEqual([], self.lines(source))
 
     def test_a_reason_on_the_line_or_in_the_comments_above_allows_one(self) -> None:
@@ -107,6 +116,86 @@ class QuotedPathTests(unittest.TestCase):
                 self.assertEqual([], self.lines(source))
 
 
+class EmptyTestFileTests(unittest.TestCase):
+    def test_empty_test_file_is_flagged(self) -> None:
+        for source in ("", '"""Only a docstring."""\nfrom __future__ import annotations\n',
+                       "def helper():\n    return 1\n"):
+            with self.subTest(source=source):
+                found = hygiene.empty_test_file(source)
+                self.assertEqual(1, len(found))
+                self.assertEqual(1, found[0][0])
+
+    def test_files_with_tests_load_tests_or_conformance_pass(self) -> None:
+        for source in (
+            "def test_something():\n    pass\n",
+            "async def test_async():\n    pass\n",
+            "class Case:\n    def test_method(self):\n        pass\n",
+            "def load_tests(loader, tests, pattern):\n    return tests\n",
+            "class CLI(cliconvention.conformance(TOOL)):\n    pass\n",
+            "class CLI(conformance(TOOL)):\n    pass\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual([], hygiene.empty_test_file(source))
+
+
+class UncleanedMkdtempTests(unittest.TestCase):
+    def lines(self, source: str) -> list[int]:
+        return [line for line, _ in hygiene.uncleaned_mkdtemp(source)]
+
+    def test_uncleaned_mkdtemp_is_flagged(self) -> None:
+        for source in (
+            "import tempfile\ndef test_leak():\n    d = tempfile.mkdtemp()\n",
+            "from tempfile import mkdtemp\ndef test_leak():\n    d = mkdtemp(dir=None)\n",
+            "import tempfile\nROOT = tempfile.mkdtemp()\n",
+            (
+                "import tempfile, unittest\n"
+                "LEAK = tempfile.mkdtemp()\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_x(self):\n"
+                "        self.addCleanup(lambda: None)\n"
+            ),
+            (
+                "import tempfile, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    LEAK = tempfile.mkdtemp()\n"
+                "    def test_x(self):\n"
+                "        self.addCleanup(lambda: None)\n"
+            ),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(1, len(self.lines(source)))
+
+    def test_cleaned_managed_or_marked_mkdtemp_passes(self) -> None:
+        for source in (
+            "import tempfile\ndef test_ok():\n    d = tempfile.mkdtemp()  # mkdtemp-ok: intentional\n",
+            "import tempfile\ndef test_ok(root):\n    d = tempfile.mkdtemp(dir=root)\n",
+            "import tempfile, shutil\ndef test_ok():\n    d = tempfile.mkdtemp()\n    shutil.rmtree(d)\n",
+            (
+                "import tempfile\ndef test_ok():\n    d = tempfile.mkdtemp()\n"
+                "    try:\n        pass\n    finally:\n        pass\n"
+            ),
+            (
+                "import tempfile\nclass C:\n    def setUp(self):\n"
+                "        self.d = tempfile.mkdtemp()\n        self.addCleanup(lambda: None)\n"
+            ),
+            (
+                "import tempfile, shutil\nclass C:\n    def setUp(self):\n"
+                "        self.d = tempfile.mkdtemp()\n    def tearDown(self):\n        shutil.rmtree(self.d)\n"
+            ),
+            (
+                "import tempfile, shutil\nclass C:\n    @classmethod\n    def setUpClass(cls):\n"
+                "        cls.d = tempfile.mkdtemp()\n    @classmethod\n"
+                "    def tearDownClass(cls):\n        shutil.rmtree(cls.d)\n"
+            ),
+            (
+                "import atexit, shutil, tempfile\nSCRATCH = tempfile.mkdtemp()\n"
+                "atexit.register(shutil.rmtree, SCRATCH, True)\n"
+            ),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual([], self.lines(source))
+
+
 class FileTests(unittest.TestCase):
     def test_test_files_are_matched_like_repo_kits_globs(self) -> None:
         is_test, excluded = hygiene.matcher(hygiene.TESTS), hygiene.matcher(hygiene.EXCLUDE)
@@ -126,9 +215,11 @@ class FileTests(unittest.TestCase):
             root = Path(folder)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             (root / "pkg/tests/perf").mkdir(parents=True)
-            (root / "pkg/tests/test_a.py").write_text("import time\ntime.sleep(1)\n")
-            (root / "pkg/tests/test_budget.py").write_text("perf_budget('x', 1)\n")
-            (root / "pkg/tests/perf/test_ok.py").write_text("perf_budget('x', 1)\n")
+            (root / "pkg/tests/test_a.py").write_text("import time\ndef test_x():\n    time.sleep(1)\n")
+            (root / "pkg/tests/test_budget.py").write_text("def test_x():\n    perf_budget('x', 1)\n")
+            (root / "pkg/tests/perf/test_ok.py").write_text("def test_x():\n    perf_budget('x', 1)\n")
+            (root / "pkg/tests/test_empty.py").write_text('"""no tests."""\n')
+            (root / "pkg/tests/test_leak.py").write_text("import tempfile\ndef test_x():\n    tempfile.mkdtemp()\n")
             (root / "pkg/tests/fixtures").mkdir()
             (root / "pkg/tests/fixtures/test_skip.py").write_text("import time\ntime.sleep(1)\n")
             (root / "pkg/pkg").mkdir()
@@ -137,15 +228,19 @@ class FileTests(unittest.TestCase):
                                            '"--name-only")\n')
             (root / "pkg/notes.txt").write_text('git("diff", "--name-only")\n')
             findings, unrun, scanned = hygiene.scan(root)
-            self.assertEqual(3, scanned)
+            self.assertEqual(5, scanned)
             self.assertEqual([("git-quoted-paths", "pkg/pkg/diff.py", 2), ("git-quoted-paths", "pkg/tool", 3),
-                              ("fixed-sleep", "pkg/tests/test_a.py", 2)],
+                              ("fixed-sleep", "pkg/tests/test_a.py", 3),
+                              ("empty-test-file", "pkg/tests/test_empty.py", 1),
+                              ("uncleaned-mkdtemp", "pkg/tests/test_leak.py", 3)],
                              [(f.rule, f.file, f.line) for f in findings])
             self.assertEqual(["pkg/tests/test_budget.py"], unrun)
             result = subprocess.run([sys.executable, str(ROOT / "tools/hygiene.py")], cwd=root, capture_output=True,
                                     text=True)
             self.assertEqual(1, result.returncode)
-            self.assertIn("fixed-sleep: pkg/tests/test_a.py:2: time.sleep(1)", result.stderr)
+            self.assertIn("fixed-sleep: pkg/tests/test_a.py:3: time.sleep(1)", result.stderr)
+            self.assertIn("empty-test-file: pkg/tests/test_empty.py:1:", result.stderr)
+            self.assertIn("uncleaned-mkdtemp: pkg/tests/test_leak.py:3: tempfile.mkdtemp()", result.stderr)
             self.assertIn("pkg/tests/test_budget.py states a perf budget", result.stderr)
             self.assertIn("git-quoted-paths: pkg/pkg/diff.py:2: --name-only without -c core.quotePath=false or -z",
                           result.stderr)

@@ -8,15 +8,21 @@ row read-only and a write exit with the tool's read-only code: 4 for Lanefather,
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
 import sys
 from typing import Any
 
-PATH = os.environ.get("FAKE_TOOL_STATE", "")
 READ_ONLY = {"lanefather": 5, "spawnfather": 5, "junkfather": 5}
+
+
+def _state_path() -> str:
+    return os.environ.get("FAKE_TOOL_STATE", "")
 PRIORITY = [{"value": "project", "label": "Project"}, {"value": "interactive", "label": "Interactive"},
             {"value": "normal", "label": "Normal"}, {"value": "batch", "label": "Batch"}]
 SPAWN_ROWS: list[tuple[str, str, str, str, str, Any, dict[str, Any], str, str]] = [
@@ -75,7 +81,7 @@ STATUS = {"lanefather": [("settings", "/fake/config/lanefather/settings.json"),
 
 
 def load() -> dict[str, Any]:
-    with open(PATH, encoding="utf-8") as handle:
+    with open(_state_path(), encoding="utf-8") as handle:
         state = json.load(handle)
     state.setdefault("values", {})
     state.setdefault("environment", {})
@@ -84,10 +90,11 @@ def load() -> dict[str, Any]:
 
 
 def save(state: dict[str, Any]) -> None:
-    pending = PATH + ".pending"
+    path = _state_path()
+    pending = path + ".pending"
     with open(pending, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
-    os.replace(pending, PATH)
+    os.replace(pending, path)
 
 
 def revision(state: dict[str, Any]) -> str:
@@ -158,7 +165,7 @@ def main(argv: list[str]) -> int:
         tag = "spwn" if tool == "spawnfather" else tool[:4]
         return reply({"v": 1, "tool": tool, "version": "0.9.0", "dashboard": {
             "v": 1, "tag": tag, "snapshot": {"argv": ["status", "--json"], "versions": [1], "poll": 5},
-            "events": {"path": os.path.join(os.path.dirname(os.path.abspath(PATH)), f"{tool}.jsonl"),
+            "events": {"path": os.path.join(os.path.dirname(os.path.abspath(_state_path())), f"{tool}.jsonl"),
                        "versions": [1]},
             "settings": {"versions": [1]}}})
     if argv[:1] != ["settings"] or argv[-1:] != ["--json"]:
@@ -197,6 +204,24 @@ def main(argv: list[str]) -> int:
         return reply({"v": 1, "ok": False, "error": str(error), "preview": None}, 2)
     save(state)
     return reply({**document(state), "ok": True, "error": None})
+
+
+def run_in_process(argv: list[str], env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
+    """Run `main(argv)` in-process with isolated stdout/stderr and optional `env` overlay."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_env: dict[str, str] | None = None
+    if env is not None:
+        saved_env = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(env)
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(list(argv))
+    finally:
+        if saved_env is not None:
+            os.environ.clear()
+            os.environ.update(saved_env)
+    return code, stdout.getvalue(), stderr.getvalue()
 
 
 if __name__ == "__main__":

@@ -315,5 +315,50 @@ class Expected(unittest.TestCase):
         self.assertIn("test_unknown_command", names)
 
 
+class InProcessRunner(unittest.TestCase):
+    def test_main_runs_in_process_with_isolation_while_version_uses_subprocess(self) -> None:
+        import os
+
+        seen: list[tuple[list[str], str, str | None]] = []
+
+        def fake_main(argv: list[str]) -> int:
+            seen.append((list(argv), os.getcwd(), os.environ.get("NO_COLOR")))
+            if argv == ["--help"]:
+                print("usage: good status\n       good run")
+                return 0
+            if argv == ["exit-via-raise"]:
+                raise SystemExit(2)
+            print("good: unknown command " + (argv[0] if argv else ""), file=sys.stderr)
+            print("Try 'good --help'.", file=sys.stderr)
+            return 2
+
+        base = tool(GOOD, "good")
+        assert base.cwd is not None
+        in_proc = cliconvention.Tool(base.name, base.argv, base.commands, env={"CUSTOM": "1"},
+                                     cwd=base.cwd, main=fake_main)
+        saved_cwd = os.getcwd()
+        saved_custom = os.environ.get("CUSTOM")
+
+        # --help runs in-process with isolated cwd and env.
+        res = cliconvention.run(in_proc, ("--help",))
+        self.assertEqual((0, "usage: good status\n       good run\n", ""), (res.code, res.stdout, res.stderr))
+        self.assertEqual(1, len(seen))
+        self.assertEqual((["--help"], str(Path(base.cwd).resolve()), "1"),
+                         (seen[0][0], str(Path(seen[0][1]).resolve()), seen[0][2]))
+        self.assertEqual(saved_cwd, os.getcwd())
+        self.assertEqual(saved_custom, os.environ.get("CUSTOM"))
+
+        # SystemExit is caught and converted to Run.code.
+        raised = cliconvention.run(in_proc, ("exit-via-raise",))
+        self.assertEqual(2, raised.code)
+
+        # --version always runs via subprocess (does not invoke fake_main).
+        before_count = len(seen)
+        ver = cliconvention.run(in_proc, ("--version",))
+        self.assertEqual(0, ver.code)
+        self.assertIn("good 1.2.3", ver.stdout)
+        self.assertEqual(before_count, len(seen))
+
+
 if __name__ == "__main__":
     unittest.main()

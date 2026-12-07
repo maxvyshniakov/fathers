@@ -7,7 +7,7 @@ scan the host; tests that spawn or inspect real OS processes opt in via `self.us
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import contextlib
 import io
 import json
@@ -193,9 +193,9 @@ class Case(unittest.TestCase):
             found.update(_REAL_IDENTITIES(real_pids, command=command))
         return found
 
-    def _working_dirs_or_none(self, uid: int) -> dict[int, str] | None:
+    def _working_dirs_or_none(self, uid: int, pids: Iterable[int] | None = None) -> dict[int, str] | None:
         if self._real_lsof:
-            return _REAL_WORKING_DIRS_OR_NONE(uid)
+            return _REAL_WORKING_DIRS_OR_NONE(uid, pids)
         return _FakeCwds(self.fake_cwds)
 
     def _sockets(self, pids: Sequence[int]) -> dict[int, list[str]] | None:

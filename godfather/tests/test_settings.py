@@ -20,9 +20,12 @@ from typing import Any, cast
 import unittest
 from unittest import mock
 
+import fake_slotfather
+import fake_tool
+from helpers import FAKE as FAKE_SLOTFATHER_SCRIPT
 from helpers import FakeSlotfather, FakeTool
 
-from godfather import app, reducer, settings_layout, settings_model, settings_schema, tui
+from godfather import app, reducer, settings_layout, settings_model, settings_schema, sources, tui
 from godfather import state as state_module
 from godfather.model import Dashboard
 from godfather.text import span
@@ -100,13 +103,70 @@ class Clock:
         return self.now
 
 
+FAKE_TOOL_SCRIPT = Path(__file__).resolve().parent / "fake_tool.py"
+_FAKE_SLOTFATHER_WRAPPER = f"#!/bin/sh\nexec {sys.executable} {FAKE_SLOTFATHER_SCRIPT} \"$@\"\n"
+_FAKE_TOOL_WRAPPER_RE = re.compile(
+    rf"^#!/bin/sh\nFAKE_TOOL_STATE=(\S+) FAKE_TOOL_CALLS=(\S+) exec {re.escape(sys.executable)} "
+    rf"{re.escape(str(FAKE_TOOL_SCRIPT))} \"\$\@\"\n$"
+)
+
+
+def _needs_subprocess(state_path: str) -> bool:
+    if not state_path:
+        return True
+    try:
+        state = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return bool(state.get("sleep") or state.get("ignore_hangup") or state.get("ignore_term"))
+
+
+class _InProcessFakeRunner(sources.SystemRunner):
+    """Runs unmodified FakeSlotfather / FakeTool wrappers in-process; falls back to subprocess.run otherwise."""
+
+    def run(self, tool: str, argv: list[str], timeout: float | None,
+            executable: str | None = None) -> sources.Reply:
+        if REAL:
+            return super().run(tool, argv, timeout, executable)
+        command = executable or self.which(tool)
+        if not command:
+            return sources.Reply(127, "", f"{tool} not found")
+        try:
+            if not os.access(command, os.X_OK):
+                return super().run(tool, argv, timeout, executable)
+            wrapper = Path(command).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return super().run(tool, argv, timeout, executable)
+        if wrapper == _FAKE_SLOTFATHER_WRAPPER:
+            state_path = os.environ.get("FAKE_SLOTFATHER_STATE", "")
+            if _needs_subprocess(state_path):
+                return super().run(tool, argv, timeout, executable)
+            code, stdout, stderr = fake_slotfather.run_in_process(list(argv), dict(os.environ, NO_COLOR="1"))
+            if len(stdout) > sources.MAX_REPLY:
+                return sources.Reply(125, "", f"{tool} {' '.join(argv)} printed more than 4 MiB")
+            return sources.Reply(code, stdout, stderr)
+        matched = _FAKE_TOOL_WRAPPER_RE.match(wrapper)
+        if matched:
+            state_path, calls_path = matched.group(1), matched.group(2)
+            if _needs_subprocess(state_path):
+                return super().run(tool, argv, timeout, executable)
+            env = {**os.environ, "FAKE_TOOL_STATE": state_path, "FAKE_TOOL_CALLS": calls_path, "NO_COLOR": "1"}
+            code, stdout, stderr = fake_tool.run_in_process(list(argv), env)
+            if len(stdout) > sources.MAX_REPLY:
+                return sources.Reply(125, "", f"{tool} {' '.join(argv)} printed more than 4 MiB")
+            return sources.Reply(code, stdout, stderr)
+        return super().run(tool, argv, timeout, executable)
+
+
 class Settings:
     """Settings in an app state, as the live view drives it: keys, clicks and ticks through reducer.reduce(), every
     settings call it asks for carried out at once (app.Screen.settings_call) and its answer sent back."""
 
     def __init__(self, clock: Clock, interval: float = 1.0, theme: str = "auto",
                  model: dict[str, Any] | None = None, width: int = 90, height: int = 40) -> None:
-        self.clock, self.screen = clock, app.Screen()
+        self.clock = clock
+        use_in_process = not REAL and not os.environ.get("GODFATHER_FIXTURES")
+        self.screen = app.Screen(runner=_InProcessFakeRunner() if use_in_process else None)
         self.deferred = False  # True: settings calls wait in `waiting` until answer() (a slow tool, the live worker)
         self.waiting: list[Any] = []
         self.state = state_module.AppState(interval=interval, theme=theme, model=cast(Dashboard, model or idle()),

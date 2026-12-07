@@ -248,6 +248,20 @@ class RunnerTests(unittest.TestCase):
             pid = int(pid_file.read_text())
             self.assertTrue(until(lambda: not alive(pid)), "the reaper left the step running")
 
+    def test_running_dir_tracks_active_steps_and_cleans_up(self) -> None:
+        code = (
+            "import os, pathlib\n"
+            "d = os.environ['FATHERS_VERIFY_RUNNING_DIR']\n"
+            "print(d)\n"
+            "print(len(list(pathlib.Path(d).iterdir())))\n"
+        )
+        outcome, text = self.run_steps([step("a", code)])
+        self.assertEqual(0, outcome.exit, text)
+        lines = [line.split("] ", 1)[1] for line in text.splitlines() if line.startswith("[a] ")]
+        self.assertEqual(2, len(lines), text)
+        self.assertEqual("1", lines[1])
+        self.assertFalse(Path(lines[0]).exists(), "running_dir must be removed after run()")
+
 
 class CacheTests(unittest.TestCase):
     def test_a_check_passed_on_a_tree_with_this_toolchain_is_known(self) -> None:

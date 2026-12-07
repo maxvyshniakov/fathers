@@ -23,8 +23,11 @@ everything.
 """
 from __future__ import annotations
 
+import calendar
+from collections import deque
 from collections.abc import Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import contextlib
 from dataclasses import dataclass, field
 import fnmatch
 import json
@@ -34,8 +37,10 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote
 
@@ -48,6 +53,9 @@ PACKAGES = ("slotfather", "lanefather", "spawnfather", "godfather", "tokenfather
 # Packages whose test files use isolated tempdirs and can run in parallel across workers (fathers#209, #219, #263).
 PARALLEL_TEST_PACKAGES = frozenset(PACKAGES)
 MAX_DEFAULT_TEST_WORKERS = 4
+MAX_SOLO_TEST_WORKERS = 8
+ORPHAN_TOKEN_ENV = "FATHERS_TEST_FILE_TOKEN"
+_REAL_SUBPROCESS_RUN = subprocess.run
 TEST_TIMINGS_RECORD = "fathers-test-timings.json"
 RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
 SKIPPED_TESTS_RE = re.compile(r"\bskipped=(\d+)\b")
@@ -141,7 +149,7 @@ def owners(path: str) -> set[str] | None:
     matched = {check.name for check in CHECKS if any(_matches_input(path, spec) for spec in check.inputs)}
     if matched:
         return matched
-    if first == "tools" or path == ".github/workflows/package.yml":
+    if first == "tools" or path in (".github/workflows/package.yml", ".github/workflows/tools.yml"):
         return set()
     if path in ROOT_CONFIG or first == ".githooks":
         return set()
@@ -338,6 +346,15 @@ def _positive_int(raw: str) -> int | None:
     return value if value > 0 else None
 
 
+def _leased_slots(environment: Mapping[str, str]) -> int | None:
+    slots = _positive_int(environment.get("SLOTFATHER_SLOTS", ""))
+    if slots is None and environment.get("SLOTFATHER_LEASE"):
+        slots = _positive_int(environment.get("SLOTFATHER_COUNT", ""))
+    if slots is None:
+        slots = _positive_int(environment.get("FATHERS_VERIFY_SLOTS", ""))
+    return slots
+
+
 def test_workers(environment: Mapping[str, str] | None = None) -> int:
     """Bounded worker count for parallel test-file execution; FATHERS_TEST_WORKERS overrides the default.
     Under a Slotfather lease or FATHERS_VERIFY_SLOTS, scales to max(2, min(MAX_DEFAULT_TEST_WORKERS, slots))
@@ -353,14 +370,39 @@ def test_workers(environment: Mapping[str, str] | None = None) -> int:
             raise ValueError(f"FATHERS_TEST_WORKERS must be a positive integer, not {raw!r}")
         return value
     cpus = os.cpu_count() or 1
-    slots = _positive_int(env.get("SLOTFATHER_SLOTS", ""))
-    if slots is None and env.get("SLOTFATHER_LEASE"):
-        slots = _positive_int(env.get("SLOTFATHER_COUNT", ""))
-    if slots is None:
-        slots = _positive_int(env.get("FATHERS_VERIFY_SLOTS", ""))
+    slots = _leased_slots(env)
     if slots is not None:
         return min(cpus, max(2, min(MAX_DEFAULT_TEST_WORKERS, slots)))
     return min(MAX_DEFAULT_TEST_WORKERS, cpus)
+
+
+def max_test_workers(environment: Mapping[str, str] | None = None) -> int:
+    """Elastic worker ceiling when a test suite runs alone (or once sibling verify steps finish)."""
+    env = os.environ if environment is None else environment
+    if env.get("FATHERS_TEST_WORKERS", "").strip():
+        return test_workers(env)
+    cpus = os.cpu_count() or 1
+    slots = _leased_slots(env)
+    if slots is not None:
+        return min(cpus, MAX_SOLO_TEST_WORKERS, max(MAX_DEFAULT_TEST_WORKERS, slots * 3))
+    return max(1, min(MAX_SOLO_TEST_WORKERS, cpus if cpus <= 4 else cpus - 2))
+
+
+def target_test_workers(base: int, ceiling: int, running_dir: str | None) -> int:
+    """Current worker target between `base` and `ceiling` based on active sibling step markers in `running_dir`."""
+    if ceiling <= base:
+        return base
+    if not running_dir:
+        return ceiling
+    try:
+        active = sum(1 for _ in os.scandir(running_dir))
+    except OSError:
+        return base
+    if active <= 1:
+        return ceiling
+    if active == 2:
+        return min(ceiling, max(base, (base + ceiling) // 2))
+    return base
 
 
 def discover_test_files(directory: Path, discover_args: list[str]) -> tuple[list[Path], str | None]:
@@ -523,40 +565,321 @@ def schedule_test_files(directory: Path, files: list[Path], timings: Mapping[str
     return sorted(range(len(files)), key=sort_key)
 
 
+@dataclass(frozen=True)
+class _ProcInfo:
+    pid: int
+    ppid: int
+    pgid: int
+    uid: int
+    stat: str
+    lstart: str
+    started_epoch: float | None
+    cmd: str
+
+
+def _parse_utc_lstart(text: str) -> float | None:
+    try:
+        return float(calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+    except ValueError:
+        return None
+
+
+def _list_user_procs(uid: int) -> list[_ProcInfo]:
+    """Non-zombie processes owned by `uid` (excluding this process), read via `ps` in C/UTC."""
+    try:
+        completed = _REAL_SUBPROCESS_RUN(
+            ["ps", "-e", "-ww", "-o", "pid=,ppid=,pgid=,uid=,stat=,lstart=,command="],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if completed.returncode != 0:
+        return []
+    me = os.getpid()
+    found: list[_ProcInfo] = []
+    for raw_line in completed.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 10)
+        if len(parts) < 11:
+            continue
+        pid_s, ppid_s, pgid_s, uid_s, stat = parts[0], parts[1], parts[2], parts[3], parts[4]
+        if not (pid_s.isdigit() and ppid_s.isdigit() and pgid_s.isdigit() and uid_s.isdigit()):
+            continue
+        pid, puid = int(pid_s), int(uid_s)
+        if puid != uid or pid == me or stat.startswith("Z"):
+            continue
+        lstart = " ".join(parts[5:10])
+        found.append(_ProcInfo(
+            pid=pid, ppid=int(ppid_s), pgid=int(pgid_s), uid=puid, stat=stat,
+            lstart=lstart, started_epoch=_parse_utc_lstart(lstart), cmd=parts[10],
+        ))
+    return found
+
+
+def _read_proc_cwds(pids: Iterable[int]) -> dict[int, str]:
+    """Working directory for each live pid in `pids` (`/proc/<pid>/cwd` on Linux, `lsof -p` elsewhere)."""
+    targets = sorted({int(p) for p in pids if int(p) > 0})
+    if not targets:
+        return {}
+    if sys.platform.startswith("linux"):
+        cwds: dict[int, str] = {}
+        for pid in targets:
+            with contextlib.suppress(OSError):
+                cwds[pid] = os.readlink(f"/proc/{pid}/cwd")
+        return cwds
+    try:
+        completed = _REAL_SUBPROCESS_RUN(
+            ["lsof", "-w", "-n", "-P", "-Fpn", "-a", "-d", "cwd", "-p", ",".join(map(str, targets))],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    cwds = {}
+    current: int | None = None
+    for line in completed.stdout.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            current = int(value) if value.isdigit() else None
+        elif tag == "n" and current is not None:
+            cwds[current] = value
+    return cwds
+
+
+def _read_proc_tokens(procs: Iterable[_ProcInfo], token_name: str = ORPHAN_TOKEN_ENV) -> dict[int, str]:
+    """Value of `token_name` in each process's environment (`/proc` on Linux, `ps -E` on macOS)."""
+    items = list(procs)
+    if not items:
+        return {}
+    prefix = f"{token_name}="
+    found: dict[int, str] = {}
+    if sys.platform.startswith("linux"):
+        for proc in items:
+            try:
+                data = Path(f"/proc/{proc.pid}/environ").read_bytes()
+            except OSError:
+                continue
+            for entry in data.split(b"\0"):
+                text = entry.decode("utf-8", "replace")
+                if text.startswith(prefix):
+                    found[proc.pid] = text[len(prefix):]
+                    break
+        return found
+    if sys.platform != "darwin":
+        return found
+    try:
+        completed = _REAL_SUBPROCESS_RUN(
+            ["ps", "-E", "-ww", "-o", "pid=,command=", "-p", ",".join(str(p.pid) for p in items)],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return found
+    by_pid: dict[int, str] = {}
+    for line in completed.stdout.splitlines():
+        first, _, rest = line.strip().partition(" ")
+        if first.isdigit():
+            by_pid[int(first)] = rest.strip()
+    for proc in items:
+        raw = by_pid.get(proc.pid)
+        if not raw:
+            continue
+        tail = raw[len(proc.cmd):] if proc.cmd and raw.startswith(proc.cmd) else raw
+        for word in tail.split():
+            if word.startswith(prefix):
+                found[proc.pid] = word[len(prefix):]
+                break
+    return found
+
+
+def _path_within(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    norm_path = path.rstrip(os.sep) or os.sep
+    norm_root = root.rstrip(os.sep) or os.sep
+    return norm_path == norm_root or norm_path.startswith(norm_root + os.sep)
+
+
+def _reap_orphans(orphans: list[tuple[_ProcInfo, str]]) -> None:
+    """Terminate and SIGKILL leaked orphan processes (and their process group when `pgid == pid`)."""
+    if not orphans:
+        return
+    my_pgrp = os.getpgrp()
+
+    def _send(proc: _ProcInfo, sig: int) -> None:
+        if proc.pgid == proc.pid and proc.pgid != my_pgrp:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pgid, sig)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(proc.pid, sig)
+
+    for proc, _ in orphans:
+        _send(proc, signal.SIGTERM)
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        alive = False
+        for proc, _ in orphans:
+            try:
+                os.kill(proc.pid, 0)
+                alive = True
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                alive = True
+        if not alive:
+            return
+        time.sleep(0.05)
+    for proc, _ in orphans:
+        _send(proc, signal.SIGKILL)
+
+
+def _find_file_orphans(uid: int, token: str, file_tmp: Path, started_epoch: float) -> list[tuple[_ProcInfo, str]]:
+    """Stage A: processes still alive after a test file exits that carry `token` or reference `file_tmp`."""
+    tmp_variants = {str(file_tmp), str(file_tmp.resolve())}
+
+    def _scan() -> list[tuple[_ProcInfo, str]]:
+        candidates = [
+            proc for proc in _list_user_procs(uid)
+            if proc.started_epoch is None or proc.started_epoch >= started_epoch - 2.0
+        ]
+        if not candidates:
+            return []
+        tokens = _read_proc_tokens(candidates)
+        cwds = _read_proc_cwds(proc.pid for proc in candidates)
+        matched: list[tuple[_ProcInfo, str]] = []
+        for proc in candidates:
+            cwd = cwds.get(proc.pid, "")
+            cwd_real = os.path.realpath(cwd) if cwd else ""
+            if (
+                tokens.get(proc.pid) == token
+                or any(variant in proc.cmd for variant in tmp_variants)
+                or any(_path_within(cwd, variant) or _path_within(cwd_real, variant) for variant in tmp_variants)
+            ):
+                matched.append((proc, cwd))
+        return matched
+
+    found = _scan()
+    if not found:
+        return []
+    deadline = time.monotonic() + 0.5
+    while found and time.monotonic() < deadline:
+        time.sleep(0.05)
+        found = _scan()
+    return found
+
+
+def _format_orphan_report(label: str, orphans: list[tuple[_ProcInfo, str]]) -> str:
+    lines = [f"checks: {label} leaked {len(orphans)} orphan process(es) (reaped):"]
+    for proc, cwd in orphans:
+        lines.append(f"  pid={proc.pid} ppid={proc.ppid} cwd={cwd or '?'} cmd={proc.cmd[:200]}")
+    return "\n".join(lines) + "\n"
+
+
 def run_unittest_parallel(directory: Path, discover_args: list[str], environment: dict[str, str],
-                          workers: int, *, timings_path: Path | None = None,
+                          workers: int, *, max_workers: int | None = None, timings_path: Path | None = None,
                           package: str | None = None) -> int:
     """Run independent unittest files across a bounded subprocess pool with deterministic output and exit code."""
     files, top_level = discover_test_files(directory, discover_args)
-    if workers <= 1 or len(files) <= 1:
+    ceiling = min(max(workers, max_workers or workers), len(files)) if files else 0
+    if ceiling <= 1 or len(files) <= 1:
         argv = [sys.executable, "-m", "unittest", "discover", *discover_args]
         print("+", " ".join(argv), flush=True)
         return subprocess.run(argv, cwd=directory, env=environment).returncode
 
-    pool_size = min(workers, len(files))
+    base = min(workers, ceiling)
+    running_dir = environment.get("FATHERS_VERIFY_RUNNING_DIR") or None
+    initial_workers = target_test_workers(base, ceiling, running_dir)
+    worker_label = f"{initial_workers}..{ceiling} workers" if ceiling > initial_workers else f"{ceiling} workers"
     print(f"+ {sys.executable} -m unittest discover {' '.join(discover_args)} "
-          f"({len(files)} files, {pool_size} workers)", flush=True)
+          f"({len(files)} files, {worker_label})", flush=True)
     # Schedule longest test files first (measured LPT, falling back to file size) while reporting in sorted order.
     resolved_timings_path = _test_timings_path(directory, environment) if timings_path is None else timings_path
     package_key = package or directory.name
     schedule = schedule_test_files(directory, files, load_test_timings(resolved_timings_path, package_key))
     started = time.monotonic()
+    suite_started_epoch = time.time()
+    detect_orphans = subprocess.run is _REAL_SUBPROCESS_RUN
+    uid = os.getuid()
+    before_procs = (
+        {(proc.pid, proc.lstart) for proc in _list_user_procs(uid)}
+        if detect_orphans else set()
+    )
 
     def run_one(index: int) -> FileTestResult:
         file = files[index]
+        relative = file.relative_to(directory).as_posix()
         argv = _file_unittest_argv(directory, file, top_level)
-        file_started = time.monotonic()
-        completed = subprocess.run(argv, cwd=directory, env=environment, capture_output=True, text=True)
-        file_elapsed = time.monotonic() - file_started
-        ran, skipped = _parse_unittest_counts(completed.stderr)
-        code = 0 if completed.returncode == 5 and ran == 0 else completed.returncode
-        return FileTestResult(index=index, relative=file.relative_to(directory).as_posix(),
-                              returncode=code, stdout=completed.stdout, stderr=completed.stderr,
-                              elapsed=file_elapsed, ran=ran, skipped=skipped)
+        token = f"{package_key}:{os.getpid()}:{index}:{secrets.token_hex(6)}"
+        file_tmp = Path(tempfile.mkdtemp(prefix=f"fathers-ut-{index}-"))
+        file_env = {
+            **environment,
+            ORPHAN_TOKEN_ENV: token,
+            "TMPDIR": str(file_tmp),
+            "TEMP": str(file_tmp),
+            "TMP": str(file_tmp),
+        }
+        try:
+            file_started = time.monotonic()
+            file_started_epoch = time.time()
+            completed = subprocess.run(argv, cwd=directory, env=file_env, capture_output=True, text=True)
+            file_elapsed = time.monotonic() - file_started
+            ran, skipped = _parse_unittest_counts(completed.stderr)
+            code = 5 if completed.returncode == 0 and ran == 0 else completed.returncode
+            stderr = completed.stderr
+            if detect_orphans:
+                orphans = _find_file_orphans(uid, token, file_tmp, file_started_epoch)
+                if orphans:
+                    _reap_orphans(orphans)
+                    if stderr and not stderr.endswith("\n"):
+                        stderr += "\n"
+                    stderr += _format_orphan_report(relative, orphans)
+                    code = 1
+        finally:
+            shutil.rmtree(file_tmp, ignore_errors=True)
+        return FileTestResult(index=index, relative=relative, returncode=code, stdout=completed.stdout,
+                              stderr=stderr, elapsed=file_elapsed, ran=ran, skipped=skipped)
 
-    with ThreadPoolExecutor(max_workers=pool_size) as pool:
-        results = sorted(pool.map(run_one, schedule), key=lambda item: item.index)
+    pending: deque[int] = deque(schedule)
+    in_flight: set[Future[FileTestResult]] = set()
+    collected: list[FileTestResult] = []
+    peak_workers = 0
+    with ThreadPoolExecutor(max_workers=ceiling) as pool:
+        while pending or in_flight:
+            limit = target_test_workers(base, ceiling, running_dir)
+            while pending and len(in_flight) < limit:
+                in_flight.add(pool.submit(run_one, pending.popleft()))
+            peak_workers = max(peak_workers, len(in_flight))
+            if not in_flight:
+                break
+            done, in_flight = wait(in_flight, timeout=0.5 if pending and len(in_flight) < ceiling else None,
+                                   return_when=FIRST_COMPLETED)
+            for future in done:
+                collected.append(future.result())
 
+    # Stage B: after all pool threads join, catch any new PPID=1 user process whose cwd is under this package root.
+    suite_orphans: list[tuple[_ProcInfo, str]] = []
+    if detect_orphans:
+        new_ppid1 = [
+            proc for proc in _list_user_procs(uid)
+            if proc.ppid == 1
+            and (proc.pid, proc.lstart) not in before_procs
+            and (proc.started_epoch is None or proc.started_epoch >= suite_started_epoch - 2.0)
+        ]
+        if new_ppid1:
+            pkg_root = str(directory.resolve())
+            cwds = _read_proc_cwds(proc.pid for proc in new_ppid1)
+            for proc in new_ppid1:
+                cwd = cwds.get(proc.pid, "")
+                cwd_real = os.path.realpath(cwd) if cwd else ""
+                if _path_within(cwd_real, pkg_root):
+                    suite_orphans.append((proc, cwd))
+            if suite_orphans:
+                _reap_orphans(suite_orphans)
+
+    results = sorted(collected, key=lambda item: item.index)
     save_test_timings(resolved_timings_path, package_key, results)
 
     elapsed = time.monotonic() - started
@@ -574,13 +897,19 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
             sys.stderr.write(item.stderr)
             if not item.stderr.endswith("\n"):
                 sys.stderr.write("\n")
+    if suite_orphans:
+        sys.stderr.write(_format_orphan_report(f"{package_key} suite", suite_orphans))
 
     print("-" * 70, file=sys.stderr)
     test_word = "test" if total_ran == 1 else "tests"
-    print(f"Ran {total_ran} {test_word} in {elapsed:.3f}s ({len(files)} files, {pool_size} workers)", file=sys.stderr)
+    print(f"Ran {total_ran} {test_word} in {elapsed:.3f}s ({len(files)} files, {peak_workers} workers)",
+          file=sys.stderr)
     print(file=sys.stderr)
-    if failed:
+    if failed or suite_orphans:
         names = ", ".join(item.relative for item in failed)
+        if suite_orphans and not failed:
+            print(f"FAILED (orphans={len(suite_orphans)})", file=sys.stderr)
+            return 1
         print(f"FAILED (files={len(failed)}: {names})", file=sys.stderr)
         return 1 if failed[0].returncode < 0 else failed[0].returncode
     if total_skipped:
@@ -596,8 +925,11 @@ def run(name: str) -> int:
     environment.setdefault("FATHERS_HOOKS_PATH_CHECKED", str(ROOT.resolve()))
     if owner in PARALLEL_TEST_PACKAGES and kind == "tests":
         workers = test_workers(environment)
-        if workers > 1:
-            return run_unittest_parallel(ROOT / owner, TESTS[owner], environment, workers)
+        ceiling = (max_test_workers(environment)
+                   if environment.get("FATHERS_VERIFY_RUNNING_DIR") or _leased_slots(environment) is None
+                   else workers)
+        if max(workers, ceiling) > 1:
+            return run_unittest_parallel(ROOT / owner, TESTS[owner], environment, workers, max_workers=ceiling)
     directory, argvs = commands(name)
     for argv in argvs:
         print("+", " ".join(argv), flush=True)
