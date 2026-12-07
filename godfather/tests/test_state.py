@@ -1084,7 +1084,7 @@ class NoticeTests(Case):
                     settings_model.Section("slotfather", problem="slotfather settings: capacity.json is unreadable"),
                 ]
 
-        live = tool.Live(0, 1, Screen(), 1.0, "auto")
+        live = tool.Live(0, 1, Screen(clients={}), 1.0, "auto")
         self.addCleanup(live.close)
         live.state = self.screen()
         live.send(tool.Key("s"))
@@ -1107,7 +1107,7 @@ class NoticeTests(Case):
             def settings_sections(self) -> Any:
                 raise OSError("too many open files")
 
-        live = tool.Live(0, 1, Screen(), 1.0, "auto")
+        live = tool.Live(0, 1, Screen(clients={}), 1.0, "auto")
         self.addCleanup(live.close)
         live.state = self.screen()
         live.send(tool.Key("s"))
