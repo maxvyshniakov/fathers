@@ -132,7 +132,7 @@ def resolve_t3_db_path(
             if candidate.is_file():
                 return candidate
             break
-        if parent.name == ".claude":
+        if parent.name in (".claude", ".codex"):
             candidate = parent.parent / ".t3" / "userdata" / "statev2.sqlite"
             if candidate.is_file():
                 return candidate

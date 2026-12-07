@@ -459,7 +459,7 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
                 prev_model="m", model="m", compacted=False, policy=goog,
             ),
         )
-        # Explicit compaction marker -> compaction; unmarked context drop -> honest "unknown".
+        # Explicit compaction -> compaction; unmarked cold hit on implicit-cache Google <= ttl -> implicit_eviction.
         self.assertEqual(
             (True, "compaction"),
             detect_cache_miss(
@@ -470,7 +470,7 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            (True, "unknown"),
+            (True, "implicit_eviction"),
             detect_cache_miss(
                 is_first=False, context_tokens=60_000, prev_context_tokens=100_000,
                 input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
@@ -478,14 +478,33 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
                 prev_model="m", model="m", compacted=False, policy=goog,
             ),
         )
-        # Unexplained cold hit on Google subagent at 600s (< 3600s) -> honest "unknown" (no implicit_cache_eviction).
+        # Cold hit on implicit-cache Google subagent at 600s (<= 3600s) with cache_write=0 -> implicit_eviction.
         self.assertEqual(
-            (True, "unknown"),
+            (True, "implicit_eviction"),
             detect_cache_miss(
                 is_first=False, context_tokens=60_000, prev_context_tokens=55_000,
                 input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
                 cache_write_ttl_buckets={}, agent_role="subagent", gap_seconds=600.0,
                 prev_model="m", model="m", compacted=False, policy=goog,
+            ),
+        )
+        # Explicit cache_write > 0 on Google or non-implicit-cache Anthropic within TTL stays "unknown".
+        self.assertEqual(
+            (True, "unknown"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=55_000,
+                input_tokens=5_000, cache_read_tokens=5_000, cache_write_tokens=50_000,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=10.0,
+                prev_model="m", model="m", compacted=False, policy=goog,
+            ),
+        )
+        self.assertEqual(
+            (True, "unknown"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=55_000,
+                input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=60.0,
+                prev_model="m", model="m", compacted=False, policy=anth,
             ),
         )
         # Same 600s gap on Anthropic subagent (> 300s) -> wake_after_ttl.
@@ -641,6 +660,173 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         self.assertEqual(0, rc)
         payload = json.loads(buf.getvalue())
         self.assertEqual(1, payload["new_requests"])
+
+    def test_lane_index_parses_review_t3_refs_and_specifier_sessions(self) -> None:
+        lanes_dir = self.tmp / "lanes-290"
+        lanes_dir.mkdir()
+        (lanes_dir / "lane-a.json").write_text(json.dumps({
+            "id": "lane-a",
+            "status": "active",
+            "common_dir": "/Users/test/fathers/.git",
+            "worktree": None,
+            "agents": [],
+            "specifier": {
+                "path": "/tmp/spec.md",
+                "session": "thread:delegated-task:spec-a-1",
+                "thread_id": "thread:delegated-task:spec-a-2",
+            },
+        }), encoding="utf-8")
+        (lanes_dir / "lane-b.json").write_text(json.dumps({
+            "id": "lane-b",
+            "status": "landed",
+            "common_dir": "/Users/test/fathers/.git",
+            "worktree": None,
+            "agents": [],
+            "specifier": {
+                "session": "t3-thread://v2/ws-uuid/thread:delegated-task:spec-b-uri",
+            },
+        }), encoding="utf-8")
+        (lanes_dir / "lane-a.review.json").write_text(json.dumps({
+            "lane": "lane-a",
+            "ref": (
+                "t3-thread://v2/ws-1/thread%3Adelegated-task%3Arev-top, "
+                "t3-thread://v2/ws-1/thread:delegated-task:rev-top2"
+            ),
+            "recorded": {"ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-rec?tab=diff#top"},
+            "panel": [
+                {"member": "carbon", "ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-panel"},
+                {"member": "bad", "ref": 123},
+                {"member": "bad2", "ref": "https://example.com/not-t3"},
+                {"member": "bad3", "ref": "t3-thread://v2/"},
+                {"member": "bad4", "ref": "t3-thread:///orphan"},
+            ],
+            "delta": {"ref": "t3-thread://v2/ws-1/thread:delegated-task:rev-delta"},
+        }), encoding="utf-8")
+        # Overall batch review receipt without top-level "lane":
+        # 1-lane covers attributes; 2-lane covers stays ambiguous.
+        (lanes_dir / "_overall.one.review.json").write_text(json.dumps({
+            "kind": "overall",
+            "covers": ["lane-b"],
+            "ref": "t3-thread://v2/ws-1/thread%3Adelegated-task%3Abatch-one",
+        }), encoding="utf-8")
+        (lanes_dir / "_overall.two.review.json").write_text(json.dumps({
+            "kind": "overall",
+            "covers": ["lane-a", "lane-b"],
+            "ref": "t3-thread://v2/ws-1/thread%3Adelegated-task%3Abatch-shared",
+        }), encoding="utf-8")
+
+        idx = LaneIndex(load_lanes([lanes_dir]))
+        for expected_tid in (
+            "thread:delegated-task:rev-top",
+            "thread:delegated-task:rev-top2",
+            "thread:delegated-task:rev-rec",
+            "thread:delegated-task:rev-panel",
+            "thread:delegated-task:rev-delta",
+            "thread:delegated-task:spec-a-1",
+            "thread:delegated-task:spec-a-2",
+        ):
+            self.assertIn(expected_tid, idx.by_session)
+            self.assertEqual("lane-a", idx.by_session[expected_tid].lane_id)
+
+        self.assertIn("thread:delegated-task:spec-b-uri", idx.by_session)
+        self.assertEqual("lane-b", idx.by_session["thread:delegated-task:spec-b-uri"].lane_id)
+        self.assertIn("thread:delegated-task:batch-one", idx.by_session)
+        self.assertEqual("lane-b", idx.by_session["thread:delegated-task:batch-one"].lane_id)
+        self.assertNotIn("thread:delegated-task:batch-shared", idx.by_session)
+        self.assertNotIn("not-t3", idx.by_session)
+        self.assertNotIn("v2", idx.by_session)
+        self.assertNotIn("orphan", idx.by_session)
+
+    def test_antigravity_ignores_mastack_and_keeps_explicit_cwd_sticky_over_read_only_paths(self) -> None:
+        db_path = self.tmp / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+
+        # Fake external repo and fake ~/mastack repo.
+        other_repo = self.tmp / "repos" / "other-proj"
+        other_repo.mkdir(parents=True)
+        (other_repo / ".git").mkdir()
+        other_file = other_repo / "README.md"
+        other_file.write_text("# other\n", encoding="utf-8")
+
+        lane_wt = self.tmp / "repos" / "fathers" / ".claude" / "worktrees" / "lane-290"
+        lane_wt.mkdir(parents=True)
+        (lane_wt / ".git").write_text("gitdir: ../../.git/worktrees/lane-290\n", encoding="utf-8")
+        lane_file = lane_wt / "app.py"
+        lane_file.write_text("x = 1\n", encoding="utf-8")
+
+        logs_dir = (
+            self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+            / "brain" / "conv-sticky" / ".system_generated" / "logs"
+        )
+        logs_dir.mkdir(parents=True)
+        transcript = logs_dir / "transcript.jsonl"
+        lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-07T01:00:00Z",
+                "content": f"Role: implement\nWorktree: {lane_wt}\n",
+            }),
+            # Turn 1: read_file on ~/mastack and another repo must NOT overwrite explicit_cwd.
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:00:05Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 5_000, "cache_read_tokens": 0, "output_tokens": 100,
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/Users/test/mastack/skills/orchestrate/SKILL.md"}},
+                    {"name": "read_file", "args": {"Path": str(other_file)}},
+                ],
+            }),
+            # Turn 2: read_file on other_repo + edit_file on lane_wt -> mutating tool wins.
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:00:15Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000,
+                "cache_read_tokens": 5_000, "output_tokens": 100,
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": str(other_file)}},
+                    {"name": "edit_file", "args": {"Path": str(lane_file)}},
+                ],
+            }),
+        ]
+        transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        recs = AntigravityAdapter().parse_lines(transcript, lines, {}, "testhost")
+        self.assertEqual(2, len(recs))
+        self.assertEqual(str(lane_wt), recs[0].project)
+        self.assertEqual(str(lane_wt), recs[1].project)
+
+        # Even without explicit_cwd, reading ~/mastack/... is ignored by HOME_IGNORED_RE and stays on T3 workspace.
+        main_logs = (
+            self.tmp / ".t3" / "userdata" / "providers" / "antigravity" / "h1"
+            / "brain" / "conv-main-1" / ".system_generated" / "logs"
+        )
+        main_logs.mkdir(parents=True)
+        main_transcript = main_logs / "transcript.jsonl"
+        mastack_dir = self.tmp / "mastack"
+        mastack_dir.mkdir()
+        (mastack_dir / ".git").mkdir()
+        mastack_file = mastack_dir / "models.toml"
+        mastack_file.write_text("schema = 1\n", encoding="utf-8")
+        main_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-07T01:04:55Z",
+                "content": "<user_information>\nCommand Working Directory: /Users/test/data-grid\n</user_information>",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:05:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 5_000, "cache_read_tokens": 0, "output_tokens": 100,
+                "tool_calls": [{"name": "read_file", "args": {"Path": str(mastack_file)}}],
+            }),
+            # Ambient Command Working Directory (non-worktree) must NOT shadow read_file into a lane worktree.
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T01:05:10Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1_000,
+                "cache_read_tokens": 5_000, "output_tokens": 100,
+                "tool_calls": [{"name": "read_file", "args": {"Path": str(lane_file)}}],
+            }),
+        ]
+        main_transcript.write_text("\n".join(main_lines) + "\n", encoding="utf-8")
+        with mock.patch("tokenfather.adapters.antigravity.Path.home", return_value=self.tmp):
+            main_recs = AntigravityAdapter().parse_lines(main_transcript, main_lines, {}, "testhost")
+        self.assertEqual(2, len(main_recs))
+        self.assertEqual("/Users/test/data-grid", main_recs[0].project)
+        self.assertEqual(str(lane_wt), main_recs[1].project)
 
 
 if __name__ == "__main__":

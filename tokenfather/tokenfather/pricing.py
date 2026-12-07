@@ -25,6 +25,7 @@ DEFAULT_PROVIDER_CACHE_POLICIES: dict[str, ProviderCachePolicy] = {
         subagent_ttl_seconds=LONG_TTL_SECONDS,
         short_bucket_ttl_seconds=SHORT_TTL_SECONDS,
         long_bucket_ttl_seconds=LONG_TTL_SECONDS,
+        implicit_cache=True,
     ),
     "openai": ProviderCachePolicy(
         main_ttl_seconds=LONG_TTL_SECONDS,
@@ -239,11 +240,14 @@ def load_provider_cache_policies(models_path: Path | None = None) -> dict[str, P
         default_sub_min = base.subagent_ttl_seconds / 60.0 if family in policies else main_min
         sub_min = _float(entry, "subagent_cache_ttl_minutes", default_sub_min)
         sub_sec = max(0.0, sub_min * 60.0)
+        raw_implicit = entry.get("implicit_cache")
+        implicit_cache = raw_implicit if isinstance(raw_implicit, bool) else base.implicit_cache
         policies[family] = ProviderCachePolicy(
             main_ttl_seconds=main_sec,
             subagent_ttl_seconds=sub_sec,
             short_bucket_ttl_seconds=base.short_bucket_ttl_seconds,
             long_bucket_ttl_seconds=main_sec,
+            implicit_cache=implicit_cache,
         )
     return policies
 
