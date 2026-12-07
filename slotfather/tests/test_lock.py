@@ -123,6 +123,7 @@ class LockTests(SlotCase):
         second = self.waiting_b()
         owner = self.raw("b")["lock_owner"]["pid"]
         os.kill(owner, signal.SIGKILL)
+        self.started("b2")  # parent sh has reaped the killed lock waiter before the next client looks
         self.assertEqual(0, self.tool("slots", "2").returncode)  # a look that grants, as any client's next one
         self.wait_for(lambda: self.entries()["b"]["state"] == "held", "b to be granted again")
         self.assertNotIn("lock", self.raw("b"))
