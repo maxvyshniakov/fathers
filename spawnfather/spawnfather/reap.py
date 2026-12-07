@@ -23,7 +23,7 @@ reap as `failed` and the entry keeps running.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 from enum import Enum
 import os
@@ -178,6 +178,27 @@ def claimed_elsewhere(store: Store, entry: Entry, table: _procs.Table, *, backgr
             for proc in table.descendants(pid):
                 claim(proc.pid, BELOW, newer)
     return claimed
+
+
+def active_members(entries: Sequence[Entry], table: _procs.Table) -> dict[str, list[_procs.Proc]]:
+    """Read-only map of entry id -> signallable member processes (including unpersisted `.pid`-backed
+    `agent-browser` daemons and their descendants) for every active non-resource entry in `entries`.
+
+    Shares one cached `browser.Survey` without calling `lsof` (`socket_reader=lambda _: {}`) and writes
+    nothing to disk (fathers#293)."""
+    active = [e for e in entries if e.get("state") in _entry.ACTIVE and e.get("mode") != "resource"]
+    survey: _browser.Survey | None = None
+    if active and any(_browser.is_browser(p) for p in table.procs.values()):
+        survey = _browser.Survey(table, cached=True, socket_reader=lambda _: {})
+    found: dict[str, list[_procs.Proc]] = {}
+    for entry in active:
+        procs, _ = members(entry, table)
+        if survey is not None and entry.get("state") != _entry.STARTING and procs:
+            extra = survey.daemons_below(procs)
+            if extra:
+                procs, _ = members(_entry.with_daemons(entry, extra), table)
+        found[entry["id"]] = procs
+    return found
 
 
 def join_daemons(store: Store, entry: Entry, table: _procs.Table) -> Entry:
@@ -459,11 +480,8 @@ def reap_unowned(store: Store, pid: int, table: _procs.Table, force: bool, reaso
         raise Refused(f"pid {pid} is not owned; spawnfather stops an unowned process only with --force, and only one "
                       "`spawnfather sweep` listed", NOT_FOUND if table.get(pid) is None else REFUSED)
 
-    def owned(candidate: int) -> bool:
-        return any(candidate in {p.pid for p in members(e, table)[0]} for e in store.entries()
-                   if e.get("state") in _entry.ACTIVE)
-
-    refused = _safety.force_refusal(pid, table, store, owned)
+    owned_pids = {p.pid for procs in active_members(store.entries(), table).values() for p in procs}
+    refused = _safety.force_refusal(pid, table, store, owned_pids.__contains__)
     if refused:
         raise Refused(f"refusing pid {pid}: {refused}", NOT_FOUND if table.get(pid) is None else REFUSED)
     proc = table.get(pid)
@@ -496,11 +514,8 @@ def reap_identity(store: Store, pid: int, started: float, cmd: str, table: _proc
         return [{"id": f"pid {pid}", "result": "gone", "reason": f"{reason}; {why}", "pids": [],
                  "how": "unowned, by identity"}]
 
-    def owned(candidate: int) -> bool:
-        return any(candidate in {p.pid for p in members(e, table)[0]} for e in store.entries()
-                   if e.get("state") in _entry.ACTIVE)
-
-    refused = _safety.force_refusal(pid, table, store, owned, identity=(started, cmd))
+    owned_pids = {p.pid for procs in active_members(store.entries(), table).values() for p in procs}
+    refused = _safety.force_refusal(pid, table, store, owned_pids.__contains__, identity=(started, cmd))
     if refused:
         raise Refused(f"refusing pid {pid}: {refused}", REFUSED)
     assert proc is not None
@@ -556,10 +571,11 @@ def select(store: Store, ids: list[str], owner: str | None, agent: str | None, l
         return [e for e in running if (e.get("owner") or {}).get("lane") == lane
                 and (e.get("owner") or {}).get("kind") != "lane"], missing
     assert table is not None
-    selected = [e for e in running if e.get("mode") != "resource" and pid in {p.pid for p in members(e, table)[0]}]
+    by_entry = active_members(entries, table)
+    selected = [e for e in running if e.get("mode") != "resource" and pid in {p.pid for p in by_entry.get(e["id"], ())}]
     for entry in entries:
         if entry.get("state") == _entry.REAPING and entry.get("mode") != "resource" \
-                and pid in {p.pid for p in members(entry, table)[0]}:
+                and pid in {p.pid for p in by_entry.get(entry["id"], ())}:
             missing.append({"id": entry["id"], "result": "skipped", "reason": f"already {_entry.REAPING}",
                             "pids": [], "how": ""})
     return selected, missing

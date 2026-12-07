@@ -4,6 +4,13 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ## Unreleased
 
+### Fixed
+
+- `slotfather sweep` (`sweep_os.table()` / `sweep_os.identities()`) and `outside` sampling (`process.outside_snapshot()`)
+  now read `ps -o lstart` in UTC (`TZ=UTC`), eliminating the 3600 s mismatch during DST fall-back repeated hours when
+  comparing process start epochs against Spawnfather's UTC `started` timestamps while keeping `queue/*.json` local
+  `lstart` compatibility unchanged (fathers#293).
+
 ### Added
 
 - `slotfather sweep` and `outside` attribution now consume `started`, `group`, and `daemons` from `spawnfather list

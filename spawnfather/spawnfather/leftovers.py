@@ -110,12 +110,14 @@ class Holders(NamedTuple):
 def entry_holds(store: Store, table: _procs.Table) -> tuple[set[int], set[int]]:
     """The pids and process groups active entries name: their members as reap finds them, and every pid, group,
     known member and supervisor their records name (without checking start times: here more is safer)."""
+    entries = store.entries()
+    by_entry = _reap.active_members(entries, table)
     pids: set[int] = set()
     groups: set[int] = set()
-    for entry in store.entries():
+    for entry in entries:
         if entry.get("state") not in _entry.ACTIVE or entry.get("mode") == "resource":
             continue
-        pids.update(p.pid for p in _reap.members(entry, table)[0])
+        pids.update(p.pid for p in by_entry.get(entry["id"], ()))
         for value in (entry.get("pid"), as_dict(entry.get("supervisor")).get("pid")):
             if isinstance(value, int):
                 pids.add(value)

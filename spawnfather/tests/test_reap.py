@@ -736,3 +736,59 @@ class ReapingSelectTests(Case):
                                    "pids": [], "how": ""}], json.loads(result.stdout)["results"])
                 self.assertEqual("reaping", self.state_of(owned["id"]))
                 self.assertTrue(self.runs(child.pid))
+
+
+class ActiveMembersTests(Case):
+    """fathers#293: internal ownership checks share one read-only `active_members` helper without `lsof`."""
+
+    def test_reap_identity_refuses_chromium_child_of_unpersisted_pid_backed_adopt_daemon(self) -> None:
+        from pathlib import Path
+        from unittest import mock
+
+        from spawnfather import browser, leftovers, resources
+        from spawnfather.errors import Refused
+
+        browser_dir = Path(self.tmp) / "agent-browser"
+        browser_dir.mkdir()
+        (browser_dir / "check-200.pid").write_text("350\n", encoding="utf-8")
+        (browser_dir / "check-200.sock").write_text("", encoding="utf-8")
+
+        record = entry(pid=200, start=A, cmd="node server.js", group=True, known=[[200, A]])
+        record["mode"] = "adopted"
+        self.store.save(record)
+        before_raw = (self.store.root / "entries" / "jtest.json").read_text(encoding="utf-8")
+
+        here = table(
+            proc(200, ppid=1, pgid=200, start=A, cmd="node server.js"),
+            proc(350, ppid=1, pgid=350, start=B, cmd="/opt/bin/agent-browser-darwin-arm64"),
+            proc(351, ppid=350, pgid=350, start=B, cmd="/opt/chromium --headless"),
+            # Unmatched ppid=1 browser daemon ensures Survey would call lsof without socket_reader stub.
+            proc(352, ppid=1, pgid=352, start=B, cmd="/opt/bin/agent-browser-darwin-arm64"),
+        )
+        started_351 = procs.started_at(B)
+        assert started_351 is not None
+
+        with mock.patch.dict(os.environ, {"SPAWNFATHER_AGENT_BROWSER": str(browser_dir)}), \
+                mock.patch.object(browser, "sockets", side_effect=AssertionError("active_members must not call lsof")):
+            with self.assertRaises(Refused) as raised:
+                reap.reap_identity(
+                    self.store, 351, started_351, "/opt/chromium --headless", here, "slotfather sweep: orphan"
+                )
+            self.assertIn("an entry owns it now", str(raised.exception))
+
+            selected, skipped = reap.select(self.store, [], None, None, None, here, 351)
+            self.assertEqual(["jtest"], [e["id"] for e in selected])
+            self.assertEqual([], skipped)
+
+            held_pids, _ = leftovers.entry_holds(self.store, here)
+            self.assertTrue({200, 350, 351} <= held_pids)
+
+            stoppable = resources.inside_stoppable(
+                self.store, "/tmp/wt", here, {350: "/tmp/wt", 351: "/tmp/wt"}
+            )
+            self.assertEqual([], stoppable)
+
+            self.assertTrue(browser._daemon_already_held(self.store, 350, here))  # pyright: ignore[reportPrivateUsage]
+
+        after_raw = (self.store.root / "entries" / "jtest.json").read_text(encoding="utf-8")
+        self.assertEqual(before_raw, after_raw, "active_members must not mutate store on disk")

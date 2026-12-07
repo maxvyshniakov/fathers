@@ -4,6 +4,14 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ## Unreleased
 
+### Fixed
+
+- Internal ownership checks (`reap --pid`, `reap --pid --force`, `reap --pid --started`, `leftovers`, `--stop-inside`,
+  and foreground `agent-browser` adoption) now share a single read-only `active_members` helper that includes
+  unpersisted `.pid`-backed `agent-browser` daemons and their descendants without calling `lsof`, closing the window
+  where a Chromium child of an unsupervised `adopt` daemon could be treated as unowned before the next sweep
+  (fathers#293).
+
 ### Added
 
 - `list --json` and `status --json` rows now include `started` (leader UTC epoch seconds, or `null` for `starting` /

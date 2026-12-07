@@ -820,10 +820,7 @@ def inside_stoppable(store: Store, path: str, table: _procs.Table | None, cwds: 
         return None
     from . import sweep as _sweep
     prefix = path.rstrip("/") + "/"
-    owned: set[int] = set()
-    for other in store.entries():
-        if other.get("state") in _entry.ACTIVE and other.get("mode") != "resource":
-            owned |= {p.pid for p in _reap.members(other, table)[0]}
+    owned = {p.pid for procs in _reap.active_members(store.entries(), table).values() for p in procs}
     sessions = _sweep.agent_sessions(table)
     found: list[_procs.Proc] = []
     for proc in table.procs.values():
