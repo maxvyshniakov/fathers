@@ -265,13 +265,35 @@ def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str],
     if not common:
         return [], []
     real_main = os.path.realpath(main)
-    managed_roots = (
-        os.path.join(real_main, ".claude", "worktrees"),
-        os.path.join(real_main, ".codex", "worktrees"),
-    )
+    real_common = os.path.realpath(common)
+
+    def _safe_resolved_root(raw_root: str) -> str | None:
+        try:
+            resolved = os.path.realpath(raw_root)
+        except OSError:
+            return None
+        if resolved in ("", "/") or real_main == resolved or real_main.startswith(resolved + "/"):
+            return None
+        return resolved
+
+    managed_roots: list[tuple[str, bool]] = []
+    for rel, is_claude in (((".claude", "worktrees"), True), ((".codex", "worktrees"), False)):
+        resolved = _safe_resolved_root(os.path.join(real_main, *rel))
+        if resolved is not None:
+            managed_roots.append((resolved, is_claude))
+    if not managed_roots:
+        return [], []
+
+    anchored_bases: tuple[str, ...] = tuple(dict.fromkeys((
+        main.rstrip("/"),
+        real_main.rstrip("/"),
+        common.rstrip("/"),
+        real_common.rstrip("/"),
+        *(root.rstrip("/") for root, _ in managed_roots),
+    )))
 
     def is_managed_unowned(_admin_name: str, wt_path: str) -> bool:
-        if not any(marker in wt_path for marker in WORKTREES):
+        if not any(wt_path.startswith(base + "/") for base in anchored_bases if base):
             return False
         wt_p = Path(wt_path)
         parent = os.fsdecode(wt_p.parent)
@@ -279,12 +301,19 @@ def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str],
             real_parent = os.path.realpath(parent)
         except OSError:
             return False
-        if not any(real_parent == root or real_parent.startswith(root + "/") for root in managed_roots):
+        matched_is_claude: bool | None = None
+        for root, is_claude in managed_roots:
+            if real_parent == root or real_parent.startswith(root + "/"):
+                matched_is_claude = is_claude
+                break
+        if matched_is_claude is None:
             return False
-        if not os.path.isdir(parent):
+        if not os.path.isdir(real_parent):
             return False
         resolved_wt = os.path.join(real_parent, wt_p.name)
         if f"worktree:{resolved_wt}" in owned or f"worktree:{wt_path}" in owned:
+            return False
+        if matched_is_claude and not lanes.known:
             return False
         return not (lanes.holds(resolved_wt) or lanes.holds(wt_path))
 

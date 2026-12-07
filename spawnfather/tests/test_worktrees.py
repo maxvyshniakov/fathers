@@ -892,35 +892,79 @@ class SweepTests(WorktreeCase):
         non_utf8_admin.mkdir()
         (non_utf8_admin / "gitdir").write_bytes(b"/tmp/wt-\xff/.git\n")
 
-        # Self-referential symlink directory outside managed roots: must never be probed with lexists.
+        # Self-referential symlink directory outside managed roots (even containing /.codex/worktrees/):
+        # must never be probed by realpath or lstat.
         loop_dir = self.tmp / "loop"
         loop_dir.symlink_to(loop_dir)
-        loop_wt = f"{loop_dir}/ext-wt"
+        loop_wt = f"{loop_dir}/.codex/worktrees/ext-wt"
         loop_admin = admin_root / "03-loop"
         loop_admin.mkdir()
         (loop_admin / "gitdir").write_text(f"{loop_wt}/.git\n", encoding="utf-8")
 
-        # Valid stale managed entry.
+        # Valid stale managed entry + one using '..' under .codex/.
         stale_admin = admin_root / "04-stale"
         stale_admin.mkdir()
         (stale_admin / "gitdir").write_text(f"{managed_root / 'gone-stale' / '.git'}\n", encoding="utf-8")
+        (self.repo / ".codex" / "sub").mkdir(parents=True, exist_ok=True)
+        dotdot_managed = admin_root / "05-dotdot-managed"
+        dotdot_managed.mkdir()
+        (dotdot_managed / "gitdir").write_text(
+            f"{self.repo / '.codex' / 'sub'}/../worktrees/gone-dotdot/.git\n", encoding="utf-8",
+        )
 
-        probed: list[str] = []
-        real_lexists = os.path.lexists
+        # Symlinked .claude/worktrees -> offload dir must still protect entries when lanes.known is False.
+        offload_claude = self.tmp / "offload-claude"
+        offload_claude.mkdir()
+        (self.repo / ".claude").mkdir(exist_ok=True)
+        (self.repo / ".claude" / "worktrees").symlink_to(offload_claude)
+        claude_offload_admin = admin_root / "06-claude-offload"
+        claude_offload_admin.mkdir()
+        (claude_offload_admin / "gitdir").write_text(f"{offload_claude / 'gone-lane' / '.git'}\n", encoding="utf-8")
 
-        def spy_lexists(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> bool:
-            probed.append(os.fsdecode(path))
-            return real_lexists(path)
+        probed_lstat: list[str] = []
+        probed_realpath: list[str] = []
+        real_lstat = os.lstat
+        real_realpath = os.path.realpath
+
+        def spy_lstat(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            *,
+            dir_fd: int | None = None,
+        ) -> os.stat_result:
+            probed_lstat.append(os.fsdecode(path))
+            return real_lstat(path, dir_fd=dir_fd)
+
+        def spy_realpath(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> str:
+            text = os.fsdecode(path)
+            probed_realpath.append(text)
+            return real_realpath(text)
+
+        unknown_lanes = worktrees.Lanes([], known=False)
+        with mock.patch("os.lstat", side_effect=spy_lstat), mock.patch("os.path.realpath", side_effect=spy_realpath):
+            unknown_pruned, _ = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+                str(self.repo), str(self.repo / ".git"), {}, unknown_lanes, dry_run=True,
+            )
+        self.assertEqual(
+            [
+                f"{self.repo}: Removing worktrees/04-stale: gitdir file points to non-existent location",
+                f"{self.repo}: Removing worktrees/05-dotdot-managed: gitdir file points to non-existent location",
+            ],
+            unknown_pruned,
+        )
+        self.assertFalse(any(str(loop_dir) in p for p in probed_lstat))
+        self.assertFalse(any(str(loop_dir) in p for p in probed_realpath))
 
         lanes = worktrees.Lanes([], known=True)
-        with mock.patch("os.path.lexists", side_effect=spy_lexists):
-            dry_pruned, dry_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
-                str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=True,
-            )
-        expected_line = f"{self.repo}: Removing worktrees/04-stale: gitdir file points to non-existent location"
-        self.assertEqual([expected_line], dry_pruned)
+        dry_pruned, dry_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
+            str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=True,
+        )
+        expected_lines = [
+            f"{self.repo}: Removing worktrees/04-stale: gitdir file points to non-existent location",
+            f"{self.repo}: Removing worktrees/05-dotdot-managed: gitdir file points to non-existent location",
+            f"{self.repo}: Removing worktrees/06-claude-offload: gitdir file points to non-existent location",
+        ]
+        self.assertEqual(expected_lines, dry_pruned)
         self.assertEqual([], dry_notes)
-        self.assertNotIn(loop_wt, probed)
         self.assertTrue(stale_admin.is_dir(), "dry_run must not remove admin dir")
 
         boom = PermissionError(errno.EACCES, "denied")
@@ -929,7 +973,14 @@ class SweepTests(WorktreeCase):
                 str(self.repo), str(self.repo / ".git"), {}, lanes, dry_run=False,
             )
         self.assertEqual([], err_pruned)
-        self.assertEqual([f"{self.repo}: cannot prune worktrees/04-stale: {boom}"], err_notes)
+        self.assertEqual(
+            [
+                f"{self.repo}: cannot prune worktrees/04-stale: {boom}",
+                f"{self.repo}: cannot prune worktrees/05-dotdot-managed: {boom}",
+                f"{self.repo}: cannot prune worktrees/06-claude-offload: {boom}",
+            ],
+            err_notes,
+        )
         self.assertTrue(stale_admin.is_dir())
 
         live_pruned, live_notes = sweep._prune_stale_worktrees(  # pyright: ignore[reportPrivateUsage]
@@ -938,6 +989,8 @@ class SweepTests(WorktreeCase):
         self.assertEqual(dry_pruned, live_pruned)
         self.assertEqual([], live_notes)
         self.assertFalse(stale_admin.exists())
+        self.assertFalse(dotdot_managed.exists())
+        self.assertFalse(claude_offload_admin.exists())
         self.assertTrue(locked_admin.is_dir())
         self.assertTrue(non_utf8_admin.is_dir())
         self.assertTrue(loop_admin.is_dir())

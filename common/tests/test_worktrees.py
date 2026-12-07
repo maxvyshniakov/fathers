@@ -261,7 +261,7 @@ class WorktreeAdminPrunerTests(unittest.TestCase):
         self.assertFalse(slash_admin.exists())
         self.assertTrue(dotdot_live.is_dir(), "live symlink/.. worktree must be preserved")
 
-    def test_predicate_runs_before_lexists_and_never_probes_rejected_eloop_path(self) -> None:
+    def test_predicate_runs_before_lstat_and_never_probes_rejected_eloop_path(self) -> None:
         loop_dir = self.tmp / "loop"
         loop_dir.symlink_to(loop_dir)
         loop_wt = f"{loop_dir}/wt"
@@ -270,13 +270,17 @@ class WorktreeAdminPrunerTests(unittest.TestCase):
         target_admin = self._add_admin("02-target", f"{target_wt}/.git\n".encode())
 
         probed: list[str] = []
-        real_lexists = os.path.lexists
+        real_lstat = os.lstat
 
-        def spy_lexists(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> bool:
+        def spy_lstat(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            *,
+            dir_fd: int | None = None,
+        ) -> os.stat_result:
             probed.append(os.fsdecode(path))
-            return real_lexists(path)
+            return real_lstat(path, dir_fd=dir_fd)
 
-        with mock.patch("os.path.lexists", side_effect=spy_lexists):
+        with mock.patch("os.lstat", side_effect=spy_lstat):
             result = prune_worktree_admin_entries(
                 self.common,
                 lambda admin_name, _wt: admin_name == "02-target",
@@ -363,6 +367,50 @@ class WorktreeAdminPrunerTests(unittest.TestCase):
         self.assertTrue(loop_admin.is_dir())
         for call in spy_realpath.call_args_list:
             self.assertNotIn("loop-dir", os.fsdecode(call.args[0]))
+
+    def test_target_paths_do_not_lexically_collapse_symlink_dotdot(self) -> None:
+        ext_root = self.tmp / "ext-root"
+        ext_sub = ext_root / "sub"
+        ext_sub.mkdir(parents=True)
+        link = self.tmp / "link-to-sub"
+        link.symlink_to(ext_sub)
+
+        unrelated = self._add_admin("01-unrelated", f"{self.tmp / 'my-wt' / '.git'}\n".encode())
+        target = self._add_admin("02-target", f"{ext_root / 'my-wt' / '.git'}\n".encode())
+
+        result = prune_worktree_admin_for_paths(self.common, f"{link}/../my-wt")
+        self.assertEqual([p.admin_name for p in result.pruned], ["02-target"])
+        self.assertFalse(target.exists())
+        self.assertTrue(unrelated.is_dir(), "symlink/.. in target_paths must not collapse to tmp/my-wt")
+
+    def test_lstat_non_enoent_errors_fail_closed_on_wt_path_and_rmtree_failure(self) -> None:
+        unreadable_wt = str(self.tmp / "secret" / "live-wt")
+        unreadable_admin = self._add_admin("01-unreadable", f"{unreadable_wt}/.git\n".encode())
+        err_wt = str(self.tmp / "gone-err")
+        err_admin = self._add_admin("02-err", f"{err_wt}/.git\n".encode())
+
+        real_lstat = os.lstat
+
+        def guarded_lstat(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            *,
+            dir_fd: int | None = None,
+        ) -> os.stat_result:
+            text = os.fsdecode(path)
+            if dir_fd is None and (text == unreadable_wt or text == str(err_admin)):
+                raise PermissionError(errno.EACCES, "denied", text)
+            return real_lstat(path, dir_fd=dir_fd)
+
+        boom = PermissionError(errno.EACCES, "rmtree denied")
+        with mock.patch("os.lstat", side_effect=guarded_lstat), mock.patch("shutil.rmtree", side_effect=boom):
+            result = prune_worktree_admin_entries(self.common, lambda _a, _w: True)
+
+        self.assertEqual(result.pruned, ())
+        self.assertEqual(len(result.errors), 1)
+        self.assertEqual(result.errors[0].admin_name, "02-err")
+        self.assertIs(result.errors[0].error, boom)
+        self.assertTrue(unreadable_admin.is_dir(), "EACCES on wt_path must fail closed and preserve admin dir")
+        self.assertTrue(err_admin.is_dir())
 
 
 if __name__ == "__main__":

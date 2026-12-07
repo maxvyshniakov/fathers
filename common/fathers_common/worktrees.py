@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -125,6 +126,16 @@ class WorktreeAdminPruneResult:
     errors: tuple[WorktreeAdminPruneError, ...] = ()
 
 
+def _confirmed_absent(path: str | os.PathLike[str]) -> bool:
+    """True only when `os.lstat` confirms `ENOENT` or `ENOTDIR`; other `OSError`s (`EACCES`, `EIO`, `ELOOP`) fail
+    closed so unreadable or circular-symlink paths are never treated as missing."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        return exc.errno in (errno.ENOENT, errno.ENOTDIR)
+    return False
+
+
 def prune_worktree_admin_entries(
     common_dir: str | os.PathLike[str],
     predicate: WorktreeAdminPredicate,
@@ -135,8 +146,8 @@ def prune_worktree_admin_entries(
 
     Never follows symlinked `worktrees/` or `<admin>` directories, honours dangling-symlink `locked` markers,
     reads `gitdir` only when it is a regular file (`lstat` + `S_ISREG`), preserves `symlink/..` segments for
-    kernel traversal, and evaluates `predicate(admin_name, wt_path)` before `os.path.lexists(wt_path)` so
-    unrelated external mounts and `ELOOP` loops are never probed.
+    kernel traversal, and evaluates `predicate(admin_name, wt_path)` before `os.lstat(wt_path)` so unrelated
+    external mounts and `ELOOP` loops are never probed.
     """
     worktrees_dir = Path(common_dir) / "worktrees"
     if worktrees_dir.is_symlink() or not worktrees_dir.is_dir():
@@ -151,7 +162,7 @@ def prune_worktree_admin_entries(
     for admin_dir in entries:
         if admin_dir.is_symlink() or not admin_dir.is_dir():
             continue
-        if os.path.lexists(admin_dir / "locked"):
+        if not _confirmed_absent(admin_dir / "locked"):
             continue
         gitdir_file = admin_dir / "gitdir"
         try:
@@ -172,13 +183,13 @@ def prune_worktree_admin_entries(
         wt_path = os.fsdecode(gitdir_path.parent)
         if not predicate(admin_dir.name, wt_path):
             continue
-        if os.path.lexists(wt_path):
+        if not _confirmed_absent(wt_path):
             continue
         if not dry_run:
             try:
                 shutil.rmtree(admin_dir)
             except OSError as exc:
-                if os.path.lexists(admin_dir):
+                if not _confirmed_absent(admin_dir):
                     errors.append(WorktreeAdminPruneError(admin_dir.name, admin_dir, wt_path, exc))
                     continue
         pruned.append(PrunedWorktreeAdmin(admin_dir.name, admin_dir, wt_path))
@@ -198,7 +209,6 @@ def _build_target_matchers(*target_paths: str | os.PathLike[str]) -> tuple[set[s
         names.add(p.name)
         p_str = os.fsdecode(p)
         candidates.add(p_str)
-        candidates.add(os.path.normpath(p_str))
         try:
             real_parent = os.path.realpath(os.fsdecode(p.parent))
         except OSError:
