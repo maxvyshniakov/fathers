@@ -828,6 +828,296 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         self.assertEqual("/Users/test/data-grid", main_recs[0].project)
         self.assertEqual(str(lane_wt), main_recs[1].project)
 
+    def test_t3_thread_native_id_bridge_attributes_claude_code_and_codex_without_breaking_native_uuid(self) -> None:
+        home = self.tmp / "home-294"
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("proj-f", "/Users/test/fathers"))
+            for tid, wt in (
+                ("thread:delegated-task:cc-rev-294", None),
+                ("thread:delegated-task:cc-spec-294", None),
+                ("thread:delegated-task:cx-rev-294", "/Users/test/fathers/.claude/worktrees/lane-cx-294"),
+                ("thread:delegated-task:cx-spec-294", None),
+                ("thread:delegated-task:shared-294", None),
+            ):
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                    (tid, "proj-f", json.dumps({"worktreePath": wt, "lineage": {"relationshipToParent": "subagent"}})),
+                )
+            for pt_id, tid, prov, native_id in (
+                ("pt-cc-rev", "thread:delegated-task:cc-rev-294", "claudeAgent", "cc-uuid-rev-294"),
+                ("pt-cc-spec", "thread:delegated-task:cc-spec-294", "claude-code", "cc-uuid-spec-294"),
+                ("pt-cx-rev", "thread:delegated-task:cx-rev-294", "codex", "01a1ff40-rev-294"),
+                ("pt-cx-spec", "thread:delegated-task:cx-spec-294", "codex", "01a1ff40-spec-294"),
+                ("pt-shared", "thread:delegated-task:shared-294", "claudeAgent", "cc-uuid-shared-294"),
+            ):
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                    (pt_id, tid, prov, json.dumps({"nativeThreadRef": {"driver": prov, "nativeId": native_id}})),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Verify T3WorkspaceIndex reverse lookup and bidirectional session_aliases across all providers.
+        all_t3 = T3WorkspaceIndex.from_sqlite(db_path, providers=None)
+        self.assertEqual(("cc-uuid-rev-294",), all_t3.native_ids_for_thread("thread:delegated-task:cc-rev-294"))
+        self.assertEqual(("01a1ff40-rev-294",), all_t3.native_ids_for_thread("thread:delegated-task:cx-rev-294"))
+        aliases = all_t3.session_aliases()
+        self.assertEqual(("cc-uuid-rev-294",), aliases["thread:delegated-task:cc-rev-294"])
+        self.assertEqual(("thread:delegated-task:cc-rev-294",), aliases["cc-uuid-rev-294"])
+
+        # Plant Claude Code transcripts (main-repo cwd, so attribution must come from session/thread matching).
+        cc_proj = home / ".claude" / "projects" / "-Users-test-fathers"
+        cc_proj.mkdir(parents=True)
+        for sid, msg_id in (
+            ("cc-uuid-rev-294", "m-rev"),
+            ("cc-uuid-spec-294", "m-spec"),
+            ("cc-uuid-native-only", "m-native"),
+            ("cc-uuid-shared-294", "m-shared"),
+        ):
+            (cc_proj / f"{sid}.jsonl").write_text(
+                json.dumps({
+                    "type": "assistant", "sessionId": sid, "cwd": "/Users/test/fathers",
+                    "timestamp": "2026-12-07T02:00:00.000Z",
+                    "message": {
+                        "id": msg_id, "model": "claude-opus-5-5",
+                        "usage": {
+                            "input_tokens": 100, "output_tokens": 50,
+                            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                        },
+                        "content": [],
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+        # Plant Codex transcripts: reviewer has empty cwd (must fall back to t3_info.workspace), specifier has main cwd.
+        cx_dir = home / ".codex" / "sessions" / "2026" / "12" / "07"
+        cx_dir.mkdir(parents=True)
+        (cx_dir / "rollout-2026-12-07T02-00-00-01a1ff40-rev-294.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "timestamp": "2026-12-07T02:00:00.000Z", "type": "session_meta",
+                    "payload": {"session_id": "01a1ff40-rev-294", "cwd": ""},
+                }),
+                json.dumps({
+                    "timestamp": "2026-12-07T02:00:05.000Z", "type": "token_usage_record",
+                    "payload": {"response_id": "cx-rev-1", "usage": {"input_tokens": 120, "output_tokens": 60}},
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (cx_dir / "rollout-2026-12-07T02-05-00-01a1ff40-spec-294.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "timestamp": "2026-12-07T02:05:00.000Z", "type": "session_meta",
+                    "payload": {"session_id": "01a1ff40-spec-294", "cwd": "/Users/test/fathers"},
+                }),
+                json.dumps({
+                    "timestamp": "2026-12-07T02:05:05.000Z", "type": "token_usage_record",
+                    "payload": {"response_id": "cx-spec-1", "usage": {"input_tokens": 120, "output_tokens": 60}},
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # Lanes and review sidecars: t3-thread:// refs for Claude Code & Codex + native-UUID agents[].session_id.
+        lanes_dir = self.tmp / "lanes-294"
+        lanes_dir.mkdir()
+        (lanes_dir / "lane-cc.json").write_text(json.dumps({
+            "id": "lane-cc", "status": "active", "common_dir": "/Users/test/fathers/.git",
+            "worktree": None,
+            "agents": [{"kind": "claude-code", "session_id": "cc-uuid-shared-294"}],
+            "specifier": {"session": "t3-thread://v2/ws-1/thread%3Adelegated-task%3Acc-spec-294"},
+        }), encoding="utf-8")
+        (lanes_dir / "lane-cc.review.json").write_text(json.dumps({
+            "lane": "lane-cc",
+            "panel": [{"member": "claude", "ref": "t3-thread://v2/ws-1/thread:delegated-task:cc-rev-294"}],
+        }), encoding="utf-8")
+        (lanes_dir / "lane-native.json").write_text(json.dumps({
+            "id": "lane-native", "status": "active", "common_dir": "/Users/test/fathers/.git",
+            "worktree": None,
+            "agents": [{"kind": "claude-code", "session_id": "cc-uuid-native-only"}],
+        }), encoding="utf-8")
+        (lanes_dir / "lane-cx.json").write_text(json.dumps({
+            "id": "lane-cx", "status": "active", "common_dir": "/Users/test/fathers/.git",
+            "worktree": None,
+            "agents": [],
+            "specifier": {"session": "t3-thread://v2/ws-1/thread:delegated-task:cx-spec-294"},
+        }), encoding="utf-8")
+        (lanes_dir / "lane-cx.review.json").write_text(json.dumps({
+            "lane": "lane-cx",
+            "ref": "t3-thread://v2/ws-1/thread%3Adelegated-task%3Acx-rev-294",
+            "delta": {"ref": "t3-thread://v2/ws-1/thread:delegated-task:shared-294"},
+        }), encoding="utf-8")
+
+        store = RollupStore(self.tmp / "state-294", events_log=self.tmp / "ev-294.jsonl")
+        summary = store.collect(home=home, lane_dirs=[lanes_dir])
+        self.assertEqual(6, summary.new_requests)
+        by_sid = {rec.session_id: rec for rec in store.read_records()}
+
+        # T3-delegated Claude Code reviewer & specifier attribute via bridged thread_id <-> nativeId while
+        # preserving native UUID session_id, and native-UUID agents[].session_id attribution still works.
+        self.assertEqual("lane-cc", by_sid["cc-uuid-rev-294"].lane_id)
+        self.assertEqual("subagent", by_sid["cc-uuid-rev-294"].agent_role)
+        self.assertEqual("lane-cc", by_sid["cc-uuid-spec-294"].lane_id)
+        self.assertEqual("subagent", by_sid["cc-uuid-spec-294"].agent_role)
+        self.assertEqual("lane-native", by_sid["cc-uuid-native-only"].lane_id)
+        # Cross-lane conflict (native UUID on lane-cc vs T3 thread ref on lane-cx) obeys 1:1 uniqueness.
+        self.assertEqual("", by_sid["cc-uuid-shared-294"].lane_id)
+
+        # T3-delegated Codex reviewer & specifier attribute via bridged thread_id <-> nativeId,
+        # and empty cwd falls back to t3_info.workspace.
+        self.assertEqual("lane-cx", by_sid["01a1ff40-rev-294"].lane_id)
+        self.assertEqual("subagent", by_sid["01a1ff40-rev-294"].agent_role)
+        self.assertEqual("/Users/test/fathers/.claude/worktrees/lane-cx-294", by_sid["01a1ff40-rev-294"].project)
+        self.assertEqual("lane-cx", by_sid["01a1ff40-spec-294"].lane_id)
+        self.assertEqual("subagent", by_sid["01a1ff40-spec-294"].agent_role)
+
+        # Pre-existing unattributed daily JSONL rows with native UUID session_id also attribute dynamically on read.
+        legacy_store = RollupStore(self.tmp / "state-294-legacy", events_log=self.tmp / "ev-294-legacy.jsonl")
+        legacy_store.daily_dir.mkdir(parents=True)
+        (legacy_store.daily_dir / "2026-12-07.jsonl").write_text(
+            json.dumps(
+                RequestRecord(
+                    provider="claude-code", request_id="legacy-rev", time="2026-12-07T02:00:00.000Z",
+                    day="2026-12-07", host="h", project="/Users/test/fathers",
+                    session_id="cc-uuid-rev-294", agent_id="cc-uuid-rev-294",
+                    agent_role="subagent", agent_type="subagent", transcript_path="",
+                    model="claude-opus-5-5", effort="",
+                    input_tokens=10, output_tokens=5, cache_read_tokens=0, cache_write_tokens=0,
+                ).to_dict()
+            ) + "\n",
+            encoding="utf-8",
+        )
+        bridged_index = LaneIndex(load_lanes([lanes_dir]), session_aliases=aliases)
+        legacy_recs = legacy_store.read_records(lane_index=bridged_index)
+        self.assertEqual(1, len(legacy_recs))
+        self.assertEqual("lane-cc", legacy_recs[0].lane_id)
+
+    def test_many_to_one_t3_threads_sharing_native_id_and_custom_home_ignored_paths(self) -> None:
+        from tokenfather.adapters.codex import CodexAdapter
+        from tokenfather.adapters.t3 import T3WorkspaceIndex
+
+        # F1: two distinct T3 threads sharing one nativeId keep both aliases and collide across lanes.
+        home = self.tmp / "custom-home-294"
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                    provider_thread_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    provider TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p1", str(home / "mastack")))
+            for tid in ("thread:1", "thread:2"):
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                    (tid, "p1", json.dumps({"worktreePath": str(home / "mastack")})),
+                )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-1", "thread:1", "claudeAgent", json.dumps({"nativeThreadRef": {"nativeId": "cc-shared"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-2", "thread:2", "claudeAgent", json.dumps({"nativeThreadRef": {"nativeId": "cc-shared"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-ag", "thread:1", "antigravity", json.dumps({"nativeThreadRef": {"nativeId": "ag-ign"}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                ("pt-cx", "thread:2", "codex", json.dumps({"nativeThreadRef": {"nativeId": "cx-ign"}})),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        t3_idx = T3WorkspaceIndex.from_sqlite(db_path, providers=None)
+        self.assertIn("cc-shared", t3_idx.native_ids_for_thread("thread:1"))
+        self.assertIn("cc-shared", t3_idx.native_ids_for_thread("thread:2"))
+
+        lanes_dir = self.tmp / "lanes-m2o"
+        lanes_dir.mkdir()
+        (lanes_dir / "lane-a.json").write_text(
+            json.dumps({"id": "lane-a", "status": "active", "common_dir": "/p/.git", "agents": []}),
+            encoding="utf-8",
+        )
+        (lanes_dir / "lane-b.json").write_text(
+            json.dumps({"id": "lane-b", "status": "active", "common_dir": "/p/.git", "agents": []}),
+            encoding="utf-8",
+        )
+        (lanes_dir / "lane-a.review.json").write_text(
+            json.dumps({"lane": "lane-a", "ref": "t3-thread://v2/ws/thread:1"}),
+            encoding="utf-8",
+        )
+        (lanes_dir / "lane-b.review.json").write_text(
+            json.dumps({"lane": "lane-b", "ref": "t3-thread://v2/ws/thread:2"}),
+            encoding="utf-8",
+        )
+        lane_idx = LaneIndex(load_lanes([lanes_dir]), session_aliases=t3_idx.session_aliases())
+        self.assertNotIn("cc-shared", lane_idx.by_session)
+        self.assertNotIn("thread:1", lane_idx.by_session)
+        self.assertNotIn("thread:2", lane_idx.by_session)
+
+        # F2: <custom_home>/mastack outside /Users/* and /home/* is filtered in both Antigravity and Codex
+        # without mocking Path.home().
+        ag_logs = (
+            home / ".t3" / "userdata" / "providers" / "antigravity"
+            / "h" / "brain" / "ag-ign" / ".system_generated" / "logs"
+        )
+        ag_logs.mkdir(parents=True)
+        ag_tr = ag_logs / "transcript.jsonl"
+        ag_lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-07T02:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10,
+            }),
+        ]
+        ag_tr.write_text("\n".join(ag_lines) + "\n", encoding="utf-8")
+        ag_recs = AntigravityAdapter().parse_lines(ag_tr, ag_lines, {}, "h")
+        self.assertEqual("", ag_recs[0].project)
+
+        cx_dir = home / ".codex" / "sessions" / "2026" / "12" / "07"
+        cx_dir.mkdir(parents=True)
+        cx_tr = cx_dir / "rollout-2026-12-07T02-00-00-cx-ign.jsonl"
+        cx_lines = [
+            json.dumps({
+                "timestamp": "2026-12-07T02:00:00.000Z", "type": "session_meta",
+                "payload": {"session_id": "cx-ign", "cwd": ""},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-07T02:00:05.000Z", "type": "token_usage_record",
+                "payload": {
+                    "response_id": "r1",
+                    "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10},
+                },
+            }),
+        ]
+        cx_tr.write_text("\n".join(cx_lines) + "\n", encoding="utf-8")
+        cx_recs = CodexAdapter().parse_lines(cx_tr, cx_lines, {}, "h")
+        self.assertEqual("", cx_recs[0].project)
+
 
 if __name__ == "__main__":
     unittest.main()

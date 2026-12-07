@@ -54,6 +54,11 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Fixed
 
+- `T3WorkspaceIndex` now exposes bidirectional `thread_id <-> nativeId` session aliases (`session_aliases()`,
+  `native_ids_for_thread()`, and all-provider `from_sqlite(..., providers=None)`), wired through `LaneIndex`,
+  `RollupStore.collect`, and CLI `report`/`status` so `t3-thread://v2/<ws>/<id>` review and specifier refs attribute
+  T3-delegated Claude Code and Codex sessions while preserving native-UUID `session_id` compatibility; `CodexAdapter`
+  also falls back to `t3_info.workspace` (honoring ignored-path filtering) when `cwd` is empty (`fathers#294`).
 - `LaneIndex` now parses `t3-thread://v2/<ws>/<id>` `ref` URIs from `.review.json` receipts (top-level, `recorded`,
   `panel`, and `delta`) and indexes optional `specifier.session`/`specifier.thread_id` links from lane JSON records;
   `AntigravityAdapter` ignores `~/mastack` paths and keeps `explicit_cwd` sticky over read-only tool paths;

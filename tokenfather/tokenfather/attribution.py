@@ -1,6 +1,7 @@
 """Lane attribution: join RequestRecords to Lanefather lanes via fathers#200 agent metadata or worktree-cwd fallback."""
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import json
 import os
@@ -224,7 +225,12 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
 class LaneIndex:
     """Fast lookup from a RequestRecord to its attributed LaneMeta."""
 
-    def __init__(self, lanes: list[LaneMeta]):
+    def __init__(
+        self,
+        lanes: list[LaneMeta],
+        *,
+        session_aliases: Mapping[str, Iterable[str]] | None = None,
+    ):
         self.lanes = lanes
         self.by_id: dict[tuple[str, str], LaneMeta] = {(lane.project, lane.lane_id): lane for lane in lanes}
         self._by_bare_id: dict[str, list[LaneMeta]] = {}
@@ -237,6 +243,15 @@ class LaneIndex:
         subagent_claims: dict[str, dict[tuple[str, str], LaneMeta]] = {}
         session_claims: dict[str, dict[tuple[str, str], LaneMeta]] = {}
         seen_worktrees: set[tuple[str, str, str]] = set()
+
+        def _claim_session(sid: str, lane_key: tuple[str, str], lane: LaneMeta) -> None:
+            if not sid:
+                return
+            session_claims.setdefault(sid, {})[lane_key] = lane
+            if session_aliases:
+                for alias in session_aliases.get(sid, ()):
+                    if alias and alias != sid:
+                        session_claims.setdefault(alias, {})[lane_key] = lane
 
         for lane in lanes:
             lane_key = (lane.project, lane.lane_id)
@@ -252,16 +267,16 @@ class LaneIndex:
                     subagent_claims.setdefault(sub, {})[lane_key] = lane
                 sess = agent.get("session_id")
                 if isinstance(sess, str) and sess:
-                    session_claims.setdefault(sess, {})[lane_key] = lane
+                    _claim_session(sess, lane_key, lane)
                 tid = agent.get("thread_id")
                 if isinstance(tid, str) and tid:
-                    session_claims.setdefault(tid, {})[lane_key] = lane
+                    _claim_session(tid, lane_key, lane)
             for rev_sess in lane.review_sessions:
                 if rev_sess:
-                    session_claims.setdefault(rev_sess, {})[lane_key] = lane
+                    _claim_session(rev_sess, lane_key, lane)
             for spec_sess in lane.specifier_sessions:
                 if spec_sess:
-                    session_claims.setdefault(spec_sess, {})[lane_key] = lane
+                    _claim_session(spec_sess, lane_key, lane)
             if lane.worktree:
                 wt_key = (lane.worktree, lane.project, lane.lane_id)
                 if wt_key not in seen_worktrees:
