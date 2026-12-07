@@ -49,7 +49,8 @@ class SettingsScratchTests(_SettingsHelpers, ScratchCase):
         self.assertEqual(set(rows), {"review.start", "rerun.wait", *(f"slots.priority.{p}" for p in
                                                                      ("check", "post-merge", "gate", "rerun", "perf")),
                                      "host.min_disk_gb"})
-        self.assertEqual((rows["review.start"]["value"], rows["review.start"]["source"]), ("auto", "default"))
+        self.assertEqual((rows["review.start"]["value"], rows["review.start"]["source"], rows["review.start"]["default"]),
+                         ("manual", "default", "manual"))
         self.assertEqual(rows["rerun.wait"]["value"], 3300)
         self.assertEqual([c["value"] for c in rows["slots.priority.gate"]["choices"]],
                          ["project", "interactive", "normal", "batch"])
@@ -188,11 +189,33 @@ class SettingsScratchTests(_SettingsHelpers, ScratchCase):
 class SettingsTests(_SettingsHelpers, LaneCase):
     def test_review_start_manual_from_settings_holds_lands_review(self) -> None:
         del self.env["LANEFATHER_REVIEW_START"]
-        self.settings("set", "review.start", "manual")
         worktree = self.created("a", "lib/**")
         self.commit(worktree, {"lib/api.txt": "foo\na\n"})
         self.lane("check", "a")
         self.assertIn("review not started (lanefather settings review.start=manual)", self.lane("land", "a", "--force-reason", "test"))
+
+        # Opting into "auto" via machine settings saves "auto" and spawns the background review on land.
+        saved = self.settings("set", "review.start", "auto")
+        self.assertEqual((self.rows(saved)["review.start"]["value"], self.rows(saved)["review.start"]["source"]),
+                         ("auto", "saved"))
+        worktree_b = self.created("b", "bin/**")
+        self.commit(worktree_b, {"bin/main.txt": "foo\nb\n"})
+        self.lane("check", "b")
+        self.lane("land", "b", "--force-reason", "test")
+        self.assertEqual(self.wait_review("b")["status"], "finished")
+
+        # Explicit check/set back to "manual" previews manual mode and prunes the saved default key.
+        checked_manual = self.settings("check", "review.start", "manual")
+        self.assertIn("no review", checked_manual["preview"])
+        set_manual = self.settings("set", "review.start", "manual")
+        self.assertEqual((self.rows(set_manual)["review.start"]["value"], self.rows(set_manual)["review.start"]["source"]),
+                         ("manual", "default"))
+
+        # Setting "auto" again then resetting restores the "manual" default.
+        self.settings("set", "review.start", "auto")
+        reset = self.settings("reset", "review.start")
+        self.assertEqual((self.rows(reset)["review.start"]["value"], self.rows(reset)["review.start"]["source"]),
+                         ("manual", "default"))
 
     def test_the_saved_floor_sets_admission_capabilities_and_the_refusal_until_reset(self) -> None:
         self.env["LANEFATHER_DISK_FREE_GB"] = "100"
