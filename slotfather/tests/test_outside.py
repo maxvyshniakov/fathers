@@ -388,6 +388,10 @@ class MeasureTests(unittest.TestCase):
 
 
 class SpawnfatherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        sf_outside._spawned = None  # pyright: ignore[reportPrivateUsage]
+        self.addCleanup(setattr, sf_outside, "_spawned", None)
+
     def test_a_holder_asks_spawnfather_at_most_once_a_minute(self) -> None:
         calls: list[list[str]] = []
 
@@ -410,6 +414,8 @@ class SpawnfatherTests(unittest.TestCase):
 
 class MachineSampleTests(unittest.TestCase):
     def setUp(self) -> None:
+        sf_outside._spawned = None  # pyright: ignore[reportPrivateUsage]
+        self.addCleanup(setattr, sf_outside, "_spawned", None)
         self.directory = _Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.directory, True)
 

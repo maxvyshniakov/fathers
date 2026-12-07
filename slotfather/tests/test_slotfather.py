@@ -10,7 +10,7 @@ from pathlib import Path as _Path
 import sys as _path_sys
 
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 import contextlib
 import io
 import json
@@ -28,12 +28,96 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
-from slotfather import cli, client, config, estimates, leases, query, queue, runtype, state
+from slotfather import cli, client, config, estimates, leases, outside, query, queue, runtype, state
 from slotfather import platform as sf_platform
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOL = str(ROOT / "slotfather")
-WORK = 'echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done; echo "end $1" >> "$LOG"'
+WORK = (
+    '[ -n "${WORK_PIDS:-}" ] && echo "$$" >> "$WORK_PIDS"; '
+    'echo "start $1" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done; echo "end $1" >> "$LOG"'
+)
+
+
+def recorded_work_pids(work_pids_file: pathlib.Path) -> list[int]:
+    """PIDs recorded by WORK shells started in a test (each runs in its own session/pgid)."""
+    if not work_pids_file.is_file():
+        return []
+    found: list[int] = []
+    for line in work_pids_file.read_text().splitlines():
+        token = line.strip()
+        if token.isdigit():
+            found.append(int(token))
+    return found
+
+
+def is_work_process(pid: int, release_dir: pathlib.Path) -> bool:
+    """Whether `pid` is still a live WORK shell scoped to this test's `release_dir`."""
+    if pid <= 1:
+        return False
+    try:
+        found = subprocess.run(
+            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return found.returncode == 0 and 'echo "start $1"' in found.stdout and str(release_dir) in found.stdout
+
+
+def reap_test_processes(
+    processes: Sequence[subprocess.Popen[Any]],
+    release_dir: pathlib.Path,
+    work_pids_file: pathlib.Path,
+    labels: Iterable[str] = (),
+) -> None:
+    """Release WORK loops, stop test processes gracefully so `slotfather run` reaps its child session,
+    then fall back to scoped SIGKILL + reap wait on any surviving WORK shells (fathers#287)."""
+    if release_dir.is_dir():
+        for label in labels:
+            with contextlib.suppress(OSError):
+                (release_dir / label).touch()
+    for process in processes:
+        if process.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + 5.0  # load-tolerant: bounded test cleanup teardown
+    for process in processes:
+        if process.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    for process in processes:
+        if process.poll() is None:
+            # macOS: a group whose leader exited unreaped raises PermissionError
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        if process.stdout:
+            process.stdout.close()
+        if process.stderr:
+            process.stderr.close()
+    killed: list[int] = []
+    for pid in dict.fromkeys(recorded_work_pids(work_pids_file)):
+        if is_work_process(pid, release_dir):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+    if killed:
+        reap_deadline = time.monotonic() + 5.0  # load-tolerant: bounded test cleanup teardown
+        while killed and time.monotonic() < reap_deadline:
+            still_alive: list[int] = []
+            for pid in killed:
+                try:
+                    os.kill(pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    continue
+                still_alive.append(pid)
+            if not still_alive:
+                break
+            killed = still_alive
+            time.sleep(0.02)
 
 
 class SlotCase(unittest.TestCase):
@@ -41,8 +125,10 @@ class SlotCase(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="slotfather-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.state, self.release_dir, self.log = self.tmp / "state", self.tmp / "release", self.tmp / "log"
+        self.work_pids = self.tmp / "work-pids"
         self.release_dir.mkdir()
         self.log.touch()
+        self.work_pids.touch()
         self.memory = self.tmp / "memory"
         self.memory.write_text("8000 1\n")
         # COLORFGBG: the runner's terminal must not pick the dashboard's colours (#14)
@@ -59,27 +145,28 @@ class SlotCase(unittest.TestCase):
                         # name this repository's
                         SLOTFATHER_SPAWNFATHER=str(self.tmp / "no-spawnfather"),
                         LOG=str(self.log),
-                        RELEASE=str(self.release_dir))
+                        RELEASE=str(self.release_dir),
+                        WORK_PIDS=str(self.work_pids))
         self.processes: list[subprocess.Popen[Any]] = []
+        self.labels: list[str] = ["fake"]
         self.addCleanup(self.stop_all)
+        self.addCleanup(self._clear_caches)
+        self._clear_caches()
+
+    def _clear_caches(self) -> None:
         estimates._estimates.clear()  # pyright: ignore[reportPrivateUsage]
+        outside._spawned = None  # pyright: ignore[reportPrivateUsage]
         queue._skipping.clear()  # pyright: ignore[reportPrivateUsage]
         runtype._cache.clear()  # pyright: ignore[reportPrivateUsage]
 
     def stop_all(self):
-        # Each request runs in its own session: this also stops fake work a killed holder left behind.
-        for process in self.processes:
-            # macOS: a group whose leader exited unreaped raises PermissionError
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            if process.stdout:
-                process.stdout.close()
+        reap_test_processes(self.processes, self.release_dir, self.work_pids, self.labels)
 
     def request(self, label: str, count: int | str, *command: str, options: Any = ()) -> subprocess.Popen[str]:
         """Start `slotfather run -n count --label label -- <fake work label>` in the background."""
+        self.labels.append(label)
         argv = [TOOL, "run", "-n", str(count), "--label", label, *options, "--",
-                *(command or ("sh", "-c", WORK, "work", label))]
+                *(command or ("sh", "-c", WORK, "work", label, str(self.release_dir)))]
         process = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    start_new_session=True)
         self.processes.append(process)
@@ -112,9 +199,10 @@ class SlotCase(unittest.TestCase):
             "client.wait_until = controlled_wait_until\n"
             "raise SystemExit(cli.main(sys.argv[4:]))\n"
         )
+        self.labels.append(label)
         waiter = subprocess.Popen(
             [sys.executable, "-c", pause_code, str(ROOT / "src"), str(paused), str(proceed),
-             "run", "-n", str(count), "--label", label, "--", "sh", "-c", WORK, "work", label],
+             "run", "-n", str(count), "--label", label, "--", "sh", "-c", WORK, "work", label, str(self.release_dir)],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
         )
         self.processes.append(waiter)
@@ -531,6 +619,22 @@ class StaleLeaseTests(SlotCase):
         self.finish(waiter)
         self.assertIn("reaped held lease of 4 for crashed", (self.state / "queue.log").read_text())
         self.release("crashed")
+
+    def test_stop_all_reaps_orphaned_ppid1_work_shell(self) -> None:
+        """fathers#287: SIGKILLing slotfather run leaves a PPID=1 WORK shell; stop_all() kills and reaps it."""
+        crashed = self.request("orphan-work", 1)
+        self.started("orphan-work")
+        pids = recorded_work_pids(self.work_pids)
+        self.assertEqual(1, len(pids))
+        work_pid = pids[0]
+        self.assertTrue(is_work_process(work_pid, self.release_dir))
+        shutil.rmtree(self.release_dir)
+        os.kill(crashed.pid, signal.SIGKILL)
+        crashed.wait()
+        self.assertTrue(is_work_process(work_pid, self.release_dir), "WORK shell should survive as PPID=1 orphan")
+        self.stop_all()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(work_pid, 0)
 
     def test_a_reused_pid_does_not_keep_a_dead_holders_lease(self):
         pid, start = self.holder()

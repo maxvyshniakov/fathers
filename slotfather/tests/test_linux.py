@@ -493,16 +493,38 @@ class OwnerTests(unittest.TestCase):
             self.assertEqual(0, sf_cli.main(["slots", "3"]))
         self.assertTrue((self.dir / "capacity.json").exists())
 
-    @unittest.skipUnless(os.geteuid() == 0 and LINUX, "root on Linux (the container run)")
     def test_root_running_the_command_against_a_runner_queue(self):
+        """fathers#287 / TA-04: exercise root-vs-runner-queue refusal on macOS and non-root Linux via fake /proc."""
         self.dir.mkdir(parents=True)
-        os.chown(self.dir, 65534, 65534)
-        env = {**os.environ}
-        refused = subprocess.run([TOOL, "run", "--", "true"], env=env, capture_output=True, text=True, timeout=20)
-        self.assertEqual(2, refused.returncode)
-        self.assertIn("sudo -u", refused.stderr)
-        listed = subprocess.run([TOOL, "status"], env=env, capture_output=True, text=True, timeout=20)
-        self.assertEqual(0, listed.returncode, listed.stderr)
+        fake_proc = self.dir.parent / "proc"
+        fake_proc.mkdir()
+        (fake_proc / "meminfo").write_text("MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\nSwapTotal: 0 kB\n")
+        (fake_proc / "loadavg").write_text("0.10 0.10 0.10 1/100 123\n")
+        if os.geteuid() == 0 and LINUX:
+            os.chown(self.dir, 65534, 65534)
+            env = {**os.environ, "SLOTFATHER_PROC": str(fake_proc)}
+            refused = subprocess.run([TOOL, "run", "--", "true"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(2, refused.returncode)
+            self.assertIn("sudo -u", refused.stderr)
+            listed = subprocess.run([TOOL, "status"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(0, listed.returncode, listed.stderr)
+            self.assertEqual([], list(self.dir.iterdir()))
+            return
+        with (
+            mock.patch.dict(os.environ, {"SLOTFATHER_PROC": str(fake_proc)}),
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertEqual(2, sf_cli.main(["run", "--", "true"]))
+            self.assertIn("sudo -u", err.getvalue())
+        with (
+            mock.patch.dict(os.environ, {"SLOTFATHER_PROC": str(fake_proc)}),
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(0, sf_cli.main(["status"]))
         self.assertEqual([], list(self.dir.iterdir()))
 
 

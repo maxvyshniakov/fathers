@@ -10,6 +10,7 @@ _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 import importlib
 import json
 import os
+import shutil
 import sys
 import time
 from typing import Any
@@ -69,6 +70,7 @@ class ReviewTests(unittest.TestCase):
         usage = importlib.import_module("slotfather.usage")
         import tempfile
         directory = _Path(tempfile.mkdtemp(prefix="slotfather-idle-watch-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         (directory / "queue").mkdir()
         entry = directory / "queue" / "0000000001-123.json"
         entry.write_text("{}")
@@ -111,6 +113,7 @@ class ReviewTests(unittest.TestCase):
     def test_every_reader_takes_the_holders_expiry(self) -> None:
         import tempfile
         queue = _Path(tempfile.mkdtemp(prefix="slotfather-idle-expiry-"))
+        self.addCleanup(shutil.rmtree, queue, ignore_errors=True)
         entry = queue / "0000000001-123.json"
         settings = dict(sf_config.ORDER_DEFAULTS)
         with mock.patch.dict(os.environ, {"SLOTFATHER_SAMPLE_MAX": "60"}):  # the holder looks every minute
