@@ -205,6 +205,81 @@ class PushTests(unittest.TestCase):
         self.assertIn("already passed its checks", again.stdout)
         self.assertNotIn("unit ran", again.stdout)
 
+    def test_prepush_cleans_only_own_stale_worktrees_without_pruning_external_entries(self) -> None:
+        base_dir = self.root.parent
+        external = base_dir / "external-lane"
+        broken = base_dir / "broken-link"
+        stale = base_dir / "fathers-pre-push-stale"
+        for wt in (external, broken, stale):
+            self.git("worktree", "add", "--quiet", "--detach", str(wt), "HEAD")
+        shutil.rmtree(external)
+        shutil.rmtree(broken)
+        broken.symlink_to(base_dir / "nonexistent-target")
+        shutil.rmtree(stale)
+
+        pushed = self.push("main")
+        self.assertEqual(0, pushed.returncode, pushed.stderr)
+        listed = self.worktrees()
+        self.assertEqual(3, len(listed), listed)
+        self.assertTrue(any(line.endswith(f"/{external.name}") for line in listed), listed)
+        self.assertTrue(any(line.endswith(f"/{broken.name}") for line in listed), listed)
+        self.assertFalse(any("fathers-pre-push-" in line for line in listed), listed)
+
+    def test_clean_prepush_worktree_entries_guards_symlinks_non_utf8_and_eloop(self) -> None:
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        worktrees_dir = common / "worktrees"
+        worktrees_dir.mkdir(exist_ok=True)
+        base_dir = self.root.parent
+
+        # (a) Unrelated entry with non-UTF-8 bytes in gitdir.
+        ext = worktrees_dir / "ext"
+        ext.mkdir()
+        (ext / "gitdir").write_bytes(b"/tmp/wt-\xff/.git\n")
+
+        # (b) Stale fathers-pre-push-* entry whose locked file is a dangling symlink.
+        locked = worktrees_dir / "fathers-pre-push-locked"
+        locked.mkdir()
+        (locked / "gitdir").write_text(f"{base_dir / 'fathers-pre-push-locked' / '.git'}\n", encoding="utf-8")
+        (locked / "locked").symlink_to(base_dir / "missing-lock-target")
+
+        # (c) Stale fathers-pre-push-* entry whose gitdir is a symlink.
+        symlinked = worktrees_dir / "fathers-pre-push-symlinked"
+        symlinked.mkdir()
+        real_gitdir = base_dir / "external-gitdir-file"
+        real_gitdir.write_text(f"{base_dir / 'fathers-pre-push-symlinked' / '.git'}\n", encoding="utf-8")
+        (symlinked / "gitdir").symlink_to(real_gitdir)
+
+        # (d) Unrelated entry under a self-referential symlink directory (would raise ELOOP on resolve()).
+        loop_dir = base_dir / "loop"
+        loop_dir.symlink_to(loop_dir)
+        loop_admin = worktrees_dir / "loop"
+        loop_admin.mkdir()
+        (loop_admin / "gitdir").write_text(f"{loop_dir / 'wt' / '.git'}\n", encoding="utf-8")
+
+        # Valid stale target entry that should be cleaned when passed as target.
+        done_target = base_dir / "fathers-pre-push-done"
+        done_admin = worktrees_dir / "fathers-pre-push-done"
+        done_admin.mkdir()
+        (done_admin / "gitdir").write_text(f"{done_target / '.git'}\n", encoding="utf-8")
+
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        prepush._clean_prepush_worktree_entries(self.root, env)
+        self.assertTrue(ext.is_dir())
+        self.assertTrue(locked.is_dir())
+        self.assertTrue(symlinked.is_dir())
+        self.assertTrue(loop_admin.is_dir())
+        self.assertFalse(done_admin.exists())
+
+        # Re-create done_admin and exercise target mode with all guarded entries still present.
+        done_admin.mkdir()
+        (done_admin / "gitdir").write_text(f"{done_target / '.git'}\n", encoding="utf-8")
+        prepush._clean_prepush_worktree_entries(self.root, env, target=done_target)
+        self.assertTrue(ext.is_dir())
+        self.assertTrue(locked.is_dir())
+        self.assertTrue(symlinked.is_dir())
+        self.assertTrue(loop_admin.is_dir())
+        self.assertFalse(done_admin.exists())
+
 
 def _pending(root: Path, env: dict[str, str], sha: str) -> set[str] | None:
     """prepush.pending as the fixture's own hook computes it (its tools/ on the path, its stub checks.py)."""

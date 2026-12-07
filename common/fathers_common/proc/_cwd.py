@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Callable, Mapping, NamedTuple
+from typing import Callable, Iterable, Mapping, NamedTuple
 
-from ._ps import ProcTableError, Runner, run
+from ._ps import ProcTableError, Runner, environment, package_run
 
 DELETED = " (deleted)"
 
@@ -32,6 +32,65 @@ class Cwds(NamedTuple):
 
 def _proc(root: str, *parts: str) -> str:
     return os.path.join(root, *parts)
+
+
+def pid_working_dirs(
+    pids: Iterable[int],
+    *,
+    timeout: float = 10,
+    strict: bool = False,
+    use_proc: bool | None = None,
+    proc_root: str = "/proc",
+    runner: Runner | None = None,
+) -> dict[int, str]:
+    """Working directory for each live positive pid in `pids` (`/proc/<pid>/cwd` on Linux, `lsof -p` elsewhere).
+
+    Paths are not `realpath`ed (trailing `" (deleted)"` on Linux is stripped). With `strict`, raises ProcTableError
+    when the listing cannot be read or returns nothing; without `strict`, returns `{}` on unreadable listings.
+    """
+    targets = sorted({int(p) for p in pids if int(p) > 0})
+    if not targets:
+        return {}
+    if sys.platform.startswith("linux") if use_proc is None else use_proc:
+        if strict and not os.path.isdir(proc_root):
+            raise ProcTableError(f"cannot read working directories: {proc_root} unavailable",
+                                 f"{proc_root} unavailable")
+        found: dict[int, str] = {}
+        for pid in targets:
+            try:
+                link = os.readlink(_proc(proc_root, str(pid), "cwd"))
+            except OSError:
+                continue
+            if link.endswith(DELETED):
+                link = link[:-len(DELETED)]
+            found[pid] = link
+        if strict and not found:
+            raise ProcTableError("cannot read working directories from /proc", "no readable /proc/<pid>/cwd")
+        return found
+    try:
+        result = package_run(
+            ["lsof", "-w", "-n", "-P", "-Fpn", "-a", "-d", "cwd", "-p", ",".join(map(str, targets))],
+            env=environment("utc"),
+            timeout=timeout,
+            ok=(0, 1),
+            runner=runner,
+        )
+    except ProcTableError:
+        if strict:
+            raise
+        return {}
+    found = {}
+    current: int | None = None
+    for line in result.stdout.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            current = int(value) if value.isdigit() else None
+        elif tag == "n" and current is not None:
+            found[current] = value
+    if strict and (not result.stdout.strip() or not found):
+        raise ProcTableError(f"lsof could not read working directories (exit {result.returncode})",
+                             f"lsof exited {result.returncode}")
+    return found
 
 
 def working_dirs(
@@ -98,7 +157,7 @@ def working_dirs(
         return Cwds(found, foreign, notes, True)
     flags = "-Fpin" if check_removed is not None else "-Fpn"
     try:
-        result = run(["lsof", "-nP", "-a", "-d", "cwd", "-u", str(uid), flags], timeout=timeout, runner=runner)
+        result = package_run(["lsof", "-nP", "-a", "-d", "cwd", "-u", str(uid), flags], timeout=timeout, runner=runner)
     except ProcTableError as error:
         if strict:
             raise ProcTableError(f"cannot read working directories: {error.detail}", error.detail) from None

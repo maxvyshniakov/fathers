@@ -16,7 +16,8 @@ from __future__ import annotations
 
 from typing import Mapping, Sequence
 
-from ._cwd import Cwd, Cwds, proc_start_epoch, working_dirs
+from ._cwd import Cwd, Cwds, pid_working_dirs, proc_start_epoch, working_dirs
+from ._environ import environments
 from ._lstart import Clock, epochs, names, norm, render
 from ._lstart import FORMAT as LSTART
 from ._lstart import parse as parse_lstart
@@ -25,8 +26,9 @@ from ._table import EPOCH_SLACK, Proc, Table, command_matches, same_process
 
 __all__ = [
     "EPOCH_SLACK", "LSTART", "TABLE", "Clock", "Cwd", "Cwds", "Proc", "ProcTableError", "Table", "columns",
-    "command_matches", "environment", "epochs", "fields", "identities", "names", "norm", "parse", "parse_lstart",
-    "proc_start_epoch", "read", "render", "rows", "run", "same_process", "table_rows", "working_dirs",
+    "command_matches", "environment", "environments", "epochs", "fields", "identities", "names", "norm", "parse",
+    "parse_lstart", "pid_working_dirs", "proc_start_epoch", "read", "render", "rows", "run", "same_process",
+    "table_rows", "working_dirs",
 ]
 
 TABLE = "pid=,ppid=,pgid=,uid=,pcpu=,tty=,lstart=,command="  # read()'s default columns

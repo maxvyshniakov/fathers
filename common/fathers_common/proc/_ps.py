@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from typing import Callable, Mapping, Sequence
 
 from ._lstart import Clock
@@ -49,6 +50,24 @@ def run(argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeout: f
     if ok is not None and result.returncode not in ok:
         raise ProcTableError(f"{' '.join(argv[:2])} exited {result.returncode}: {result.stderr.strip()[:200]}",
                              f"{name} exited {result.returncode}")
+    return result
+
+
+def package_run(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float,
+    ok: Sequence[int] | None = None,
+    runner: Runner | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run `argv` through `runner` if given, else through package-level `fathers_common.proc.run` so tests
+    patching `proc.run` intercept all subprocess-backed readers."""
+    if runner is not None:
+        return run(argv, env=env, timeout=timeout, ok=ok, runner=runner)
+    pkg = sys.modules.get(__package__ or "")
+    pkg_run = getattr(pkg, "run", run) if pkg is not None else run
+    result: subprocess.CompletedProcess[str] = pkg_run(argv, env=env, timeout=timeout, ok=ok)
     return result
 
 

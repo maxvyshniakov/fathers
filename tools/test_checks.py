@@ -579,7 +579,6 @@ PACKAGE_NAME_RE = re.compile(r"(?i)\b(?:" + "|".join(checks.PACKAGES) + r")\b")
 # Shrink-only ratchet for embedded shell sleeps (0.2s <= s < 30s) in executed test scripts (fathers#219, #289).
 EMBEDDED_SHELL_SLEEP_BASELINE: dict[str, int] = {
     "lanefather/tests/test_checks.py": 1,
-    "slotfather/tests/test_process_table.py": 1,
     "slotfather/tests/test_session.py": 1,
     "slotfather/tests/test_usage.py": 1,
 }
@@ -1169,8 +1168,8 @@ class ParallelRunnerTests(unittest.TestCase):
 
     def test_elastic_workers_scale_up_as_sibling_verify_steps_finish(self) -> None:
         with mock.patch.object(checks.os, "cpu_count", return_value=10):
-            self.assertEqual(6, checks.max_test_workers({"SLOTFATHER_SLOTS": "2"}))
-            self.assertEqual(8, checks.max_test_workers({"SLOTFATHER_SLOTS": "3"}))
+            self.assertEqual(6, checks.max_test_workers({"SLOTFATHER_SLOTS": "2"}, available_slots=4))
+            self.assertEqual(8, checks.max_test_workers({"SLOTFATHER_SLOTS": "3"}, available_slots=5))
             self.assertEqual(8, checks.max_test_workers({}))
             self.assertEqual(3, checks.max_test_workers({"FATHERS_TEST_WORKERS": "3", "SLOTFATHER_SLOTS": "2"}))
         with mock.patch.object(checks.os, "cpu_count", return_value=4):
@@ -1238,6 +1237,182 @@ class ParallelRunnerTests(unittest.TestCase):
                 )
             self.assertEqual(0, code)
             self.assertGreaterEqual(max_seen, 6, f"expected scale-up to 6 workers, observed max={max_seen}")
+
+    def test_slotfather_available_gates_elastic_workers_and_fails_closed(self) -> None:
+        with mock.patch.object(checks.os, "cpu_count", return_value=12):
+            # 2-slot lease without SLOTFATHER_LEASE_CORES: defaults to 3 cores/slot, capped at slots * 3 = 6.
+            for avail, expected in ((0, 2), (1, 5), (2, 6), (4, 6)):
+                with self.subTest(slots=2, avail=avail):
+                    self.assertEqual(
+                        expected,
+                        checks.max_test_workers({"SLOTFATHER_SLOTS": "2"}, available_slots=avail),
+                    )
+            # 12-core 4-slot automatic queue (SLOTFATHER_SLOTS=2, SLOTFATHER_LEASE_CORES=6).
+            for avail, expected in ((0, 2), (1, 5), (2, 6)):
+                with self.subTest(queue="auto-12c-4s", avail=avail):
+                    self.assertEqual(
+                        expected,
+                        checks.max_test_workers(
+                            {"SLOTFATHER_SLOTS": "2", "SLOTFATHER_LEASE_CORES": "6"},
+                            available_slots=avail,
+                        ),
+                    )
+            # 12-core 12-slot fixed 1-core/slot queue: bounded below 1.5 * SLOTFATHER_LEASE_CORES = 3.
+            self.assertEqual(
+                3,
+                checks.max_test_workers(
+                    {"SLOTFATHER_SLOTS": "2", "SLOTFATHER_LEASE_CORES": "2"},
+                    available_slots=4,
+                ),
+            )
+            # Invalid or non-positive SLOTFATHER_LEASE_CORES falls back to 3 cores/slot.
+            for bad in ("0", "-4", "abc"):
+                with self.subTest(bad_lease_cores=bad):
+                    self.assertEqual(
+                        5,
+                        checks.max_test_workers(
+                            {"SLOTFATHER_SLOTS": "2", "SLOTFATHER_LEASE_CORES": bad},
+                            available_slots=1,
+                        ),
+                    )
+            # 3-slot lease: capped at MAX_SOLO_TEST_WORKERS = 8.
+            self.assertEqual(3, checks.max_test_workers({"SLOTFATHER_LEASE": "l", "SLOTFATHER_COUNT": "3"},
+                                                        available_slots=0))
+            self.assertEqual(8, checks.max_test_workers({"SLOTFATHER_LEASE": "l", "SLOTFATHER_COUNT": "3"},
+                                                        available_slots=2))
+            # FATHERS_VERIFY_SLOTS alone is not gated on slotfather available.
+            with mock.patch.object(checks, "_slotfather_available", side_effect=AssertionError("should not probe")):
+                self.assertEqual(6, checks.max_test_workers({"FATHERS_VERIFY_SLOTS": "2"}))
+
+        # 8-core 2-slot full-machine lease (avail=0 because this lease owns all slots): scales to 6.
+        with mock.patch.object(checks.os, "cpu_count", return_value=8):
+            self.assertEqual(
+                6,
+                checks.max_test_workers(
+                    {"SLOTFATHER_SLOTS": "2", "SLOTFATHER_LEASE_CORES": "8"},
+                    available_slots=0,
+                ),
+            )
+
+        # _slotfather_available fails closed to 0 on missing binary, error, timeout, or non-integer stdout.
+        self.assertEqual(0, checks._slotfather_available({"PATH": ""}))
+        with mock.patch.object(checks.shutil, "which", return_value="/fake/slotfather"):
+            with mock.patch.object(
+                checks, "_REAL_SUBPROCESS_RUN",
+                return_value=subprocess.CompletedProcess(["slotfather", "available"], 0, "5\n", ""),
+            ):
+                self.assertEqual(5, checks._slotfather_available({}))
+            for side_effect in (
+                OSError("exec failed"),
+                subprocess.TimeoutExpired(["slotfather", "available"], 1.5),
+            ):
+                with self.subTest(exc=type(side_effect).__name__), \
+                        mock.patch.object(checks, "_REAL_SUBPROCESS_RUN", side_effect=side_effect):
+                    self.assertEqual(0, checks._slotfather_available({}))
+            for code, stdout in ((1, "5\n"), (0, "not-a-number\n"), (0, ""), (0, "-3\n")):
+                with self.subTest(code=code, stdout=stdout), mock.patch.object(
+                    checks, "_REAL_SUBPROCESS_RUN",
+                    return_value=subprocess.CompletedProcess(["slotfather", "available"], code, stdout, ""),
+                ):
+                    self.assertEqual(0, checks._slotfather_available({}))
+
+    def test_ceiling_fn_throttles_and_expands_parallel_runner_live(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            for idx in range(6):
+                (tests / f"test_{idx:02d}.py").write_text(
+                    "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n"
+                )
+
+            lock = threading.Lock()
+            current_limit = 2
+            active = 0
+            max_while_throttled = 0
+            max_overall = 0
+            throttled_phase = True
+            started_two = threading.Event()
+            release_throttled = threading.Event()
+            reached_five = threading.Event()
+            release_all = threading.Event()
+
+            def ceiling_fn() -> int:
+                with lock:
+                    return current_limit
+
+            def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal active, max_while_throttled, max_overall, current_limit, throttled_phase
+                with lock:
+                    active += 1
+                    if throttled_phase:
+                        max_while_throttled = max(max_while_throttled, active)
+                    max_overall = max(max_overall, active)
+                    now_active = active
+                    if now_active == 2 and throttled_phase:
+                        started_two.set()
+                    if now_active >= 5:
+                        reached_five.set()
+                if now_active == 1 and throttled_phase:
+                    started_two.wait(timeout=5.0)
+                    # While throttled at 2, give the dispatch loop a moment to confirm no 3rd starts.
+                    release_throttled.wait(timeout=0.15)
+                    with lock:
+                        throttled_phase = False
+                        current_limit = 6
+                    reached_five.wait(timeout=5.0)
+                    release_all.set()
+                else:
+                    release_all.wait(timeout=5.0)
+                with lock:
+                    active -= 1
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Ran 1 test in 0.010s\n\nOK\n")
+
+            out = io.StringIO()
+            with mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
+                    mock.patch("sys.stdout", out), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                code = checks.run_unittest_parallel(
+                    root, ["-s", "tests", "-p", "test_*.py"], dict(os.environ),
+                    workers=2, max_workers=6, timings_path=root / "timings.json",
+                    package="gated", ceiling_fn=ceiling_fn,
+                )
+            self.assertEqual(0, code)
+            self.assertIn("(6 files, 2..6 workers)", out.getvalue())
+            self.assertEqual(2, max_while_throttled)
+            self.assertGreaterEqual(max_overall, 5)
+
+    def test_direct_leased_run_keeps_potential_ceiling_when_avail_is_zero_at_start(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_parallel(
+            directory: Path, discover_args: list[str], environment: dict[str, str], workers: int, *,
+            max_workers: int | None = None, ceiling_fn: object = None, **_kwargs: object,
+        ) -> int:
+            captured["directory"] = directory
+            captured["workers"] = workers
+            captured["max_workers"] = max_workers
+            captured["ceiling_fn"] = ceiling_fn
+            return 0
+
+        env = {"PATH": os.environ.get("PATH", ""), "SLOTFATHER_SLOTS": "2", "SLOTFATHER_LEASE_CORES": "6"}
+        avail_values = iter([0, 2])
+        clock_values = iter([100.0, 100.5, 103.0])
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(checks.os, "cpu_count", return_value=12), \
+                mock.patch.object(checks, "_slotfather_available", side_effect=lambda _env: next(avail_values)), \
+                mock.patch.object(checks.time, "monotonic", side_effect=lambda: next(clock_values)), \
+                mock.patch.object(checks, "run_unittest_parallel", side_effect=fake_parallel):
+            self.assertEqual(0, checks.run("lanefather tests"))
+            self.assertEqual(2, captured["workers"])
+            self.assertEqual(6, captured["max_workers"])
+            ceiling_fn = captured["ceiling_fn"]
+            assert callable(ceiling_fn)
+            self.assertEqual(2, ceiling_fn())  # T=100.0 -> avail=0 -> 2
+            self.assertEqual(2, ceiling_fn())  # T=100.5 -> cached
+            self.assertEqual(6, ceiling_fn())  # T=103.0 -> TTL expired, avail=2 -> expands to 6
 
     def test_parallel_runner_fails_and_reaps_leaked_background_child(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

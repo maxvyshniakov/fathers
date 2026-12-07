@@ -404,6 +404,120 @@ class WorkingDirTests(unittest.TestCase):
         self.assertEqual(proc.Cwd("/old", True), found.paths[400])
         self.assertEqual([("/old", 77)], seen)
 
+    def test_working_dirs_respects_package_run_patch(self) -> None:
+        def fake_lsof(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, f"p500\nn{self.work}\n", "")
+
+        with mock.patch.object(proc, "run", side_effect=fake_lsof) as patched:
+            found = proc.working_dirs({}, self.uid, use_proc=False)
+        patched.assert_called_once()
+        self.assertEqual({500: proc.Cwd(str(self.work), None)}, found.paths)
+        self.assertTrue(found.complete)
+
+
+class PidWorkingDirsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name) / "proc"
+        self.root.mkdir()
+        self.work = Path(scratch.name) / "work"
+        self.work.mkdir()
+
+    def test_proc_reads_cwds_strips_deleted_and_enforces_strict(self) -> None:
+        (self.root / "100").mkdir()
+        (self.root / "100" / "cwd").symlink_to(str(self.work))
+        (self.root / "101").mkdir()
+        (self.root / "101" / "cwd").symlink_to("/gone/dir (deleted)")
+        found = proc.pid_working_dirs([0, -5, 101, 100, 101, 999], use_proc=True, proc_root=str(self.root))
+        self.assertEqual({100: str(self.work), 101: "/gone/dir"}, found)
+        self.assertEqual({}, proc.pid_working_dirs([], use_proc=True, proc_root=str(self.root)))
+        self.assertEqual({}, proc.pid_working_dirs([999], use_proc=True, proc_root=str(self.root)))
+        with self.assertRaises(proc.ProcTableError):
+            proc.pid_working_dirs([999], use_proc=True, proc_root=str(self.root), strict=True)
+        missing_root = str(self.root / "missing")
+        self.assertEqual({}, proc.pid_working_dirs([100], use_proc=True, proc_root=missing_root))
+        with self.assertRaises(proc.ProcTableError):
+            proc.pid_working_dirs([100], use_proc=True, proc_root=missing_root, strict=True)
+
+    def test_lsof_reads_cwds_and_respects_strict_and_package_run_patch(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_lsof(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, "p200\nn/tmp\np201\n", "")
+
+        found = proc.pid_working_dirs([201, 200, 200], use_proc=False, runner=fake_lsof)
+        self.assertEqual({200: "/tmp"}, found)
+        self.assertEqual(["lsof", "-w", "-n", "-P", "-Fpn", "-a", "-d", "cwd", "-p", "200,201"], calls[0])
+
+        # Patching proc.run intercepts calls when runner is None.
+        with mock.patch.object(proc, "run", side_effect=fake_lsof) as patched:
+            self.assertEqual({200: "/tmp"}, proc.pid_working_dirs([200], use_proc=False, strict=True))
+        patched.assert_called_once()
+
+        # Empty output or ProcTableError: lenient returns {}, strict raises.
+        def empty(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        def failed(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError(2, "No such file", "lsof")
+
+        for runner in (empty, failed):
+            with self.subTest(runner=runner.__name__):
+                self.assertEqual({}, proc.pid_working_dirs([200], use_proc=False, runner=runner))
+                with self.assertRaises(proc.ProcTableError):
+                    proc.pid_working_dirs([200], use_proc=False, strict=True, runner=runner)
+
+
+class EnvironmentsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name) / "proc"
+        self.root.mkdir()
+
+    def write_proc(self, pid: int, cmdline: bytes, environ: bytes) -> None:
+        entry = self.root / str(pid)
+        entry.mkdir()
+        (entry / "cmdline").write_bytes(cmdline)
+        (entry / "environ").write_bytes(environ)
+
+    def test_proc_environ_verify_cmd_true_and_false(self) -> None:
+        self.write_proc(10, b"python3\0worker.py\0", b"TOKEN=abc\0OTHER=1\0TOKEN=def\0")
+        self.write_proc(11, b"rewritten\0arg\0", b"TOKEN=xyz\0")
+        self.assertEqual({}, proc.environments({}, ("TOKEN",), use_proc=True, proc_root=str(self.root)))
+        cmds = {10: "python3 worker.py", 11: "python3 original.py", 12: "", 13: "missing"}
+        strict = proc.environments(cmds, ("TOKEN",), verify_cmd=True, use_proc=True, proc_root=str(self.root))
+        self.assertEqual({10: {"TOKEN": ["abc", "def"]}, 11: None, 12: None, 13: None}, strict)
+        lenient = proc.environments(cmds, ("TOKEN",), verify_cmd=False, use_proc=True, proc_root=str(self.root))
+        self.assertEqual({10: {"TOKEN": ["abc", "def"]}, 11: {"TOKEN": ["xyz"]}, 12: None, 13: None}, lenient)
+
+    def test_macos_ps_e_verify_cmd_exit_1_and_error(self) -> None:
+        stdout = (
+            "  10 python3 worker.py TOKEN=abc OTHER=1\n"
+            "  11 rewritten-title TOKEN=xyz\n"
+        )
+        cmds = {10: "python3 worker.py", 11: "python3 original.py", 12: "gone"}
+        calls: list[list[str]] = []
+
+        def fake_ps(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, stdout, "")
+
+        with mock.patch("sys.platform", "darwin"):
+            strict = proc.environments(cmds, ("TOKEN",), verify_cmd=True, use_proc=False, runner=fake_ps)
+            lenient = proc.environments(cmds, ("TOKEN",), verify_cmd=False, use_proc=False, runner=fake_ps)
+            with mock.patch.object(proc, "run", side_effect=proc.ProcTableError("ps failed")):
+                errored = proc.environments(cmds, ("TOKEN",), verify_cmd=True, use_proc=False)
+        self.assertEqual(["ps", "-E", "-ww", "-o", "pid=,command=", "-p", "10,11,12"], calls[0])
+        self.assertEqual({10: {"TOKEN": ["abc"]}, 11: None, 12: None}, strict)
+        self.assertEqual({10: {"TOKEN": ["abc"]}, 11: {"TOKEN": ["xyz"]}, 12: None}, lenient)
+        self.assertEqual({10: None, 11: None, 12: None}, errored)
+
+        with mock.patch("sys.platform", "freebsd"):
+            self.assertEqual({10: None}, proc.environments({10: "cmd"}, ("TOKEN",), use_proc=False))
+
 
 class ProcStartTests(unittest.TestCase):
     def proc_root(self, btime: int, ticks: int) -> str:

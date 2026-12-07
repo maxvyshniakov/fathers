@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,9 +85,67 @@ def pending(root: Path, env: Mapping[str, str], sha: str) -> set[str] | None:
     return set(names) - cache.passed_keys(keys)
 
 
+def _clean_prepush_worktree_entries(root: Path, env: Mapping[str, str], *, target: Path | None = None) -> None:
+    """Remove stale admin entries under `<git-common-dir>/worktrees` for pre-push's own temporary checkouts only."""
+    common = git(root, env, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common is None:
+        return
+    worktrees_dir = Path(common) / "worktrees"
+    if worktrees_dir.is_symlink() or not worktrees_dir.is_dir():
+        return
+    target_paths: set[str] = set()
+    target_name: str | None = None
+    if target is not None:
+        raw_target = os.path.normpath(os.fsdecode(target))
+        target_name = os.path.basename(raw_target)
+        target_paths.add(raw_target)
+        target_paths.add(os.path.join(os.path.realpath(os.path.dirname(raw_target)), target_name))
+    try:
+        entries = list(worktrees_dir.iterdir())
+    except OSError:
+        return
+    for admin_dir in entries:
+        if admin_dir.is_symlink() or not admin_dir.is_dir():
+            continue
+        if os.path.lexists(admin_dir / "locked"):
+            continue
+        gitdir_file = admin_dir / "gitdir"
+        try:
+            st = os.lstat(gitdir_file)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            raw_gitdir = os.fsdecode(gitdir_file.read_bytes()).rstrip("\r\n")
+        except OSError:
+            continue
+        if not raw_gitdir or "\n" in raw_gitdir or "\r" in raw_gitdir or "\x00" in raw_gitdir:
+            continue
+        gitdir_path = Path(raw_gitdir) if os.path.isabs(raw_gitdir) else (admin_dir / raw_gitdir)
+        norm_gitdir = os.path.normpath(os.fsdecode(gitdir_path))
+        if os.path.basename(norm_gitdir) != ".git":
+            continue
+        wt_path_str = os.path.dirname(norm_gitdir)
+        wt_name = os.path.basename(wt_path_str)
+        if wt_name in ("", ".", ".."):
+            continue
+        if target is not None:
+            if wt_name != target_name:
+                continue
+            wt_real = os.path.join(os.path.realpath(os.path.dirname(wt_path_str)), wt_name)
+            if wt_path_str not in target_paths and wt_real not in target_paths:
+                continue
+        elif not (admin_dir.name.startswith("fathers-pre-push-") and wt_name.startswith("fathers-pre-push-")):
+            continue
+        if os.path.lexists(wt_path_str):
+            continue
+        shutil.rmtree(admin_dir, ignore_errors=True)
+
+
 def check_commit(root: Path, env: Mapping[str, str], sha: str) -> tuple[int, int | None]:
     """Runs `sha`'s own verify in a temporary detached worktree, removed afterwards: (exit code, signal received)."""
-    subprocess.run(["git", "worktree", "prune"], cwd=root, env=dict(env), capture_output=True)
+    _clean_prepush_worktree_entries(root, env)
     directory = tempfile.mkdtemp(prefix="fathers-pre-push-")
     print(f"pre-push: tools/checks.py verify on {sha[:10]} in {directory}", flush=True)
     print("pre-push: skip once with git push --no-verify", flush=True)
@@ -109,6 +168,7 @@ def check_commit(root: Path, env: Mapping[str, str], sha: str) -> tuple[int, int
         subprocess.run(["git", "worktree", "remove", "--force", directory], cwd=root, env=dict(env),
                        capture_output=True)
         shutil.rmtree(directory, ignore_errors=True)
+        _clean_prepush_worktree_entries(root, env, target=Path(directory))
 
 
 def signal_name(number: int) -> str:

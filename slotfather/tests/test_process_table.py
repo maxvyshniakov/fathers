@@ -10,9 +10,11 @@ import sys as _path_sys
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
 from collections.abc import Callable
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from typing import Any
@@ -100,8 +102,30 @@ class ProcessTableTests(unittest.TestCase):
         bins = self.dir / "bin"
         bins.mkdir()
         done = self.dir / "ps-done"
-        (bins / "ps").write_text(f'#!/bin/sh\nsleep 10\necho done > "{done}"\n')
-        (bins / "ps").chmod(0o755)
+        pid_file = self.dir / "ps.pid"
+        pid_tmp = self.dir / "ps.pid.tmp"
+        fake_ps = bins / "ps"
+
+        def _kill_leaked_ps() -> None:
+            if pid_file.exists():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.kill(int(raw), signal.SIGKILL)
+
+        self.addCleanup(_kill_leaked_ps)
+        fake_ps.write_text(
+            f"#!{_path_sys.executable}\n"
+            "import os, time\n"
+            f"with open({str(pid_tmp)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r})\n"
+            "time.sleep(10)\n"
+            f"with open({str(done)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write('done')\n",
+            encoding="utf-8",
+        )
+        fake_ps.chmod(0o755)
         with (
             mock.patch.dict(os.environ, {"PATH": f"{bins}{os.pathsep}{os.environ.get('PATH', '')}"}),
             mock.patch.object(sf_config, "PS_TIMEOUT", 0.1),
@@ -109,6 +133,14 @@ class ProcessTableTests(unittest.TestCase):
         ):
             sf_process.processes()
         self.assertFalse(done.exists(), "ps was terminated on timeout before completing its sleep")
+        if pid_file.exists():
+            raw = pid_file.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                check = subprocess.run(
+                    ["ps", "-p", raw, "-o", "args="],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotIn(str(fake_ps), check.stdout)
 
     def test_no_look_reaps_on_a_bad_table_and_the_next_good_table_reaps(self) -> None:
         read_only: dict[str, Callable[[], Any]] = {
