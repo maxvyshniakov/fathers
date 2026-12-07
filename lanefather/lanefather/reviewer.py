@@ -1050,25 +1050,46 @@ def _review_prompt(cfg: Config, request: Request, diff: str | None) -> str:
 
 
 
-_OPEN_JSON_FENCE = re.compile(r"^[ \t]*```json[ \t]*$")
-_CLOSE_FENCE = re.compile(r"^[ \t]*```[ \t]*$")
+_FENCE_LINE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 
 
 def _extract_json_block(text: str) -> tuple[str | None, bool]:
-    """Return `(raw_json, had_json_source)`: the last line-anchored fenced ` ```json ` block, else the whole trimmed
-    body if it starts with `{`. Never falls back past an unclosed or malformed JSON block."""
+    """Return `(raw_json, had_json_source)`: the last CommonMark fenced `json` block (backtick or tilde, >=3 chars,
+    case-insensitive info string), else the whole trimmed body if it starts with `{`. Never falls back past an
+    unclosed or malformed JSON block."""
     closed: list[str] = []
+    open_fence: tuple[str, int, bool] | None = None
     open_buf: list[str] | None = None
     for line in re.split(r"\r?\n", text):
-        if open_buf is None:
-            if _OPEN_JSON_FENCE.match(line):
-                open_buf = []
-        elif _CLOSE_FENCE.match(line):
-            closed.append("\n".join(open_buf))
+        matched = _FENCE_LINE.match(line)
+        if open_fence is None:
+            if matched is None:
+                continue
+            ticks, info = matched.group(1), matched.group(2)
+            fence_char = ticks[0]
+            if fence_char == "`" and "`" in info:
+                continue
+            is_json = info.strip().lower() == "json"
+            open_fence = (fence_char, len(ticks), is_json)
+            open_buf = [] if is_json else None
+            continue
+        open_char, open_len, open_is_json = open_fence
+        if (
+            matched is not None
+            and matched.group(1)[0] == open_char
+            and len(matched.group(1)) >= open_len
+            and not matched.group(2).strip()
+        ):
+            if open_is_json:
+                assert open_buf is not None
+                closed.append("\n".join(open_buf))
+            open_fence = None
             open_buf = None
-        else:
+        elif open_is_json:
+            assert open_buf is not None
             open_buf.append(line)
-    if open_buf is not None:
+    if open_fence is not None and open_fence[2]:
+        assert open_buf is not None
         return "\n".join(open_buf), True
     if closed:
         return closed[-1], True

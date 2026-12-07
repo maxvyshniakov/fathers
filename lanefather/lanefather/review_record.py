@@ -2147,11 +2147,21 @@ class ReviewRecord:
             assert existing is not None
             raw_prev: Any = existing.get("delta")
             prev_dict = cast(Receipt, raw_prev) if isinstance(raw_prev, dict) else None
-            if prev_dict is not None and receipt_phase(prev_dict) is ReceiptPhase.RUNNING:
-                prev_pid = prev_dict.get("pid")
-                if prev_pid != os.getpid():
+            if prev_dict is not None:
+                prev_phase = receipt_phase(prev_dict)
+                if prev_phase is ReceiptPhase.RUNNING:
+                    prev_pid = prev_dict.get("pid")
+                    if prev_pid != os.getpid():
+                        raise LaneError(
+                            f"delta review {label}: already running (pid {prev_pid})"
+                        )
+                if (
+                    prev_phase is ReceiptPhase.FINISHED
+                    and prev_dict.get("base") == base
+                    and prev_dict.get("tip") == tip
+                ):
                     raise LaneError(
-                        f"delta review {label}: already running (pid {prev_pid})"
+                        f"delta review {label}: already finished for {base[:10]}..{tip[:10]}"
                     )
             primary_nums = [
                 int(f["n"])

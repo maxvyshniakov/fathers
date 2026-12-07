@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from typing import Any
@@ -189,21 +190,37 @@ def linked_worktree_paths(worktree: Any) -> set[str]:
     return {os.path.realpath(w["path"]) for w in listed[1:] if w.get("path")}
 
 
-def _prune_admin_entry(common: str, target_path: str | Path) -> None:
-    """Remove only the `.git/worktrees/<entry>` admin dir whose `gitdir` points strictly to `target_path`.
-    Never `stat()`s unrelated worktree paths."""
+def _prune_admin_entry(common: str, *target_paths: str | Path) -> None:
+    """Remove only the `.git/worktrees/<entry>` admin dir whose `gitdir` points strictly to one of `target_paths`.
+    Never `stat()`s unrelated worktree paths and spares locked entries."""
     admin_root = Path(common) / "worktrees"
     if not admin_root.is_dir():
         return
-    targets = {os.path.normpath(str(target_path)), os.path.realpath(str(target_path))}
+    targets: set[str] = set()
+    for target_path in target_paths:
+        raw = os.fsdecode(target_path)
+        if not raw:
+            continue
+        targets.add(os.path.normpath(raw))
+        targets.add(os.path.join(os.path.realpath(os.path.dirname(raw)), os.path.basename(raw)))
+    if not targets:
+        return
     try:
         entries = list(admin_root.iterdir())
     except OSError:
         return
     for entry in entries:
+        if os.path.lexists(entry / "locked"):
+            continue
         gitdir_file = entry / "gitdir"
         try:
-            recorded = gitdir_file.read_text(encoding="utf-8", errors="surrogateescape").strip()
+            st = os.lstat(gitdir_file)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            recorded = os.fsdecode(gitdir_file.read_bytes()).strip()
         except OSError:
             continue
         if not recorded:
@@ -249,17 +266,21 @@ def smoke_checkout(common: str, merge: str, project: config.Config = config.DEFA
     root = worktrees_root(common, project)
     root.mkdir(parents=True, exist_ok=True)
     root_real = os.path.realpath(root)
-    listed: set[str] = set()
+    listed_entries: dict[str, dict[str, str]] = {}
     for w in worktree_list(main):
         w_path = w.get("path")
         if not w_path:
             continue
-        listed.add(w_path)
-        w_norm = os.path.normpath(w_path)
-        base_name = os.path.basename(w_norm)
-        if os.path.dirname(w_norm) != root_real or not _SMOKE_NAME_RE.fullmatch(base_name):
+        w_listed = w.get("listed", w_path)
+        w_anchor = os.path.join(os.path.realpath(os.path.dirname(w_listed)), os.path.basename(w_listed))
+        listed_entries[w_anchor] = w
+        listed_entries.setdefault(w_path, w)
+        base_name = os.path.basename(w_anchor)
+        if os.path.dirname(w_anchor) != root_real or not _SMOKE_NAME_RE.fullmatch(base_name):
             continue
-        if os.path.lexists(w_path):
+        if w.get("locked"):
+            continue
+        if os.path.lexists(w_listed) or os.path.lexists(w_path):
             continue
         stale_lock = open(root / f".{base_name}.lock", "a")  # noqa: SIM115
         try:
@@ -267,14 +288,16 @@ def smoke_checkout(common: str, merge: str, project: config.Config = config.DEFA
                 fcntl.flock(stale_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue
-            git(main, "worktree", "remove", "--force", "--force", w_path, check=False)
-            _prune_admin_entry(common, w_path)
-            listed.discard(w_path)
+            git(main, "worktree", "remove", "--force", "--", w_listed, check=False)
+            _prune_admin_entry(common, w_listed, w_path)
+            listed_entries.pop(w_anchor, None)
+            if listed_entries.get(w_path) is w:
+                listed_entries.pop(w_path, None)
         finally:
             stale_lock.close()
     index = 0
     while True:
-        path = os.path.realpath(root / f"{SMOKE_WORKTREE}-{index}")
+        path = os.path.join(root_real, f"{SMOKE_WORKTREE}-{index}")
         # Held past this loop for the smoke's whole run; the finally below closes it.
         handle = open(root / f".{SMOKE_WORKTREE}-{index}.lock", "a")  # noqa: SIM115
         try:
@@ -286,17 +309,32 @@ def smoke_checkout(common: str, merge: str, project: config.Config = config.DEFA
         except BaseException:
             handle.close()
             raise
-        if path in listed or not os.path.lexists(path):
+        if os.path.islink(path):
+            # Never dereference or remove a symlink at a smoke slot.
+            handle.close()
+            index += 1
+            continue
+        entry = listed_entries.get(path)
+        if entry is not None:
+            if entry.get("locked") and not os.path.lexists(path):
+                # Locked missing smoke worktree: preserve its admin entry and skip the slot.
+                handle.close()
+                index += 1
+                continue
+            break
+        if not os.path.lexists(path):
             break
         # A directory that is not a worktree is someone else's: leave it.
         handle.close()
         index += 1
     try:
-        if path in listed and not os.path.lexists(path):
-            git(main, "worktree", "remove", "--force", "--force", path, check=False)
-            _prune_admin_entry(common, path)
-            listed.discard(path)
-        if path in listed:
+        if entry is not None and not os.path.lexists(path):
+            w_listed = entry.get("listed", path)
+            w_path = entry.get("path", path)
+            git(main, "worktree", "remove", "--force", "--", w_listed, check=False)
+            _prune_admin_entry(common, w_listed, w_path)
+            entry = None
+        if entry is not None:
             prev_head = git(path, "rev-parse", "HEAD", check=False) or None
             git(path, "checkout", "-q", "--force", "--detach", merge)
             # Untracked files an earlier smoke left; ignored build output stays warm.

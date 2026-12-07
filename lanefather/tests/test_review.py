@@ -90,6 +90,80 @@ class ReviewParsingTests(unittest.TestCase):
         with self.assertRaises(LaneError):
             reviewer._parse_findings("```json\n```\n", strict=True)  # pyright: ignore[reportPrivateUsage]
 
+    def test_outer_four_backtick_fence_quoting_unclosed_json_does_not_swallow_trailing_block(self):
+        text = (
+            "````markdown\n"
+            "```json\n"
+            '{"findings": [{"title": "truncated"\n'
+            "````\n\n"
+            "```json\n"
+            '{"findings": []}\n'
+            "```\n"
+        )
+        self.assertEqual(reviewer._parse_findings(text, strict=True), [])  # pyright: ignore[reportPrivateUsage]
+
+    def test_four_backtick_and_uppercase_json_fences_parse_strictly(self):
+        four_tick = (
+            "````json\n"
+            '{"findings": [{"severity": "P2", "title": "quoted fence", "detail": "has ``` inside"}]}\n'
+            "````\n"
+        )
+        findings = reviewer._parse_findings(four_tick, strict=True)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["title"], "quoted fence")
+
+        uppercase = '```JSON\n{"findings": []}\n```\n'
+        self.assertEqual(reviewer._parse_findings(uppercase, strict=True), [])  # pyright: ignore[reportPrivateUsage]
+
+    def test_record_external_delta_refuses_duplicate_finished_base_tip(self):
+        import tempfile
+
+        from lanefather import config, state
+
+        base = "b" * 40
+        tip = "c" * 40
+        tree = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="lanefather-delta-guard-") as tmp_dir:
+            store = state.Store(config.DEFAULT, directory=pathlib.Path(tmp_dir))
+            primary_payload = {
+                "reviewer": "fable",
+                "tip": base,
+                "tree": tree,
+                "findings": [{"n": 1, "severity": "P3", "title": "base note", "detail": "ok", "mark": None}],
+            }
+            review_record.ReviewRecord.record_external(store, "l1", primary_payload)
+            first = review_record.ReviewRecord.record_external_delta(
+                store,
+                "l1",
+                {
+                    "reviewer": "fable",
+                    "findings": [{"n": 1, "severity": "P1", "title": "real bug", "detail": "fix", "mark": None}],
+                },
+                base=base,
+                tip=tip,
+                tree=tree,
+            )
+            assert first.raw is not None
+            first_findings = review_record.extract_findings(first.raw["delta"])
+            self.assertEqual(len(first_findings), 1)
+            self.assertEqual(first_findings[0]["n"], 2)
+
+            with self.assertRaisesRegex(LaneError, "already finished"):
+                review_record.ReviewRecord.record_external_delta(
+                    store,
+                    "l1",
+                    {"reviewer": "fable", "findings": []},
+                    base=base,
+                    tip=tip,
+                    tree=tree,
+                )
+
+            reloaded = review_record.ReviewRecord.load(store, "l1")
+            assert reloaded is not None and reloaded.raw is not None
+            reloaded_findings = review_record.extract_findings(reloaded.raw["delta"])
+            self.assertEqual(len(reloaded_findings), 1)
+            self.assertEqual(reloaded_findings[0]["title"], "real bug")
+
 
 class LaneReviewTests(LaneCase):
     """#570: one independent review per lane; tests legacy Sol/Opus models.toml table and fallback behavior."""

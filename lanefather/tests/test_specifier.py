@@ -530,6 +530,21 @@ class SpecifierGateTests(LaneCase):
         self.lane("next", "--start")
         self.assertEqual(self.record("q-sess")["specifier"]["session"], uri)
 
+        # 7. parse_queue rejects blank, whitespace-containing, or control-char specifier_session with file/entry context.
+        from lanefather import queue
+        from lanefather.errors import LaneError
+
+        for bad_session in ("", "   ", "a b", "abc\x07def"):
+            with self.subTest(bad_session=bad_session):
+                bad_toml = (
+                    '[[lane]]\nid = "a"\nticket = 1\nclaims = ["lib/**"]\n'
+                    f'specifier = "n.md"\nspecifier_session = {json.dumps(bad_session)}\n'
+                )
+                with self.assertRaises(LaneError) as raised:
+                    queue.parse_queue(bad_toml, Path("queue.toml"))
+                self.assertIn("queue.toml entry 1 (a):", str(raised.exception))
+                self.assertIn("specifier_session: must be a non-empty session id or URI without whitespace", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

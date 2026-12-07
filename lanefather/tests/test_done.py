@@ -688,6 +688,37 @@ class PostMergeSmokeLifecycleTests(LaneCase):
         self.assertTrue((admin_root / "ext-missing-wt").is_dir(), "missing external worktree admin dir was pruned")
         self.assertFalse((admin_root / "smoke-9").exists(), "stale smoke-9 admin dir should be cleaned up")
 
+    def test_smoke_checkout_skips_broken_symlink_slot_and_preserves_locked_missing_smoke(self) -> None:
+        """fathers#286 review F1: smoke_checkout inspects slot paths with lstat (skipping broken symlinks without
+        creating outside targets) and never prunes locked missing smoke-* admin entries."""
+        import os
+        import shutil
+
+        from lanefather import config, worktrees
+
+        worktrees_dir = self.repo / ".claude" / "worktrees"
+        worktrees_dir.mkdir(parents=True, exist_ok=True)
+        outside_victim = self.tmp / "outside-victim"
+        os.symlink(outside_victim, worktrees_dir / "smoke-0")
+
+        locked_smoke = worktrees_dir / "smoke-9"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(locked_smoke), "HEAD")
+        self.git(self.repo, "worktree", "lock", str(locked_smoke))
+        shutil.rmtree(locked_smoke)
+
+        admin_root = self.repo / ".git" / "worktrees"
+        self.assertTrue((admin_root / "smoke-9").is_dir())
+
+        cfg = config.load(self.repo / ".lanefather.toml")
+        head_sha = self.git(self.repo, "rev-parse", "HEAD")
+        with worktrees.smoke_checkout(str(self.repo / ".git"), head_sha, cfg) as checkout:
+            self.assertEqual(pathlib.Path(checkout).name, "smoke-1")
+            self.assertTrue(pathlib.Path(checkout).is_dir())
+
+        self.assertFalse(outside_victim.exists(), "broken symlink target outside worktrees_root must not be created")
+        self.assertTrue((worktrees_dir / "smoke-0").is_symlink(), "broken symlink slot must remain untouched")
+        self.assertTrue((admin_root / "smoke-9").is_dir(), "locked missing smoke-9 admin dir must be preserved")
+
 
 if __name__ == "__main__":
     unittest.main()

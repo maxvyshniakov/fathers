@@ -81,6 +81,10 @@ def parse_queue(text: str, path: Path) -> tuple[dict[str, Any], list[dict[str, A
             problem = "specifier_session: session id or URI for the specifier note"
         elif "specifier_session" in item and "specifier" not in item:
             problem = "specifier_session requires specifier"
+        elif "specifier_session" in item:
+            cleaned_session = item["specifier_session"].strip()
+            if not cleaned_session or any(ch.isspace() or ord(ch) < 32 for ch in cleaned_session):
+                problem = "specifier_session: must be a non-empty session id or URI without whitespace"
         if problem:
             raise LaneError(f"{path} entry {index} ({item.get('id', '?')}): {problem}")
         checked.append(item)
