@@ -244,6 +244,62 @@ class RollupAndReportTests(unittest.TestCase):
         )
         self.assertIn("warning: 1 model(s) fell back to [pricing.default]: gemini-4-unlisted", rendered)
 
+    def test_report_excludes_zero_token_synthetic_quota_rows_from_default_priced_models(self) -> None:
+        from tokenfather.schema import RequestRecord
+
+        models_toml = self.tmp / "models-synth.toml"
+        models_toml.write_text(
+            '[models.opus]\nid = "claude-opus-5-5"\ntier = "strong"\n'
+            '[pricing.default]\ninput = 1.0\noutput = 5.0\ncache_read = 0.1\n'
+            'cache_write_short = 1.25\ncache_write_long = 2.0\n',
+            encoding="utf-8",
+        )
+        pricing = load_pricing(models_toml)
+        recs = [
+            RequestRecord(
+                provider="claude-code", request_id="r1", time="2026-12-07T01:00:00Z", day="2026-12-07",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
+                agent_type="main", transcript_path="", model="claude-opus-5-5", effort="high",
+                input_tokens=1_000, output_tokens=200, cache_read_tokens=0, cache_write_tokens=0,
+                lane_id="lane-1", lane_project="fathers",
+            ),
+            RequestRecord(
+                provider="claude-code", request_id="r-quota-1", time="2026-12-07T01:05:00Z", day="2026-12-07",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
+                agent_type="main", transcript_path="", model="<synthetic>", effort="",
+                input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
+                lane_id="lane-1", lane_project="fathers",
+            ),
+            RequestRecord(
+                provider="claude-code", request_id="r-quota-2", time="2026-12-07T01:06:00Z", day="2026-12-07",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
+                agent_type="main", transcript_path="", model="<synthetic>", effort="",
+                input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
+                lane_id="lane-1", lane_project="fathers",
+            ),
+        ]
+        rep = build_report(recs, pricing)
+        health = rep["health"]
+        self.assertTrue(health["ok"])
+        self.assertEqual([], health["default_priced_models"])
+        self.assertEqual(0, health["default_priced_requests"])
+        self.assertEqual(2, health["quota_limit_hits"])
+        self.assertEqual([], health["warnings"])
+        self.assertIn("quota limit hits: 2", format_report(rep))
+
+        # Non-zero-token <synthetic> row is NOT silently ignored.
+        nonzero_rec = RequestRecord(
+            provider="claude-code", request_id="r-nonzero", time="2026-12-07T01:07:00Z", day="2026-12-07",
+            host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
+            agent_type="main", transcript_path="", model="<synthetic>", effort="",
+            input_tokens=10, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
+            lane_id="lane-1", lane_project="fathers",
+        )
+        rep2 = build_report([*recs, nonzero_rec], pricing)
+        self.assertEqual(["<synthetic>"], rep2["health"]["default_priced_models"])
+        self.assertEqual(1, rep2["health"]["default_priced_requests"])
+        self.assertEqual(2, rep2["health"]["quota_limit_hits"])
+
     def test_ambiguous_session_id_and_cross_project_lane_disambiguation(self) -> None:
         from tokenfather.schema import RequestRecord
         wt_a = self.tmp / "proj-a" / "wt-shared"

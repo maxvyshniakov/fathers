@@ -113,15 +113,23 @@ class ClaudeCodeAdapter:
             )
 
         raw_seen = as_list(cursor.get("seen_ids")) or []
-        seen_order: list[str] = [str(s) for s in raw_seen]
+        seen_order: list[str] = [s for s in raw_seen if isinstance(s, str) and s]
         seen_ids: set[str] = set(seen_order)
         last_entry = as_dict(cursor.get("last_entry"))
-        prev_time_str: str | None = cursor.get("prev_time")
-        prev_model: str | None = cursor.get("prev_model")
+        raw_prev_time = cursor.get("prev_time")
+        prev_time_str: str | None = raw_prev_time if isinstance(raw_prev_time, str) and raw_prev_time else None
+        raw_prev_model = cursor.get("prev_model")
+        prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
-        compacted = bool(cursor.get("compacted", False))
-        cwd = str(cursor.get("cwd") or "")
-        session_id = str(cursor.get("session_id") or (path.parent.parent.name if native_subagent else path.stem))
+        compacted = cursor.get("compacted") is True
+        raw_cwd = cursor.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) else ""
+        raw_session_id = cursor.get("session_id")
+        session_id = (
+            raw_session_id
+            if isinstance(raw_session_id, str) and raw_session_id
+            else (path.parent.parent.name if native_subagent else path.stem)
+        )
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
         raw_first_user = cursor.get("first_user_seen")
