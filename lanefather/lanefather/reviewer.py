@@ -608,7 +608,7 @@ def _candidates(choices: list[Model], conditions: Conditions, role: Role | None,
         elif not ordered:
             skipped.append(why)
     if panel:
-        for choice in choices[start:]:
+        for choice in choices:
             if not any(c.alias == choice.alias for c in ordered):
                 found, _ = _pick(choices, choice, conditions, panel=True)
                 if found is not None:

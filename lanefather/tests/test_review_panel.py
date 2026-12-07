@@ -12,6 +12,8 @@ import unittest
 
 from support import FIXTURES, MODELS_TABLE, NO_FINDINGS, TWO_FINDINGS, LaneCase
 
+from lanefather import config, reviewer
+
 FABLE_FINDINGS = textwrap.dedent("""\
     ```json
     {"findings": [
@@ -516,6 +518,21 @@ class ChosenReviewerTests(ReviewCase):
         receipt = self.review("failed")
         self.assertEqual((receipt["status"], receipt["reviewer"]), ("finished", "carbon"))
         self.assertIn("the Fable run failed (exit 1)", receipt["fallback"])
+
+    def test_panel_candidates_include_earlier_role_skipped_choices_as_stand_ins(self):
+        carbon, fable = reviewer.DEFAULTS
+        role = reviewer.Role(fable, {"carbon": "carbon: cooldown"})
+        conditions = reviewer.Conditions(config.DEFAULT, role)
+        conditions.claude = "/usr/bin/true"
+        conditions.antigravity = "/usr/bin/true"
+        ordered, skipped = reviewer._candidates(  # pyright: ignore[reportPrivateUsage]
+            [carbon, fable],
+            conditions,
+            role,
+            panel=True,
+        )
+        self.assertEqual([m.alias for m in ordered], ["fable", "carbon"])
+        self.assertEqual(skipped, ["carbon: cooldown"])
 
 
 class DesignQuestionTests(ReviewCase):
