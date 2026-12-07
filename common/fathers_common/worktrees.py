@@ -275,8 +275,9 @@ def worktree_activity(
     *,
     gitdir: str | os.PathLike[str] | None = None,
 ) -> float:
-    """Latest `mtime` across `path` and its Git metadata (`HEAD`, `index`, `logs/HEAD`); fails safe to `time.time()`
-    if `git rev-parse --absolute-git-dir` fails or none of the paths can be statted."""
+    """Latest `mtime` across `path` and its Git metadata (`HEAD`, `index`, `logs/HEAD`); when
+    `git rev-parse --absolute-git-dir` fails or `gitdir` is empty, falls back to `path`'s `mtime` (or `time.time()`
+    if none of the candidate paths can be statted)."""
     root = os.fsdecode(path)
     resolved_gitdir: str
     if gitdir is not None:
