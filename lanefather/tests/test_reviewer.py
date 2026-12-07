@@ -13,7 +13,7 @@ import unittest.mock
 
 from support import TWO_FINDINGS, LaneCase
 
-from lanefather import config, events, receipts, review, reviewer, state
+from lanefather import config, events, reviewer
 
 THREE_FAMILY_TABLE = textwrap.dedent("""\
     schema = 1
@@ -91,10 +91,9 @@ THREE_FAMILY_TABLE = textwrap.dedent("""\
 
     [roles.review]
     choices = [
-      { model = "sol", effort = "medium", when = { not_family = true } },
-      { model = "opus", effort = "medium", when = { not_family = true } },
-      { model = "neon", effort = "medium", when = { not_family = true } },
-      { model = "opus", effort = "medium", note = "same family as the implementer: fresh context only" },
+      { model = "sol", effort = "medium" },
+      { model = "opus", effort = "medium" },
+      { model = "neon", effort = "medium" },
     ]
     """)
 
@@ -138,8 +137,8 @@ class ReviewerProjectTests(LaneCase):
 
 
 class AntigravityReviewerTests(LaneCase):
-    """fathers#201: Antigravity / Google / agy reviewer backend selectable via `--reviewer` and `not_family = true`
-    cross-family routing, recording actual provider/model/options in the review receipt."""
+    """fathers#201, fathers#299: Antigravity / Google / agy reviewer backend selectable via `--reviewer` and ordered
+    `[roles.review]` choices, recording actual provider/model/options in the review receipt."""
 
     def landed(self, lane_id: str, path: str = "lib/api.txt", text: str = "foo\nbaz\n", *,
                agent: str | None = None) -> str:
@@ -194,29 +193,30 @@ class AntigravityReviewerTests(LaneCase):
                 # Clean up findings so next lane in the same repo is not blocked at land.
                 self.lane("review", lane_id, "--mark", "1", "rejected:test", "--mark", "2", "rejected:test")
 
-    def test_cross_family_not_family_routes_to_antigravity_and_claude_without_codex(self) -> None:
+    def test_review_choices_route_in_order_skipping_unsupported_codex(self) -> None:
         self.table()
-        # 1. Anthropic implementer -> skips legacy Sol (unsupported codex CLI), skips Opus (same family), picks Neon.
+        # 1. Skips legacy Sol (unsupported codex CLI), picks Opus (first supported choice in order) even for Claude.
         self.landed("from-claude", "lib/from-claude.txt", "baz\n", agent="claude-code")
         self.lane("review", "from-claude")
         receipt = self.review("from-claude")
         self.assertEqual(
             (receipt["status"], receipt["reviewer"], receipt["model"], receipt["provider"],
              receipt["cli"], receipt["options"]),
-            ("finished", "neon", "gemini-4-neon", "google", "antigravity", {"thought_level": "medium"}),
+            ("finished", "opus", "claude-opus-5-5", "anthropic", "claude", {"effort": "medium"}),
         )
         self.assertIn("sol runs on codex, which Lanefather cannot start", receipt["fallback"])
-        self.assertIn("same family as the implementer (anthropic)", receipt["fallback"])
         self.assertEqual(self.codex_calls(), [])
 
-        # 2. Google / Antigravity implementer (`antigravity` or `t3-code`) -> skips Sol, picks Opus (anthropic).
+        # 2. When active_families excludes anthropic, skips Sol and Opus, picks Neon on Antigravity.
+        self.table(THREE_FAMILY_TABLE.replace("schema = 1\n", 'schema = 1\nactive_families = ["google"]\n', 1))
         self.landed("from-ag", "lib/from-ag.txt", "baz\n", agent="antigravity")
         self.lane("review", "from-ag")
         receipt2 = self.review("from-ag")
         self.assertEqual(
-            (receipt2["reviewer"], receipt2["provider"], receipt2["cli"], receipt2["options"]),
-            ("opus", "anthropic", "claude", {"effort": "medium"}),
+            (receipt2["reviewer"], receipt2["model"], receipt2["provider"], receipt2["cli"], receipt2["options"]),
+            ("neon", "gemini-4-neon", "google", "antigravity", {"thought_level": "medium"}),
         )
+        self.assertIn("family anthropic is not in active_families", receipt2["fallback"])
         self.assertEqual(self.codex_calls(), [])
 
     def test_runtime_failure_falls_back_across_claude_and_antigravity(self) -> None:
@@ -272,7 +272,7 @@ class AntigravityReviewerTests(LaneCase):
         """`status: ERROR` (a used-up Gemini quota) fails the run with its error even when the stream is readable;
         the next choice reviews and the receipt says why."""
         self.table(THREE_FAMILY_TABLE.replace(
-            '{ model = "sol", effort = "medium", when = { not_family = true } },',
+            '{ model = "sol", effort = "medium" },',
             '{ model = "neon", effort = "minimal" },'))
         self.env["FIXTURE_ANTIGRAVITY_MODE"] = "error"
         self.landed("quota", "lib/quota.txt", "baz\n")
@@ -337,7 +337,7 @@ class AntigravityReviewerTests(LaneCase):
                 ("neon", "neon", "google", "antigravity", "gemini-4-neon", {"thought_level": "medium"}, "finished"),
             ],
         )
-        self.assertEqual(panel[1]["note"], "same family as the implementer (google)")
+        self.assertNotIn("note", panel[1])
         self.assertEqual(self.codex_calls(), [])
 
     def panel(self, *members: str) -> None:
@@ -494,40 +494,7 @@ class AntigravityDiscoveryTests(unittest.TestCase):
                 self.assertIsNone(self.found(**{name: ""}))
 
 
-class ImplementerFamilyTests(unittest.TestCase):
-    """The implementer's family (fathers#201): the recorded model first, a harness only when it runs one family."""
-
-    def setUp(self) -> None:
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="lane-family-"))
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.store = state.Store(config.DEFAULT, directory=self.tmp / "state")
-        self.lanes = 0
-
-    def family(self, checker: str | None, *agents: dict[str, str]) -> str | None:
-        self.lanes += 1
-        lane = f"l{self.lanes}"
-        state.write_json(self.store.record_path(lane), {"id": lane, "agents": list(agents)})
-        receipts.write(self.store, lane, {"version": 1, "lane": lane, **({"agent": checker} if checker else {})})
-        return review.implementer_family(self.store, lane)
-
-    def test_t3_code_tells_its_family_only_by_its_model(self) -> None:
-        self.assertEqual(self.family("t3-code", {"kind": "t3-code", "model": "claude-opus-5-5"}), "anthropic")
-        self.assertEqual(self.family("t3-code", {"kind": "t3-code", "model": "gemini-4-neon-medium"}), "google")
-        self.assertEqual(self.family("t3-code", {"kind": "t3-code", "model": "gpt-6.1-sol"}), "openai")
-        self.assertIsNone(self.family("t3-code", {"kind": "t3-code"}))
-
-    def test_a_single_family_harness_tells_without_a_model_and_a_model_tells_first(self) -> None:
-        self.assertEqual(self.family("claude-code", {"kind": "claude-code"}), "anthropic")
-        self.assertEqual(self.family("claude-code"), "anthropic")
-        self.assertEqual(self.family("codex", {"kind": "codex"}), "openai")
-        self.assertEqual(self.family("antigravity", {"kind": "antigravity", "model": "claude-opus-5-5"}),
-                         "anthropic")
-
-    def test_without_a_check_agent_the_latest_agent_that_tells_decides(self) -> None:
-        self.assertEqual(self.family(None, {"kind": "codex"}, {"kind": "t3-code"}), "openai")
-        self.assertEqual(self.family(None, {"kind": "t3-code", "model": "gemini-4-argon"}), "google")
-        self.assertIsNone(self.family(None, {"kind": "t3-code"}))
-
+class AgentSessionTests(unittest.TestCase):
     def test_t3_codes_thread_variable_names_the_agent(self) -> None:
         self.assertEqual(events.agent_session({"T3CODE_THREAD_ID": "thread-1"}), ("t3-code", "thread-1"))
         self.assertEqual(events.agent_session({"T3CODE_THREAD_ID": "thread-1", "CLAUDE_CODE_SESSION_ID": "s"}),

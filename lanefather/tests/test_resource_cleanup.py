@@ -91,7 +91,7 @@ class ResourceCleanupTests(unittest.TestCase):
              {"FAKE_GH_LOG": str(gh_log), "FAKE_GH_COMMENTS": str(gh_comments)}),
             ("fake_gh view", [sys.executable, "-W", "always::ResourceWarning", str(gh_script), "issue", "view", "1"],
              {"FAKE_GH_LOG": str(gh_log), "FAKE_GH_COMMENTS": str(gh_comments)}),
-            ("fake_role", [sys.executable, "-W", "always::ResourceWarning", str(role_script), "--implementer-family", "anthropic"],
+            ("fake_role", [sys.executable, "-W", "always::ResourceWarning", str(role_script), "review", "--json"],
              {"MASTACK_MODELS": str(models), "FIXTURE_ROLE_LOG": str(self.tmp / "role.log")}),
             ("fake_tickets_gh", [sys.executable, "-W", "always::ResourceWarning", str(tickets_gh), "issue", "view", "1"],
              {"FAKE_TICKETS_STATE": str(tickets_state), "FAKE_TICKETS_LOG": str(self.tmp / "tickets.log")}),

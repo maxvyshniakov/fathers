@@ -744,7 +744,7 @@ id = "claude-fable-5-2"
 
 [roles.review]
 choices = [
-  { model = "primary", effort = "medium", when = { not_family = true } },
+  { model = "primary", effort = "medium" },
   { model = "fallback", effort = "high" },
 ]
 ```
@@ -752,18 +752,14 @@ choices = [
 `roles.review.choices` is a priority list (fathers#155): the first choice whose conditions hold reviews, and the
 next one that holds (of another model) is its fallback when the run fails or answers empty, in either direction:
 listing Fable first makes Fable the reviewer and Carbon its fallback. A choice's conditions: its CLI is supported and
-present, and `when.not_family` holds when the implementer's family is known and differs.
+present, and its family is in `active_families` when that list is set.
 The receipt's `fallback` says why the first choice did not review (its skip reasons, or the failed run).
 
-With Mastack's `role` command beside the models file (`<models dir>/bin/role`), Lanefather asks `role review
-[--implementer-family F] --json` for the reviewer and uses its model id, effort and skip reasons, printed and kept in
-the receipt's `role` (fathers#150); the choices after role's are its fallbacks. The
-implementer's family is that of the lane's builder as its last `check` recorded it in the receipt's `agent`:
-`check --agent claude-code|codex|antigravity|t3-code`, else the agent session the check runs in
-(`ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `T3CODE_THREAD_ID`). The model that
-agent recorded decides first (`claude-*` anthropic, `gpt-*` openai, `gemini-*` google); without one, `claude-code`
-is anthropic, `codex` openai and `antigravity` google, while `t3-code`, which runs any of the three, tells nothing.
-Unknown, the flag is left out and `role`'s caution is shown. A `role` that fails or gives no choice leaves the choice to the models file.
+With Mastack's `role` command beside the models file (`<models dir>/bin/role`), Lanefather asks `bin/role review --json`
+for the reviewer (which honors `~/.config/mastack/role-pins.json`, `active_families`, and cooldowns) and uses its model
+id, effort and skip reasons, printed and kept in the receipt's `role` (fathers#150); the choices after role's are its
+fallbacks. A `role` that fails or gives no choice leaves the choice to the models file, picking `[roles.review]`
+choices in order.
 
 A review panel runs several reviewers on every lane at once:
 
@@ -778,12 +774,8 @@ receipt keeps the prompt's `prompt_sha256`. Answers are written to a private tem
 the receipt (`reviews/<label>.<reviewer>.md`) only once every member finished, so no member can read another's. A
 member whose conditions fail (its CLI or active family) is replaced by
 the first choice that holds (role's choice when present), or skipped when that one is already on the panel; the
-reason is in its entry, and role's model id and effort are used for the model role chose. `not_family` never takes a
-member off the panel (owner decision 2026-11-16): the panel exists to compare reviewers on the same diff, and a
-member of the implementer's family is a second opinion beside the other. It runs the review role's choice of that
-model that does not ask for another family (Mastack's same-family Opus), and its entry carries that choice's `note`
-(else "same family as the implementer (F)"), which `review` and `--compare` print. The single reviewer keeps
-`not_family` as above. A member whose run fails or answers
+reason is in its entry, and role's model id and effort are used for the model role chose. If a choice in
+`models.toml` defines a `note`, the member's entry carries that `note`, which `review` and `--compare` print. A member whose run fails or answers
 empty takes a stand-in (fathers#201): the members share one pool, the candidates that hold and are not on the panel,
 in order, and each failing member takes the next one nobody else reviews with, its entry's `fallback` saying why
 ("the Opus run failed (exit 1): ...: neon reviews in its place"). With none left the member is kept as `failed` and
