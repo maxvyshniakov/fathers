@@ -32,6 +32,7 @@ from typing import Any, cast
 from .config import Config
 from .errors import LaneError
 from .gitops import git, normalize_tmpdir
+from .review_class import is_oracle_test_path
 
 ROLE_TIMEOUT = 15
 REVIEW_TIMEOUT = 30 * 60
@@ -398,7 +399,16 @@ class Reviewer:
                     entry0.setdefault("options", candidate.options)
             return Answer(evidence, "no reviewer can review: " + "; ".join(
                 f"{s.entry['member'] or 'review'}: {s.entry.get('error') or s.entry.get('reason')}" for s in slots))
-        prompt = _review_prompt(project, request, _inline_diff(checkout, request))
+        changed_paths = _changed_paths(checkout, request)
+        oracle_files = tuple(p for p in changed_paths if is_oracle_test_path(p))
+        oracle_review_doc = _oracle_review_doc(checkout) if (oracle_files or changed_paths) else None
+        prompt = _review_prompt(
+            project,
+            request,
+            _inline_diff(checkout, request),
+            oracle_files=oracle_files,
+            oracle_review_doc=oracle_review_doc,
+        )
         evidence["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
         private = Path(tempfile.mkdtemp(prefix=f"lanefather-review-{label}-"))
         texts: dict[int, str] = {}
@@ -959,7 +969,89 @@ def _t3_antigravity(home: Path) -> str | None:
     return str(binary) if binary.is_file() and os.access(binary, os.X_OK) else None
 
 
-def _review_prompt(cfg: Config, request: Request, diff: str | None) -> str:
+def _changed_paths(checkout: str, request: Request) -> tuple[str, ...]:
+    """Repo-relative changed paths for `request`, using NUL-delimited unquoted git output when not pre-filtered."""
+    if request.paths:
+        return request.paths
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            f"{request.base}...{request.tip}",
+            "--",
+        ],
+        cwd=checkout,
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return ()
+    return tuple(
+        part.decode("utf-8", errors="replace")
+        for part in proc.stdout.split(b"\0")
+        if part
+    )
+
+
+def _package_declares_oracles(package_json: Path) -> bool:
+    """Whether `package_json` declares `@tanstack/oracles` in dependencies, devDependencies, or peerDependencies."""
+    try:
+        data: Any = json.loads(package_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    table = cast(dict[str, Any], data)
+    for section in ("dependencies", "devDependencies", "peerDependencies"):
+        deps: Any = table.get(section)
+        if isinstance(deps, dict) and "@tanstack/oracles" in cast(dict[str, Any], deps):
+            return True
+    return False
+
+
+def _oracle_review_doc(checkout: str) -> str | None:
+    """Repo-relative path to an installed `@tanstack/oracles` review skill in `checkout`, or None."""
+    root = Path(checkout)
+    direct_candidates = (
+        ".agents/skills/oracles-review/SKILL.md",
+        ".claude/skills/oracles-review/SKILL.md",
+        "node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md",
+    )
+    for rel in direct_candidates:
+        if (root / rel).is_file():
+            return rel
+    try:
+        children = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        children = []
+    for child in children:
+        if child.name.startswith(".") or child.name == "node_modules" or not child.is_dir():
+            continue
+        candidate = child / "node_modules" / "@tanstack" / "oracles" / "skills" / "oracles-review" / "SKILL.md"
+        if candidate.is_file():
+            return f"{child.name}/node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md"
+    if _package_declares_oracles(root / "package.json"):
+        return "node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md"
+    for child in children:
+        if child.name.startswith(".") or child.name == "node_modules" or not child.is_dir():
+            continue
+        if _package_declares_oracles(child / "package.json"):
+            return f"{child.name}/node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md"
+    return None
+
+
+def _review_prompt(
+    cfg: Config,
+    request: Request,
+    diff: str | None,
+    *,
+    oracle_files: tuple[str, ...] = (),
+    oracle_review_doc: str | None = None,
+) -> str:
     """The reviewer gets the diff, the accepted scope and the coding standards; never the lane's report."""
     standards, subject, base, tip = request.standards, request.subject, request.base, request.tip
     if request.paths:
@@ -1002,6 +1094,25 @@ def _review_prompt(cfg: Config, request: Request, diff: str | None) -> str:
         "   make it fit?",
         "2. Does it add a copy of behaviour the repository already has? Name the existing code.",
     ]
+    if oracle_files or oracle_review_doc:
+        lines += ["", "## Oracle laws", ""]
+        if oracle_files:
+            listed = ", ".join(oracle_files[:15]) + (
+                f" (+{len(oracle_files) - 15} more)" if len(oracle_files) > 15 else ""
+            )
+            lines += [
+                f"This diff modifies oracle law file(s): {listed}.",
+                "Weakening, narrowing, skipping, or altering an adopted oracle law or generator domain without",
+                "explicit owner approval is a blocking violation (P0/P1, category standards or bug). Refactoring",
+                "owned production code while keeping its oracle laws intact and green is allowed.",
+            ]
+            if oracle_review_doc:
+                lines.append(f"Read `{oracle_review_doc}` in this checkout for the repository's oracle review rules.")
+        elif oracle_review_doc:
+            lines += [
+                f"This repository uses `@tanstack/oracles` (`{oracle_review_doc}`). If this diff modifies production",
+                "code owned by an oracle suite, verify no adopted oracle law is weakened, bypassed, or invalidated.",
+            ]
     if diff is not None:
         lines += ["", "```diff", diff.rstrip("\n"), "```"]
     lines += [

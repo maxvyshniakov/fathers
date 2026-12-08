@@ -131,6 +131,68 @@ class ReviewClassesConfigTests(unittest.TestCase):
             "full",
         )
 
+    def test_oracle_law_files_require_full_review_even_when_tests_are_none(self) -> None:
+        for path in (
+            "desktop/tests/oracles/graph.oracle.test.ts",
+            "desktop/tests/oracles/graph-helpers.ts",
+            "src/parser.oracle.test.ts",
+            "src/oracle.spec.mts",
+        ):
+            with self.subTest(oracle_path=path):
+                self.assertTrue(review_class.is_oracle_test_path(path))
+        for path in (
+            "tests/helper.txt",
+            "tests/test_review.py",
+            "src/parser.test.ts",
+            "docs/oracles.md",
+            "src/oracle-client.ts",
+        ):
+            with self.subTest(non_oracle_path=path):
+                self.assertFalse(review_class.is_oracle_test_path(path))
+
+        cfg = config.parse({
+            "review": {
+                "classes": {
+                    "none": ["docs/**", "tests/**"],
+                    "full": ["src/**"],
+                    "double": ["tests/oracles/critical.oracle.test.ts"],
+                }
+            }
+        })
+        self.assertEqual(
+            review_class.required_class(["tests/unit.test.ts"], lines=5, files=1, project=cfg).min_class,
+            "none",
+        )
+        req_oracle = review_class.required_class(
+            ["tests/oracles/graph.oracle.test.ts"], lines=5, files=1, project=cfg,
+        )
+        self.assertEqual(req_oracle.min_class, "full")
+        self.assertTrue(req_oracle.oracle_touched)
+        req_helper = review_class.required_class(
+            ["tests/oracles/graph-helpers.ts"], lines=5, files=1, project=cfg,
+        )
+        self.assertEqual(req_helper.min_class, "full")
+        self.assertTrue(req_helper.oracle_touched)
+        # Explicit double rules still win over full for oracle files.
+        req_double = review_class.required_class(
+            ["tests/oracles/critical.oracle.test.ts"], lines=5, files=1, project=cfg,
+        )
+        self.assertEqual(req_double.min_class, "double")
+        self.assertTrue(req_double.oracle_touched)
+        # Broad `--review evidence` cannot bypass full review when oracle files are touched.
+        ev_record = {
+            "id": "ev-oracle",
+            "ticket": "1",
+            "review_class": "evidence",
+            "review_evidence": {"decision": "2026-12-08: owner ok", "gate": "unit"},
+        }
+        problems = review_class.land_problems(
+            ev_record,
+            review_class.DiffStats(paths=("tests/oracles/graph.oracle.test.ts",), files=1, lines=5),
+            cfg,
+        )
+        self.assertTrue(any("lower than required 'full'" in p for p in problems), problems)
+
     def test_should_audit_is_deterministic(self) -> None:
         self.assertFalse(review_class.should_audit("lane-a", "a" * 40, 0))
         self.assertTrue(review_class.should_audit("lane-a", "a" * 40, 1))

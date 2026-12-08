@@ -494,6 +494,67 @@ class AntigravityDiscoveryTests(unittest.TestCase):
                 self.assertIsNone(self.found(**{name: ""}))
 
 
+class OracleReviewPromptTests(LaneCase):
+    def test_prompt_omits_oracle_section_for_non_oracle_repo(self) -> None:
+        wt = self.created("plain", "lib/plain.txt")
+        self.commit(wt, {"lib/plain.txt": "hello\n"})
+        self.lane("check", "plain")
+        self.lane("land", "plain", "--force-reason", "test post-land review")
+        self.lane("review", "plain")
+        prompt = (self.tmp / "antigravity.log.prompt").read_text()
+        self.assertNotIn("## Oracle laws", prompt)
+
+    def test_prompt_includes_oracle_laws_and_skill_pointer_when_oracle_files_touched(self) -> None:
+        self.commit(
+            self.integration,
+            {".agents/skills/oracles-review/SKILL.md": "# oracles review\n"},
+            "add oracles review pointer",
+        )
+        wt = self.created("oracle-edit", "desktop/tests/oracles/**")
+        self.commit(wt, {"desktop/tests/oracles/graph.oracle.test.ts": "export const law = true;\n"})
+        self.lane("check", "oracle-edit")
+        self.lane("land", "oracle-edit", "--force-reason", "test post-land review")
+        self.lane("review", "oracle-edit")
+        prompt = (self.tmp / "antigravity.log.prompt").read_text()
+        self.assertIn("## Oracle laws", prompt)
+        self.assertIn("desktop/tests/oracles/graph.oracle.test.ts", prompt)
+        self.assertIn("blocking violation", prompt)
+        self.assertIn(".agents/skills/oracles-review/SKILL.md", prompt)
+
+    def test_prompt_includes_oracle_skill_note_for_prod_change_in_oracle_repo(self) -> None:
+        self.commit(
+            self.integration,
+            {"desktop/package.json": json.dumps({"devDependencies": {"@tanstack/oracles": "^0.0.1"}}) + "\n"},
+            "add @tanstack/oracles devDependency",
+        )
+        wt = self.created("prod-edit", "desktop/src/**")
+        self.commit(wt, {"desktop/src/graph.ts": "export const x = 1;\n"})
+        self.lane("check", "prod-edit")
+        self.lane("land", "prod-edit", "--force-reason", "test post-land review")
+        self.lane("review", "prod-edit")
+        prompt = (self.tmp / "antigravity.log.prompt").read_text()
+        self.assertIn("## Oracle laws", prompt)
+        self.assertIn("desktop/node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md", prompt)
+        self.assertNotIn("This diff modifies oracle law file(s)", prompt)
+
+    def test_oracle_review_doc_detection_order(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_dir:
+            root = pathlib.Path(raw_dir)
+            self.assertIsNone(reviewer._oracle_review_doc(str(root)))  # pyright: ignore[reportPrivateUsage]
+            (root / "package.json").write_text(json.dumps({"devDependencies": {"@tanstack/oracles": "^0.0.1"}}))
+            self.assertEqual(
+                reviewer._oracle_review_doc(str(root)),  # pyright: ignore[reportPrivateUsage]
+                "node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md",
+            )
+            skill = root / ".agents" / "skills" / "oracles-review" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("# pointer\n")
+            self.assertEqual(
+                reviewer._oracle_review_doc(str(root)),  # pyright: ignore[reportPrivateUsage]
+                ".agents/skills/oracles-review/SKILL.md",
+            )
+
+
 class AgentSessionTests(unittest.TestCase):
     def test_t3_codes_thread_variable_names_the_agent(self) -> None:
         self.assertEqual(events.agent_session({"T3CODE_THREAD_ID": "thread-1"}), ("t3-code", "thread-1"))

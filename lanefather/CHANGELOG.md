@@ -8,6 +8,15 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- Oracle-law review protection (`@tanstack/oracles`):
+  - `review_class.required_class` now treats oracle law tests (`*.oracle.test.*`, `*.oracles.spec.*`, `oracle*.test.*`)
+    and JS/TS files under `oracles/` directories as at least `full` review (never exempted by `[review.classes] none` or
+    broad `--review evidence`, while still honoring `double` rules).
+  - `reviewer` injects an `## Oracle laws` section into the review prompt whenever a diff touches oracle law files or
+    the reviewed checkout carries an `oracles-review/SKILL.md` pointer (`.agents/skills/`, `.claude/skills/`,
+    `node_modules/@tanstack/oracles/skills/`, or a `package.json` declaring `@tanstack/oracles`), instructing reviewers
+    to treat unapproved law weakening as a blocking `P0`/`P1` violation.
+
 - `lanefather review --record -` reads an external review report with its fenced JSON `findings` block directly from
   stdin (applying the same strict parsing, `tip`/`tree` binding, and `--verdict` checks as a report file, with
   `source_file: null`) so delegated reviews need no temporary file on disk.

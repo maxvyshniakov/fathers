@@ -16,6 +16,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import fnmatch
 import hashlib
+import re
 import subprocess
 from typing import Any, cast
 
@@ -29,6 +30,27 @@ REVIEW_CLASSES: tuple[str, ...] = ("none", "evidence", "full", "double")
 CLASS_RANK: dict[str, int] = {name: rank for rank, name in enumerate(REVIEW_CLASSES)}
 AUDIT_SEVERITIES: tuple[str, ...] = ("P0", "P1")
 audit_label = _common_reviews.audit_label
+
+_ORACLE_CODE_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"})
+_ORACLE_TEST_FILE_RE = re.compile(r"(?:^|[._-])oracles?[._-](?:test|spec)\.(?:[cm]?[jt]sx?)$", re.IGNORECASE)
+
+
+def is_oracle_test_path(path: str) -> bool:
+    """Whether `path` is a `@tanstack/oracles` law test or oracle-directory suite file.
+
+    Matches `*.oracle.test.*` / `*.oracles.spec.*` / `oracle*.test.*` JS/TS files anywhere, and any JS/TS file
+    under an `oracles/` directory (including shared fast-check generator helpers beside oracle tests).
+    """
+    normalized = path.replace("\\", "/").strip("/")
+    if not normalized:
+        return False
+    parts = [part for part in normalized.split("/") if part]
+    name = parts[-1]
+    if _ORACLE_TEST_FILE_RE.search(name):
+        return True
+    dot = name.rfind(".")
+    ext = name[dot:].lower() if dot > 0 else ""
+    return ext in _ORACLE_CODE_EXTS and any(part.lower() == "oracles" for part in parts[:-1])
 
 
 @dataclass(frozen=True)
@@ -47,6 +69,7 @@ class ClassRequirement:
     reason: str
     steering_touched: bool = False
     size_exceeded: bool = False
+    oracle_touched: bool = False
 
 
 @dataclass(frozen=True)
@@ -279,12 +302,19 @@ def required_class(
         any(path_matches_glob(s, p, root=root, project=project) for s in steer)
         for p in paths
     )
+    oracle_hit = any(is_oracle_test_path(p) for p in paths)
 
     if not rules.has_rules():
-        if documentation_only(paths, project, root=root):
+        if not oracle_hit and documentation_only(paths, project, root=root):
             return ClassRequirement("none", "documentation only (*.md and docs/** outside steering files)")
-        reason = "touches steering files" if steering_hit else "changes source files"
-        return ClassRequirement("full", reason, steering_touched=steering_hit)
+        reason = (
+            "touches steering files"
+            if steering_hit
+            else "touches oracle law files"
+            if oracle_hit
+            else "changes source files"
+        )
+        return ClassRequirement("full", reason, steering_touched=steering_hit, oracle_touched=oracle_hit)
 
     best_class = "none"
     best_reason = "all paths match [review.classes] none"
@@ -303,6 +333,9 @@ def required_class(
             continue
         if any(path_matches_glob(s, path, root=root, project=project) for s in steer):
             raise_to("full", f"{path} is a steering file")
+            continue
+        if is_oracle_test_path(path):
+            raise_to("full", f"{path} is an oracle law file")
             continue
         ev_match = next((g for g in rules.evidence if path_matches_glob(g, path, root=root, project=project)), None)
         if ev_match is not None:
@@ -329,17 +362,24 @@ def required_class(
         size_exceeded = True
         raise_to("full", f"diff changes {files} files, above [review.classes] max_files = {rules.max_files}")
 
-    return ClassRequirement(best_class, best_reason, steering_touched=steering_hit, size_exceeded=size_exceeded)
+    return ClassRequirement(
+        best_class,
+        best_reason,
+        steering_touched=steering_hit,
+        size_exceeded=size_exceeded,
+        oracle_touched=oracle_hit,
+    )
 
 
 def _evidence_allowed_on_broad_full(declared: str | None, req: ClassRequirement, project: config.Config) -> bool:
     """When `[review.classes]` defines no explicit `evidence` globs, an explicit `--review evidence` lane is allowed
-    on non-double, non-steering diffs within size bounds."""
+    on non-double, non-steering, non-oracle diffs within size bounds."""
     return (
         declared == "evidence"
         and not project.review_classes.evidence
         and req.min_class != "double"
         and not req.steering_touched
+        and not req.oracle_touched
         and not req.size_exceeded
     )
 
