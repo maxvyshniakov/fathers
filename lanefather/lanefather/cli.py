@@ -148,7 +148,7 @@ COMMANDS: dict[str, Command] = {
                         "HEAD --json"),
     "promote": Command("the batch gate on a SHA, then move dev (and main)",
                        "<sha> [--ship] [--no-push] [--slots N] [--remote NAME] [--wait SECONDS] "
-                       "[--install [--deploy HOST]] [--force-reason REASON] [--json]",
+                       "[--install [--deploy HOST]] [--force-reason REASON] [--worktree] [--json]",
                        "1a2b3c4 --no-push"),
     "sync": Command("fast-forward local dev and main to the remote",
                     "[--drop-local] [--remote NAME] [--wait SECONDS]", ""),
@@ -642,6 +642,8 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.add_argument("--deploy", metavar="HOST", help="with --install: then run the project's deploy steps for HOST")
     p.add_argument("--force-reason", help="move dev although a lane landed since dev lacks a finished, fully marked "
                                           "review; logged")
+    p.add_argument("--worktree", action="store_true",
+                   help="run in a durable release worktree under <state_dir>/worktrees/ (cleaned on completion)")
     p.add_argument("--json", action="store_true", help="the version-1 promote result as JSON")
     p.set_defaults(run=promote.promote)
     p = add(root, commands, "sync", "Fetches, then moves them under the landing lock; --drop-local resets them to the "

@@ -30,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import time
@@ -202,6 +203,7 @@ class Project:
         with self._store.locked("state"):
             current_records = self._store.lanes(strict=True)
             self._sweep_scratch(current_records, dry_run, result)
+            self._sweep_release_worktrees(dry_run, result)
             self._prune_logs(current_records, dry_run, result)
         return result
 
@@ -313,6 +315,94 @@ class Project:
             if target_real in removed_reals or not os.path.lexists(entry_path):
                 result.removed.append({"kind": "scratch", "path": target_real, "bytes": size})
                 result.freed += size
+
+    def _sweep_release_worktrees(self, dry_run: bool, result: Result) -> None:
+        """Sweep finished or orphaned `release-*` worktrees under `<store.directory>/worktrees` (fathers#304).
+        Spares worktrees belonging to unfinished promote records and never follows symlinks."""
+        store_dir = self._store.directory
+        wt_dir = self._store.release_worktrees_dir
+        if store_dir.is_symlink() or wt_dir.is_symlink():
+            if wt_dir.is_symlink():
+                result.kept.append({"path": str(wt_dir), "reason": "symbolic link"})
+            return
+        if not wt_dir.is_dir():
+            return
+        if not lifetimes.within_dir(wt_dir, store_dir):
+            result.kept.append({"path": str(wt_dir), "reason": "outside state directory"})
+            return
+        active_prefixes: set[str] = set()
+        active_paths: set[str] = set()
+        promote_dir = self._store.promote_dir
+        if promote_dir.is_dir() and not promote_dir.is_symlink():
+            with contextlib.suppress(OSError):
+                for rec_path in sorted(promote_dir.glob("promote-*.json")):
+                    raw = state.read_json(rec_path)
+                    if raw is None:
+                        # Unreadable promote record: spare matching prefix conservatively.
+                        stem_sha = rec_path.stem.removeprefix("promote-")
+                        if stem_sha:
+                            active_prefixes.add(stem_sha[:10])
+                        continue
+                    if raw.get("status") != "completed":
+                        raw_sha = raw.get("sha")
+                        if isinstance(raw_sha, str) and raw_sha:
+                            active_prefixes.add(raw_sha[:10])
+                        raw_wt = raw.get("worktree")
+                        if isinstance(raw_wt, str) and raw_wt:
+                            active_paths.add(os.path.realpath(raw_wt))
+        try:
+            with os.scandir(wt_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            result.errors.append(f"{wt_dir}: {error}")
+            return
+        common = common_dir(self._root)
+        for entry in entries:
+            if not entry.name.startswith(worktrees.RELEASE_WORKTREE_PREFIX):
+                continue
+            entry_path = Path(entry.path)
+            try:
+                if entry.is_symlink():
+                    result.kept.append({"path": str(entry_path), "reason": "symbolic link"})
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                result.errors.append(f"{entry_path}: {error}")
+                continue
+            if not lifetimes.within_dir(entry_path, wt_dir):
+                result.kept.append({"path": str(entry_path), "reason": "outside release worktrees directory"})
+                continue
+            target_real = os.path.realpath(entry_path)
+            if self._invoked_from == target_real or self._invoked_from.startswith(target_real + os.sep):
+                result.kept.append({
+                    "path": target_real,
+                    "reason": "the collector is running inside this release worktree",
+                })
+                continue
+            prefix = entry.name.removeprefix(worktrees.RELEASE_WORKTREE_PREFIX)
+            if prefix in active_prefixes or target_real in active_paths:
+                result.kept.append({"path": target_real, "reason": "unfinished promote"})
+                continue
+            size = worktrees.dir_bytes(entry_path)
+            if dry_run:
+                result.removed.append({"kind": "release_worktree", "path": target_real, "bytes": size})
+                result.freed += size
+                continue
+            try:
+                git(self._root, "worktree", "remove", "--force", "--", target_real, check=False)
+                prune_worktree_admin_for_paths(common, target_real, str(entry_path))
+                if entry_path.exists() and not entry_path.is_symlink():
+                    shutil.rmtree(entry_path)
+            except (LaneError, OSError) as error:
+                result.errors.append(f"{target_real}: {error}")
+                continue
+            result.removed.append({"kind": "release_worktree", "path": target_real, "bytes": size})
+            result.freed += size
 
     def _prune_logs(self, all_records: list[state.Record], dry_run: bool, result: Result,
                     *, now: float | None = None) -> None:

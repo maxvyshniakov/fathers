@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import pathlib
 from typing import Any
 from unittest import mock
 
@@ -258,3 +260,133 @@ class RecordVerdictTests(LaneCase):
         self.assertIsNone(rev["source_file"])
         self.assertEqual(rev["tip"], tip)
         self.assertIn("Clean.", (self.state / "reviews" / "s.md").read_text())
+
+
+class DeltaMergeCoverageTests(LaneCase):
+    """fathers#304: finished delta receipts stay valid across clean integration merges."""
+
+    def _setup_delta_lane(
+        self,
+        lane_id: str,
+        *,
+        claims: str = "lib/**",
+        delta_status: str = "finished",
+        delta_tip_override: object = None,
+        delta_findings: list[dict[str, object]] | None = None,
+    ) -> tuple[pathlib.Path, str, str]:
+        worktree = pathlib.Path(self.created(lane_id, claims))
+        primary_tip = self.commit(worktree, {"lib/api.txt": "foo\nprimary\n"}, "primary commit")
+        primary_tree = self.git(worktree, "rev-parse", f"{primary_tip}^{{tree}}")
+        delta_tip = self.commit(worktree, {"lib/api.txt": "foo\nprimary\ndelta\n"}, "delta fix commit")
+        delta_tree = self.git(worktree, "rev-parse", f"{delta_tip}^{{tree}}")
+        raw_delta: dict[str, object] = {
+            "kind": "delta",
+            "status": delta_status,
+            "base": primary_tip,
+            "tip": delta_tip if delta_tip_override is None else delta_tip_override,
+            "tree": delta_tree,
+            "reviewer": "claude-fable",
+            "findings": delta_findings if delta_findings is not None else [],
+        }
+        if delta_status == "running":
+            raw_delta["pid"] = os.getpid()
+            raw_delta["started"] = "2026-12-08T00:00:00Z"
+            raw_delta["log"] = str(self.state / "logs" / "delta.log")
+        receipt: dict[str, Any] = {
+            "kind": "lane",
+            "status": "finished",
+            "pre_land": True,
+            "tip": primary_tip,
+            "tree": primary_tree,
+            "reviewer": "claude-fable",
+            "findings": [],
+            "delta": raw_delta,
+        }
+        (self.state / f"{lane_id}.review.json").write_text(json.dumps(receipt), encoding="utf-8")
+        return worktree, primary_tip, delta_tip
+
+    def test_delta_receipt_covers_clean_integration_merge_above_delta_tip(self) -> None:
+        from lanefather import config, review_record, state
+
+        worktree, _primary_tip, delta_tip = self._setup_delta_lane("dm-clean")
+        # Integration advances on an unrelated file; lane merges integration cleanly.
+        self.commit(self.integration, {"docs/unrelated.md": "hello\n"}, "unrelated integration commit")
+        self.git(worktree, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        record = self.record("dm-clean")
+        rev = review_record.ReviewRecord.load(store, "dm-clean", record=record)
+        self.assertIsInstance(rev.verdict, review_record.Complete)
+        self.assertIsNotNone(rev.matching_delta(record))
+        # Receipt keeps its original delta tip (read-time extension only).
+        assert rev.raw is not None
+        self.assertEqual(rev.raw["delta"]["tip"], delta_tip)
+
+        # Delta findings also stay markable after the clean integration merge.
+        worktree2, _p2, _d2 = self._setup_delta_lane(
+            "dm-mark",
+            claims="native/**",
+            delta_findings=[{"n": 1, "severity": "P2", "title": "delta issue", "file": "lib/api.txt"}],
+        )
+        self.commit(self.integration, {"docs/unrelated2.md": "hello2\n"}, "unrelated2")
+        self.git(worktree2, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+        rec2 = self.record("dm-mark")
+        rev2 = review_record.ReviewRecord.load(store, "dm-mark", record=rec2)
+        self.assertIsInstance(rev2.verdict, review_record.Unmarked)
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        marked = review_record.ReviewRecord.mark_label(
+            store, "dm-mark", common, [("1", "rejected:false positive")], record=rec2
+        )
+        self.assertIsInstance(marked.review.verdict, review_record.Complete)
+
+    def test_delta_receipt_does_not_cover_edited_or_conflicted_merge(self) -> None:
+        from lanefather import config, review_record, state
+
+        worktree, _p, _d = self._setup_delta_lane("dm-edited")
+        self.commit(self.integration, {"docs/other.md": "other\n"}, "other commit")
+        self.git(worktree, "merge", "--no-ff", "--no-commit", "integrate/q")
+        (worktree / "lib" / "api.txt").write_text("foo\nprimary\ndelta\nedited-during-merge\n", encoding="utf-8")
+        self.git(worktree, "add", "lib/api.txt")
+        self.git(worktree, "commit", "-m", "Edited merge")
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        rev = review_record.ReviewRecord.load(store, "dm-edited", record=self.record("dm-edited"))
+        self.assertIsInstance(rev.verdict, review_record.Stale)
+
+    def test_delta_receipt_does_not_cover_merge_of_untrusted_head(self) -> None:
+        from lanefather import config, review_record, state
+
+        worktree, _p, _d = self._setup_delta_lane("dm-untrusted")
+        # Create an unrelated branch not reachable from integrate/q and merge it into the lane.
+        base_sha = self.git(self.integration, "rev-parse", "HEAD")
+        self.git(self.repo, "branch", "side-untrusted", base_sha)
+        side_wt = self.tmp / "side-untrusted"
+        self.git(self.repo, "worktree", "add", "-q", str(side_wt), "side-untrusted")
+        self.commit(side_wt, {"docs/side.md": "untrusted\n"}, "untrusted side commit")
+        self.git(worktree, "merge", "--no-ff", "-m", "Merge side-untrusted", "side-untrusted")
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        rev = review_record.ReviewRecord.load(store, "dm-untrusted", record=self.record("dm-untrusted"))
+        self.assertIsInstance(rev.verdict, review_record.Stale)
+
+    def test_running_delta_is_not_extended_over_merge_tip(self) -> None:
+        from lanefather import config, review_record, state
+
+        worktree, _p, _d = self._setup_delta_lane("dm-running", delta_status="running")
+        self.commit(self.integration, {"docs/run.md": "run\n"}, "run integration commit")
+        self.git(worktree, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        rev = review_record.ReviewRecord.load(store, "dm-running", record=self.record("dm-running"))
+        self.assertIsInstance(rev.verdict, review_record.Stale)
+
+    def test_delta_receipt_with_non_string_tip_is_ignored(self) -> None:
+        from lanefather import config, review_record, state
+
+        worktree, _p, _d = self._setup_delta_lane("dm-badtip", delta_tip_override=12345)
+        self.commit(self.integration, {"docs/bad.md": "bad\n"}, "bad integration commit")
+        self.git(worktree, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        rev = review_record.ReviewRecord.load(store, "dm-badtip", record=self.record("dm-badtip"))
+        self.assertIsInstance(rev.verdict, review_record.Stale)

@@ -1053,3 +1053,50 @@ class T3WorktreeGcTests(GcCase):
             mock.patch("fathers_common.worktrees.time.time", return_value=1_700_005_555.0),
         ):
             self.assertEqual(gc._last_activity(str(self.tmp / "gone-wt")), 1_700_005_555.0)  # pyright: ignore[reportPrivateUsage]
+
+    def test_gc_sweeps_finished_release_worktrees_and_spares_unfinished(self):
+        from lanefather import config, state, worktrees
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        # Create three distinct commits so their release-<sha10> paths differ.
+        sha_done = self.commit(self.integration, {"lib/gc-rel-done.txt": "1\n"}, "rel done")
+        sha_orphan = self.commit(self.integration, {"lib/gc-rel-orphan.txt": "2\n"}, "rel orphan")
+        sha_active = self.commit(self.integration, {"lib/gc-rel-active.txt": "3\n"}, "rel active")
+
+        wt_done = Path(worktrees.release_worktree(store, common, sha_done))
+        wt_orphan = Path(worktrees.release_worktree(store, common, sha_orphan))
+        wt_active = Path(worktrees.release_worktree(store, common, sha_active))
+
+        # Write completed record for sha_done, unfinished record for sha_active, no record for sha_orphan.
+        store.promote_dir.mkdir(parents=True, exist_ok=True)
+        for sha, status_val, wt in (
+            (sha_done, "completed", str(wt_done)),
+            (sha_active, "failed", str(wt_active)),
+        ):
+            store.promote_run_path(sha).write_text(
+                json.dumps({"version": 1, "sha": sha, "status": status_val, "worktree": wt}),
+                encoding="utf-8",
+            )
+
+        # Also plant a symlink inside release_worktrees_dir to verify gc never follows or deletes symlinks.
+        outside = self.tmp / "outside-target"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("precious\n", encoding="utf-8")
+        sym = store.release_worktrees_dir / "release-0000000000"
+        os.symlink(outside, sym)
+
+        preview = self.collect("--dry-run")
+        preview_paths = {item["path"] for item in preview["removed"] if item["kind"] == "release_worktree"}
+        self.assertEqual(preview_paths, {str(wt_done.resolve()), str(wt_orphan.resolve())})
+        self.assertTrue(wt_done.exists())
+        self.assertTrue(wt_orphan.exists())
+
+        report = self.collect()
+        removed_paths = {item["path"] for item in report["removed"] if item["kind"] == "release_worktree"}
+        self.assertEqual(removed_paths, {str(wt_done.resolve()), str(wt_orphan.resolve())})
+        self.assertFalse(wt_done.exists())
+        self.assertFalse(wt_orphan.exists())
+        self.assertTrue(wt_active.is_dir(), "unfinished promote release worktree must be spared")
+        self.assertTrue(sym.is_symlink(), "symlink must never be followed or deleted")
+        self.assertTrue((outside / "keep.txt").is_file())

@@ -1144,6 +1144,45 @@ class PostMergePlanReuseTests(LaneCase):
         self.assertIsNone(post_empty["selection"])
         self.assertIsNone(post_empty["checks"])
 
+    def test_land_after_merging_integration_tip_needs_no_force_reason(self) -> None:
+        """fathers#304: a lane whose only commit above its delta-reviewed tip is a clean integration merge lands
+        without --force-reason and writes no override ledger line."""
+        worktree = self.created("dm-land", "lib/**")
+        primary_tip = self.commit(worktree, {"lib/api.txt": "foo\nprimary\n"}, "primary commit")
+        primary_tree = self.git(worktree, "rev-parse", f"{primary_tip}^{{tree}}")
+        delta_tip = self.commit(worktree, {"lib/api.txt": "foo\nprimary\ndelta\n"}, "delta fix")
+        delta_tree = self.git(worktree, "rev-parse", f"{delta_tip}^{{tree}}")
+        receipt: dict[str, Any] = {
+            "kind": "lane",
+            "status": "finished",
+            "pre_land": True,
+            "tip": primary_tip,
+            "tree": primary_tree,
+            "reviewer": "claude-fable",
+            "findings": [],
+            "delta": {
+                "kind": "delta",
+                "status": "finished",
+                "base": primary_tip,
+                "tip": delta_tip,
+                "tree": delta_tree,
+                "reviewer": "claude-fable",
+                "findings": [],
+            },
+        }
+        (self.state / "dm-land.review.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+        # Integration moves on an unrelated path; lane merges integrate/q cleanly, checks, and lands without override.
+        self.commit(self.integration, {"docs/other-lane.md": "other\n"}, "other lane landed")
+        self.git(worktree, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+        self.lane("check", "dm-land")
+        output = self.lane("land", "dm-land")
+        self.assertIn("Landed lane/dm-land", output)
+        self.assertEqual(self.record("dm-land")["status"], "done")
+        ledger_path = self.state / "ledger.log"
+        ledger_text = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
+        self.assertNotIn("override ", ledger_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -673,6 +673,51 @@ def matching_delta(
     return delta
 
 
+def covering_delta(
+    raw: Receipt | None,
+    reviewed_tip: str,
+    target_tip: str,
+    *,
+    target_tree: str = "",
+    main: str = "",
+    integration_heads: Sequence[str] = (),
+) -> Receipt | None:
+    """Return `raw['delta']` when it covers `reviewed_tip..target_tip` either exactly (`matching_delta`)
+    or as a finished delta whose tip is covered by clean integration merges up to `target_tip` (fathers#304)."""
+    exact = matching_delta(raw, reviewed_tip, target_tip, target_tree=target_tree)
+    if exact is not None:
+        return exact
+    if raw is None or not reviewed_tip or not target_tip or not main:
+        return None
+    raw_delta: Any = raw.get("delta")
+    if not isinstance(raw_delta, dict):
+        return None
+    delta = cast(Receipt, raw_delta)
+    if delta.get("kind") != "delta" or delta.get("status") != ReceiptPhase.FINISHED.value:
+        return None
+    if delta.get("base") != reviewed_tip:
+        return None
+    delta_tip = delta.get("tip")
+    if not isinstance(delta_tip, str) or not OID_RE.fullmatch(delta_tip):
+        return None
+    if not OID_RE.fullmatch(target_tip):
+        return None
+    if not (git_ok(main, "cat-file", "-e", delta_tip) and git_ok(main, "cat-file", "-e", target_tip)):
+        return None
+    raw_delta_tree = delta.get("tree")
+    if "tree" in delta and (not isinstance(raw_delta_tree, str) or not raw_delta_tree):
+        return None
+    delta_tree = (
+        raw_delta_tree
+        if isinstance(raw_delta_tree, str) and raw_delta_tree
+        else _git_read(main, "rev-parse", "--verify", "--quiet", f"{delta_tip}^{{tree}}")
+    )
+    resolved_target_tree = target_tree or _git_read(main, "rev-parse", "--verify", "--quiet", f"{target_tip}^{{tree}}")
+    if _is_tip_covered(main, delta_tip, delta_tree, target_tip, resolved_target_tree, set(), integration_heads):
+        return delta
+    return None
+
+
 def _stale_tips(raw: Receipt, record: Record | None) -> tuple[str, str, bool] | None:
     """Return `(reviewed_tip, target_tip, is_active)` when finished lane review `raw` does not cover `record`'s
     landed or current active tip (ignoring clean integration merges and valid marked pre-land fixes), else `None`."""
@@ -704,7 +749,6 @@ def _stale_tips(raw: Receipt, record: Record | None) -> tuple[str, str, bool] | 
             return reviewed_tip, target_tip, is_active
         return None
 
-    has_delta = matching_delta(raw, reviewed_tip, target_tip, target_tree=target_tree) is not None
     if (
         main
         and OID_RE.fullmatch(reviewed_tip)
@@ -718,6 +762,20 @@ def _stale_tips(raw: Receipt, record: Record | None) -> tuple[str, str, bool] | 
         resolved_target_tree = target_tree or _git_read(
             main, "rev-parse", "--verify", "--quiet", f"{target_tip}^{{tree}}"
         )
+        integration_heads = _resolve_integration_heads(
+            main, record, landed_info=landed_info, target_tip=target_tip
+        )
+        has_delta = (
+            covering_delta(
+                raw,
+                reviewed_tip,
+                target_tip,
+                target_tree=resolved_target_tree,
+                main=main,
+                integration_heads=integration_heads,
+            )
+            is not None
+        )
         fixed_shas = _in_lane_fixed_shas(
             extract_findings(raw),
             main=main,
@@ -725,9 +783,6 @@ def _stale_tips(raw: Receipt, record: Record | None) -> tuple[str, str, bool] | 
             target_tip=target_tip,
             landed_info=landed_info,
             has_delta=has_delta,
-        )
-        integration_heads = _resolve_integration_heads(
-            main, record, landed_info=landed_info, target_tip=target_tip
         )
         if _is_tip_covered(
             main,
@@ -883,12 +938,31 @@ def derive_verdict(
     target_tip, target_tree, _is_active, _landed_info, _main = _target_tip_and_tree(record)
     raw_reviewed_tip = raw.get("tip")
     reviewed_tip_str = raw_reviewed_tip if isinstance(raw_reviewed_tip, str) else ""
-    existing_delta = matching_delta(raw, reviewed_tip_str, target_tip, target_tree=target_tree)
+    integration_heads = (
+        _resolve_integration_heads(_main, record, landed_info=_landed_info, target_tip=target_tip)
+        if record is not None and _main
+        else []
+    )
+    existing_delta = covering_delta(
+        raw,
+        reviewed_tip_str,
+        target_tip,
+        target_tree=target_tree,
+        main=_main,
+        integration_heads=integration_heads,
+    )
 
     stale = _stale_tips(raw, record)
     if stale is not None:
         reviewed_tip, landed_tip, is_active = stale
-        delta_raw = matching_delta(raw, reviewed_tip, landed_tip, target_tree=target_tree)
+        delta_raw = covering_delta(
+            raw,
+            reviewed_tip,
+            landed_tip,
+            target_tree=target_tree,
+            main=_main,
+            integration_heads=integration_heads,
+        )
         delta_verdict = (
             derive_verdict(delta_raw, panel_required=panel_required)
             if delta_raw is not None
@@ -1223,8 +1297,20 @@ class ReviewRecord:
             if delta is None or delta.get("kind") != "delta" or delta.get("base") != reviewed_tip:
                 return None
             return delta
-        target_tip, target_tree, _is_active, _landed_info, _main = _target_tip_and_tree(record)
-        return matching_delta(self.raw, reviewed_tip, target_tip, target_tree=target_tree)
+        target_tip, target_tree, _is_active, landed_info, main = _target_tip_and_tree(record)
+        integration_heads = (
+            _resolve_integration_heads(main, record, landed_info=landed_info, target_tip=target_tip)
+            if main
+            else []
+        )
+        return covering_delta(
+            self.raw,
+            reviewed_tip,
+            target_tip,
+            target_tree=target_tree,
+            main=main,
+            integration_heads=integration_heads,
+        )
 
     @property
     def findings(self) -> tuple[dict[str, Any], ...]:
@@ -2281,10 +2367,22 @@ class ReviewRecord:
             def _build(existing: Receipt | None) -> Receipt:
                 assert existing is not None
                 findings_copy = [dict(f) for f in extract_findings(existing)]
-                target_tip, target_tree, _is_active, landed_info, _main = _target_tip_and_tree(record)
+                target_tip, target_tree, _is_active, landed_info, main = _target_tip_and_tree(record)
                 raw_reviewed_tip = existing.get("tip")
                 reviewed_tip_str = raw_reviewed_tip if isinstance(raw_reviewed_tip, str) else ""
-                matched_delta = matching_delta(existing, reviewed_tip_str, target_tip, target_tree=target_tree)
+                integration_heads = (
+                    _resolve_integration_heads(main, record, landed_info=landed_info, target_tip=target_tip)
+                    if record is not None and main
+                    else []
+                )
+                matched_delta = covering_delta(
+                    existing,
+                    reviewed_tip_str,
+                    target_tip,
+                    target_tree=target_tree,
+                    main=main,
+                    integration_heads=integration_heads,
+                )
                 has_finished_delta = (
                     matched_delta is not None
                     and matched_delta.get("status") == ReceiptPhase.FINISHED.value

@@ -465,6 +465,12 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- Release worktrees for `promote --worktree` live under `<state_dir>/worktrees/` and are recorded in
+  `promote-<sha>.json`, so a restart no longer loses the checkout of an unfinished promote; `gc` sweeps finished or
+  orphaned ones while sparing unfinished promotes (fathers#304).
+- `lanefather stats` tags `backfill:` overrides (and legacy `"Historical [finished] landed lane ..."` reasons) and
+  leaves them out of review health, gate, lane-flow, specifier, and landed-lane counts, reporting them as `backfill` /
+  `backfilled` / `backfilled_lanes` (fathers#304).
 - Lanefather now invokes `bin/role review --json` without the retired `--implementer-family` flag and retires
   `when.not_family` cross-family filtering from `lanefather.reviewer` and `lanefather.review`, picking `[roles.review]`
   choices in order (`fathers#299`).
@@ -608,6 +614,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather hooks pre-push` leases at least the highest `[checks.min_slots]` floor (clamped to machine capacity when
+  known), `[checks] slots` is allowed beside a custom `[checks] verify`, and explicit `slots` below a declared floor
+  fails config validation (fathers#303).
+- A finished delta review still covers a lane after it merges the integration tip cleanly; `land`, `done`, `promote`,
+  and `review --mark` no longer need `--force-reason` for it (fathers#304).
 - `lanefather review` JSON extraction (`_extract_json_block`) now pairs line-anchored ` ```json ` / ` ``` ` fences
   (failing closed on unclosed trailing fences) so literal triple-backticks inside JSON string values no longer
   truncate strict `--record` parsing; post-land delta reviews honor manual mode (`LANEFATHER_REVIEW_START=manual`,

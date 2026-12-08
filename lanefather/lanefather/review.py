@@ -2971,6 +2971,16 @@ def pre_land_review_problem(
     ):
         return None
     int_head = git(integration, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+    covering = review_record.covering_delta(
+        rev.raw,
+        reviewed_tip,
+        tip,
+        target_tree=tree,
+        main=main,
+        integration_heads=[int_head] if int_head else (),
+    )
+    if covering is not None and covering.get("status") == review_record.ReceiptPhase.FINISHED.value:
+        return None
     visited: set[str] = set()
     queue: list[str] = [tip]
     unreviewed: list[str] = []

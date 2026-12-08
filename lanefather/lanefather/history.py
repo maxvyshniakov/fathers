@@ -27,6 +27,7 @@ from xml.etree import ElementTree
 from . import (
     events,
     gitops,
+    journal,
     lifecycle,
     receipts,
     review_class,
@@ -622,7 +623,9 @@ def _lane_flow_stats(
     slotfather_available: bool,
     by_lease: dict[str, dict[str, float | None]],
     by_run: dict[str, dict[str, float | None]],
+    backfilled: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], set[str]]:
+    backfilled_set = backfilled or set()
     events_by_lane: dict[str, list[dict[str, Any]]] = {}
     promote_events: list[dict[str, Any]] = []
     for ev in flow_events:
@@ -643,23 +646,27 @@ def _lane_flow_stats(
     to_promote: list[float] = []
     lane_batches: dict[str, str] = {}
     promoted_lanes: set[str] = set()
+    counted_lanes = 0
 
     for record in window_records:
         lane_id = _as_str(record.get("id"))
         if lane_id is None:
             continue
+        is_backfilled = lane_id in backfilled_set
+        if not is_backfilled:
+            counted_lanes += 1
         created = _parse_iso(record.get("created"))
         if created is None:
             continue
         lane_evs = events_by_lane.get(lane_id, [])
         green_at = _first_green_time(store, record, lane_evs, created)
         green_dur = _duration_seconds(created, green_at)
-        if green_dur is not None:
+        if green_dur is not None and not is_backfilled:
             to_first_green.append(green_dur)
 
         landed_at = _land_time(record, lane_evs, created)
         land_dur = _duration_seconds(created, landed_at)
-        if land_dur is not None:
+        if land_dur is not None and not is_backfilled:
             to_land.append(land_dur)
 
         promoted_at, batch_sha = _promote_info(record, landed_at, created, sorted_promotes, ancestor_cache)
@@ -668,13 +675,13 @@ def _lane_flow_stats(
         if batch_sha is not None:
             lane_batches[lane_id] = batch_sha
         promote_dur = _duration_seconds(created, promoted_at)
-        if promote_dur is not None:
+        if promote_dur is not None and not is_backfilled:
             to_promote.append(promote_dur)
 
     phases = _phase_stats(store, lines, window_records, cutoff, slotfather_available, by_lease, by_run)
     return (
         {
-            "lanes": len(window_records),
+            "lanes": counted_lanes,
             "to_first_green": _percentile_summary(to_first_green),
             "to_land": _percentile_summary(to_land),
             "to_promote": _percentile_summary(to_promote),
@@ -686,10 +693,12 @@ def _lane_flow_stats(
     )
 
 
-def _outcome_stats(window_records: list[state.Record]) -> dict[str, int]:
+def _outcome_stats(window_records: list[state.Record], backfilled: set[str] | None = None) -> dict[str, int]:
+    backfilled_set = backfilled or set()
     counts: dict[str, int] = {
         "total": len(window_records),
         "landed": 0,
+        "backfilled": 0,
         "parked": 0,
         "abandoned": 0,
         "dropped": 0,
@@ -709,7 +718,11 @@ def _outcome_stats(window_records: list[state.Record]) -> dict[str, int]:
         elif lifecycle.dropped(record):
             counts["dropped"] += 1
         elif lifecycle.landed(record):
-            counts["landed"] += 1
+            lane_id = _as_str(record.get("id"))
+            if lane_id is not None and lane_id in backfilled_set:
+                counts["backfilled"] += 1
+            else:
+                counts["landed"] += 1
         else:
             counts["other"] += 1
     return counts
@@ -743,6 +756,32 @@ def _is_review_gate_override(command_name: str, refusals: list[str]) -> bool:
     return False
 
 
+_REFUSAL_LANE_RE = re.compile(r"\blane\s+([A-Za-z0-9][A-Za-z0-9_-]*)(?=[\s:;,.]|$)")
+
+
+def _override_category(raw_category: Any, reason: Any) -> str | None:
+    """Resolve an override's category strictly: use stored non-empty string, else derive from `reason`.
+    Non-string categories are ignored, never coerced (fathers#304)."""
+    if isinstance(raw_category, str) and raw_category:
+        return raw_category
+    return journal.override_category(reason)
+
+
+def _backfilled_lanes(override_entries: list[dict[str, Any]]) -> set[str]:
+    lanes: set[str] = set()
+    for item in override_entries:
+        if item.get("category") != "backfill":
+            continue
+        lane_id = _as_str(item.get("lane"))
+        if lane_id is not None:
+            lanes.add(lane_id)
+            continue
+        for text in cast(list[str], item.get("refusals", [])):
+            for matched in _REFUSAL_LANE_RE.findall(text):
+                lanes.add(matched)
+    return lanes
+
+
 def _collect_overrides(
     window_records: list[state.Record],
     all_events: list[dict[str, Any]],
@@ -761,6 +800,7 @@ def _collect_overrides(
         sub_id = _as_str(subject.get("id"))
         command_name = _as_str(details.get("command")) or "unknown"
         reason = _as_str(details.get("reason")) or "(no reason)"
+        category = _override_category(details.get("category"), details.get("reason"))
         refusals = _refusal_strings(details.get("refusals"))
         at = _parse_iso(ev.get("time"))
         is_promote = command_name in ("promote", "findings") or sub_type == "commit"
@@ -779,6 +819,7 @@ def _collect_overrides(
             "lane": lane_id,
             "commit": sub_id if sub_type == "commit" else None,
             "reason": reason,
+            "category": category,
             "refusals": refusals,
             "at": at,
         })
@@ -797,6 +838,7 @@ def _collect_overrides(
             if cutoff is not None and at is not None and at < cutoff:
                 continue
             reason = _as_str(entry.get("reason")) or "(no reason)"
+            category = _override_category(entry.get("category"), entry.get("reason"))
             refusals = _refusal_strings(entry.get("refusals"))
             duplicate = False
             for ev_lane, ev_reason, ev_at in event_keys:
@@ -822,6 +864,7 @@ def _collect_overrides(
                 "scope": "lane",
                 "lane": lane_id,
                 "reason": reason,
+                "category": category,
                 "refusals": refusals,
                 "at": at,
             })
@@ -843,6 +886,8 @@ def _override_stats(
 ) -> dict[str, Any]:
     by_command: dict[str, int] = {}
     lane_count = 0
+    backfill_count = 0
+    non_backfill_entries: list[dict[str, Any]] = []
     promote_entries: list[dict[str, Any]] = []
     batch_buckets: dict[str, dict[str, Any]] = {}
 
@@ -853,6 +898,10 @@ def _override_stats(
         )
 
     for item in override_entries:
+        if item.get("category") == "backfill":
+            backfill_count += 1
+            continue
+        non_backfill_entries.append(item)
         cmd = cast(str, item["command"])
         by_command[cmd] = by_command.get(cmd, 0) + 1
         if item["scope"] == "promote":
@@ -903,11 +952,12 @@ def _override_stats(
         })
 
     return {
-        "total": len(override_entries),
+        "total": len(non_backfill_entries),
         "lane": lane_count,
         "promote": len(promote_entries),
+        "backfill": backfill_count,
         "by_command": dict(sorted(by_command.items())),
-        "reasons": _rank_reasons(override_entries),
+        "reasons": _rank_reasons(non_backfill_entries),
         "promote_reasons": _rank_reasons(promote_entries),
         "batches": batches,
         "fix_lanes": {
@@ -950,7 +1000,9 @@ def _review_stats(
     override_entries: list[dict[str, Any]],
     window_records: list[state.Record],
     promoted_lanes: set[str],
+    backfilled: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    backfilled_set = backfilled or set()
     reviewed_lanes = 0
     unreadable_answers = 0
     unanchored_batch_covered: set[str] = set()
@@ -987,6 +1039,8 @@ def _review_stats(
     bypassed_promoted = 0
     records_by_id = {lid: rec for rec in window_records if (lid := _as_str(rec.get("id"))) is not None}
     for lane_id in sorted(promoted_lanes):
+        if lane_id in backfilled_set:
+            continue
         record = records_by_id.get(lane_id)
         if record is None:
             continue
@@ -1016,6 +1070,8 @@ def _review_stats(
     gate_overridden = 0
     gate_held = 0
     for item in override_entries:
+        if item.get("category") == "backfill":
+            continue
         cmd = cast(str, item["command"])
         refusals = cast(list[str], item["refusals"])
         if _is_review_gate_override(cmd, refusals):
@@ -1052,6 +1108,7 @@ def _review_stats(
         "promoted_without_finished_review": bypassed_promoted,
         "promoted_without_finished_review_share": bypass_share,
         "unreadable_review_answers": unreadable_answers,
+        "backfilled_lanes": len(backfilled_set),
         "warnings": health_warnings,
     }
     return review_block, health_block
@@ -1186,15 +1243,17 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
             window_records.append(record)
 
     slotfather_available, by_lease, by_run = slots.lease_history()
-    lane_flow, lane_batches, promoted_lanes = _lane_flow_stats(
-        store, window_records, all_events, lines, cutoff, slotfather_available, by_lease, by_run
-    )
-    outcomes = _outcome_stats(window_records)
     override_entries = _collect_overrides(window_records, window_events, cutoff, lane)
+    backfilled = _backfilled_lanes(override_entries)
+    lane_flow, lane_batches, promoted_lanes = _lane_flow_stats(
+        store, window_records, all_events, lines, cutoff, slotfather_available, by_lease, by_run, backfilled
+    )
+    outcomes = _outcome_stats(window_records, backfilled)
     overrides = _override_stats(window_records, override_entries, lane_batches)
-    review, health = _review_stats(store, cutoff, lane, override_entries, window_records, promoted_lanes)
+    review, health = _review_stats(store, cutoff, lane, override_entries, window_records, promoted_lanes, backfilled)
     all_store_records = _load_records(store, None) if lane is not None else all_records
-    spec_stats = _specifier_stats(store, window_records, all_store_records)
+    non_backfilled_records = [r for r in window_records if _as_str(r.get("id")) not in backfilled]
+    spec_stats = _specifier_stats(store, non_backfilled_records, all_store_records)
 
     return {
         "v": VERSION,
@@ -1326,15 +1385,17 @@ def command(args: Any, store: state.Store) -> int:
 
     outcomes = report["outcomes"]
     print("Outcomes:")
+    backfilled_part = f", {outcomes['backfilled']} backfilled" if outcomes.get("backfilled") else ""
     other_part = f", {outcomes['other']} other" if outcomes["other"] else ""
-    print(f"  total {outcomes['total']}: {outcomes['landed']} landed, {outcomes['parked']} parked, "
+    print(f"  total {outcomes['total']}: {outcomes['landed']} landed{backfilled_part}, {outcomes['parked']} parked, "
           f"{outcomes['abandoned']} abandoned, {outcomes['dropped']} dropped, "
           f"{outcomes['active']} active, {outcomes['planned']} planned{other_part}")
 
     overrides = report["overrides"]
     fix = overrides["fix_lanes"]
     print("Overrides:")
-    print(f"  total {overrides['total']} (lane {overrides['lane']}, promote {overrides['promote']}); "
+    backfill_part = f"; backfill {overrides['backfill']} (excluded)" if overrides.get("backfill") else ""
+    print(f"  total {overrides['total']} (lane {overrides['lane']}, promote {overrides['promote']}{backfill_part}); "
           f"fix lanes: {fix['total']} ({fix['single']} single, {fix['batch']} batch)")
     if overrides["reasons"]:
         top_reasons = ", ".join(f"{r['reason']} ({r['count']})" for r in overrides["reasons"][:5])

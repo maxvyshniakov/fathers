@@ -15,7 +15,7 @@ from typing import Any
 import unittest
 import unittest.mock
 
-from support import FAKE_PLAN, FIXTURE_CONFIG, ROOT, LaneCase, close_process
+from support import FAKE_PLAN, FIXTURE_CONFIG, ROOT, LaneCase, close_process, run_in_process_streams
 
 
 class PromoteGateTests(LaneCase):
@@ -851,6 +851,147 @@ class SingleBranchNoRustProjectTests(LaneCase):
             capture_output=True).returncode, 1)
         # Smoke checkout used the configured `.worktrees` root too.
         self.assertTrue((self.repo / ".worktrees" / "smoke-0").exists())
+
+
+class ReleaseWorktreeTests(LaneCase):
+    """fathers#304: durable release worktrees under <state_dir>/worktrees/ for promote --worktree."""
+
+    def setUp(self):
+        super().setUp()
+        self.git(self.repo, "branch", "dev")
+
+    def landed(self, lane_id: str, changes: dict[str, str]) -> str:
+        worktree = self.created(lane_id, *changes)
+        self.commit(worktree, changes)
+        self.lane("check", lane_id)
+        self.lane("review", lane_id)
+        self.lane("land", lane_id)
+        return self.tip()
+
+    def test_release_worktree_is_created_under_state_dir(self):
+        tip = self.landed("rel-wt", {"lib/rel.txt": "rel\n"})
+        code, stdout, stderr = run_in_process_streams(
+            ["promote", tip, "--no-push", "--wait", "0", "--worktree", "--json"],
+            self.integration,
+            self.env,
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        expected = str((self.state / "worktrees" / f"release-{tip[:10]}").resolve())
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["worktree"], expected)
+        # Completed promote removes the release worktree after finishing.
+        self.assertFalse(pathlib.Path(expected).exists())
+        record = json.loads((self.state / "promote" / f"promote-{tip}.json").read_text())
+        self.assertEqual(record["worktree"], expected)
+
+    def test_release_worktree_removed_on_completed_kept_on_failed(self):
+        tip = self.landed("rel-fail", {"lib/rel-fail.txt": "x\n"})
+        expected = (self.state / "worktrees" / f"release-{tip[:10]}").resolve()
+        # Force the batch gate to fail so promote ends in failed status and keeps the worktree.
+        self.env["FIXTURE_ENVIRONMENT"] = "1"
+        self.lane("promote", tip, "--no-push", "--wait", "0", "--worktree", ok=False)
+        self.assertTrue(expected.is_dir(), "failed promote must keep its release worktree for resume")
+        rec_failed = json.loads((self.state / "promote" / f"promote-{tip}.json").read_text())
+        self.assertEqual(rec_failed["status"], "failed")
+        self.assertEqual(rec_failed["worktree"], str(expected))
+
+        # Now let the gate pass and resume: promote completes and removes the release worktree.
+        self.env.pop("FIXTURE_ENVIRONMENT", None)
+        out = self.lane("promote", tip, "--no-push", "--wait", "0", "--worktree")
+        self.assertIn(f"Promoted {tip[:10]}", out)
+        self.assertFalse(expected.exists(), "completed promote must remove its release worktree")
+
+    def test_promote_resume_recreates_missing_release_worktree(self):
+        tip = self.landed("rel-resume", {"lib/rel-resume.txt": "r\n"})
+        expected = (self.state / "worktrees" / f"release-{tip[:10]}").resolve()
+        self.env["FIXTURE_ENVIRONMENT"] = "1"
+        self.lane("promote", tip, "--no-push", "--wait", "0", "--worktree", ok=False)
+        self.assertTrue(expected.is_dir())
+
+        # Simulate a reboot or manual wipe of the release worktree directory while admin entry remains.
+        shutil.rmtree(expected)
+        self.assertFalse(expected.exists())
+
+        # Resume without passing --worktree (the record remembers it): recreates cleanly, completes, and removes.
+        self.env.pop("FIXTURE_ENVIRONMENT", None)
+        code, stdout, stderr = run_in_process_streams(
+            ["promote", tip, "--no-push", "--wait", "0", "--json"],
+            self.integration,
+            self.env,
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["worktree"], str(expected))
+        self.assertFalse(expected.exists())
+
+    def test_promote_record_without_worktree_key_still_loads(self):
+        from lanefather import config, promote, state
+
+        sha = "a" * 40
+        store = state.Store(config.DEFAULT, directory=self.state)
+        path = store.promote_run_path(sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({
+                "version": 1,
+                "sha": sha,
+                "branches": ["dev"],
+                "remote": "origin",
+                "ship": False,
+                "no_push": True,
+                "install": False,
+                "deploy": None,
+                "ship_base": None,
+                "pushed": False,
+                "status": "failed",
+                "started": "2026-12-08T00:00:00Z",
+                "updated": "2026-12-08T00:00:00Z",
+                "finished": None,
+                "steps": {},
+                "exempt_lanes": [],
+            }),
+            encoding="utf-8",
+        )
+        loaded = promote.load_promote_record(store, sha)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertIsNone(loaded["worktree"])
+
+    def test_promote_record_non_string_worktree_is_refused(self):
+        from lanefather import config, promote, state
+        from lanefather.errors import LaneError
+
+        sha = "b" * 40
+        store = state.Store(config.DEFAULT, directory=self.state)
+        path = store.promote_run_path(sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for bad_worktree in (123, True, "", ["path"]):
+            path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "sha": sha,
+                    "branches": ["dev"],
+                    "remote": "origin",
+                    "ship": False,
+                    "no_push": True,
+                    "install": False,
+                    "deploy": None,
+                    "ship_base": None,
+                    "worktree": bad_worktree,
+                    "pushed": False,
+                    "status": "failed",
+                    "started": "2026-12-08T00:00:00Z",
+                    "updated": "2026-12-08T00:00:00Z",
+                    "finished": None,
+                    "steps": {},
+                    "exempt_lanes": [],
+                }),
+                encoding="utf-8",
+            )
+            with self.subTest(bad_worktree=bad_worktree), self.assertRaisesRegex(LaneError, "invalid or damaged"):
+                promote.load_promote_record(store, sha)
 
 
 if __name__ == "__main__":

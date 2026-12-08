@@ -158,6 +158,40 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(lines, ["override land x: urgent (a; b)", "override land x onto dev unreviewed: why (no review)",
                                  "override done x: gone (c)"])
 
+    def test_override_records_backfill_category_only_for_backfill_reasons(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="lanefather-backfill-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        record: dict[str, Any] = {"id": "bf1"}
+        normal = journal.override("land", record, "urgent hotfix", ["no review"], directory=directory)
+        self.assertNotIn("category", normal)
+        bf_prefix = journal.override("land", record, "backfill: already in main", ["no review"], directory=directory)
+        self.assertEqual(bf_prefix.get("category"), "backfill")
+        bf_legacy = journal.override(
+            "land", record, "Historical landed lane already shipped in origin/main", ["no review"], directory=directory
+        )
+        self.assertEqual(bf_legacy.get("category"), "backfill")
+        bf_legacy_finished = journal.override(
+            "land",
+            record,
+            "Historical finished landed lane already merged in origin/dev (abc123)",
+            ["no review"],
+            directory=directory,
+        )
+        self.assertEqual(bf_legacy_finished.get("category"), "backfill")
+        # Non-string reasons are never coerced.
+        self.assertIsNone(journal.override_category(None))
+        self.assertIsNone(journal.override_category(123))
+        self.assertIsNone(journal.override_category(["backfill:"]))
+
+        # Verify event log details carry category only on backfill overrides.
+        ev_rows = [json.loads(line) for line in self.log.read_text().splitlines() if line.strip()]
+        override_events = [e for e in ev_rows if e.get("kind") == "override"]
+        self.assertEqual(len(override_events), 4)
+        self.assertNotIn("category", override_events[0]["details"])
+        self.assertEqual(override_events[1]["details"].get("category"), "backfill")
+        self.assertEqual(override_events[2]["details"].get("category"), "backfill")
+        self.assertEqual(override_events[3]["details"].get("category"), "backfill")
+
     def test_claims_clear_caches_resets_all_five_caches(self):
         from lanefather import claims
 

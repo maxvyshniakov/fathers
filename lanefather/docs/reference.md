@@ -30,7 +30,7 @@ lanefather recheck <id> [--slots N]       rerun a red post-merge smoke on the in
 lanefather smoke <id> [--rerun [--slots N] | --accept REASON] [--json]   post-merge smoke status, rerun or accept
 lanefather keep <id> [--off]              auto-done and done --finished leave the lane
 lanefather gc [--dry-run] [--json]         merged idle worktrees, unused branches, gone lanes, orphan scratch and old logs
-lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--json]
+lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--worktree] [--json]
 lanefather sync [--drop-local]
 lanefather perf <sha>
 lanefather shipped <version> --since REF [--head REF]    comment a published version on the issues it fixes
@@ -444,7 +444,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[review]` `panel`, `panel_required` | the review panel (fathers#151): two or more model aliases of the models file that review every lane at once; `panel_required = true` holds the gate while a member gave no answer ([Reviewer configuration](#reviewer-configuration)) |
 | `[review.classes]` `none`, `evidence`, `full`, `double`, `max_lines`, `max_files`, `audit_every` | risk-based review classes decided at `start --review` (stored as `review_class` on the lane record) and checked at `land` (fathers#252): path globs per class (`double` and `steering` checked first, then `evidence`/`none`, then `full`), diff size bounds (`max_lines`, `max_files`; binary files escalate `none`/`evidence` when `max_lines` is set), and 1-in-N (`audit_every`, default `5`, `0` disables) non-blocking post-hoc audit sampling of `none`/`evidence` lanes at `promote` (emitting `review.audit_alert` on P0/P1 findings) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
-| `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks and red-check reruns (fathers#173, fathers#247); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
+| `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
 | `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"required"` by default, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`, or `"optional"` to opt out; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
 | `[gate]` `stamp_tool`, `stamp_file`, `pre_push_hook` | the verified-tree stamp of the full gate (`stamp_tool = "builtin"` uses Lanefather's built-in `lanefather stamp`, fathers#48; a script path keeps custom adapter compatibility) |
 | `[promote]` `branches`, `install`, `deploy`, `after`, `ship_refuses` | promoted branches (default `["dev", "main"]`; fathers#131) and what promote runs after moving them |
@@ -547,7 +547,10 @@ an unfinished promote for the same SHA resumes from the first unfinished step an
 runs release comments and the overall review over the original range, and a rerun of `--install` after a failed later
 step resumes from that step without repeating earlier succeeded steps. A non-`--ship` rerun refuses to overwrite an
 unfinished pushed `--ship` record; a damaged or unreadable record is refused rather than overwritten; and a completed
-run starts fresh on a subsequent `promote` invocation.
+run starts fresh on a subsequent `promote` invocation. Passing `--worktree` runs the promote from a durable release
+worktree under `<state>/worktrees/release-<sha10>` recorded as `worktree` in `promote-<sha>.json` (fathers#304): it
+survives restarts, is recreated cleanly on resume if missing, is removed on completion (kept on failure for resume), and
+`lanefather gc` sweeps finished or orphaned `release-*` worktrees while sparing unfinished ones.
 
 ### Execution leases after promotion
 
@@ -1022,11 +1025,16 @@ Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tab
   `slotfather_available`, and per-phase `phases` (`phase`, `runs`, `matched_leases`, `run_p50`, `run_p90`, `wait_p50`,
   `wait_p90`, `wait_status`). Queue wait is joined by `lease_id` (or `run`); when Slotfather is absent or has no
   matching lease, `wait_p50` and `wait_p90` are `null` and `wait_status` is `"unknown"` (never `0`).
-- `outcomes`: counts of `total`, `landed`, `parked`, `abandoned`, `dropped`, `active`, `planned`, and `other` lanes,
-  using `lifecycle.outcome_of` with legacy fallback for records written before `outcome` (fathers#57).
-- `overrides`: `--force-reason` override counts (`total`, `lane`, `promote`, `by_command`), ranked `reasons` and
-  `promote_reasons`, per-batch `batches` (grouped by promote SHA or `"unpromoted"`, with override counts, reasons, and
-  fix lanes), and `fix_lanes` (`total`, `single`, `batch`, `lanes` with `id`, `fix_of`, `batch`).
+- `outcomes`: counts of `total`, `landed`, `backfilled` (landed lanes tagged by a backfill override), `parked`,
+  `abandoned`, `dropped`, `active`, `planned`, and `other` lanes, using `lifecycle.outcome_of` with legacy fallback for
+  records written before `outcome` (fathers#57, fathers#304).
+- `overrides`: `--force-reason` override counts (`total`, `lane`, `promote`, `backfill`, `by_command`), ranked
+  `reasons` and `promote_reasons`, per-batch `batches` (grouped by promote SHA or `"unpromoted"`, with override counts,
+  reasons, and fix lanes), and `fix_lanes` (`total`, `single`, `batch`, `lanes` with `id`, `fix_of`, `batch`). Overrides
+  whose reason starts with `backfill:` or matches legacy `"Historical [finished] landed lane ..."` reasons are tagged
+  `"category": "backfill"`, excluded from `total`/`lane`/`promote`/`reasons`/`batches`, `review.gate`, `lane_flow`,
+  `specifier`, and `health` bypass counts, and reported separately as `overrides.backfill`, `outcomes.backfilled`, and
+  `health.backfilled_lanes` (fathers#304).
 - `review`: `reviewed_lanes`, `findings` (plus `p0`, `p1`, `p2`, `p3`, `fixed`, `rejected`, `unmarked`), `findings_per_lane`,
   `fixed_share`, `rejected_share`, `unmarked_share`, `promoted_lanes`, `promoted_without_finished_review`,
   `promoted_without_finished_review_share`, `unreadable_answers`, and `gate` (`held`, `overridden`) counting held items
@@ -1034,9 +1042,9 @@ Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tab
 - `specifier`: pre-lane specifier adoption and review outcomes across the window: `lanes`, `note`, `waived`,
   `undeclared`, `exempt_fix`, `specified_share`, `groups.<view>` (`note`, `waived`, `exempt`, `undeclared`, each with
   `reviewed`, `p1`, `p2`, `blocking_per_reviewed_lane`, `landed`, `fix_rounds`), and top-5 `waive_reasons`.
-- `health`: `ok`, `warnings`, `promoted_lanes` (excluding exempt `docs_only`, fix, `none`, and `evidence` lanes),
-  `promoted_without_finished_review`, `promoted_without_finished_review_share` (counting batch-covered promoted lanes as
-  reviewed), and `unreadable_review_answers` (fathers#272).
+- `health`: `ok`, `warnings`, `promoted_lanes` (excluding exempt `docs_only`, fix, `none`, `evidence`, and backfilled
+  lanes), `promoted_without_finished_review`, `promoted_without_finished_review_share` (counting batch-covered promoted
+  lanes as reviewed), `unreadable_review_answers`, and `backfilled_lanes` (fathers#272, fathers#304).
 
 ## Machine settings
 
