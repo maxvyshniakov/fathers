@@ -1,0 +1,490 @@
+"""Managed Git hooks (`lanefather hooks sync`, `install`, `pre-push`; fathers#303).
+
+Generates and maintains:
+- `<hooks_dir>/reference-transaction`: verbatim canonical one-writer barrier for `main` and `dev`
+- `<project.pre_push_hook>` (default `.githooks/pre-push`): POSIX shell wrapper invoking `lanefather hooks pre-push`
+
+`lanefather hooks pre-push` executes each pushed branch commit's verification in a clean detached worktree, with a
+zero-lease fast path for already-stamped trees.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from types import FrameType
+from typing import Any
+
+from fathers_common.atomic import atomic_write
+from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
+
+from . import builtin_verify, config, gitops, slots, stamp
+from .errors import LaneError, LaneUsageError
+
+VERSION = 1
+MANAGED_MARKER = "# Managed by lanefather (lanefather hooks sync); do not edit."
+CANONICAL_REF_TX_MARKER = "# One writer for main and dev (audit 2026-10-21, barrier B2)."
+PACKAGE_KIT_MARKER = "# Managed by @maxvyshniakov/package-kit"
+
+_BARE_COMMAND_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_ZERO_SHA_RE = re.compile(r"^0+$")
+_GIT_ENV_DROP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH",
+)
+
+
+def clean_git_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of `env` stripped of Git hook-injected `GIT_*` repo/index overrides."""
+    source = os.environ if env is None else env
+    cleaned = {k: v for k, v in source.items() if k not in _GIT_ENV_DROP}
+    return gitops.normalize_tmpdir(cleaned)
+
+
+def _canonical_ref_tx_path() -> Path:
+    candidates = (
+        Path(__file__).resolve().parent.parent / "hooks" / "reference-transaction",
+        Path(__file__).resolve().with_name("hooks") / "reference-transaction",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise LaneError(f"canonical reference-transaction hook not found (checked {candidates[0]})")
+
+
+def _hooks_dir_rel(project: config.Config) -> Path:
+    if project.pre_push_hook:
+        parent = Path(project.pre_push_hook).parent
+        return parent if parent != Path(".") else Path(".githooks")
+    return Path(".githooks")
+
+
+def _pre_push_command(project: config.Config) -> str:
+    cmd = project.command.strip()
+    if cmd and _BARE_COMMAND_RE.fullmatch(cmd):
+        return cmd
+    return "lanefather"
+
+
+def render_pre_push_hook(project: config.Config) -> str:
+    cmd = _pre_push_command(project)
+    return (
+        "#!/bin/sh\n"
+        f"{MANAGED_MARKER}\n"
+        "set -eu\n"
+        f"if ! command -v {cmd} >/dev/null 2>&1; then\n"
+        f'  echo "pre-push: {cmd} is not on PATH; install lanefather or skip once with git push --no-verify" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        f'exec {cmd} hooks pre-push "$@"\n'
+    )
+
+
+def _is_owned_hook(text: str, *, allow_canonical_ref_tx: bool = False) -> bool:
+    if MANAGED_MARKER in text:
+        return True
+    return allow_canonical_ref_tx and CANONICAL_REF_TX_MARKER in text
+
+
+def _is_executable(path: Path) -> bool:
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return False
+    return bool(mode & stat.S_IXUSR)
+
+
+def _repo_root(cwd: Path) -> Path:
+    top = gitops.git(cwd, "rev-parse", "--show-toplevel", check=False)
+    if not top:
+        raise LaneError("hooks: not in a Git repository")
+    return Path(top)
+
+
+def sync_hooks(
+    root: Path,
+    project: config.Config,
+    *,
+    check: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Synchronize managed Git hooks in `root`.
+
+    When `check=True`, performs zero filesystem writes and reports drift in the returned dict (`ok=False` on drift).
+    Without `force=True`, refuses to overwrite any existing hook lacking a Lanefather ownership marker.
+    """
+    hooks_rel = _hooks_dir_rel(project)
+    ref_tx_content = _canonical_ref_tx_path().read_text(encoding="utf-8")
+
+    targets: list[tuple[Path, str, bool]] = [
+        (hooks_rel / "reference-transaction", ref_tx_content, True),
+    ]
+    if project.pre_push_hook:
+        targets.append((Path(project.pre_push_hook), render_pre_push_hook(project), False))
+
+    written: list[str] = []
+    unchanged: list[str] = []
+    drifted: list[str] = []
+    unmanaged: list[str] = []
+    removed: list[str] = []
+
+    for rel_path, expected, allow_canonical in targets:
+        abs_path = root / rel_path
+        rel_str = rel_path.as_posix()
+        if abs_path.exists() or abs_path.is_symlink():
+            if abs_path.is_dir():
+                raise LaneError(f"hooks sync refused: {rel_str} is a directory")
+            try:
+                existing = abs_path.read_text(encoding="utf-8")
+            except OSError as error:
+                raise LaneError(f"hooks sync refused: cannot read {rel_str}: {error}") from None
+            if not _is_owned_hook(existing, allow_canonical_ref_tx=allow_canonical) and not force:
+                if check:
+                    unmanaged.append(rel_str)
+                    drifted.append(rel_str)
+                    continue
+                raise LaneError(
+                    f"hooks sync refused: {rel_str} is not managed by lanefather (pass --force to overwrite)"
+                )
+            if existing == expected and _is_executable(abs_path) and not abs_path.is_symlink():
+                unchanged.append(rel_str)
+                continue
+            drifted.append(rel_str)
+            if not check:
+                atomic_write(abs_path, expected, mode=0o755)
+                written.append(rel_str)
+        else:
+            drifted.append(rel_str)
+            if not check:
+                atomic_write(abs_path, expected, mode=0o755)
+                written.append(rel_str)
+
+    # With --force, remove obsolete package-kit `lane-check` shim when no longer used by `[checks] verify`.
+    shim_rel = hooks_rel / "lane-check"
+    shim_abs = root / shim_rel
+    if (
+        force
+        and not check
+        and shim_abs.is_file()
+        and not shim_abs.is_symlink()
+        and project.verify not in (shim_rel.as_posix(), ".githooks/lane-check")
+    ):
+        try:
+            shim_text = shim_abs.read_text(encoding="utf-8")
+        except OSError:
+            shim_text = ""
+        if PACKAGE_KIT_MARKER in shim_text:
+            shim_abs.unlink()
+            removed.append(shim_rel.as_posix())
+
+    return {
+        "v": VERSION,
+        "hooks_dir": hooks_rel.as_posix(),
+        "ok": not drifted,
+        "check": check,
+        "written": written,
+        "unchanged": unchanged,
+        "drifted": drifted,
+        "unmanaged": unmanaged,
+        "removed": removed,
+    }
+
+
+def install_hooks(
+    root: Path,
+    project: config.Config,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run `sync_hooks` and configure `git config core.hooksPath <hooks_dir>`."""
+    result = sync_hooks(root, project, check=False, force=force)
+    hooks_dir = str(result["hooks_dir"])
+    gitops.git(root, "config", "core.hooksPath", hooks_dir)
+    result["hooks_path_configured"] = hooks_dir
+    return result
+
+
+def parse_pushed_refs(stdin_text: str) -> list[tuple[str, set[str]]]:
+    """Parse Git pre-push stdin into unique `(sha, remote_refs)` pairs, skipping deletions and tags."""
+    order: list[str] = []
+    refs_by_sha: dict[str, set[str]] = {}
+    for line in stdin_text.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        local_ref, local_sha = fields[0], fields[1]
+        remote_ref = fields[2] if len(fields) > 2 else ""
+        if _ZERO_SHA_RE.fullmatch(local_sha):
+            continue
+        if local_ref.startswith("refs/tags/") or remote_ref.startswith("refs/tags/"):
+            continue
+        if local_sha not in refs_by_sha:
+            order.append(local_sha)
+            refs_by_sha[local_sha] = set()
+        if remote_ref:
+            refs_by_sha[local_sha].add(remote_ref)
+    return [(sha, refs_by_sha[sha]) for sha in order]
+
+
+def _git_clean(root: Path, env: Mapping[str, str], *args: str) -> str | None:
+    proc = subprocess.run(["git", *args], cwd=root, env=dict(env), capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _prune_prepush_admin(common: str, *, target: Path | None = None) -> None:
+    if target is not None:
+        prune_worktree_admin_for_paths(common, target)
+    else:
+        prune_worktree_admin_entries(
+            common,
+            lambda admin_name, wt_path: (
+                admin_name.startswith("lanefather-pre-push-")
+                and Path(wt_path).name.startswith("lanefather-pre-push-")
+            ),
+        )
+
+
+def _run_subprocess_forwarding(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+) -> tuple[int, int | None]:
+    """Run `argv` in `cwd`, forwarding SIGINT/SIGTERM to its process group."""
+    received: list[int] = []
+    child = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), start_new_session=True)
+
+    def _on_sig(signum: int, _frame: FrameType | None) -> None:
+        if not received:
+            received.append(signum)
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signum)
+            except OSError:
+                child.terminate()
+
+    prev_term = signal.signal(signal.SIGTERM, _on_sig)
+    prev_int = signal.signal(signal.SIGINT, _on_sig)
+    try:
+        rc = child.wait()
+        return rc, (received[0] if received else None)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _lease_pre_push(
+    root: Path,
+    project: config.Config,
+    stdin_text: str,
+    remote_args: Sequence[str],
+    env: Mapping[str, str],
+) -> int | None:
+    if slots.leased() or slots.command() is None:
+        return None
+    requested = project.check_slots or 2
+    inner: list[str] = [sys.executable, "-m", "lanefather"]
+    if project.path is not None:
+        inner.extend(["--config", str(project.path)])
+    inner.extend(["hooks", "pre-push", *remote_args])
+    wrapped = slots.wrap(
+        requested,
+        f"{project.project} pre-push",
+        inner,
+        priority="interactive",
+        meta={"phase": "pre-push"},
+    )
+    proc = subprocess.run(
+        wrapped,
+        cwd=root,
+        env=builtin_verify.python_module_env(env),
+        input=stdin_text.encode("utf-8"),
+    )
+    return proc.returncode
+
+
+def _verify_sha_in_worktree(
+    root: Path,
+    common: str,
+    project: config.Config,
+    sha: str,
+    target_refs: set[str],
+    env: Mapping[str, str],
+) -> int:
+    _prune_prepush_admin(common)
+    tmp = Path(tempfile.mkdtemp(prefix="lanefather-pre-push-"))
+    print(f"pre-push: verifying {sha[:10]} in clean worktree {tmp}", flush=True)
+    print("pre-push: skip once with git push --no-verify", flush=True)
+    try:
+        added = subprocess.run(
+            ["git", "worktree", "add", "--quiet", "--detach", str(tmp), sha],
+            cwd=root,
+            env=dict(env),
+            capture_output=True,
+            text=True,
+        )
+        if added.returncode != 0:
+            print(f"pre-push: git worktree add failed: {added.stderr.strip()}", file=sys.stderr)
+            return 1
+
+        tree_cfg = builtin_verify.checkout_config(tmp, project)
+        promoted_refs = {f"refs/heads/{b}" for b in tree_cfg.promoted}
+        pushing_promoted = bool(target_refs & promoted_refs)
+        merge_base: str | None = None
+        if not pushing_promoted and tree_cfg.promoted:
+            merge_base = _git_clean(root, env, "merge-base", sha, f"origin/{tree_cfg.promoted[0]}")
+
+        full_run = pushing_promoted or not merge_base
+        if tree_cfg.uses_builtin_verify:
+            verify_argv: list[str] = [sys.executable, "-m", "lanefather"]
+            local_cfg = tmp / config.CONFIG_NAME
+            if local_cfg.is_file():
+                verify_argv.extend(["--config", str(local_cfg)])
+            elif tree_cfg.path is not None:
+                verify_argv.extend(["--config", str(tree_cfg.path)])
+            verify_argv.append("verify")
+            if not full_run and merge_base is not None:
+                verify_argv.extend(["--changed", "--base", merge_base, "--keep-going"])
+            else:
+                verify_argv.append("--keep-going")
+            run_env = builtin_verify.python_module_env(env)
+        else:
+            verify_argv = [str(tmp / tree_cfg.verify)]
+            if not full_run and merge_base is not None:
+                verify_argv.extend(["--changed", "--base", merge_base, "--keep-going"])
+            else:
+                verify_argv.append("--keep-going")
+            run_env = dict(env)
+
+        rc, received_sig = _run_subprocess_forwarding(verify_argv, cwd=tmp, env=run_env)
+        if received_sig is not None:
+            print(f"\npre-push: interrupted (signal {received_sig}); nothing was pushed.", file=sys.stderr)
+            return 128 + received_sig
+        if rc != 0:
+            print(f"\npre-push: verification failed on {sha[:10]}; nothing was pushed.", file=sys.stderr)
+            return rc
+        return 0
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(tmp)],
+            cwd=root,
+            env=dict(env),
+            capture_output=True,
+        )
+        shutil.rmtree(tmp, ignore_errors=True)
+        _prune_prepush_admin(common, target=tmp)
+
+
+def run_pre_push(
+    stdin_text: str,
+    remote_args: Sequence[str],
+    project: config.Config,
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Execute the clean-worktree pre-push gate for refs read from `stdin_text`."""
+    cleaned = clean_git_env(env)
+    here = cwd or Path.cwd()
+    top = _git_clean(here, cleaned, "rev-parse", "--show-toplevel")
+    if not top:
+        print("pre-push: not in a Git checkout; nothing was pushed.", file=sys.stderr)
+        return 1
+    root = Path(top)
+    common_raw = _git_clean(root, cleaned, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common_raw:
+        print("pre-push: cannot resolve Git common directory; nothing was pushed.", file=sys.stderr)
+        return 1
+    common = os.path.realpath(common_raw)
+    local_project = builtin_verify.checkout_config(root, project)
+
+    pushed = parse_pushed_refs(stdin_text)
+    if not pushed:
+        return 0
+
+    remaining: list[tuple[str, set[str]]] = []
+    for sha, target_refs in pushed:
+        checked = stamp.check_tree(str(root), common, sha, stamp_file=local_project.stamp_file)
+        if checked.verified:
+            print(f"pre-push: {sha[:10]} already verified (stamped)", flush=True)
+            continue
+        remaining.append((sha, target_refs))
+
+    if not remaining:
+        return 0
+
+    leased_rc = _lease_pre_push(root, local_project, stdin_text, remote_args, cleaned)
+    if leased_rc is not None:
+        return leased_rc
+
+    for sha, target_refs in remaining:
+        rc = _verify_sha_in_worktree(root, common, local_project, sha, target_refs, cleaned)
+        if rc != 0:
+            return rc
+    return 0
+
+
+def command(args: Any, project: config.Config = config.DEFAULT) -> int:
+    """CLI handler for `lanefather hooks <sync|install|pre-push>`."""
+    action: str = args.action
+    as_json: bool = bool(getattr(args, "json", False))
+    check: bool = bool(getattr(args, "check", False))
+    force: bool = bool(getattr(args, "force", False))
+
+    if action == "install" and check:
+        raise LaneUsageError("--check goes with 'hooks sync', not 'hooks install'")
+    if action == "pre-push" and (check or force or as_json):
+        raise LaneUsageError("'hooks pre-push' does not take --check, --force, or --json")
+    if action in ("sync", "install") and getattr(args, "remote_args", None):
+        raise LaneUsageError(f"'hooks {action}' takes no positional arguments")
+
+    if action == "pre-push":
+        stdin_text = sys.stdin.read()
+        remote_args = list(getattr(args, "remote_args", None) or ())
+        return run_pre_push(stdin_text, remote_args, project)
+
+    root = _repo_root(Path.cwd())
+    local_project = builtin_verify.checkout_config(root, project)
+
+    if action == "sync":
+        result = sync_hooks(root, local_project, check=check, force=force)
+        if as_json:
+            print(json.dumps(result))
+        elif check:
+            if result["ok"]:
+                print(f"hooks: up to date in {result['hooks_dir']}")
+            else:
+                print(f"hooks: drift in {', '.join(result['drifted'])}", file=sys.stderr)
+        else:
+            parts: list[str] = []
+            if result["written"]:
+                parts.append(f"synced {', '.join(result['written'])}")
+            if result["unchanged"]:
+                parts.append(f"unchanged {', '.join(result['unchanged'])}")
+            if result["removed"]:
+                parts.append(f"removed {', '.join(result['removed'])}")
+            print("hooks: " + ("; ".join(parts) if parts else "nothing to do"))
+        return 0 if result["ok"] or not check else 1
+
+    if action == "install":
+        result = install_hooks(root, local_project, force=force)
+        if as_json:
+            print(json.dumps(result))
+        else:
+            print(f"hooks: installed in {result['hooks_dir']} (core.hooksPath={result['hooks_path_configured']})")
+        return 0
+
+    raise LaneUsageError(f"unknown hooks action {action!r}")

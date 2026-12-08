@@ -8,6 +8,22 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- Built-in declarative verification runner (`[[checks.steps]]`, `lanefather verify`) and managed Git hooks
+  (`lanefather hooks sync`, `install`, `pre-push`) for repositories without a custom `verify.sh` or
+  `@maxvyshniakov/package-kit` (fathers#303):
+  - `[checks]` now supports `[[checks.steps]]` (`name`, `command`, `inputs`, `needs`, `cheap`, `memory`, `timeout`,
+    `suite`) plus `inert`, `runner`, `canary`, `smoke`, `slots`, `worker_memory`, and `prepare` (strictly mutually
+    exclusive with explicit `[checks] verify = "..."`, with parse-time DAG cycle and reference validation).
+  - `lanefather verify` implements changed-path planning (`--changed --base REF --plan --json`), `--smoke`,
+    `--checks`, `--suites`, wave-0 `canary` barriers, `cheap`-first ordering, `worker_memory` concurrency throttling,
+    per-step process-group timeouts, Slotfather self-leasing, `Verification report` output, and full-run verified-tree
+    stamping; `plan.Checkout` plans declaratively in-process and resolves `smoke_rows()` / `exact_tree_reuse()` via
+    `suite_order()` without requiring `plan_module`.
+  - `lanefather hooks sync [--check] [--force] [--json]` and `lanefather hooks install` manage
+    `reference-transaction` and `pre-push` safely (refusing to overwrite unmanaged hooks without `--force`, and
+    removing obsolete `package-kit` `lane-check` shims on `--force`), and `lanefather hooks pre-push` runs
+    clean-worktree verification with a zero-lease stamped fast path.
+
 - Oracle-law review protection (`@tanstack/oracles`):
   - `review_class.required_class` now treats oracle law tests (`*.oracle.test.*`, `*.oracles.spec.*`, `oracle*.test.*`)
     and JS/TS files under `oracles/` directories as at least `full` review (never exempted by `[review.classes] none` or

@@ -18,6 +18,7 @@ back to whole suites.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 import fnmatch
 import importlib.machinery
 import importlib.util
@@ -31,7 +32,7 @@ import threading
 from types import ModuleType
 from typing import Any, cast
 
-from . import config, gitops, receipts, state
+from . import builtin_verify, config, gitops, receipts, state
 from . import results as result_store
 from .errors import LaneError
 
@@ -40,12 +41,20 @@ UNRESOLVED: Any = object()
 _IMPORT_LOCK = threading.Lock()
 
 
+@dataclass(frozen=True)
+class _StepCheck:
+    id: str
+    suite: str
+
+
 class Checkout:
     """One checkout's verification plan adapter, caching its plan module, check definitions and toolchain."""
 
     def __init__(self, project: config.Config, root: Any) -> None:
         self.project = project
         self.root = Path(root)
+        self._checkout_cfg_loaded = False
+        self._checkout_cfg: config.Config = project
         self._module_loaded = False
         self._module: ModuleType | None = None
         self._all_checks_loaded = False
@@ -55,38 +64,65 @@ class Checkout:
         self._toolchain_loaded = False
         self._toolchain: dict[str, Any] | None = None
 
+    def checkout_config(self) -> config.Config:
+        if not self._checkout_cfg_loaded:
+            self._checkout_cfg = builtin_verify.checkout_config(self.root, self.project)
+            self._checkout_cfg_loaded = True
+        return self._checkout_cfg
+
     def verify_path(self) -> str:
-        return os.path.join(self.root, self.project.verify)
+        return os.path.join(self.root, self.checkout_config().verify)
+
+    def verify_argv(self) -> list[str]:
+        cfg = self.checkout_config()
+        if cfg.uses_builtin_verify:
+            local = self.root / config.CONFIG_NAME
+            if local.is_file():
+                return [sys.executable, "-m", "lanefather", "--config", str(local), "verify"]
+            if cfg.path is not None:
+                return [sys.executable, "-m", "lanefather", "--config", str(cfg.path), "verify"]
+            return [sys.executable, "-m", "lanefather", "verify"]
+        return [self.verify_path()]
 
     def module(self) -> ModuleType | None:
         if not self._module_loaded:
-            self._module = _load_module(self.root, self.project)
+            self._module = _load_module(self.root, self.checkout_config())
             self._module_loaded = True
         return self._module
 
     def all_checks(self) -> list[Any] | None:
         if not self._all_checks_loaded:
-            found = self.module()
-            try:
-                self._all_checks = (
-                    list(found.checks(self.root, Path("/nonexistent"), set(found.SUITES), True, False, 1, bundle=False))
-                    if found is not None
-                    else None
-                )
-            except Exception:
-                self._all_checks = None
+            cfg = self.checkout_config()
+            if cfg.uses_builtin_verify:
+                self._all_checks = [_StepCheck(id=s.name, suite=s.suite) for s in cfg.check_steps]
+            else:
+                found = self.module()
+                try:
+                    self._all_checks = (
+                        list(found.checks(self.root, Path("/nonexistent"), set(found.SUITES), True, False, 1,
+                                          bundle=False))
+                        if found is not None
+                        else None
+                    )
+                except Exception:
+                    self._all_checks = None
             self._all_checks_loaded = True
         return self._all_checks
 
     def smoke_checks(self) -> list[str] | None:
         if not self._smoke_loaded:
-            found = self.module()
-            try:
-                self._smoke_ids = (
-                    list(found.smoke(self.root)) if found is not None and hasattr(found, "smoke") else None
-                )
-            except Exception:
-                self._smoke_ids = None
+            cfg = self.checkout_config()
+            if cfg.uses_builtin_verify:
+                names = builtin_verify.smoke_step_names(cfg)
+                self._smoke_ids = names if names else None
+            else:
+                found = self.module()
+                try:
+                    self._smoke_ids = (
+                        list(found.smoke(self.root)) if found is not None and hasattr(found, "smoke") else None
+                    )
+                except Exception:
+                    self._smoke_ids = None
             self._smoke_loaded = True
         return self._smoke_ids
 
@@ -95,6 +131,9 @@ class Checkout:
         return {str(c.id) for c in every} if every is not None else None
 
     def suite_owners(self, suites: Iterable[str]) -> dict[str, set[str]] | None:
+        cfg = self.checkout_config()
+        if cfg.uses_builtin_verify:
+            return {suite: {s.name for s in cfg.check_steps if s.suite == suite} for suite in suites}
         found = self.module()
         try:
             return (
@@ -106,14 +145,23 @@ class Checkout:
         except Exception:
             return None
 
+    def suite_order(self) -> tuple[str, ...] | None:
+        cfg = self.checkout_config()
+        if cfg.uses_builtin_verify:
+            return tuple(dict.fromkeys(s.suite for s in cfg.check_steps))
+        found = self.module()
+        if found is None or not hasattr(found, "SUITES"):
+            return None
+        return tuple(str(s) for s in found.SUITES)
+
     def smoke_rows(self, why: dict[str, list[str]] | None = None) -> Rows | None:
         ids = self.smoke_checks()
-        found = self.module()
+        suites_ordered = self.suite_order()
         every = self.all_checks()
-        if not ids or found is None or every is None:
+        if not ids or suites_ordered is None or every is None:
             return None
         suite = {str(check.id): str(check.suite) for check in every}
-        order = {str(s): n for n, s in enumerate(found.SUITES)}
+        order = {s: n for n, s in enumerate(suites_ordered)}
         paths = why or {}
         rows: Rows = [{"id": i, "suite": suite[i], "paths": paths.get(i, [])} for i in ids if i in suite]
         return sorted(rows, key=lambda row: order.get(str(row["suite"]), len(order)))
@@ -132,6 +180,8 @@ class Checkout:
 
     def supports_base(self, *, lane_plan: dict[str, Any] | None = None,
                       report: dict[str, Any] | None = None) -> bool:
+        if self.checkout_config().uses_builtin_verify:
+            return True
         if report and _has_capability(report.get("capabilities"), "base"):
             return True
         if lane_plan and _has_capability(lane_plan.get("capabilities"), "base"):
@@ -178,6 +228,10 @@ def verify_path(root: Any, project: config.Config = config.DEFAULT) -> str:
     if isinstance(root, Checkout):
         return root.verify_path()
     return os.path.join(root, project.verify)
+
+
+def verify_argv(root: Any, project: config.Config = config.DEFAULT) -> list[str]:
+    return _as_checkout(root, project).verify_argv()
 
 
 def verifier_error(path: str, error: OSError) -> LaneError:
@@ -305,16 +359,20 @@ def plan_for(root: Any, base: str, project: config.Config = config.DEFAULT) -> d
     chose it: every check of the gate for a full plan, and None for a tree whose plan names whole suites. `selected`
     names the suites those checks belong to in the tree's order, `by_suite` the checks of each."""
     inspector = _as_checkout(root, project)
-    verifier = verify_path(inspector.root, inspector.project)
-    argv = [verifier, "--changed", "--base", base, "--plan", "--json"]
-    try:
-        result = subprocess.run(argv, cwd=inspector.root, capture_output=True, text=True)
-    except OSError as error:
-        raise verifier_error(verifier, error) from error
-    if result.returncode:
-        raise LaneError(f"{inspector.project.verify} --changed --plan in {inspector.root} failed: "
-                        f"{result.stderr.strip()}")
-    plan: dict[str, Any] = json.loads(result.stdout)
+    checkout_cfg = inspector.checkout_config()
+    if checkout_cfg.uses_builtin_verify:
+        plan = builtin_verify.build_plan(inspector.root, checkout_cfg, base=base)
+    else:
+        verifier = verify_path(inspector.root, checkout_cfg)
+        argv = [verifier, "--changed", "--base", base, "--plan", "--json"]
+        try:
+            result = subprocess.run(argv, cwd=inspector.root, capture_output=True, text=True)
+        except OSError as error:
+            raise verifier_error(verifier, error) from error
+        if result.returncode:
+            raise LaneError(f"{checkout_cfg.verify} --changed --plan in {inspector.root} failed: "
+                            f"{result.stderr.strip()}")
+        plan = json.loads(result.stdout)
     rows = plan.get("checks")
     if rows is None:
         plan.update(selection=None, selected=list(plan["suites"]), by_suite=None)
@@ -716,8 +774,8 @@ def exact_tree_reuse(
     inspector = _as_checkout(checkout, project)
     resolved_tc = inspector.toolchain() if toolchain is UNRESOLVED else toolchain
     ids = inspector.smoke_checks()
-    found = inspector.module()
-    has_smoke = bool(ids and found is not None)
+    suites_ordered = inspector.suite_order()
+    has_smoke = bool(ids and suites_ordered is not None)
     whole_suite_plan = (
         not has_smoke
         and isinstance(receipt, dict)

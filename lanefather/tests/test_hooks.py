@@ -1,0 +1,171 @@
+"""Tests for managed Git hooks (`lanefather.hooks`, fathers#303)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+from support import run_in_process_streams
+
+from lanefather import config, hooks, slots, stamp
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+class HooksTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="lanefather-hooks-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.state_dir = self.tmp / "state"
+        self.state_dir.mkdir()
+        _git(self.repo, "init", "-q", "-b", "dev")
+        _git(self.repo, "config", "user.name", "Test")
+        _git(self.repo, "config", "user.email", "test@example.com")
+        self.env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_"))
+        }
+        self.env.update(
+            LANEFATHER_STATE=str(self.state_dir),
+            LANEFATHER_REGISTRY=str(self.tmp / "projects.json"),
+            LANEFATHER_EVENTS=str(self.tmp / "events.jsonl"),
+            LANEFATHER_SETTINGS=str(self.tmp / "settings.json"),
+        )
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_files(self, files: dict[str, str], message: str = "commit") -> str:
+        for rel, content in files.items():
+            dest = self.repo / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(textwrap.dedent(content), encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", message)
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def test_sync_check_install_and_unmanaged_refusal(self) -> None:
+        self.write_files(
+            {
+                ".lanefather.toml": """\
+                    project = "hook-demo"
+                    [[checks.steps]]
+                    name = "ok"
+                    command = ["python3", "-c", "pass"]
+                    """,
+            },
+            "init",
+        )
+        # --check reports drift and writes zero files.
+        code_chk, out_chk, _err_chk = run_in_process_streams(["hooks", "sync", "--check", "--json"], self.repo, self.env)
+        self.assertEqual(code_chk, 1)
+        data_chk = json.loads(out_chk)
+        self.assertFalse(data_chk["ok"])
+        self.assertFalse((self.repo / ".githooks").exists())
+
+        # install writes both hooks executable and configures core.hooksPath.
+        code_ins, out_ins, err_ins = run_in_process_streams(["hooks", "install", "--json"], self.repo, self.env)
+        self.assertEqual(code_ins, 0, err_ins)
+        data_ins = json.loads(out_ins)
+        self.assertEqual(data_ins["hooks_path_configured"], ".githooks")
+        self.assertEqual(_git(self.repo, "config", "core.hooksPath"), ".githooks")
+        ref_tx = self.repo / ".githooks" / "reference-transaction"
+        pre_push = self.repo / ".githooks" / "pre-push"
+        self.assertTrue(ref_tx.is_file())
+        self.assertTrue(pre_push.is_file())
+        self.assertTrue(bool(ref_tx.stat().st_mode & stat.S_IXUSR))
+        self.assertTrue(bool(pre_push.stat().st_mode & stat.S_IXUSR))
+        self.assertIn(hooks.MANAGED_MARKER, pre_push.read_text(encoding="utf-8"))
+
+        # Subsequent --check is green.
+        code_ok, out_ok, _err_ok = run_in_process_streams(["hooks", "sync", "--check", "--json"], self.repo, self.env)
+        self.assertEqual(code_ok, 0)
+        self.assertTrue(json.loads(out_ok)["ok"])
+
+        # Unmanaged pre-push hook is refused without --force, never overwritten.
+        pre_push.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+        code_ref, _out_ref, err_ref = run_in_process_streams(["hooks", "sync"], self.repo, self.env)
+        self.assertEqual(code_ref, 1)
+        self.assertIn("--force", err_ref)
+        self.assertIn("echo custom", pre_push.read_text(encoding="utf-8"))
+
+        # --force overwrites unmanaged hook and removes obsolete package-kit lane-check shim.
+        shim = self.repo / ".githooks" / "lane-check"
+        shim.write_text(f"#!/bin/sh\n{hooks.PACKAGE_KIT_MARKER}\nexec bun run verify\n", encoding="utf-8")
+        code_f, out_f, err_f = run_in_process_streams(["hooks", "sync", "--force", "--json"], self.repo, self.env)
+        self.assertEqual(code_f, 0, err_f)
+        data_f = json.loads(out_f)
+        self.assertIn(".githooks/lane-check", data_f["removed"])
+        self.assertFalse(shim.exists())
+        self.assertIn(hooks.MANAGED_MARKER, pre_push.read_text(encoding="utf-8"))
+
+    def test_pre_push_clean_worktree_ignores_dirty_files_runs_prepare_and_cleans_up_on_failure(self) -> None:
+        prep_marker = self.tmp / "prepare-ran.txt"
+        self.write_files(
+            {
+                ".lanefather.toml": f"""\
+                    project = "prepush-demo"
+                    [checks]
+                    prepare = ["{sys.executable}", "-c", "import pathlib; pathlib.Path({str(prep_marker)!r}).write_text('yes')"]
+
+                    [[checks.steps]]
+                    name = "check-clean"
+                    command = ["{sys.executable}", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('src/ok.txt').read_text().strip() == 'committed' else 1)"]
+                    inputs = ["src/**"]
+                    """,
+                "src/ok.txt": "committed\n",
+            },
+            "good commit",
+        )
+        good_sha = _git(self.repo, "rev-parse", "HEAD")
+        # Dirty working tree would fail check-clean if pre-push did not run in a detached clean worktree.
+        (self.repo / "src" / "ok.txt").write_text("DIRTY\n", encoding="utf-8")
+
+        cfg = config.load(self.repo / ".lanefather.toml")
+        stdin_good = f"refs/heads/dev {good_sha} refs/heads/dev {'0' * 40}\n"
+        with mock.patch.object(slots, "command", return_value=None):
+            rc = hooks.run_pre_push(stdin_good, ["origin", "file:///tmp/remote"], cfg, cwd=self.repo, env=self.env)
+        self.assertEqual(rc, 0)
+        self.assertTrue(prep_marker.is_file())
+        # Full push to promoted branch stamped the tree.
+        common = _git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        self.assertTrue(stamp.check_tree(str(self.repo), common, good_sha).verified)
+
+        # Second push of the same stamped SHA takes the zero-lease fast path without creating a worktree.
+        prep_marker.unlink()
+        with mock.patch.object(slots, "command", return_value="/bin/slotfather") as slot_cmd:
+            rc2 = hooks.run_pre_push(stdin_good, ["origin", "file:///tmp/remote"], cfg, cwd=self.repo, env=self.env)
+        self.assertEqual(rc2, 0)
+        self.assertFalse(prep_marker.exists(), "stamped fast path must not re-run prepare or worktree")
+        slot_cmd.assert_not_called()
+
+        # Failing commit cleans up its temporary worktree and admin entry.
+        (self.repo / "src" / "ok.txt").write_text("broken\n", encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "bad commit")
+        bad_sha = _git(self.repo, "rev-parse", "HEAD")
+        stdin_bad = f"refs/heads/dev {bad_sha} refs/heads/dev {good_sha}\n"
+        with mock.patch.object(slots, "command", return_value=None):
+            rc_bad = hooks.run_pre_push(stdin_bad, ["origin", "file:///tmp/remote"], cfg, cwd=self.repo, env=self.env)
+        self.assertEqual(rc_bad, 1)
+        wt_admin = Path(common) / "worktrees"
+        leftover = [p.name for p in wt_admin.iterdir()] if wt_admin.is_dir() else []
+        self.assertEqual([n for n in leftover if n.startswith("lanefather-pre-push-")], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

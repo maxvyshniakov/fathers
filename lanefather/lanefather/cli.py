@@ -25,6 +25,7 @@ from fathers_common.cli import UsageParser, format_did_you_mean, format_top_help
 from . import (
     __version__,
     admission,
+    builtin_verify,
     changelog,
     checks,
     config,
@@ -33,6 +34,7 @@ from . import (
     gate,
     gc,
     history,
+    hooks,
     journal,
     land,
     lanes,
@@ -161,6 +163,13 @@ COMMANDS: dict[str, Command] = {
                      "record|check [REV] [--token HEX32] [--file NAME] [--json] | list [--file NAME] [--json] | "
                      "start | finish STATE [--token HEX32] | abort|complete TOKEN",
                      "check HEAD --json"),
+    "verify": Command("run declarative [[checks.steps]] verification or print its plan",
+                      "[--changed [--base REF] | --smoke | --checks A,B [--base REF] | --suites S,T] "
+                      "[--plan] [--keep-going] [--jobs N] [--json]",
+                      "--changed --plan --json"),
+    "hooks": Command("sync or install managed Git hooks, or run the pre-push gate",
+                     "sync [--check] [--force] [--json] | install [--force] [--json] | pre-push [REMOTE] [URL]",
+                     "install"),
     "stats": Command("lane flow, outcomes, overrides, review and check health",
                      "[--days N | --since WHEN] [--lane ID] [--json]",
                      "--days 3 --json"),
@@ -178,8 +187,8 @@ COMMANDS: dict[str, Command] = {
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("workflow", ("start", "next", "adopt", "scope", "check", "wait", "land", "review", "done")),
     ("manage", ("drop", "park", "unpark", "abandon", "recheck", "smoke", "keep", "list", "show", "status", "gc")),
-    ("release & system", ("findings", "promote", "sync", "perf", "shipped", "results", "stamp", "stats", "settings",
-                          "changelog", "capabilities", "project-hook", "help", "version")),
+    ("release & system", ("findings", "promote", "sync", "perf", "shipped", "results", "stamp", "verify", "hooks",
+                          "stats", "settings", "changelog", "capabilities", "project-hook", "help", "version")),
 )
 
 WIDTH = 78
@@ -213,7 +222,6 @@ _COMMAND_HINTS: dict[str, str] = {
     "discard": "abandon",
     "resume": "unpark",
     "pause": "park",
-    "verify": "check",
     "test": "check",
     "info": "show",
     "merge": "land",
@@ -678,6 +686,30 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
                    help="ledger filename in the Git common directory (default: [gate] stamp_file or verified-trees)")
     p.add_argument("--json", action="store_true", help="the version-1 JSON reply")
     p.set_defaults(run=stamp.command)
+    p = add(root, commands, "verify", "Runs declarative [[checks.steps]] from .lanefather.toml with DAG needs, "
+            "canary wave-0 barrier, memory admission, Slotfather leasing, report.json output, and verified-tree "
+            "stamping on full runs (fathers#303).", prog=prog)
+    p.add_argument("--changed", action="store_true", help="select steps affected by changes since --base")
+    p.add_argument("--base", metavar="REF", help="comparison base ref for --changed (or passed with --checks)")
+    p.add_argument("--plan", action="store_true", help="print the verification plan without running steps")
+    p.add_argument("--smoke", action="store_true", help="select [checks] smoke steps and their needs closure")
+    p.add_argument("--checks", metavar="A,B", help="run only these comma-separated step names")
+    p.add_argument("--suites", metavar="S,T", help="run steps belonging to these comma-separated suites")
+    p.add_argument("--keep-going", action="store_true", help="continue independent steps after a failure")
+    p.add_argument("--jobs", "--slots", dest="jobs", type=int, metavar="N",
+                   help="worker slot budget (alias: --slots)")
+    p.add_argument("--json", action="store_true", help="with --plan: emit the check-contract plan JSON")
+    p.set_defaults(run=builtin_verify.command)
+    p = add(root, commands, "hooks", "Syncs managed reference-transaction and pre-push hooks, configures "
+            "core.hooksPath (install), or runs the clean-worktree pre-push gate (fathers#303).", prog=prog)
+    p.add_argument("action", choices=("sync", "install", "pre-push"))
+    p.add_argument("remote_args", nargs="*", metavar="ARG",
+                   help="with pre-push: remote name and URL passed by Git")
+    p.add_argument("--check", action="store_true", help="with sync: report drift without writing files")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite unmanaged hooks and remove obsolete package-kit lane-check shims")
+    p.add_argument("--json", action="store_true", help="with sync/install: emit version-1 JSON")
+    p.set_defaults(run=hooks.command)
     p = add(root, commands, "stats", "Lane flow, outcomes, overrides, review and per-check p50/p90 from lane records, "
             "receipts, events and run history (lanefather.history).", prog=prog)
     p.add_argument("--days", type=float, default=None, help="the window in days (default 7; 0: everything kept)")
@@ -964,8 +996,19 @@ def main(argv: list[str] | None = None) -> int:
         assert loaded_cfg is not None
         if args.command == "project-hook":
             return runtime.project_hook(args, loaded_cfg)
-        if args.command not in registry.READ_ONLY:
+        is_read_only = (
+            args.command in registry.READ_ONLY
+            or (args.command == "verify" and bool(getattr(args, "plan", False)))
+            or (
+                args.command == "hooks"
+                and getattr(args, "action", None) == "sync"
+                and bool(getattr(args, "check", False))
+            )
+        )
+        if not is_read_only:
             registry.note(loaded_cfg)
+        if args.command == "hooks":
+            return hooks.command(args, loaded_cfg)
         store = state.Store(loaded_cfg)
         if args.command in LANE_COMMANDS and args.command != "drop":
             for lane_id in lane_ids(args):

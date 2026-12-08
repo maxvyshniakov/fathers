@@ -18,12 +18,13 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from types import FrameType
 from typing import Any, Literal, TextIO, cast
 import uuid
 
-from . import config, history, host, journal, plan, settings, slots, state, worktrees
+from . import builtin_verify, config, history, host, journal, plan, settings, slots, state, worktrees
 from . import results as result_store
 from .errors import LaneError
 from .gitops import git, normalize_tmpdir
@@ -531,7 +532,7 @@ class Run:
             **({"tree": self.tree} if self.tree else {}),
         }
         self.verify_argv = [
-            plan.verify_path(root, self.project), *selection.argv(), "--keep-going", "--jobs", str(jobs)
+            *plan.verify_argv(root, self.project), *selection.argv(), "--keep-going", "--jobs", str(jobs)
         ]
         if lease is not None:
             priority, source = slots.phase_priority(phase, project=self.project)
@@ -546,6 +547,8 @@ class Run:
         else:
             self.argv = list(self.verify_argv)
         self.env = verify_env(label, phase, project=self.project, ticket=ticket, min_jobs=min_jobs, **self.meta)
+        if self.verify_argv[:3] == [sys.executable, "-m", "lanefather"]:
+            self.env = builtin_verify.python_module_env(self.env)
         self._child: subprocess.Popen[bytes] | None = None
         self._handle: TextIO | None = None
         self._started_at: str = ""

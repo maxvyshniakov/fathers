@@ -27,6 +27,7 @@ ALLOWED_USAGE_ALIASES: dict[str, set[str]] = {
     "smoke": {"--jobs"},
     "list": {"--done"},
     "promote": {"--jobs"},
+    "verify": {"--slots"},
 }
 
 
@@ -60,7 +61,6 @@ class CliParserCoherenceTests(unittest.TestCase):
             "discard": "abandon",
             "resume": "unpark",
             "pause": "park",
-            "verify": "check",
             "test": "check",
             "info": "show",
             "new": "start",

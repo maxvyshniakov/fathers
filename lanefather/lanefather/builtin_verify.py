@@ -1,0 +1,879 @@
+"""Built-in declarative verification planner and step runner (`[[checks.steps]]`, fathers#303).
+
+Repositories without a custom `verify.sh` declare their verification steps directly in `.lanefather.toml`.
+This module implements:
+- Deterministic POSIX glob matching (`*`, `?`, `[...]`, `**`, `**/`, `/**`)
+- Changed-path planning (`build_plan`) with `inert`, `runner`, fail-closed `unowned`, and transitive `needs` closure
+- Parallel DAG execution with wave-0 `canary` barrier, `cheap`-first ordering, `worker_memory` admission throttling,
+  per-step process-group timeouts, optional `prepare` command, Slotfather self-leasing, `report.json` output, and
+  verified-tree stamping on full runs.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+import contextlib
+from dataclasses import dataclass
+import datetime
+import functools
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+from types import FrameType
+from typing import IO, Any, cast
+import uuid
+
+from . import config, gitops, slots, stamp, state
+from .errors import LaneError, LaneUsageError
+
+CAPABILITIES: tuple[str, ...] = ("base",)
+_POLL_INTERVAL = 0.02
+_KILL_GRACE_SECONDS = 5.0
+
+
+def checkout_config(root: Path, fallback: config.Config) -> config.Config:
+    """Load `<root>/.lanefather.toml` when present so a checkout plans and runs its own tree's rules."""
+    local = root / config.CONFIG_NAME
+    if local.is_file():
+        return config.load(local)
+    return fallback
+
+
+def python_module_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return an environment with this `lanefather` package root on `PYTHONPATH` for `python3 -m lanefather`."""
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    out = dict(os.environ if env is None else env)
+    existing = out.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p]
+    if pkg_root not in parts:
+        out["PYTHONPATH"] = os.pathsep.join([pkg_root, *parts]) if parts else pkg_root
+    return out
+
+
+def _normalize_relpath(raw: str) -> str:
+    text = raw.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX path glob (`*`, `?`, `[...]`, `**`, `**/`, `/**`) to a full-match regex."""
+    norm = _normalize_relpath(pattern)
+    if norm == "**":
+        return re.compile(r"^.*$")
+    out: list[str] = ["^"]
+    i = 0
+    n = len(norm)
+    while i < n:
+        if norm.startswith("**/", i):
+            out.append("(?:.+/)?")
+            i += 3
+            continue
+        if norm.startswith("/**", i) and i + 3 == n:
+            out.append("(?:/.*)?")
+            i += 3
+            continue
+        if norm.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        ch = norm[i]
+        if ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and norm[j] in ("!", "^"):
+                j += 1
+            if j < n and norm[j] == "]":
+                j += 1
+            while j < n and norm[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                body = norm[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append(f"[{body}]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def match_glob(pattern: str, path: str) -> bool:
+    """Return True if repo-relative `path` matches POSIX glob `pattern`."""
+    return _compile_glob(pattern).match(_normalize_relpath(path)) is not None
+
+
+def _matches_any(patterns: Sequence[str], path: str) -> bool:
+    return any(match_glob(pat, path) for pat in patterns)
+
+
+def default_base(root: Path, project: config.Config) -> str:
+    """Default comparison base: merge-base with `origin/<promoted[0]>`, `<promoted[0]>`, or `HEAD~1`."""
+    candidates: list[str] = []
+    if project.promoted:
+        primary = project.promoted[0]
+        candidates.extend([f"origin/{primary}", primary])
+    for ref in candidates:
+        base = gitops.git(root, "merge-base", "HEAD", ref, check=False)
+        if base:
+            return base
+    prev = gitops.git(root, "rev-parse", "--verify", "--quiet", "HEAD~1", check=False)
+    if prev:
+        return prev
+    raise LaneError("verify: cannot determine comparison base; pass --base REF")
+
+
+def _git_paths(root: Path, *args: str) -> list[str]:
+    result = subprocess.run(
+        ["git", "-C", str(root), "-c", "core.quotePath=false", *args],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", errors="replace").strip()
+        raise LaneError(f"git {' '.join(args)} in {root}: {err}")
+    return [
+        _normalize_relpath(part.decode("utf-8", errors="surrogateescape"))
+        for part in result.stdout.split(b"\x00")
+        if part
+    ]
+
+
+def changed_paths(root: Path, base: str, *, include_working_tree: bool = False) -> list[str]:
+    """Repo-relative changed paths since `base` (optionally including dirty tracked and untracked files)."""
+    found: set[str] = set(_git_paths(root, "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"))
+    if include_working_tree:
+        found.update(_git_paths(root, "diff", "--no-renames", "--name-only", "-z", "HEAD", "--"))
+        found.update(_git_paths(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    return sorted(p for p in found if p)
+
+
+def _needs_closure(steps: Sequence[config.VerifyStep], initial: Iterable[str]) -> set[str]:
+    """Transitive `needs` closure for `initial` step names."""
+    by_name = {s.name: s for s in steps}
+    selected = {name for name in initial if name in by_name}
+    changed = True
+    while changed:
+        changed = False
+        for name in list(selected):
+            for dep in by_name[name].needs:
+                if dep in by_name and dep not in selected:
+                    selected.add(dep)
+                    changed = True
+    return selected
+
+
+def smoke_step_names(project: config.Config) -> list[str]:
+    """Configured `[checks] smoke` step names with transitive `needs` closure, in step definition order."""
+    if not project.check_smoke:
+        return []
+    closure = _needs_closure(project.check_steps, project.check_smoke)
+    return [step.name for step in project.check_steps if step.name in closure]
+
+
+def runner_globs(project: config.Config) -> tuple[str, ...]:
+    """Globs whose modification triggers a full verification run."""
+    patterns: list[str] = [config.CONFIG_NAME]
+    if project.pre_push_hook:
+        patterns.append(_normalize_relpath(project.pre_push_hook))
+    patterns.extend(project.check_runner)
+    return tuple(dict.fromkeys(patterns))
+
+
+def build_plan(
+    root: Path,
+    project: config.Config,
+    *,
+    base: str | None = None,
+    smoke: bool = False,
+    include_working_tree: bool = False,
+) -> dict[str, Any]:
+    """Compute the Lanefather check-contract plan JSON for declarative `[[checks.steps]]`."""
+    steps = project.check_steps
+    if smoke:
+        smoke_ids = set(smoke_step_names(project))
+        rows = [
+            {
+                "id": s.name,
+                "suite": s.suite,
+                "paths": [],
+                "producer": False,
+                "depends_on": list(s.needs),
+            }
+            for s in steps
+            if s.name in smoke_ids
+        ]
+        suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
+        return {
+            "full": False,
+            "paths": [],
+            "unowned": [],
+            "checks": rows,
+            "suites": suites,
+            "reasons": {suite: [] for suite in suites},
+            "capabilities": list(CAPABILITIES),
+        }
+
+    resolved_base = base if base is not None else default_base(root, project)
+    paths = changed_paths(root, resolved_base, include_working_tree=include_working_tree)
+    if not paths:
+        return {
+            "full": False,
+            "paths": [],
+            "unowned": [],
+            "checks": [],
+            "suites": [],
+            "reasons": {},
+            "capabilities": list(CAPABILITIES),
+        }
+
+    r_globs = runner_globs(project)
+    runner_hit = any(_matches_any(r_globs, p) for p in paths)
+    step_paths: dict[str, list[str]] = {s.name: [] for s in steps}
+    unowned: list[str] = []
+    for path in paths:
+        matched_step = False
+        for step in steps:
+            if step.inputs and _matches_any(step.inputs, path):
+                step_paths[step.name].append(path)
+                matched_step = True
+        if not runner_hit and not matched_step and not _matches_any(project.check_inert, path):
+            unowned.append(path)
+
+    full = runner_hit or bool(unowned)
+    if full:
+        selected = {s.name for s in steps}
+    else:
+        direct = {s.name for s in steps if step_paths[s.name]}
+        selected = _needs_closure(steps, direct)
+
+    rows = [
+        {
+            "id": s.name,
+            "suite": s.suite,
+            "paths": list(step_paths[s.name]),
+            "producer": False,
+            "depends_on": list(s.needs),
+        }
+        for s in steps
+        if s.name in selected
+    ]
+    suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
+    full_why = list(unowned or paths)
+    reasons: dict[str, list[str]] = {}
+    for suite in suites:
+        suite_matched = sorted({p for r in rows if r["suite"] == suite for p in cast(list[str], r["paths"])})
+        reasons[suite] = suite_matched if suite_matched else (full_why if full else [])
+    return {
+        "full": full,
+        "paths": paths,
+        "unowned": unowned,
+        "checks": rows,
+        "suites": suites,
+        "reasons": reasons,
+        "capabilities": list(CAPABILITIES),
+    }
+
+
+def _safe_log_name(name: str, used: set[str]) -> str:
+    base = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "step"
+    candidate = f"{base}.log"
+    index = 2
+    while candidate in used:
+        candidate = f"{base}_{index}.log"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes], *, grace: float = _KILL_GRACE_SECONDS) -> None:
+    """Terminate `proc`'s process group with SIGTERM, escalating to SIGKILL after `grace` seconds."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        proc.terminate()
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(_POLL_INTERVAL)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+
+
+@dataclass
+class _RunningStep:
+    step: config.VerifyStep
+    proc: subprocess.Popen[bytes]
+    handle: IO[bytes]
+    log_path: Path
+    started: float
+    memory: float
+
+
+def _run_prepare(
+    root: Path,
+    command: tuple[str, ...],
+    log_path: Path,
+    *,
+    received_signal: list[int],
+) -> int:
+    """Run `[checks] prepare` once in `root`, streaming output to `log_path`."""
+    print(f"Preparing: {' '.join(command)}", flush=True)
+    with open(log_path, "wb") as handle:
+        proc = subprocess.Popen(
+            list(command),
+            cwd=root,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return rc
+            if received_signal:
+                _kill_process_group(proc)
+                return 128 + received_signal[0]
+            time.sleep(_POLL_INTERVAL)
+
+
+def _step_result_row(
+    step: config.VerifyStep,
+    outcome: str,
+    seconds: float,
+    log: str,
+    blocked_by: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": step.name,
+        "suite": step.suite,
+        "status": outcome,
+        "seconds": round(seconds, 3),
+        "log": log,
+        "blocked_by": list(blocked_by) if blocked_by else [],
+    }
+
+
+def _make_run_dir(store: state.Store) -> Path:
+    utc = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_id = uuid.uuid4().hex[:12]
+    run_dir = store.directory / "logs" / f"verify-{utc}-{run_id}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def run_steps(
+    root: Path,
+    project: config.Config,
+    store: state.Store,
+    selected: Sequence[config.VerifyStep],
+    *,
+    granted_jobs: int,
+    keep_going: bool = False,
+    is_full: bool = False,
+) -> tuple[int, Path, dict[str, Any]]:
+    """Execute `selected` steps in `root` respecting DAG `needs`, `canary`, `cheap`, `worker_memory`, and `timeout`."""
+    run_dir = _make_run_dir(store)
+    report_path = run_dir / "report.json"
+    lease_id = os.environ.get("SLOTFATHER_LEASE") or None
+    received_signal: list[int] = []
+
+    def _on_signal(signum: int, _frame: FrameType | None) -> None:
+        if not received_signal:
+            received_signal.append(signum)
+
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+
+    try:
+        start_snapshot = stamp.snapshot(str(root)) if is_full else None
+
+        if project.check_prepare and selected:
+            prep_log = run_dir / "prepare.log"
+            prep_rc = _run_prepare(root, project.check_prepare, prep_log, received_signal=received_signal)
+            if prep_rc != 0:
+                rows = [_step_result_row(s, "unrun", 0.0, "") for s in selected]
+                report: dict[str, Any] = {
+                    "v": 1,
+                    "checks": rows,
+                    "jobs": granted_jobs,
+                    "lease": lease_id,
+                    "stopped": {"signal": received_signal[0]} if received_signal else None,
+                    "environment": {"class": "prepare-failed", "exit": prep_rc, "log": str(prep_log)},
+                    "capabilities": list(CAPABILITIES),
+                }
+                state.atomic_write(report_path, json.dumps(report, indent=2) + "\n")
+                print(f"Verification report: {report_path}", flush=True)
+                return (128 + received_signal[0] if received_signal else 1), report_path, report
+
+        active_names = {s.name for s in selected}
+        step_index = {s.name: idx for idx, s in enumerate(selected)}
+        active_needs = {s.name: [d for d in s.needs if d in active_names] for s in selected}
+        canary_set = set(project.check_canary) & active_names
+        worker_mem = project.check_worker_memory
+        mem_cap = (granted_jobs * worker_mem) if worker_mem is not None else None
+        default_step_mem = worker_mem if worker_mem is not None else 1.0
+
+        pending: dict[str, config.VerifyStep] = {s.name: s for s in selected}
+        running: dict[str, _RunningStep] = {}
+        results: dict[str, dict[str, Any]] = {}
+        passed: set[str] = set()
+        failed_or_blocked: set[str] = set()
+        used_log_names: set[str] = set()
+        stop_dispatching = False
+
+        while pending or running:
+            # 1. Propagate dependency-blocked steps to a fixed point.
+            propagated = True
+            while propagated:
+                propagated = False
+                for name in list(pending):
+                    blockers = [d for d in active_needs[name] if d in failed_or_blocked]
+                    if blockers:
+                        step = pending.pop(name)
+                        results[name] = _step_result_row(step, "blocked", 0.0, "", blocked_by=blockers)
+                        failed_or_blocked.add(name)
+                        print(f"[BLOCKED] {name} (blocked by {', '.join(blockers)})", flush=True)
+                        propagated = True
+
+            # 2. Handle signals or fail-fast cancellation.
+            if received_signal:
+                stop_dispatching = True
+                for active in list(running.values()):
+                    _kill_process_group(active.proc)
+                    active.handle.close()
+                    elapsed = time.monotonic() - active.started
+                    results[active.step.name] = _step_result_row(
+                        active.step, "cancelled", elapsed, str(active.log_path)
+                    )
+                    del running[active.step.name]
+            if stop_dispatching:
+                for name in list(pending):
+                    step = pending.pop(name)
+                    results[name] = _step_result_row(step, "cancelled", 0.0, "")
+
+            # 3. Launch ready steps under canary, cheap, slot, and memory gates.
+            if not stop_dispatching and pending and len(running) < granted_jobs:
+                canary_active = any(name in canary_set for name in pending) or any(
+                    name in canary_set for name in running
+                )
+                ready = [
+                    step
+                    for step in pending.values()
+                    if all(dep in passed for dep in active_needs[step.name])
+                    and (not canary_active or step.name in canary_set)
+                ]
+                ready.sort(
+                    key=lambda s: (
+                        0 if s.name in canary_set else 1,
+                        0 if s.cheap else 1,
+                        step_index[s.name],
+                    )
+                )
+                running_mem = sum(r.memory for r in running.values())
+                for step in ready:
+                    if len(running) >= granted_jobs:
+                        break
+                    step_mem = step.memory if step.memory is not None else default_step_mem
+                    if running and mem_cap is not None and (running_mem + step_mem > mem_cap + 1e-9):
+                        continue
+                    log_path = run_dir / _safe_log_name(step.name, used_log_names)
+                    handle = open(log_path, "wb")  # noqa: SIM115 - closed when child exits or on error
+                    try:
+                        proc = subprocess.Popen(
+                            list(step.command),
+                            cwd=root,
+                            stdout=handle,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                    except OSError as error:
+                        handle.write(f"failed to start {step.command[0]}: {error}\n".encode())
+                        handle.close()
+                        pending.pop(step.name)
+                        results[step.name] = _step_result_row(step, "failed", 0.0, str(log_path))
+                        failed_or_blocked.add(step.name)
+                        print(f"[FAIL] {step.name} (0.0s)", flush=True)
+                        if not keep_going:
+                            stop_dispatching = True
+                        continue
+                    pending.pop(step.name)
+                    running[step.name] = _RunningStep(
+                        step=step,
+                        proc=proc,
+                        handle=handle,
+                        log_path=log_path,
+                        started=time.monotonic(),
+                        memory=step_mem,
+                    )
+                    running_mem += step_mem
+                    print(f"Running check: {step.name}", flush=True)
+
+            if not running:
+                continue
+
+            # 4. Poll running steps and enforce per-step timeouts.
+            progressed = False
+            now = time.monotonic()
+            for name in list(running):
+                active = running[name]
+                rc = active.proc.poll()
+                if rc is not None:
+                    active.handle.close()
+                    elapsed = now - active.started
+                    outcome = "passed" if rc == 0 else "failed"
+                    results[name] = _step_result_row(active.step, outcome, elapsed, str(active.log_path))
+                    del running[name]
+                    progressed = True
+                    if rc == 0:
+                        passed.add(name)
+                        print(f"[PASS] {name} ({elapsed:.1f}s)", flush=True)
+                    else:
+                        failed_or_blocked.add(name)
+                        print(f"[FAIL] {name} ({elapsed:.1f}s)", flush=True)
+                        if not keep_going:
+                            stop_dispatching = True
+                elif active.step.timeout is not None and (now - active.started) >= active.step.timeout:
+                    elapsed = now - active.started
+                    _kill_process_group(active.proc)
+                    active.handle.write(f"\nlanefather verify: timed out after {active.step.timeout:g}s\n".encode())
+                    active.handle.close()
+                    results[name] = _step_result_row(active.step, "failed", elapsed, str(active.log_path))
+                    del running[name]
+                    failed_or_blocked.add(name)
+                    progressed = True
+                    print(f"[FAIL] {name} ({elapsed:.1f}s, timeout)", flush=True)
+                    if not keep_going:
+                        stop_dispatching = True
+
+            if running and not progressed:
+                time.sleep(_POLL_INTERVAL)
+
+        ordered_rows = [results[s.name] for s in selected]
+        report = {
+            "v": 1,
+            "checks": ordered_rows,
+            "jobs": granted_jobs,
+            "lease": lease_id,
+            "stopped": {"signal": received_signal[0]} if received_signal else None,
+            "environment": None,
+            "capabilities": list(CAPABILITIES),
+        }
+        state.atomic_write(report_path, json.dumps(report, indent=2) + "\n")
+        print(f"Verification report: {report_path}", flush=True)
+
+        if received_signal:
+            exit_code = 128 + received_signal[0]
+        elif any(row["status"] != "passed" for row in ordered_rows):
+            exit_code = 1
+        else:
+            exit_code = 0
+
+        if is_full and exit_code == 0 and start_snapshot is not None:
+            try:
+                common = gitops.common_dir(str(root))
+            except LaneError:
+                print(stamp.not_stamped_line("not in a Git repository"), flush=True)
+            else:
+                ok, reason, entry = stamp.finish(
+                    str(root),
+                    common,
+                    f"{start_snapshot[0]} {start_snapshot[1]}",
+                    stamp_file=project.stamp_file,
+                )
+                print(
+                    stamp.stamp_line(entry.tree) if ok and entry is not None else stamp.not_stamped_line(reason),
+                    flush=True,
+                )
+
+        return exit_code, report_path, report
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _lease_self(
+    root: Path,
+    project: config.Config,
+    requested_slots: int,
+    reexec_args: Sequence[str],
+) -> int | None:
+    """Wrap and re-exec `lanefather verify` under Slotfather when unleased and Slotfather is on PATH."""
+    if slots.leased() or slots.command() is None:
+        return None
+    prefix = project.slot_env
+    label = os.environ.get(f"{prefix}_LABEL") or f"{project.project} verify"
+    raw_priority = os.environ.get(f"{prefix}_PRIORITY") or "normal"
+    priority = raw_priority if raw_priority in slots.PRIORITIES else "normal"
+    ticket = os.environ.get(f"{prefix}_TICKET") or None
+    meta: dict[str, Any] = {}
+    raw_meta = os.environ.get(f"{prefix}_META")
+    if raw_meta:
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                meta = cast(dict[str, Any], parsed)
+        except ValueError:
+            pass
+    yieldable = bool(os.environ.get(f"{prefix}_YIELDABLE"))
+    raw_min = os.environ.get(f"{prefix}_MIN_JOBS", "")
+    min_jobs = int(raw_min) if raw_min.isdigit() and int(raw_min) > 0 else None
+
+    inner: list[str] = [sys.executable, "-m", "lanefather"]
+    if project.path is not None:
+        inner.extend(["--config", str(project.path)])
+    inner.extend(["verify", *reexec_args])
+    wrapped = slots.wrap(
+        requested_slots,
+        label,
+        inner,
+        meta=meta,
+        priority=priority,
+        yieldable=yieldable,
+        ticket=ticket,
+        min_count=min_jobs,
+    )
+    child = subprocess.Popen(wrapped, cwd=root, env=python_module_env())
+
+    def _forward(signum: int, _frame: FrameType | None) -> None:
+        if child.poll() is None:
+            child.send_signal(signum)
+
+    prev_term = signal.signal(signal.SIGTERM, _forward)
+    prev_int = signal.signal(signal.SIGINT, _forward)
+    try:
+        return child.wait()
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _rebuild_verify_args(args: Any) -> list[str]:
+    rebuilt: list[str] = []
+    if args.changed:
+        rebuilt.append("--changed")
+    if args.base:
+        rebuilt.extend(["--base", str(args.base)])
+    if args.smoke:
+        rebuilt.append("--smoke")
+    if args.checks:
+        rebuilt.extend(["--checks", str(args.checks)])
+    if args.suites:
+        rebuilt.extend(["--suites", str(args.suites)])
+    if args.keep_going:
+        rebuilt.append("--keep-going")
+    if args.jobs is not None:
+        rebuilt.extend(["--jobs", str(args.jobs)])
+    return rebuilt
+
+
+def command(args: Any, store: state.Store) -> int:
+    """CLI handler for `lanefather verify`."""
+    cwd = Path.cwd()
+    top = gitops.git(cwd, "rev-parse", "--show-toplevel", check=False)
+    root = Path(top) if top else cwd
+    project = checkout_config(root, store.project)
+    if not project.uses_builtin_verify:
+        raise LaneError(
+            f"verify requires declarative [[checks.steps]] in {config.CONFIG_NAME} "
+            f"(this project uses [checks] verify = {project.verify!r})"
+        )
+
+    has_changed = bool(args.changed)
+    has_smoke = bool(args.smoke)
+    check_ids = _split_csv(args.checks)
+    suite_names = _split_csv(args.suites)
+    if (check_ids or suite_names) and (has_changed or has_smoke):
+        raise LaneUsageError("--checks/--suites cannot be combined with --changed or --smoke")
+    if check_ids and suite_names:
+        raise LaneUsageError("pass either --checks or --suites, not both")
+    if has_changed and has_smoke:
+        raise LaneUsageError("pass either --changed or --smoke, not both")
+    if args.base and not (has_changed or check_ids):
+        raise LaneUsageError("--base goes with --changed or --checks")
+    if args.jobs is not None and args.jobs < 1:
+        raise LaneUsageError("--jobs must be a positive integer")
+
+    step_by_name = {s.name: s for s in project.check_steps}
+
+    if args.plan:
+        if check_ids:
+            unknown = [c for c in check_ids if c not in step_by_name]
+            if unknown:
+                raise LaneError(f"verify: unknown check(s): {', '.join(unknown)}")
+            chosen_set = set(check_ids)
+            rows = [
+                {
+                    "id": s.name,
+                    "suite": s.suite,
+                    "paths": [],
+                    "producer": False,
+                    "depends_on": [d for d in s.needs if d in chosen_set],
+                }
+                for s in project.check_steps
+                if s.name in chosen_set
+            ]
+            suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
+            plan_doc: dict[str, Any] = {
+                "full": False,
+                "paths": [],
+                "unowned": [],
+                "checks": rows,
+                "suites": suites,
+                "reasons": {suite: [] for suite in suites},
+                "capabilities": list(CAPABILITIES),
+            }
+        elif suite_names:
+            known_suites = {s.suite for s in project.check_steps}
+            unknown_s = [s for s in suite_names if s not in known_suites]
+            if unknown_s:
+                raise LaneError(f"verify: unknown suite(s): {', '.join(unknown_s)}")
+            chosen_suites = set(suite_names)
+            chosen_set = {s.name for s in project.check_steps if s.suite in chosen_suites}
+            rows = [
+                {
+                    "id": s.name,
+                    "suite": s.suite,
+                    "paths": [],
+                    "producer": False,
+                    "depends_on": [d for d in s.needs if d in chosen_set],
+                }
+                for s in project.check_steps
+                if s.name in chosen_set
+            ]
+            suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
+            plan_doc = {
+                "full": False,
+                "paths": [],
+                "unowned": [],
+                "checks": rows,
+                "suites": suites,
+                "reasons": {suite: [] for suite in suites},
+                "capabilities": list(CAPABILITIES),
+            }
+        elif has_changed or has_smoke:
+            plan_doc = build_plan(root, project, base=args.base, smoke=has_smoke, include_working_tree=False)
+        else:
+            rows = [
+                {
+                    "id": s.name,
+                    "suite": s.suite,
+                    "paths": [],
+                    "producer": False,
+                    "depends_on": list(s.needs),
+                }
+                for s in project.check_steps
+            ]
+            suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
+            plan_doc = {
+                "full": True,
+                "paths": [],
+                "unowned": [],
+                "checks": rows,
+                "suites": suites,
+                "reasons": {suite: [] for suite in suites},
+                "capabilities": list(CAPABILITIES),
+            }
+        if args.json:
+            print(json.dumps(plan_doc))
+        else:
+            names = [str(r["id"]) for r in plan_doc["checks"]]
+            print(" ".join(names) if names else "(no checks selected)")
+        return 0
+
+    is_full = False
+    if check_ids:
+        unknown = [c for c in check_ids if c not in step_by_name]
+        if unknown:
+            raise LaneError(f"verify: unknown check(s): {', '.join(unknown)}")
+        chosen_set = set(check_ids)
+        selected = [s for s in project.check_steps if s.name in chosen_set]
+    elif suite_names:
+        known_suites = {s.suite for s in project.check_steps}
+        unknown_s = [s for s in suite_names if s not in known_suites]
+        if unknown_s:
+            raise LaneError(f"verify: unknown suite(s): {', '.join(unknown_s)}")
+        chosen_suites = set(suite_names)
+        selected = [s for s in project.check_steps if s.suite in chosen_suites]
+    elif has_smoke:
+        smoke_ids = set(smoke_step_names(project))
+        selected = [s for s in project.check_steps if s.name in smoke_ids]
+    elif has_changed:
+        plan_doc = build_plan(root, project, base=args.base, smoke=False, include_working_tree=True)
+        selected_ids = {str(r["id"]) for r in plan_doc["checks"]}
+        selected = [s for s in project.check_steps if s.name in selected_ids]
+    else:
+        is_full = True
+        selected = list(project.check_steps)
+
+    if not selected:
+        run_dir = _make_run_dir(store)
+        report_path = run_dir / "report.json"
+        empty_report: dict[str, Any] = {
+            "v": 1,
+            "checks": [],
+            "jobs": args.jobs or project.check_slots or 1,
+            "lease": os.environ.get("SLOTFATHER_LEASE") or None,
+            "stopped": None,
+            "environment": None,
+            "capabilities": list(CAPABILITIES),
+        }
+        state.atomic_write(report_path, json.dumps(empty_report, indent=2) + "\n")
+        print(f"Verification report: {report_path}", flush=True)
+        return 0
+
+    requested_slots = args.jobs or project.check_slots or min(max(1, len(selected)), 2)
+    leased_rc = _lease_self(root, project, requested_slots, _rebuild_verify_args(args))
+    if leased_rc is not None:
+        return leased_rc
+
+    leased_count = slots.lease_count()
+    if leased_count is not None:
+        granted_jobs = min(args.jobs, leased_count) if args.jobs is not None else leased_count
+    else:
+        granted_jobs = requested_slots
+
+    active_store = state.Store(project) if project is not store.project else store
+    exit_code, _report_path, _report = run_steps(
+        root,
+        project,
+        active_store,
+        selected,
+        granted_jobs=granted_jobs,
+        keep_going=bool(args.keep_going),
+        is_full=is_full,
+    )
+    return exit_code

@@ -12,6 +12,7 @@ prefix names it as `legacy_env_prefix` (Straylight: STRAYLIGHT_LANE_), and `[env
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import re
@@ -84,6 +85,19 @@ class ReviewClasses:
 
 
 @dataclass(frozen=True)
+class VerifyStep:
+    """One declarative verification step from `[[checks.steps]]` (fathers#303)."""
+    name: str
+    command: tuple[str, ...]
+    inputs: tuple[str, ...] = ("**",)
+    needs: tuple[str, ...] = ()
+    cheap: bool = False
+    memory: float | None = None
+    timeout: float | None = None
+    suite: str = ""  # normalized to `name` when omitted
+
+
+@dataclass(frozen=True)
 class Config:
     path: Path | None = None
     project: str = "this project"
@@ -109,6 +123,15 @@ class Config:
     merge_config: tuple[str, ...] = ()
     # The check contract (#649): verify --changed --base B --plan --json, --checks, --suites, --keep-going, --jobs.
     verify: str = "verify.sh"
+    verify_explicit: bool = False
+    check_steps: tuple[VerifyStep, ...] = ()
+    check_inert: tuple[str, ...] = ()
+    check_runner: tuple[str, ...] = ()
+    check_canary: tuple[str, ...] = ()
+    check_smoke: tuple[str, ...] = ()
+    check_slots: int | None = None
+    check_worker_memory: float | None = None
+    check_prepare: tuple[str, ...] = ()
     plan_module: str = ""
     triage: tuple[str, ...] = ()
     toolchain: tuple[str, ...] = ()
@@ -214,6 +237,11 @@ class Config:
         """The variable names of a setting, for messages."""
         return " or ".join(self.names(name))
 
+    @property
+    def uses_builtin_verify(self) -> bool:
+        """Whether this project uses Lanefather's built-in declarative verify runner (fathers#303)."""
+        return bool(self.check_steps) and not self.verify_explicit
+
 
 def _strings(data: dict[str, Any], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
     value = data.get(key, default)
@@ -298,10 +326,14 @@ def _steps(data: dict[str, Any], key: str) -> tuple[Step, ...]:
 TOP_KEYS = ("project", "command", "state_dir", "legacy_env_prefix", "shared_env", "report_doc", "queue_name",
             "coding_standards", "rules_dir", "steering", "unclaimed", "merge_config", "checks", "lane", "gate",
             "promote", "hooks", "env", "gc", "admission", "tickets", "slots", "review", "done")
+DECLARATIVE_CHECK_KEYS = ("steps", "inert", "runner", "canary", "smoke", "slots", "worker_memory", "prepare")
+_STEP_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
+_STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite")
+
 TABLE_KEYS = {
     "admission": ("provider", "cap"),
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
-               "slot_env", "gate_only", "min_slots"),
+               "slot_env", "gate_only", "min_slots", *DECLARATIVE_CHECK_KEYS),
     "lane": ("cache_name", "worktrees_root", "targets", "target_label", "cache_partitions", "cache_depfiles",
              "specifier"),
     "gate": ("stamp_tool", "stamp_file", "pre_push_hook"),
@@ -314,6 +346,148 @@ TABLE_KEYS = {
     "review": ("blocks", "panel", "panel_required", "classes", "start"),
     "done": ("auto", "stop_inside"),
 }
+
+
+def _positive_float(table: dict[str, Any], key: str, section: str) -> float | None:
+    raw = table.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)) or float(raw) <= 0:
+        raise LaneError(f"{CONFIG_NAME}: [{section}] {key} must be a positive number")
+    return float(raw)
+
+
+def _argv(table: dict[str, Any], key: str, section: str, *, allow_empty: bool = False) -> tuple[str, ...]:
+    raw = table.get(key)
+    if raw is None:
+        if allow_empty:
+            return ()
+        raise LaneError(f"{CONFIG_NAME}: [{section}] {key} must be a non-empty list of strings")
+    if not isinstance(raw, list):
+        raise LaneError(f"{CONFIG_NAME}: [{section}] {key} must be a list of strings")
+    items = cast(list[Any], raw)
+    if not all(isinstance(v, str) for v in items):
+        raise LaneError(f"{CONFIG_NAME}: [{section}] {key} must be a list of strings")
+    if not items:
+        if allow_empty:
+            return ()
+        raise LaneError(f"{CONFIG_NAME}: [{section}] {key} must be a non-empty list of strings")
+    if not str(items[0]).strip():
+        raise LaneError(f"{CONFIG_NAME}: [{section}] {key}[0] must be a non-empty executable")
+    return tuple(str(v) for v in items)
+
+
+def _find_cycle(steps: list[VerifyStep]) -> list[str]:
+    """Find a cycle path `[a, b, ..., a]` in `steps` (called when Kahn's sort detects a cycle)."""
+    deps = {s.name: s.needs for s in steps}
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    trail: list[str] = []
+
+    def dfs(node: str) -> list[str] | None:
+        state[node] = 1
+        trail.append(node)
+        for nxt in deps.get(node, ()):
+            nxt_state = state.get(nxt, 0)
+            if nxt_state == 1:
+                idx = trail.index(nxt)
+                return [*trail[idx:], nxt]
+            if nxt_state == 0:
+                found = dfs(nxt)
+                if found is not None:
+                    return found
+        trail.pop()
+        state[node] = 2
+        return None
+
+    for step in steps:
+        if state.get(step.name, 0) == 0:
+            found = dfs(step.name)
+            if found is not None:
+                return found
+    return [steps[0].name, steps[0].name]
+
+
+def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
+    """Parse and validate `[[checks.steps]]` including unique IDs, valid `needs` targets, and acyclicity."""
+    if "steps" not in checks:
+        return ()
+    raw = checks["steps"]
+    if not isinstance(raw, list) or not raw:
+        raise LaneError(f"{CONFIG_NAME}: [checks] steps must be a non-empty array of tables, [[checks.steps]]")
+    parsed: list[VerifyStep] = []
+    seen_names: set[str] = set()
+    for index, item in enumerate(cast(list[Any], raw)):
+        if not isinstance(item, dict):
+            raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] entry #{index + 1} must be a table")
+        table = cast(dict[str, Any], item)
+        _known(table, "checks.steps", _STEP_KEYS)
+        raw_name = table.get("name")
+        if not isinstance(raw_name, str) or not _STEP_NAME_RE.fullmatch(raw_name):
+            raise LaneError(
+                f"{CONFIG_NAME}: [[checks.steps]] entry #{index + 1} name must match ^[A-Za-z0-9_.:/-]+$"
+            )
+        if raw_name in seen_names:
+            raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] duplicate step name {raw_name!r}")
+        seen_names.add(raw_name)
+        command = _argv(table, "command", f"checks.steps:{raw_name}", allow_empty=False)
+        if "inputs" in table:
+            inputs = _patterns(table, "inputs", (), f"checks.steps:{raw_name}")
+        else:
+            inputs = ("**",)
+        needs = _strings(table, "needs", ())
+        if any(not dep or not _STEP_NAME_RE.fullmatch(dep) for dep in needs):
+            raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: needs entries must be valid step names")
+        cheap = table.get("cheap", False)
+        if type(cheap) is not bool:
+            raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: cheap must be a boolean")
+        memory = _positive_float(table, "memory", f"checks.steps:{raw_name}")
+        timeout = _positive_float(table, "timeout", f"checks.steps:{raw_name}")
+        if "suite" in table:
+            suite = _nonempty(table, "suite", "", f"checks.steps:{raw_name}")
+        else:
+            suite = raw_name
+        parsed.append(VerifyStep(
+            name=raw_name,
+            command=command,
+            inputs=inputs,
+            needs=tuple(dict.fromkeys(needs)),
+            cheap=cheap,
+            memory=memory,
+            timeout=timeout,
+            suite=suite,
+        ))
+    # Validate needs targets and acyclicity (Kahn's topological sort).
+    dependents: dict[str, list[str]] = {s.name: [] for s in parsed}
+    in_degree: dict[str, int] = {s.name: 0 for s in parsed}
+    for step in parsed:
+        for dep in step.needs:
+            if dep == step.name:
+                raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {step.name}: step cannot depend on itself")
+            if dep not in seen_names:
+                raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {step.name}: needs unknown step {dep!r}")
+            dependents[dep].append(step.name)
+            in_degree[step.name] += 1
+    ready = [s.name for s in parsed if in_degree[s.name] == 0]
+    visited = 0
+    while ready:
+        current = ready.pop(0)
+        visited += 1
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                ready.append(nxt)
+    if visited < len(parsed):
+        cycle = _find_cycle(parsed)
+        raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] dependency cycle: {' -> '.join(cycle)}")
+    return tuple(parsed)
+
+
+def _step_refs(checks: dict[str, Any], key: str, known_names: set[str]) -> tuple[str, ...]:
+    refs = _strings(checks, key, ())
+    for name in refs:
+        if name not in known_names:
+            raise LaneError(f"{CONFIG_NAME}: [checks] {key} references unknown step {name!r}")
+    return tuple(dict.fromkeys(refs))
 
 
 def _min_slots(checks: dict[str, Any]) -> tuple[tuple[str, int], ...]:
@@ -559,6 +733,27 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     lane_specifier = _string(lane, "specifier", default.specifier)
     if lane_specifier not in ("optional", "required"):
         raise LaneError(f"{CONFIG_NAME}: [lane] specifier must be 'optional' or 'required'")
+    verify_explicit = "verify" in checks
+    if verify_explicit and any(key in checks for key in DECLARATIVE_CHECK_KEYS):
+        raise LaneError(
+            f"{CONFIG_NAME}: [checks] cannot combine custom 'verify' with declarative '[[checks.steps]]' settings"
+        )
+    check_steps = _verify_steps(checks)
+    step_names = {s.name for s in check_steps}
+    check_inert = (
+        _patterns(checks, "inert", default.check_inert, "checks") if "inert" in checks else default.check_inert
+    )
+    check_runner = (
+        _patterns(checks, "runner", default.check_runner, "checks") if "runner" in checks else default.check_runner
+    )
+    check_canary = _step_refs(checks, "canary", step_names) if "canary" in checks else default.check_canary
+    check_smoke = _step_refs(checks, "smoke", step_names) if "smoke" in checks else default.check_smoke
+    raw_check_slots = checks.get("slots")
+    if raw_check_slots is not None and (type(raw_check_slots) is not int or raw_check_slots < 1):
+        raise LaneError(f"{CONFIG_NAME}: [checks] slots must be a positive integer")
+    check_slots: int | None = raw_check_slots
+    check_worker_memory = _positive_float(checks, "worker_memory", "checks")
+    check_prepare = _argv(checks, "prepare", "checks", allow_empty=True) if "prepare" in checks else ()
     return Config(
         path=path,
         project=_string(data, "project", default.project),
@@ -575,6 +770,15 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         unclaimed=_strings(data, "unclaimed", default.unclaimed),
         merge_config=_strings(data, "merge_config", default.merge_config),
         verify=_string(checks, "verify", default.verify),
+        verify_explicit=verify_explicit,
+        check_steps=check_steps,
+        check_inert=check_inert,
+        check_runner=check_runner,
+        check_canary=check_canary,
+        check_smoke=check_smoke,
+        check_slots=check_slots,
+        check_worker_memory=check_worker_memory,
+        check_prepare=check_prepare,
         plan_module=_string(checks, "plan_module", default.plan_module),
         triage=_strings(checks, "triage", default.triage),
         toolchain=_strings(checks, "toolchain", default.toolchain),

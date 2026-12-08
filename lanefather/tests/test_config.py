@@ -483,6 +483,100 @@ class SeamTests(ConfigCase):
             with self.subTest(bad=bad), self.assertRaises(LaneError):
                 self.use(bad)
 
+    def test_declarative_check_steps_parse_validate_and_reject_invalid_configs(self):
+        # Omitting [[checks.steps]] keeps existing defaults 100% unchanged.
+        plain = self.use("")
+        self.assertFalse(plain.uses_builtin_verify)
+        self.assertFalse(plain.verify_explicit)
+        self.assertEqual(plain.verify, "verify.sh")
+        self.assertEqual(plain.check_steps, ())
+
+        # Valid declarative configuration.
+        cfg = self.use("""\
+            [checks]
+            inert = ["README.md", "docs/**"]
+            runner = [".githooks/**"]
+            canary = ["typecheck"]
+            smoke = ["typecheck", "test"]
+            slots = 3
+            worker_memory = 0.8
+            prepare = ["python3", "-c", "pass"]
+
+            [[checks.steps]]
+            name = "typecheck"
+            command = ["python3", "-c", "pass"]
+            inputs = ["src/**", "pyproject.toml"]
+            cheap = true
+            memory = 0.4
+            timeout = 60
+
+            [[checks.steps]]
+            name = "test"
+            command = ["python3", "-m", "unittest"]
+            needs = ["typecheck"]
+            suite = "unit"
+            """)
+        self.assertTrue(cfg.uses_builtin_verify)
+        self.assertFalse(cfg.verify_explicit)
+        self.assertEqual(cfg.check_inert, ("README.md", "docs/**"))
+        self.assertEqual(cfg.check_runner, (".githooks/**",))
+        self.assertEqual(cfg.check_canary, ("typecheck",))
+        self.assertEqual(cfg.check_smoke, ("typecheck", "test"))
+        self.assertEqual(cfg.check_slots, 3)
+        self.assertEqual(cfg.check_worker_memory, 0.8)
+        self.assertEqual(cfg.check_prepare, ("python3", "-c", "pass"))
+        self.assertEqual(len(cfg.check_steps), 2)
+        tc, tst = cfg.check_steps
+        self.assertEqual(tc.suite, "typecheck")
+        self.assertTrue(tc.cheap)
+        self.assertEqual(tc.memory, 0.4)
+        self.assertEqual(tc.timeout, 60.0)
+        self.assertEqual(tst.inputs, ("**",))
+        self.assertEqual(tst.needs, ("typecheck",))
+        self.assertEqual(tst.suite, "unit")
+
+        # Empty inputs = [] is allowed (full/dep-only step).
+        dep_only = self.use("""\
+            [[checks.steps]]
+            name = "all"
+            command = ["true"]
+            inputs = []
+            """)
+        self.assertEqual(dep_only.check_steps[0].inputs, ())
+
+        # Mutual exclusion between explicit [checks] verify and declarative keys.
+        for bad, msg in (
+            ('[checks]\nverify = "verify.sh"\ninert = ["README.md"]\n', "cannot combine custom 'verify'"),
+            ('[checks]\nverify = "verify.sh"\nslots = 2\n', "cannot combine custom 'verify'"),
+            ('[checks]\nverify = "verify.sh"\n[[checks.steps]]\nname = "a"\ncommand = ["true"]\n',
+             "cannot combine custom 'verify'"),
+            ('[checks]\nsteps = []\n', "non-empty array of tables"),
+            ('[[checks.steps]]\nname = "bad name"\ncommand = ["true"]\n', "must match"),
+            ('[[checks.steps]]\nname = "a,b"\ncommand = ["true"]\n', "must match"),
+            ('[[checks.steps]]\nname = "dup"\ncommand = ["true"]\n[[checks.steps]]\nname = "dup"\ncommand = ["true"]\n',
+             "duplicate step name"),
+            ('[[checks.steps]]\nname = "a"\ncommand = []\n', "non-empty list of strings"),
+            ('[[checks.steps]]\nname = "a"\ncommand = ["true"]\nneeds = ["a"]\n', "cannot depend on itself"),
+            ('[[checks.steps]]\nname = "a"\ncommand = ["true"]\nneeds = ["missing"]\n', "unknown step 'missing'"),
+            ('[[checks.steps]]\nname = "a"\ncommand = ["true"]\nneeds = ["b"]\n'
+             '[[checks.steps]]\nname = "b"\ncommand = ["true"]\nneeds = ["a"]\n',
+             "dependency cycle: a -> b -> a"),
+            ('[checks]\ncanary = ["nope"]\n[[checks.steps]]\nname = "a"\ncommand = ["true"]\n',
+             "canary references unknown step 'nope'"),
+            ('[checks]\nsmoke = ["nope"]\n[[checks.steps]]\nname = "a"\ncommand = ["true"]\n',
+             "smoke references unknown step 'nope'"),
+            ('[checks]\nslots = 0\n', "slots must be a positive integer"),
+            ('[checks]\nslots = true\n', "slots must be a positive integer"),
+            ('[checks]\nworker_memory = 0\n', "worker_memory must be a positive number"),
+            ('[checks]\nworker_memory = true\n', "worker_memory must be a positive number"),
+            ('[[checks.steps]]\nname = "a"\ncommand = ["true"]\ncheap = "yes"\n', "cheap must be a boolean"),
+            ('[[checks.steps]]\nname = "a"\ncommand = ["true"]\nmemory = -1\n', "memory must be a positive number"),
+            ('[[checks.steps]]\nname = "a"\ncommand = ["true"]\ntimeout = 0\n', "timeout must be a positive number"),
+            ('[[checks.steps]]\nname = "a"\ncommand = ["true"]\nunknown = 1\n', "unknown keys unknown"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(LaneError, msg):
+                self.use(bad)
+
 
 if __name__ == "__main__":
     unittest.main()
