@@ -89,8 +89,8 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "run",
         "run [-n N|all | --cores C|auto] [--label L] [--meta K=V]... [--priority P] [--ticket ID] "
-        "[--yieldable] [--wait S] [--session NAME] [--] COMMAND...",
-        "run COMMAND holding N slots (default 1)",
+        "[--yieldable] [--wait S] [--quiet] [--session NAME] [--] COMMAND...",
+        "run COMMAND holding N slots (default 1, or calibrated for CPU-heavy commands)",
         options=(
             OptionSpec(("-n", "--slots"), metavar="N|all", help="number of slots to hold (or all)"),
             OptionSpec(("--cores",), metavar="C|auto",
@@ -101,9 +101,25 @@ COMMANDS: tuple[CommandSpec, ...] = (
             OptionSpec(("--ticket",), metavar="ID", help="ticket identifier"),
             OptionSpec(("--yieldable",), help="allow higher-priority waiters to request a yield"),
             OptionSpec(("--wait",), metavar="S", help="give up after S seconds (exit 75)"),
+            OptionSpec(("-q", "--quiet"), help="suppress wait progress and advisory hints on stderr"),
             OptionSpec(("--session",), metavar="NAME", help="run inside an existing measurement session"),
         ),
         stop_at_positional=True,
+    ),
+    CommandSpec(
+        "wait",
+        "wait [-n N|all | --pid PID | --label L | --drain] [--timeout S] [--quiet] [--json]",
+        "block quietly until slots are free or a queued/running request finishes",
+        options=(
+            OptionSpec(("-n", "--slots"), metavar="N|all",
+                       help="wait until at least N slots are available (default 1)"),
+            OptionSpec(("--pid",), metavar="PID", help="wait until PID is no longer in the queue"),
+            OptionSpec(("-l", "--label"), metavar="L", help="wait until no entry with label L is in the queue"),
+            OptionSpec(("--drain",), help="wait until no entries are held or waiting"),
+            OptionSpec(("--timeout",), metavar="S", help="give up after S seconds (exit 75)"),
+            OptionSpec(("-q", "--quiet"), help="suppress wait message on stderr"),
+            OptionSpec(("--json",), help="print wait result as JSON"),
+        ),
     ),
     CommandSpec(
         "yield",
@@ -301,7 +317,7 @@ COMMAND_MAP: dict[str, CommandSpec] = {spec.name: spec for spec in COMMANDS}
 
 
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("leases", ("run", "yield", "lock", "session", "reprioritize", "ask-yield")),
+    ("leases", ("run", "wait", "yield", "lock", "session", "reprioritize", "ask-yield")),
     ("inspect", ("status", "history", "stats", "available", "advise", "procs", "dashboard")),
     ("configure & maintain", ("slots", "order", "sweep", "settings", "lane-admission",
                               "capabilities", "changelog", "version")),
@@ -517,6 +533,7 @@ def run_command(values: dict[str, Any], positionals: list[str], after_dash: list
             wait = float(values["--wait"])
         except ValueError:
             raise UsageError(f"--wait takes seconds, not {values['--wait']!r}", "run") from None
+    quiet = True if values.get("--quiet") else None
     session: str | None = str(values["--session"]) if "--session" in values else None
     from .entry import parse_meta
     if session is not None:
@@ -525,7 +542,56 @@ def run_command(values: dict[str, Any], positionals: list[str], after_dash: list
         from .session import run_inside
         return run_inside(session, cmd, label if labelled else None, parse_meta(pairs))
     return _runner.run(count, label, cmd, wait, parse_meta(pairs), yieldable, priority=priority, ticket=ticket,
-                       labelled=labelled, max_count=max_count, cores=cores)
+                       labelled=labelled, max_count=max_count, cores=cores, counted=counted, quiet=quiet)
+
+
+def wait_command(values: dict[str, Any], positionals: list[str], after_dash: list[str]) -> int:
+    """`slotfather wait [-n N|all | --pid PID | --label L | --drain] [--timeout S] [--quiet] [--json]`."""
+    if positionals or after_dash:
+        bad = (positionals or after_dash)[0]
+        raise UsageError(f"unexpected argument {bad!r} for wait", "wait")
+    modes = sum(1 for flag in ("--slots", "--pid", "--label", "--drain") if flag in values)
+    if modes > 1:
+        raise UsageError("wait takes at most one of -n, --pid, --label, or --drain", "wait")
+    slots: int | str | None = None
+    if "--slots" in values:
+        raw_slots = str(values["--slots"])
+        if raw_slots == "all":
+            slots = "all"
+        elif raw_slots.isascii() and raw_slots.isdigit() and int(raw_slots) >= 1:
+            slots = int(raw_slots)
+        else:
+            raise UsageError(f"-n takes a positive integer or all, not {raw_slots!r}", "wait")
+    pid: int | None = None
+    if "--pid" in values:
+        raw_pid = str(values["--pid"])
+        if not raw_pid.isascii() or not raw_pid.isdigit() or int(raw_pid) <= 0:
+            raise UsageError(f"--pid takes a positive integer, not {raw_pid!r}", "wait")
+        pid = int(raw_pid)
+    label: str | None = str(values["--label"]) if "--label" in values else None
+    drain = bool(values.get("--drain", False))
+    timeout: float | None = None
+    if "--timeout" in values:
+        raw_timeout = str(values["--timeout"])
+        try:
+            timeout = float(raw_timeout)
+        except ValueError:
+            raise UsageError(f"--timeout takes seconds, not {raw_timeout!r}", "wait") from None
+        if not math.isfinite(timeout) or timeout < 0:
+            raise UsageError(f"--timeout takes a non-negative number of seconds, not {raw_timeout!r}", "wait")
+    as_json = bool(values.get("--json", False))
+    quiet = True if (values.get("--quiet") or as_json) else None
+    from . import client as _client
+    try:
+        result = _client.wait_for_queue(slots=slots, pid=pid, label=label, drain=drain, timeout=timeout, quiet=quiet)
+    except _config.SlotTimeout as error:
+        print(f"slot: {error}", file=sys.stderr)
+        return _config.TIMED_OUT
+    except KeyboardInterrupt:
+        return 130
+    if as_json:
+        print(json.dumps(result, sort_keys=True))
+    return 0
 
 
 def yield_command(values: dict[str, Any], positionals: list[str], after_dash: list[str]) -> int:
@@ -811,7 +877,8 @@ def advise_command(values: dict[str, Any], positionals: list[str], after_dash: l
     cores = parse_cores(str(values["--cores"]), "advise") if "--cores" in values else "auto"
     found = _query.advise(maximum, bool(values.get("--exclusive", False)), label=label, command=command)
     from . import runtype as _runtype
-    found["weight"] = _runtype.weight(_config.state_dir(), label, None if cores == "auto" else float(cores))
+    found["weight"] = _runtype.weight(_config.state_dir(), label, None if cores == "auto" else float(cores),
+                                      command=command)
     reply: dict[str, Any] = {"v": 1, **found} if "v" not in found else found
     print(json.dumps(reply, sort_keys=True))
     return 0
@@ -1050,6 +1117,7 @@ def sweep_command(argv: list[str]) -> int:
 
 HANDLERS: dict[str, Callable[[dict[str, Any], list[str], list[str]], int]] = {
     "run": run_command,
+    "wait": wait_command,
     "yield": yield_command,
     "lock": lock_command,
     "status": status_command,

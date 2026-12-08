@@ -422,6 +422,31 @@ ASK_LEAST = 5  # fewer measured runs than this give no hint
 ASK_SHARE = 0.5  # a family "asks far above use" when its median use is at most this share of the cores it asks
 ASK_TAIL = 4000  # history lines read for the hint
 
+# Calibrated built-in CPU expectations (cores) for common workloads when history has too few measured runs
+# (fathers#306). Checked in order so CPU-heavy commands match before a generic `lane-*` wrapper label.
+CALIBRATED_HEAVY: tuple[tuple[str, float, re.Pattern[str]], ...] = (
+    ("test:storybook", 5.0, re.compile(r"(?<![a-z0-9])(?:test[:\-]storybook|storybook\s+test)(?![a-z0-9])",
+                                       re.IGNORECASE)),
+    ("typecheck", 4.0, re.compile(r"(?<![a-z0-9])typecheck(?![a-z0-9])|(?:^|[\s/])tsc(?:\s|$)", re.IGNORECASE)),
+    ("check:consumer", 4.0, re.compile(r"(?<![a-z0-9])check[:\-]consumer(?![a-z0-9])", re.IGNORECASE)),
+)
+CALIBRATED_LANE_CMD = re.compile(r"(?<![a-z0-9])(?:lane-check|lanefather\s+check)(?![a-z0-9])", re.IGNORECASE)
+CALIBRATED_LANE_LABEL = re.compile(r"(?:^| · )(?:lane-sk(?:$|[-_\s])|lane-check(?:$|[-_\s]))", re.IGNORECASE)
+CALIBRATED_LANE_CORES = 1.2
+
+
+def calibrated_profile(label: str | None, command: str | None = None) -> tuple[str, float] | None:
+    """Built-in calibrated `(profile_name, expected_cores)` for known CPU-heavy commands or lane-check wrappers
+    (fathers#306), or None when no built-in profile matches. CPU-heavy commands take precedence over lane labels."""
+    cmd_text = command if isinstance(command, str) else ""
+    label_text = label if isinstance(label, str) else ""
+    for name, expected, pattern in CALIBRATED_HEAVY:
+        if (cmd_text and pattern.search(cmd_text)) or (label_text and pattern.search(label_text)):
+            return name, expected
+    if (cmd_text and CALIBRATED_LANE_CMD.search(cmd_text)) or (label_text and CALIBRATED_LANE_LABEL.search(label_text)):
+        return "lane-check", CALIBRATED_LANE_CORES
+    return None
+
 
 def ask_median(values: list[float]) -> float | None:
     ordered = sorted(values)
@@ -536,37 +561,51 @@ def learned(directory: Path, label: str | None, width: float) -> dict[str, Any] 
     return family_row(name, recent, width)
 
 
-def hint(directory: Path, label: str, count: int) -> str | None:
+def hint(directory: Path, label: str, count: int, *, command: str | None = None) -> str | None:
     """One line for a request of `count` slots under `label` from its family's last ASK_RECENT measured runs (at
-    least ASK_LEAST): a hint when their median use was at most ASK_SHARE of the cores `count` slots hold, in fewer
-    slots; a warning when it was at least CORES_OVER times those cores, in more slots that the capacity has
-    (fathers#148); else None."""
+    least ASK_LEAST), or from a calibrated built-in profile when history has too few runs (fathers#306): a hint
+    when expected use is at most ASK_SHARE of the cores `count` slots hold, in fewer slots; a warning when it is
+    at least CORES_OVER times those cores, in more slots that the capacity has (fathers#148); else None."""
     found = machine_width()
     if found is None:
         return None
     width, total = found
     row = learned(directory, label, width)
-    if row is None:
-        return None
-    name, needed, cores, high = row["family"], row["slots_needed"], row["cores_p50"], row["cores_p90"]
     asked = count * width
-    if needed is None or cores is None:
+    if row is not None:
+        name, needed, cores, high = row["family"], row["slots_needed"], row["cores_p50"], row["cores_p90"]
+        if needed is None or cores is None:
+            return None
+        if count > 1 and needed < count and cores <= ASK_SHARE * asked:
+            return (f"hint: {name} requests used a median {cores:.1f} cores over their last {row['measured']} runs; "
+                    f"{count} slots hold {asked:g} cores, {needed} would hold that use (-n {needed})")
+        weighted = slots_for(cores, width, total)
+        if count < total and weighted > count and cores >= _config.CORES_OVER * asked:
+            return (f"warning: {name} requests used a median {cores:.1f} cores (p90 {high:.1f}) over their last "
+                    f"{row['measured']} runs; {count} slot{'s' if count > 1 else ''} hold{'' if count > 1 else 's'} "
+                    f"{asked:g} cores, {weighted} would hold that use (-n {weighted}, or --cores auto)")
         return None
-    if count > 1 and needed < count and cores <= ASK_SHARE * asked:
-        return (f"hint: {name} requests used a median {cores:.1f} cores over their last {row['measured']} runs; "
-                f"{count} slots hold {asked:g} cores, {needed} would hold that use (-n {needed})")
+    profile = calibrated_profile(label, command)
+    if profile is None:
+        return None
+    profile_name, cores = profile
     weighted = slots_for(cores, width, total)
+    if count > 1 and weighted < count and cores <= ASK_SHARE * asked:
+        return (f"hint: {profile_name} typically uses ~{cores:.1f} cores; {count} slots hold {asked:g} cores, "
+                f"{weighted} would hold that use (-n {weighted})")
     if count < total and weighted > count and cores >= _config.CORES_OVER * asked:
-        return (f"warning: {name} requests used a median {cores:.1f} cores (p90 {high:.1f}) over their last "
-                f"{row['measured']} runs; {count} slot{'s' if count > 1 else ''} hold{'' if count > 1 else 's'} "
+        return (f"warning: {profile_name} typically uses ~{cores:.1f} cores; "
+                f"{count} slot{'s' if count > 1 else ''} hold{'' if count > 1 else 's'} "
                 f"{asked:g} cores, {weighted} would hold that use (-n {weighted}, or --cores auto)")
     return None
 
 
-def weight(directory: Path, label: str | None, declared: float | None = None) -> dict[str, Any]:
-    """The slots a request under `label` should ask for by the cores it uses (fathers#148): for `declared` cores
-    when given (`source` "declared"), else for its family's median measured use ("history"), else one ("default").
-    With the family's measured runs, as family_row() gives them (`measured` 0 and nulls without)."""
+def weight(directory: Path, label: str | None, declared: float | None = None, *,
+           command: str | None = None) -> dict[str, Any]:
+    """The slots a request under `label` should ask for by the cores it uses (fathers#148, fathers#306): for
+    `declared` cores when given (`source` "declared"), else for its family's median measured use ("history"), else
+    for a matching built-in calibrated profile ("calibrated"), else one ("default"). With the family's measured
+    runs, as family_row() gives them (`measured` 0 and nulls without)."""
     found = machine_width()
     width, total = found if found is not None else (float(_config.cores()), 1)
     row = learned(directory, label, width)
@@ -574,6 +613,8 @@ def weight(directory: Path, label: str | None, declared: float | None = None) ->
         cores, source = float(declared), "declared"
     elif row is not None and row["cores_p50"] is not None:
         cores, source = float(row["cores_p50"]), "history"
+    elif (profile := calibrated_profile(label, command)) is not None:
+        cores, source = profile[1], "calibrated"
     else:
         cores, source = None, "default"
     return {"slots": 1 if cores is None else slots_for(cores, width, total),

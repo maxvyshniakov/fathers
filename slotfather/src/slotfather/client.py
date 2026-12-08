@@ -208,14 +208,17 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
             note: str = "", meta: dict[str, str] | None = None, yieldable: bool = False, *,
             priority: str | None = None, ticket: str | int | None = None,
             session: dict[str, Any] | None = None, naming: dict[str, str] | None = None,
-            max_count: int | None = None) -> Lease:
+            max_count: int | None = None, quiet: bool | None = None,
+            progress_interval: float | None = None) -> Lease:
     """Wait in the queue for `count` slots (at most the total); the lease is held by this process until released.
     Raises SlotTimeout, having left the queue, when `wait` seconds pass first. `note` follows the first word that
     the request waits. `meta` (key -> text) goes on the queue entry and the history line; a process that inherits
     a lease keeps that lease's metadata and adds none. A `yieldable` lease may be asked to yield for interactive
     waiters (see Lease.yield_slots(); the README's client protocol); it never is otherwise. `session` makes the
     lease a measurement session's (session.py): {"name", "idle", and "expect" where given}; a live request of the
-    same session name refuses it."""
+    same session name refuses it. With `quiet` (or SLOTFATHER_QUIET=1), routine wait-progress and grant lines are
+    suppressed on `out`; otherwise repeated reason-change dumps are bounded by `progress_interval` (default
+    SLOTFATHER_PROGRESS_INTERVAL / config.PROGRESS_INTERVAL; fathers#306)."""
     if count != "all" and (type(count) is not int or count < 1):
         raise _config.SlotError("count must be a positive integer or all")
     if max_count is not None and (count == "all" or type(max_count) is not int or max_count < int(count)):
@@ -248,6 +251,10 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
     queued = time.monotonic()
     warned: list[float] = []  # when it last said it waits long (WARN_REPEAT)
     said: list[str | None] = [None]  # the reason it last said it waits for
+    is_quiet = _config.quiet() if quiet is None else quiet
+    interval = _config.progress_interval() if progress_interval is None else max(0.0, float(progress_interval))
+    explicit_interval = progress_interval is not None or bool((_config.setting("PROGRESS_INTERVAL") or "").strip())
+    last_report: list[float] = []
 
     def timeout_error(waiting: str | None) -> _config.SlotTimeout:
         assert wait is not None  # a deadline exists only for a bounded wait
@@ -263,25 +270,35 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
                 report = _query.long_wait_report(directory, path)
                 if report:  # the client's own stderr, and queue.log (EVENTS): a long wait does not go unnoticed
                     line, facts = report
-                    print(f"slot: {line}", file=out, flush=True)
+                    if not is_quiet:
+                        print(f"slot: {line}", file=out, flush=True)
                     _leases.waiting_long(directory, path, read(path), line, facts)
 
     def changed(waiting: str | None) -> None:
+        first = said[0] is None
+        said[0] = waiting or "earlier requests first"
+        if is_quiet:
+            return
+        now_mono = time.monotonic()
+        throttled = bool(last_report) and interval > 0 and now_mono - last_report[-1] < interval
+        if throttled and explicit_interval:
+            return
         print(f"slot: {label} waits for {count} slot(s): {waiting or 'earlier requests first'}", file=out, flush=True)
-        from . import query as _query  # only a request that waits loads the views
-        with contextlib.suppress(_config.ProcessTableError):  # a display must never cost the request its place
-            for line in _query.status_lines(directory):
-                print(f"  {line}", file=out, flush=True)
-        if note and said[0] is None:
+        if not throttled:
+            from . import query as _query  # only a request that waits loads the views
+            with contextlib.suppress(_config.ProcessTableError):  # a display must never cost the request its place
+                for line in _query.status_lines(directory):
+                    print(f"  {line}", file=out, flush=True)
+            last_report.append(now_mono)
+        if note and first:
             print(f"slot: {note}", file=out, flush=True)
-        said[0] = waiting
 
     try:
         current = wait_held(path, deadline=deadline, between=between, changed=changed, timeout_error=timeout_error)
         lease.held = True
         if isinstance(current.get("count"), int) and current["count"] >= 1:
             count = lease.count = current["count"]  # the capacity changed while it waited (plan())
-        if said[0]:
+        if last_report and not is_quiet:
             print(f"slot: granted {count} slot(s) to {label}", file=out, flush=True)
         return lease
     except BaseException as exc:
@@ -300,3 +317,69 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
 
 def terminate(signum: int, _frame: Any) -> None:
     raise SystemExit(128 + signum)
+
+
+def wait_for_queue(*, slots: int | str | None = None, pid: int | None = None, label: str | None = None,
+                   drain: bool = False, timeout: float | None = None, quiet: bool | None = None,
+                   out: Any = sys.stderr) -> dict[str, Any]:
+    """Block until a queue condition is met without polling `status` in a loop or spamming heartbeat lines
+    (fathers#306): `--pid PID` (no live entry with pid), `--label L` (no live entry with label), `--drain`
+    (no held or waiting entries), or `-n N|all` (at least N slots available, default 1). Raises SlotTimeout
+    when `timeout` elapses first."""
+    from . import query as _query
+
+    directory = _config.state_dir()
+    is_quiet = _config.quiet() if quiet is None else quiet
+    started = time.monotonic()
+    deadline = None if timeout is None else started + timeout
+    latest: list[dict[str, Any] | None] = [None]
+    last_reason: list[str] = ["queue busy"]
+    announced: list[bool] = []
+
+    def refresh() -> str | None:
+        try:
+            snap = _query.look(directory)
+        except _config.ProcessTableError:
+            return last_reason[0]
+        _, waiting_entries = _entry.split(snap.live)
+        waiting_count = len(waiting_entries)
+        avail = snap.admission().room("", "", gated=False)
+        if pid is not None:
+            satisfied = not any(e.get("pid") == pid for e in snap.live)
+            reason = f"pid {pid} still in queue"
+        elif label is not None:
+            satisfied = not any(e.get("label") == label for e in snap.live)
+            reason = f"{label} still in queue"
+        elif drain:
+            satisfied = snap.held == 0 and waiting_count == 0
+            reason = f"{snap.held} held, {waiting_count} waiting"
+        else:
+            needed = snap.slots if slots == "all" else min(max(1, 1 if slots is None else int(slots)), snap.slots)
+            satisfied = avail >= needed
+            reason = f"{avail}/{needed} slot(s) available"
+        if satisfied:
+            latest[0] = {
+                "v": 1,
+                "ready": True,
+                "waited": round(max(0.0, time.monotonic() - started), 2),
+                "slots": snap.slots,
+                "held": snap.held,
+                "waiting": waiting_count,
+                "available": avail,
+            }
+            return None
+        latest[0] = None
+        last_reason[0] = reason
+        if not is_quiet and not announced:
+            print(f"slot: waiting: {reason}", file=out, flush=True)
+            announced.append(True)
+        return reason
+
+    def ready() -> dict[str, Any] | None:
+        return latest[0]
+
+    found = wait_until(ready, refresh=refresh, deadline=deadline, back_off=True)
+    if found is None:
+        assert timeout is not None
+        raise _config.SlotTimeout(f"wait timed out after {timeout:g} s: {last_reason[0]}")
+    return found

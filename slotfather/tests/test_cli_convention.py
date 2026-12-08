@@ -25,7 +25,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 # `dashboard` is left out: it hands its arguments to the godfather on PATH. `sweep` and `lane-admission` print state
 # only after inspecting the machine or reading stdin, so only their help and refusals are checked here.
 TOOL = cliconvention.Tool("slotfather", (sys.executable, str(PACKAGE / "slotfather")), (
-    Command("run"), Command("yield"), Command("session"), Command("status", json=()),
+    Command("run"), Command("wait", json=()), Command("yield"), Command("session"), Command("status", json=()),
     Command("capabilities", json=()), Command("settings", json=()), Command("reprioritize"), Command("ask-yield"),
     Command("procs", json=()), Command("lane-admission"), Command("version", json=()),
     Command("changelog", json=(), option=("--since", "0.0.1")), Command("history"),

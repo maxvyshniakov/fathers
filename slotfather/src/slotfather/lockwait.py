@@ -122,14 +122,16 @@ def wait(handle: int, path: Path) -> None:
         outcome = None
         if found is not None:
             outcome = _leases.yield_for_lock(found[0], str(path), found[1], found[2])
+        is_quiet = _config.quiet()
         note = {"yielded": "; this lease's slots are free meanwhile",
                 "noted": "; this lease keeps its slots: other work runs under it"}.get(outcome or "", "")
-        print(f"slot: waiting for lock {path}{note}", file=sys.stderr, flush=True)
+        if not is_quiet:
+            print(f"slot: waiting for lock {path}{note}", file=sys.stderr, flush=True)
         fcntl.flock(handle, fcntl.LOCK_EX)
-        if outcome == "yielded":
+        if outcome == "yielded" and not is_quiet:
             print(f"slot: took lock {path}; waiting for this lease's slots again", file=sys.stderr, flush=True)
         resume_waiter("took")
-        if outcome == "yielded":
+        if outcome == "yielded" and not is_quiet:
             print("slot: holding the slots again", file=sys.stderr, flush=True)
     except Stopped:
         # A second signal ends this at once (the default handlers); a mark it leaves is cleared by the next look

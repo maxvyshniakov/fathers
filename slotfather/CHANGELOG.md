@@ -6,6 +6,17 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- Calibrated built-in CPU slot sizing and quiet/bounded wait ergonomics (fathers#306): `runtype.calibrated_profile()`
+  provides built-in CPU expectations for multi-core commands (`test:storybook` ~5.0 cores, `typecheck` ~4.0 cores,
+  `check:consumer` ~4.0 cores) and `lane-check` / `lane-*` wrappers (~1.2 cores), clamped to machine capacity via
+  `slots_for()`. `slotfather run` (when neither `-n` nor `--cores` is passed), `run --cores auto`, and `advise` use
+  calibrated sizing when measured history is not yet available (measured history and explicit `-n` / `--cores C`
+  continue to take precedence), and `runtype.hint()` warns/hints when an explicit `-n` diverges sharply from the
+  calibrated profile. `slotfather run --quiet` (`-q` / `SLOTFATHER_QUIET=1`) suppresses routine wait-progress and
+  advisory stderr output, repeated wait-reason status dumps are throttled by `SLOTFATHER_PROGRESS_INTERVAL` (default
+  60 s), and `slotfather wait [-n N|all | --pid PID | --label L | --drain] [--timeout S] [--quiet] [--json]` blocks
+  quietly until the queue condition is met without polling `slotfather status` in a loop.
+
 - `slotfather sweep` and `outside` attribution now consume `started`, `group`, and `daemons` from `spawnfather list
   --json` (keeping fallback logic for older Spawnfather releases): leader PIDs are verified by exact `started` epoch
   within 1 s `btime` slack (rejecting recycled PIDs), non-leader adopted entries (`group: false`) never claim sibling
