@@ -18,8 +18,28 @@ from support import run_in_process_streams
 from lanefather import config, hooks, slots, stamp
 
 
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+def _hermetic_env(tmp: Path, state_dir: Path) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_", "GIT_"))
+    }
+    path_dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d and not (Path(d) / "slotfather").is_file()]
+    py_dir = str(Path(sys.executable).parent)
+    if py_dir not in path_dirs:
+        path_dirs.insert(0, py_dir)
+    env["PATH"] = os.pathsep.join(path_dirs)
+    env.update(
+        LANEFATHER_STATE=str(state_dir),
+        LANEFATHER_REGISTRY=str(tmp / "projects.json"),
+        LANEFATHER_EVENTS=str(tmp / "events.jsonl"),
+        LANEFATHER_SETTINGS=str(tmp / "settings.json"),
+    )
+    return env
+
+
+def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True)
     return proc.stdout.strip()
 
 
@@ -31,34 +51,24 @@ class HooksTests(unittest.TestCase):
         self.repo.mkdir()
         self.state_dir = self.tmp / "state"
         self.state_dir.mkdir()
-        _git(self.repo, "init", "-q", "-b", "dev")
-        _git(self.repo, "config", "user.name", "Test")
-        _git(self.repo, "config", "user.email", "test@example.com")
-        self.env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_"))
-        }
-        self.env.update(
-            LANEFATHER_STATE=str(self.state_dir),
-            LANEFATHER_REGISTRY=str(self.tmp / "projects.json"),
-            LANEFATHER_EVENTS=str(self.tmp / "events.jsonl"),
-            LANEFATHER_SETTINGS=str(self.tmp / "settings.json"),
-        )
+        self.env = _hermetic_env(self.tmp, self.state_dir)
         patcher = mock.patch.dict(os.environ, self.env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        _git(self.repo, self.env, "init", "-q", "-b", "dev")
+        _git(self.repo, self.env, "config", "user.name", "Test")
+        _git(self.repo, self.env, "config", "user.email", "test@example.com")
 
     def write_files(self, files: dict[str, str], message: str = "commit") -> str:
         for rel, content in files.items():
             dest = self.repo / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(textwrap.dedent(content), encoding="utf-8")
-        _git(self.repo, "add", "-A")
-        _git(self.repo, "commit", "-q", "-m", message)
-        return _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, self.env, "add", "-A")
+        _git(self.repo, self.env, "commit", "-q", "-m", message)
+        return _git(self.repo, self.env, "rev-parse", "HEAD")
 
-    def test_sync_check_install_and_unmanaged_refusal(self) -> None:
+    def test_sync_check_install_unmanaged_refusal_and_path_confinement(self) -> None:
         self.write_files(
             {
                 ".lanefather.toml": """\
@@ -77,12 +87,13 @@ class HooksTests(unittest.TestCase):
         self.assertFalse(data_chk["ok"])
         self.assertFalse((self.repo / ".githooks").exists())
 
-        # install writes both hooks executable and configures core.hooksPath.
+        # install writes both hooks executable, reports ok=True, and configures core.hooksPath.
         code_ins, out_ins, err_ins = run_in_process_streams(["hooks", "install", "--json"], self.repo, self.env)
         self.assertEqual(code_ins, 0, err_ins)
         data_ins = json.loads(out_ins)
+        self.assertTrue(data_ins["ok"])
         self.assertEqual(data_ins["hooks_path_configured"], ".githooks")
-        self.assertEqual(_git(self.repo, "config", "core.hooksPath"), ".githooks")
+        self.assertEqual(_git(self.repo, self.env, "config", "core.hooksPath"), ".githooks")
         ref_tx = self.repo / ".githooks" / "reference-transaction"
         pre_push = self.repo / ".githooks" / "pre-push"
         self.assertTrue(ref_tx.is_file())
@@ -109,9 +120,17 @@ class HooksTests(unittest.TestCase):
         code_f, out_f, err_f = run_in_process_streams(["hooks", "sync", "--force", "--json"], self.repo, self.env)
         self.assertEqual(code_f, 0, err_f)
         data_f = json.loads(out_f)
+        self.assertTrue(data_f["ok"])
         self.assertIn(".githooks/lane-check", data_f["removed"])
         self.assertFalse(shim.exists())
         self.assertIn(hooks.MANAGED_MARKER, pre_push.read_text(encoding="utf-8"))
+
+        # Traversal pre_push_hook is refused and never writes outside the repo.
+        (self.repo / ".lanefather.toml").write_text('[gate]\npre_push_hook = "../escape/pre-push"\n', encoding="utf-8")
+        code_esc, _out_esc, err_esc = run_in_process_streams(["hooks", "sync"], self.repo, self.env)
+        self.assertEqual(code_esc, 1)
+        self.assertIn("repo-relative", err_esc)
+        self.assertFalse((self.tmp / "escape").exists())
 
     def test_pre_push_clean_worktree_ignores_dirty_files_runs_prepare_and_cleans_up_on_failure(self) -> None:
         prep_marker = self.tmp / "prepare-ran.txt"
@@ -126,23 +145,58 @@ class HooksTests(unittest.TestCase):
                     name = "check-clean"
                     command = ["{sys.executable}", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('src/ok.txt').read_text().strip() == 'committed' else 1)"]
                     inputs = ["src/**"]
+
+                    [[checks.steps]]
+                    name = "other-step"
+                    command = ["{sys.executable}", "-c", "import sys; sys.exit(1)"]
+                    inputs = ["other/**"]
                     """,
                 "src/ok.txt": "committed\n",
+                "other/a.txt": "a\n",
             },
-            "good commit",
+            "base commit",
         )
-        good_sha = _git(self.repo, "rev-parse", "HEAD")
+        # Set up origin/dev so feature-branch push exercises the --changed path (skipping other-step).
+        base_sha = _git(self.repo, self.env, "rev-parse", "HEAD")
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", base_sha)
+
+        # Feature branch modifying only src/ok.txt (still 'committed') -> --changed selects only check-clean, passes!
+        _git(self.repo, self.env, "checkout", "-q", "-b", "feat/x")
+        feat_sha = self.write_files({"src/ok.txt": "committed\n\n"}, "feat commit")
         # Dirty working tree would fail check-clean if pre-push did not run in a detached clean worktree.
         (self.repo / "src" / "ok.txt").write_text("DIRTY\n", encoding="utf-8")
 
+        cfg = config.load(self.repo / ".lanefather.toml")
+        stdin_feat = f"refs/heads/feat/x {feat_sha} refs/heads/feat/x {'0' * 40}\n"
+        with mock.patch.object(slots, "command", return_value=None):
+            rc_feat = hooks.run_pre_push(stdin_feat, ["origin", "file:///tmp/remote"], cfg, cwd=self.repo, env=self.env)
+        self.assertEqual(rc_feat, 0)
+        self.assertTrue(prep_marker.is_file())
+
+        # Full push to promoted branch dev stamps the tree when all steps pass.
+        _git(self.repo, self.env, "checkout", "-q", "-f", "dev")
+        good_sha = self.write_files(
+            {
+                ".lanefather.toml": f"""\
+                    project = "prepush-demo"
+                    [checks]
+                    prepare = ["{sys.executable}", "-c", "import pathlib; pathlib.Path({str(prep_marker)!r}).write_text('yes')"]
+
+                    [[checks.steps]]
+                    name = "check-clean"
+                    command = ["{sys.executable}", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('src/ok.txt').read_text().strip() == 'committed' else 1)"]
+                    inputs = ["src/**"]
+                    """,
+                "src/ok.txt": "committed\n",
+            },
+            "good dev commit",
+        )
         cfg = config.load(self.repo / ".lanefather.toml")
         stdin_good = f"refs/heads/dev {good_sha} refs/heads/dev {'0' * 40}\n"
         with mock.patch.object(slots, "command", return_value=None):
             rc = hooks.run_pre_push(stdin_good, ["origin", "file:///tmp/remote"], cfg, cwd=self.repo, env=self.env)
         self.assertEqual(rc, 0)
-        self.assertTrue(prep_marker.is_file())
-        # Full push to promoted branch stamped the tree.
-        common = _git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        common = _git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
         self.assertTrue(stamp.check_tree(str(self.repo), common, good_sha).verified)
 
         # Second push of the same stamped SHA takes the zero-lease fast path without creating a worktree.
@@ -154,10 +208,7 @@ class HooksTests(unittest.TestCase):
         slot_cmd.assert_not_called()
 
         # Failing commit cleans up its temporary worktree and admin entry.
-        (self.repo / "src" / "ok.txt").write_text("broken\n", encoding="utf-8")
-        _git(self.repo, "add", "-A")
-        _git(self.repo, "commit", "-q", "-m", "bad commit")
-        bad_sha = _git(self.repo, "rev-parse", "HEAD")
+        bad_sha = self.write_files({"src/ok.txt": "broken\n"}, "bad commit")
         stdin_bad = f"refs/heads/dev {bad_sha} refs/heads/dev {good_sha}\n"
         with mock.patch.object(slots, "command", return_value=None):
             rc_bad = hooks.run_pre_push(stdin_bad, ["origin", "file:///tmp/remote"], cfg, cwd=self.repo, env=self.env)

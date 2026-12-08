@@ -33,6 +33,7 @@ from .errors import LaneError, LaneUsageError
 CAPABILITIES: tuple[str, ...] = ("base",)
 _POLL_INTERVAL = 0.02
 _KILL_GRACE_SECONDS = 5.0
+_ADDED_PYTHONPATH_ENV = "_LANEFATHER_ADDED_PYTHONPATH"
 
 
 def checkout_config(root: Path, fallback: config.Config) -> config.Config:
@@ -44,18 +45,32 @@ def checkout_config(root: Path, fallback: config.Config) -> config.Config:
 
 
 def python_module_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return an environment with this `lanefather` package root on `PYTHONPATH` for `python3 -m lanefather`."""
+    """Return an environment with this `lanefather` package root on `PYTHONPATH` for `python3 -P -m lanefather`."""
     pkg_root = str(Path(__file__).resolve().parent.parent)
     out = dict(os.environ if env is None else env)
     existing = out.get("PYTHONPATH", "")
     parts = [p for p in existing.split(os.pathsep) if p]
     if pkg_root not in parts:
         out["PYTHONPATH"] = os.pathsep.join([pkg_root, *parts]) if parts else pkg_root
+        out[_ADDED_PYTHONPATH_ENV] = pkg_root
     return out
 
 
-def _normalize_relpath(raw: str) -> str:
-    text = raw.replace("\\", "/")
+def step_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return an environment for child steps with any Lanefather-injected `PYTHONPATH` entry stripped."""
+    out = dict(os.environ if env is None else env)
+    added = out.pop(_ADDED_PYTHONPATH_ENV, "")
+    if added and "PYTHONPATH" in out:
+        parts = [p for p in out["PYTHONPATH"].split(os.pathsep) if p and p != added]
+        if parts:
+            out["PYTHONPATH"] = os.pathsep.join(parts)
+        else:
+            out.pop("PYTHONPATH", None)
+    return out
+
+
+def _normalize_relpath(raw: str, *, convert_backslash: bool = False) -> str:
+    text = raw.replace("\\", "/") if convert_backslash else raw
     while text.startswith("./"):
         text = text[2:]
     return text.lstrip("/")
@@ -64,7 +79,7 @@ def _normalize_relpath(raw: str) -> str:
 @functools.lru_cache(maxsize=512)
 def _compile_glob(pattern: str) -> re.Pattern[str]:
     """Compile a POSIX path glob (`*`, `?`, `[...]`, `**`, `**/`, `/**`) to a full-match regex."""
-    norm = _normalize_relpath(pattern)
+    norm = _normalize_relpath(pattern, convert_backslash=True)
     if norm == "**":
         return re.compile(r"^.*$")
     out: list[str] = ["^"]
@@ -105,7 +120,8 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
                 body = norm[i + 1 : j]
                 if body.startswith("!"):
                     body = "^" + body[1:]
-                out.append(f"[{body}]")
+                body = body.replace("\\", "\\\\")
+                out.append(f"(?!/)[{body}]")
                 i = j + 1
         else:
             out.append(re.escape(ch))
@@ -301,30 +317,52 @@ def _safe_log_name(name: str, used: set[str]) -> str:
     return candidate
 
 
-def _kill_process_group(proc: subprocess.Popen[bytes], *, grace: float = _KILL_GRACE_SECONDS) -> None:
-    """Terminate `proc`'s process group with SIGTERM, escalating to SIGKILL after `grace` seconds."""
-    if proc.poll() is not None:
+def _kill_process_groups(procs: Sequence[subprocess.Popen[bytes]], *, grace: float = _KILL_GRACE_SECONDS) -> None:
+    """Terminate all process groups in `procs` with SIGTERM, share one `grace` period, then SIGKILL every group."""
+    if not procs:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except OSError:
-        proc.terminate()
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if proc.poll() is None:
+                proc.terminate()
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
+        # Check if any process group still has live members via killpg(..., 0).
+        any_alive = False
+        for proc in procs:
+            if proc.poll() is None:
+                any_alive = True
+                break
+            try:
+                os.killpg(proc.pid, 0)
+                any_alive = True
+                break
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+        if not any_alive:
+            break
         time.sleep(_POLL_INTERVAL)
-    if proc.poll() is None:
+    for proc in procs:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
-            return
+            pass
         except OSError:
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=5)
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes], *, grace: float = _KILL_GRACE_SECONDS) -> None:
+    """Terminate `proc`'s process group (including grandchildren) with SIGTERM, then SIGKILL after `grace`."""
+    _kill_process_groups([proc], grace=grace)
 
 
 @dataclass
@@ -343,25 +381,35 @@ def _run_prepare(
     log_path: Path,
     *,
     received_signal: list[int],
+    child_env: Mapping[str, str],
 ) -> int:
     """Run `[checks] prepare` once in `root`, streaming output to `log_path`."""
     print(f"Preparing: {' '.join(command)}", flush=True)
     with open(log_path, "wb") as handle:
-        proc = subprocess.Popen(
-            list(command),
-            cwd=root,
-            stdout=handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                return rc
-            if received_signal:
-                _kill_process_group(proc)
-                return 128 + received_signal[0]
-            time.sleep(_POLL_INTERVAL)
+        try:
+            proc = subprocess.Popen(
+                list(command),
+                cwd=root,
+                env=dict(child_env),
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as error:
+            handle.write(f"failed to start prepare command {command[0]}: {error}\n".encode())
+            return 127
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    return rc
+                if received_signal:
+                    _kill_process_group(proc)
+                    return 128 + received_signal[0]
+                time.sleep(_POLL_INTERVAL)
+        except BaseException:
+            _kill_process_group(proc)
+            raise
 
 
 def _step_result_row(
@@ -411,13 +459,18 @@ def run_steps(
 
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
     prev_int = signal.signal(signal.SIGINT, _on_signal)
+    prev_hup = signal.signal(signal.SIGHUP, _on_signal)
+    child_env = step_env()
+    running: dict[str, _RunningStep] = {}
 
     try:
         start_snapshot = stamp.snapshot(str(root)) if is_full else None
 
         if project.check_prepare and selected:
             prep_log = run_dir / "prepare.log"
-            prep_rc = _run_prepare(root, project.check_prepare, prep_log, received_signal=received_signal)
+            prep_rc = _run_prepare(
+                root, project.check_prepare, prep_log, received_signal=received_signal, child_env=child_env
+            )
             if prep_rc != 0:
                 rows = [_step_result_row(s, "unrun", 0.0, "") for s in selected]
                 report: dict[str, Any] = {
@@ -436,13 +489,14 @@ def run_steps(
         active_names = {s.name for s in selected}
         step_index = {s.name: idx for idx, s in enumerate(selected)}
         active_needs = {s.name: [d for d in s.needs if d in active_names] for s in selected}
-        canary_set = set(project.check_canary) & active_names
+        # Close canary set over transitive `needs` within active steps so a canary never deadlocks waiting on a
+        # non-canary prerequisite.
+        canary_set = _needs_closure(selected, set(project.check_canary) & active_names)
         worker_mem = project.check_worker_memory
         mem_cap = (granted_jobs * worker_mem) if worker_mem is not None else None
         default_step_mem = worker_mem if worker_mem is not None else 1.0
 
         pending: dict[str, config.VerifyStep] = {s.name: s for s in selected}
-        running: dict[str, _RunningStep] = {}
         results: dict[str, dict[str, Any]] = {}
         passed: set[str] = set()
         failed_or_blocked: set[str] = set()
@@ -466,14 +520,16 @@ def run_steps(
             # 2. Handle signals or fail-fast cancellation.
             if received_signal:
                 stop_dispatching = True
-                for active in list(running.values()):
-                    _kill_process_group(active.proc)
-                    active.handle.close()
-                    elapsed = time.monotonic() - active.started
-                    results[active.step.name] = _step_result_row(
-                        active.step, "cancelled", elapsed, str(active.log_path)
-                    )
-                    del running[active.step.name]
+                if running:
+                    active_list = list(running.values())
+                    _kill_process_groups([a.proc for a in active_list])
+                    now_sig = time.monotonic()
+                    for active in active_list:
+                        active.handle.close()
+                        results[active.step.name] = _step_result_row(
+                            active.step, "cancelled", now_sig - active.started, str(active.log_path)
+                        )
+                    running.clear()
             if stop_dispatching:
                 for name in list(pending):
                     step = pending.pop(name)
@@ -510,6 +566,7 @@ def run_steps(
                         proc = subprocess.Popen(
                             list(step.command),
                             cwd=root,
+                            env=child_env,
                             stdout=handle,
                             stderr=subprocess.STDOUT,
                             start_new_session=True,
@@ -537,6 +594,10 @@ def run_steps(
                     print(f"Running check: {step.name}", flush=True)
 
             if not running:
+                if pending and not stop_dispatching:
+                    raise LaneError(
+                        f"verify: scheduler deadlock — no runnable steps among {', '.join(sorted(pending))}"
+                    )
                 continue
 
             # 4. Poll running steps and enforce per-step timeouts.
@@ -615,8 +676,15 @@ def run_steps(
 
         return exit_code, report_path, report
     finally:
+        if running:
+            _kill_process_groups([a.proc for a in running.values()])
+            for active in running.values():
+                with contextlib.suppress(OSError):
+                    active.handle.close()
+            running.clear()
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGHUP, prev_hup)
 
 
 def _split_csv(raw: str | None) -> list[str]:
@@ -652,7 +720,7 @@ def _lease_self(
     raw_min = os.environ.get(f"{prefix}_MIN_JOBS", "")
     min_jobs = int(raw_min) if raw_min.isdigit() and int(raw_min) > 0 else None
 
-    inner: list[str] = [sys.executable, "-m", "lanefather"]
+    inner: list[str] = [sys.executable, "-P", "-m", "lanefather"]
     if project.path is not None:
         inner.extend(["--config", str(project.path)])
     inner.extend(["verify", *reexec_args])
@@ -724,6 +792,8 @@ def command(args: Any, store: state.Store) -> int:
         raise LaneUsageError("pass either --changed or --smoke, not both")
     if args.base and not (has_changed or check_ids):
         raise LaneUsageError("--base goes with --changed or --checks")
+    if args.json and not args.plan:
+        raise LaneUsageError("--json goes with --plan")
     if args.jobs is not None and args.jobs < 1:
         raise LaneUsageError("--jobs must be a positive integer")
 

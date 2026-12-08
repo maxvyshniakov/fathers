@@ -564,6 +564,8 @@ def step_review_gate(run: PromoteRun) -> None:
 
 
 def has_batch_gate(cwd: str, sha: str, cfg: config.Config) -> bool:
+    if cfg.uses_builtin_verify:
+        return True
     if not cfg.stamp_tool or not git_ok(cwd, "cat-file", "-e", f"{sha}:{cfg.verify}"):
         return False
     if cfg.stamp_tool == stamp.BUILTIN:

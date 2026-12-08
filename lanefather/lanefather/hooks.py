@@ -65,10 +65,22 @@ def _canonical_ref_tx_path() -> Path:
     raise LaneError(f"canonical reference-transaction hook not found (checked {candidates[0]})")
 
 
+def _pre_push_hook_rel(project: config.Config) -> Path | None:
+    if not project.pre_push_hook:
+        return None
+    rel = Path(project.pre_push_hook)
+    if rel.is_absolute() or ".." in rel.parts or rel.parent == Path("."):
+        raise LaneError(
+            f"{config.CONFIG_NAME}: [gate] pre_push_hook ({project.pre_push_hook!r}) must be a repo-relative "
+            "path inside a hooks directory (e.g. '.githooks/pre-push')"
+        )
+    return rel
+
+
 def _hooks_dir_rel(project: config.Config) -> Path:
-    if project.pre_push_hook:
-        parent = Path(project.pre_push_hook).parent
-        return parent if parent != Path(".") else Path(".githooks")
+    pre_push = _pre_push_hook_rel(project)
+    if pre_push is not None:
+        return pre_push.parent
     return Path(".githooks")
 
 
@@ -127,13 +139,14 @@ def sync_hooks(
     Without `force=True`, refuses to overwrite any existing hook lacking a Lanefather ownership marker.
     """
     hooks_rel = _hooks_dir_rel(project)
+    pre_push_rel = _pre_push_hook_rel(project)
     ref_tx_content = _canonical_ref_tx_path().read_text(encoding="utf-8")
 
     targets: list[tuple[Path, str, bool]] = [
         (hooks_rel / "reference-transaction", ref_tx_content, True),
     ]
-    if project.pre_push_hook:
-        targets.append((Path(project.pre_push_hook), render_pre_push_hook(project), False))
+    if pre_push_rel is not None:
+        targets.append((pre_push_rel, render_pre_push_hook(project), False))
 
     written: list[str] = []
     unchanged: list[str] = []
@@ -193,7 +206,7 @@ def sync_hooks(
     return {
         "v": VERSION,
         "hooks_dir": hooks_rel.as_posix(),
-        "ok": not drifted,
+        "ok": (not drifted) if check else True,
         "check": check,
         "written": written,
         "unchanged": unchanged,
@@ -296,7 +309,7 @@ def _lease_pre_push(
     if slots.leased() or slots.command() is None:
         return None
     requested = project.check_slots or 2
-    inner: list[str] = [sys.executable, "-m", "lanefather"]
+    inner: list[str] = [sys.executable, "-P", "-m", "lanefather"]
     if project.path is not None:
         inner.extend(["--config", str(project.path)])
     inner.extend(["hooks", "pre-push", *remote_args])
@@ -307,13 +320,41 @@ def _lease_pre_push(
         priority="interactive",
         meta={"phase": "pre-push"},
     )
-    proc = subprocess.run(
+    child = subprocess.Popen(
         wrapped,
         cwd=root,
         env=builtin_verify.python_module_env(env),
-        input=stdin_text.encode("utf-8"),
+        stdin=subprocess.PIPE,
+        start_new_session=True,
     )
-    return proc.returncode
+    received: list[int] = []
+
+    def _on_sig(signum: int, _frame: FrameType | None) -> None:
+        if not received:
+            received.append(signum)
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signum)
+            except OSError:
+                child.terminate()
+
+    prev_term = signal.signal(signal.SIGTERM, _on_sig)
+    prev_int = signal.signal(signal.SIGINT, _on_sig)
+    prev_hup = signal.signal(signal.SIGHUP, _on_sig)
+    try:
+        assert child.stdin is not None
+        try:
+            child.stdin.write(stdin_text.encode("utf-8"))
+        except BrokenPipeError:
+            pass
+        finally:
+            child.stdin.close()
+        rc = child.wait()
+        return (128 + received[0]) if received else rc
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGHUP, prev_hup)
 
 
 def _verify_sha_in_worktree(
@@ -328,6 +369,13 @@ def _verify_sha_in_worktree(
     tmp = Path(tempfile.mkdtemp(prefix="lanefather-pre-push-"))
     print(f"pre-push: verifying {sha[:10]} in clean worktree {tmp}", flush=True)
     print("pre-push: skip once with git push --no-verify", flush=True)
+
+    def _abort_signal(signum: int, _frame: FrameType | None) -> None:
+        raise SystemExit(128 + signum)
+
+    prev_term = signal.signal(signal.SIGTERM, _abort_signal)
+    prev_int = signal.signal(signal.SIGINT, _abort_signal)
+    prev_hup = signal.signal(signal.SIGHUP, _abort_signal)
     try:
         added = subprocess.run(
             ["git", "worktree", "add", "--quiet", "--detach", str(tmp), sha],
@@ -349,7 +397,7 @@ def _verify_sha_in_worktree(
 
         full_run = pushing_promoted or not merge_base
         if tree_cfg.uses_builtin_verify:
-            verify_argv: list[str] = [sys.executable, "-m", "lanefather"]
+            verify_argv: list[str] = [sys.executable, "-P", "-m", "lanefather"]
             local_cfg = tmp / config.CONFIG_NAME
             if local_cfg.is_file():
                 verify_argv.extend(["--config", str(local_cfg)])
@@ -378,6 +426,9 @@ def _verify_sha_in_worktree(
             return rc
         return 0
     finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGHUP, prev_hup)
         subprocess.run(
             ["git", "worktree", "remove", "--force", str(tmp)],
             cwd=root,

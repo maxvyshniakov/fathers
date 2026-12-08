@@ -327,7 +327,7 @@ TOP_KEYS = ("project", "command", "state_dir", "legacy_env_prefix", "shared_env"
             "coding_standards", "rules_dir", "steering", "unclaimed", "merge_config", "checks", "lane", "gate",
             "promote", "hooks", "env", "gc", "admission", "tickets", "slots", "review", "done")
 DECLARATIVE_CHECK_KEYS = ("steps", "inert", "runner", "canary", "smoke", "slots", "worker_memory", "prepare")
-_STEP_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
+_STEP_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*$")
 _STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite")
 
 TABLE_KEYS = {
@@ -444,6 +444,10 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
         timeout = _positive_float(table, "timeout", f"checks.steps:{raw_name}")
         if "suite" in table:
             suite = _nonempty(table, "suite", "", f"checks.steps:{raw_name}")
+            if not _STEP_NAME_RE.fullmatch(suite):
+                raise LaneError(
+                    f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: suite must match ^[A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*$"
+                )
         else:
             suite = raw_name
         parsed.append(VerifyStep(
@@ -734,9 +738,14 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     if lane_specifier not in ("optional", "required"):
         raise LaneError(f"{CONFIG_NAME}: [lane] specifier must be 'optional' or 'required'")
     verify_explicit = "verify" in checks
-    if verify_explicit and any(key in checks for key in DECLARATIVE_CHECK_KEYS):
+    has_declarative = any(key in checks for key in DECLARATIVE_CHECK_KEYS)
+    if verify_explicit and has_declarative:
         raise LaneError(
             f"{CONFIG_NAME}: [checks] cannot combine custom 'verify' with declarative '[[checks.steps]]' settings"
+        )
+    if has_declarative and "steps" not in checks:
+        raise LaneError(
+            f"{CONFIG_NAME}: [checks] declarative keys require at least one [[checks.steps]] entry"
         )
     check_steps = _verify_steps(checks)
     step_names = {s.name for s in check_steps}

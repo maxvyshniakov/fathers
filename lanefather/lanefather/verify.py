@@ -547,7 +547,7 @@ class Run:
         else:
             self.argv = list(self.verify_argv)
         self.env = verify_env(label, phase, project=self.project, ticket=ticket, min_jobs=min_jobs, **self.meta)
-        if self.verify_argv[:3] == [sys.executable, "-m", "lanefather"]:
+        if self.verify_argv[:4] == [sys.executable, "-P", "-m", "lanefather"]:
             self.env = builtin_verify.python_module_env(self.env)
         self._child: subprocess.Popen[bytes] | None = None
         self._handle: TextIO | None = None

@@ -66,27 +66,35 @@ class Checkout:
 
     def checkout_config(self) -> config.Config:
         if not self._checkout_cfg_loaded:
-            self._checkout_cfg = builtin_verify.checkout_config(self.root, self.project)
+            if not self.project.verify_explicit and not os.environ.get("LANEFATHER_CONFIG"):
+                local = self.root / config.CONFIG_NAME
+                if local.is_file():
+                    try:
+                        loaded = config.load(local)
+                    except LaneError:
+                        loaded = None
+                    if loaded is not None and loaded.uses_builtin_verify:
+                        self._checkout_cfg = loaded
             self._checkout_cfg_loaded = True
         return self._checkout_cfg
 
     def verify_path(self) -> str:
-        return os.path.join(self.root, self.checkout_config().verify)
+        return os.path.join(self.root, self.project.verify)
 
     def verify_argv(self) -> list[str]:
         cfg = self.checkout_config()
         if cfg.uses_builtin_verify:
             local = self.root / config.CONFIG_NAME
             if local.is_file():
-                return [sys.executable, "-m", "lanefather", "--config", str(local), "verify"]
+                return [sys.executable, "-P", "-m", "lanefather", "--config", str(local), "verify"]
             if cfg.path is not None:
-                return [sys.executable, "-m", "lanefather", "--config", str(cfg.path), "verify"]
-            return [sys.executable, "-m", "lanefather", "verify"]
-        return [self.verify_path()]
+                return [sys.executable, "-P", "-m", "lanefather", "--config", str(cfg.path), "verify"]
+            return [sys.executable, "-P", "-m", "lanefather", "verify"]
+        return [verify_path(self.root, self.project)]
 
     def module(self) -> ModuleType | None:
         if not self._module_loaded:
-            self._module = _load_module(self.root, self.checkout_config())
+            self._module = _load_module(self.root, self.project)
             self._module_loaded = True
         return self._module
 
@@ -363,14 +371,14 @@ def plan_for(root: Any, base: str, project: config.Config = config.DEFAULT) -> d
     if checkout_cfg.uses_builtin_verify:
         plan = builtin_verify.build_plan(inspector.root, checkout_cfg, base=base)
     else:
-        verifier = verify_path(inspector.root, checkout_cfg)
+        verifier = verify_path(inspector.root, inspector.project)
         argv = [verifier, "--changed", "--base", base, "--plan", "--json"]
         try:
             result = subprocess.run(argv, cwd=inspector.root, capture_output=True, text=True)
         except OSError as error:
             raise verifier_error(verifier, error) from error
         if result.returncode:
-            raise LaneError(f"{checkout_cfg.verify} --changed --plan in {inspector.root} failed: "
+            raise LaneError(f"{inspector.project.verify} --changed --plan in {inspector.root} failed: "
                             f"{result.stderr.strip()}")
         plan = json.loads(result.stdout)
     rows = plan.get("checks")
