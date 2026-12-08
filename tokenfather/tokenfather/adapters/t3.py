@@ -10,6 +10,8 @@ import re
 import sqlite3
 from typing import Any
 
+from fathers_common.reviews import extract_review_checkout_root
+
 from ..schema import as_dict
 
 SUBAGENT_HEADER_RE = re.compile(
@@ -20,6 +22,12 @@ SUBAGENT_HEADER_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+PROMPT_WORKTREE_HEADER_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:[-*][ \t]+)?(?:\*\*)?Worktree(?:\*\*)?:[ \t]*[`\"']?(/[^\s`\"'<>]+)",
+    re.IGNORECASE,
+)
+PROMPT_WORKTREE_PATH_RE = re.compile(r"(/[^\s`\"'<>()]+/\.claude/worktrees/[^/\s`\"'<>()]+)")
+PROMPT_ABS_PATH_RE = re.compile(r"(/[^\s`\"'<>()]+)")
 HOME_IGNORED_RE = re.compile(
     r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$)|mastack(?:/|$))"
 )
@@ -44,6 +52,33 @@ def is_ignored_path(path_str: str, *, home: Path | None = None) -> bool:
     return False
 
 
+def clean_extracted_path(raw: str) -> str:
+    cleaned = raw.strip().strip("\"'`()[]{},;<>")
+    return cleaned.rstrip(".,;:")
+
+
+def extract_prompt_worktree(text: str, *, home: Path | None = None) -> str:
+    """Extract an explicit worktree or review-checkout path from a delegated prompt, or return ''."""
+    if not text:
+        return ""
+    wt = PROMPT_WORKTREE_HEADER_RE.search(text)
+    if wt:
+        candidate = clean_extracted_path(wt.group(1))
+        if not is_ignored_path(candidate, home=home):
+            return candidate
+    wt_path = PROMPT_WORKTREE_PATH_RE.search(text)
+    if wt_path:
+        candidate = clean_extracted_path(wt_path.group(1))
+        if not is_ignored_path(candidate, home=home):
+            return candidate
+    for match in PROMPT_ABS_PATH_RE.finditer(text):
+        candidate = clean_extracted_path(match.group(1))
+        co_root = extract_review_checkout_root(candidate)
+        if co_root and not is_ignored_path(co_root, home=home):
+            return co_root
+    return ""
+
+
 def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, str) or not raw:
         return None
@@ -60,6 +95,8 @@ class T3ThreadInfo:
     thread_id: str
     workspace: str
     is_subagent: bool
+    title: str = ""
+    is_coordinator: bool = False
 
 
 class T3WorkspaceIndex:
@@ -70,14 +107,21 @@ class T3WorkspaceIndex:
         by_conv_id: dict[str, T3ThreadInfo] | None = None,
         *,
         thread_native_ids: Mapping[str, Iterable[str]] | None = None,
+        coordinator_workspaces: Mapping[str, str] | None = None,
     ):
         self._by_conv_id: dict[str, T3ThreadInfo] = dict(by_conv_id) if by_conv_id else {}
         by_thread_id: dict[str, list[str]] = {}
+        coord_ws: dict[str, str] = {}
         for conv_id, info in self._by_conv_id.items():
             if conv_id and info.thread_id:
                 bucket = by_thread_id.setdefault(info.thread_id, [])
                 if conv_id not in bucket:
                     bucket.append(conv_id)
+            if info.is_coordinator:
+                if info.thread_id:
+                    coord_ws.setdefault(info.thread_id, info.workspace)
+                if conv_id:
+                    coord_ws.setdefault(conv_id, info.workspace)
         if thread_native_ids is not None:
             for tid, native_ids in thread_native_ids.items():
                 if not tid:
@@ -86,15 +130,24 @@ class T3WorkspaceIndex:
                 for conv_id in native_ids:
                     if conv_id and conv_id not in bucket:
                         bucket.append(conv_id)
+        if coordinator_workspaces is not None:
+            for sid, ws in coordinator_workspaces.items():
+                if sid:
+                    coord_ws[sid] = ws
         self._by_thread_id: dict[str, tuple[str, ...]] = {
             tid: tuple(cids) for tid, cids in by_thread_id.items()
         }
+        self._coordinator_workspaces: dict[str, str] = coord_ws
 
     def lookup(self, conv_id: str) -> T3ThreadInfo | None:
         return self._by_conv_id.get(conv_id)
 
     def native_ids_for_thread(self, thread_id: str) -> tuple[str, ...]:
         return self._by_thread_id.get(thread_id, ())
+
+    def coordinator_sessions(self) -> dict[str, str]:
+        """Return mapping of coordinator thread/native session ID -> workspace path."""
+        return dict(self._coordinator_workspaces)
 
     def session_aliases(self) -> dict[str, tuple[str, ...]]:
         """Return bidirectional thread_id <-> nativeId aliases (plus sibling thread_ids sharing a nativeId)
@@ -145,7 +198,8 @@ class T3WorkspaceIndex:
                 if isinstance(project_id, str) and isinstance(workspace_root, str) and workspace_root:
                     projects[project_id] = workspace_root
 
-            threads: dict[str, tuple[str, bool]] = {}
+            threads: dict[str, tuple[str, bool, str]] = {}
+            parent_thread_ids: set[str] = set()
             for thread_id, project_id, payload_json in conn.execute(
                 "SELECT thread_id, project_id, payload_json FROM orchestration_v2_projection_threads"
             ):
@@ -155,14 +209,19 @@ class T3WorkspaceIndex:
                 wt_raw = payload.get("worktreePath") if payload is not None else None
                 worktree_path = wt_raw.strip() if isinstance(wt_raw, str) and wt_raw.strip() else ""
                 workspace = worktree_path or (projects.get(project_id, "") if isinstance(project_id, str) else "")
+                raw_title = payload.get("title") if payload is not None else None
+                title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else ""
                 lineage = as_dict(payload.get("lineage")) if payload is not None else None
                 raw_rel = lineage.get("relationshipToParent") if lineage is not None else None
                 rel = raw_rel.lower() if isinstance(raw_rel, str) else ""
+                raw_parent = lineage.get("parentThreadId") if lineage is not None else None
+                if isinstance(raw_parent, str) and raw_parent.strip():
+                    parent_thread_ids.add(raw_parent.strip())
                 is_subagent = (
                     thread_id.startswith(("thread:delegated-task:", "thread:subagent:"))
                     or rel == "subagent"
                 )
-                threads[thread_id] = (workspace, is_subagent)
+                threads[thread_id] = (workspace, is_subagent, title)
 
             if providers is None:
                 provider_rows = conn.execute(
@@ -178,6 +237,10 @@ class T3WorkspaceIndex:
                 )
             by_conv_id: dict[str, T3ThreadInfo] = {}
             thread_native_ids: dict[str, list[str]] = {}
+            coordinator_workspaces: dict[str, str] = {}
+            for tid, (ws, is_sub, _title) in threads.items():
+                if not is_sub and tid in parent_thread_ids:
+                    coordinator_workspaces[tid] = ws
             for thread_id, payload_json in provider_rows:
                 if not isinstance(thread_id, str) or not thread_id:
                     continue
@@ -189,16 +252,26 @@ class T3WorkspaceIndex:
                 if not isinstance(native_id, str) or not native_id:
                     continue
                 default_sub = thread_id.startswith(("thread:delegated-task:", "thread:subagent:"))
-                workspace, is_subagent = threads.get(thread_id, ("", default_sub))
+                workspace, is_subagent, title = threads.get(thread_id, ("", default_sub, ""))
+                is_coordinator = (not is_subagent) and (thread_id in parent_thread_ids)
                 by_conv_id[native_id] = T3ThreadInfo(
                     thread_id=thread_id,
                     workspace=workspace,
                     is_subagent=is_subagent,
+                    title=title,
+                    is_coordinator=is_coordinator,
                 )
+                if is_coordinator:
+                    coordinator_workspaces[thread_id] = workspace
+                    coordinator_workspaces[native_id] = workspace
                 bucket = thread_native_ids.setdefault(thread_id, [])
                 if native_id not in bucket:
                     bucket.append(native_id)
-            return cls(by_conv_id, thread_native_ids=thread_native_ids)
+            return cls(
+                by_conv_id,
+                thread_native_ids=thread_native_ids,
+                coordinator_workspaces=coordinator_workspaces,
+            )
         except (sqlite3.Error, OSError):
             return cls()
         finally:
@@ -207,18 +280,29 @@ class T3WorkspaceIndex:
                     conn.close()
 
 
+def load_t3_lane_context(
+    home: Path | None = None,
+    *,
+    db_path: Path | None = None,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+    """Return (session_aliases, coordinator_sessions) from read-only statev2.sqlite in one pass."""
+    resolved = (
+        db_path
+        if db_path is not None
+        else (home or Path.home()).expanduser() / ".t3" / "userdata" / "statev2.sqlite"
+    )
+    index = T3WorkspaceIndex.from_sqlite(resolved, providers=None)
+    return index.session_aliases(), index.coordinator_sessions()
+
+
 def load_t3_session_aliases(
     home: Path | None = None,
     *,
     db_path: Path | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Return bidirectional T3 thread_id <-> provider nativeId aliases from read-only statev2.sqlite."""
-    resolved = (
-        db_path
-        if db_path is not None
-        else (home or Path.home()).expanduser() / ".t3" / "userdata" / "statev2.sqlite"
-    )
-    return T3WorkspaceIndex.from_sqlite(resolved, providers=None).session_aliases()
+    aliases, _coords = load_t3_lane_context(home=home, db_path=db_path)
+    return aliases
 
 
 def infer_home_from_transcript(transcript_path: Path, home: Path | None) -> Path | None:

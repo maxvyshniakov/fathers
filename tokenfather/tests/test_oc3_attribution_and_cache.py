@@ -17,8 +17,15 @@ from tokenfather.adapters.antigravity import AntigravityAdapter, T3WorkspaceInde
 from tokenfather.adapters.claude_code import ClaudeCodeAdapter
 from tokenfather.adapters.codex import CodexAdapter
 from tokenfather.attribution import LaneIndex, load_lanes
-from tokenfather.pricing import load_provider_cache_policies, policy_for_provider
-from tokenfather.schema import RequestRecord, detect_cache_miss
+from tokenfather.pricing import load_pricing, load_provider_cache_policies, policy_for_provider
+from tokenfather.report import build_report
+from tokenfather.schema import (
+    RequestRecord,
+    classify_unknown_cache_miss,
+    detect_cache_miss,
+    extract_task_role,
+    extract_task_role_from_title,
+)
 from tokenfather.store import RollupStore
 
 
@@ -1117,6 +1124,356 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         cx_tr.write_text("\n".join(cx_lines) + "\n", encoding="utf-8")
         cx_recs = CodexAdapter().parse_lines(cx_tr, cx_lines, {}, "h")
         self.assertEqual("", cx_recs[0].project)
+
+    def test_delegated_subagent_role_and_worktree_extraction_antigravity_and_claude(self) -> None:
+        # 1. Unit checks for extract_task_role and extract_task_role_from_title.
+        self.assertEqual("review", extract_task_role("Act as the review sub-agent for this task.\n"))
+        self.assertEqual("implement", extract_task_role("Act as the implementation sub-agent for this task.\n"))
+        self.assertEqual("specify", extract_task_role("Act as the specifier sub-agent for this task.\n"))
+        self.assertEqual("scout", extract_task_role("You are running as a scout sub-agent.\n"))
+        # Explicit Role: header takes precedence over Act as the <role> sub-agent.
+        self.assertEqual(
+            "specify",
+            extract_task_role("Act as the review sub-agent for this task.\n\nRole: specify\n"),
+        )
+        # Fenced code blocks are ignored.
+        self.assertEqual("", extract_task_role("```text\nAct as the review sub-agent for this task.\n```"))
+        self.assertEqual("review", extract_task_role_from_title("Blind Carbon review of dg235-clear-dark-fill"))
+        self.assertEqual("specify", extract_task_role_from_title("Carbon Specifier: data-grid #264"))
+        self.assertEqual("implement", extract_task_role_from_title("Implementer OC-2 mastack scout policy"))
+        self.assertEqual("scout", extract_task_role_from_title("Codebase Scout: audit paths"))
+        self.assertEqual("critique", extract_task_role_from_title("Council critique (Fable): plan"))
+
+        # 2. Antigravity: backticked Worktree + Act as review sub-agent, plus title fallback for Specifier.
+        home = self.tmp / "home-roles"
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+        repo_root = self.tmp / "data-grid"
+        wt_rev = repo_root / ".claude" / "worktrees" / "lane-dg-305-rev"
+        wt_rev.mkdir(parents=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p1", str(repo_root)))
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (
+                    "thread:delegated-task:rev-1",
+                    "p1",
+                    json.dumps({
+                        "title": "Blind Carbon review of dg-305-rev",
+                        "lineage": {"parentThreadId": "coord-1", "relationshipToParent": "subagent"},
+                    }),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (
+                    "thread:delegated-task:spec-1",
+                    "p1",
+                    json.dumps({
+                        "title": "Carbon Specifier: data-grid #305",
+                        "lineage": {"parentThreadId": "coord-1", "relationshipToParent": "subagent"},
+                    }),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-rev",
+                    "thread:delegated-task:rev-1",
+                    "antigravity",
+                    json.dumps({"nativeThreadRef": {"nativeId": "conv-rev"}}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-spec",
+                    "thread:delegated-task:spec-1",
+                    "antigravity",
+                    json.dumps({"nativeThreadRef": {"nativeId": "conv-spec"}}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ag_adapter = AntigravityAdapter(t3_db_path=db_path)
+        rev_path = (
+            home / ".t3" / "userdata" / "providers" / "antigravity" / "h"
+            / "brain" / "conv-rev" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        rev_path.parent.mkdir(parents=True)
+        rev_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT",
+                "content": f"Act as the review sub-agent for this task.\n- Worktree: `{wt_rev}`\n",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T10:00:00Z",
+                "model": "gemini-4-carbon-high", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50,
+            }),
+        ]
+        rev_path.write_text("\n".join(rev_lines) + "\n", encoding="utf-8")
+        rev_recs = ag_adapter.parse_lines(rev_path, rev_lines, {}, "h")
+        self.assertEqual(1, len(rev_recs))
+        self.assertEqual("review", rev_recs[0].task_role)
+        self.assertEqual(str(wt_rev), rev_recs[0].project)
+
+        spec_path = (
+            home / ".t3" / "userdata" / "providers" / "antigravity" / "h"
+            / "brain" / "conv-spec" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        spec_path.parent.mkdir(parents=True)
+        spec_lines = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Write the spec for data-grid#305."}),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T10:05:00Z",
+                "model": "gemini-4-carbon-high", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50,
+            }),
+        ]
+        spec_path.write_text("\n".join(spec_lines) + "\n", encoding="utf-8")
+        spec_recs = ag_adapter.parse_lines(spec_path, spec_lines, {}, "h")
+        self.assertEqual(1, len(spec_recs))
+        self.assertEqual("specify", spec_recs[0].task_role)
+
+        # 3. Claude Code: delegated review subagent with main-checkout cwd + inline worktree path in prompt.
+        cc_path = home / ".claude" / "projects" / "dg" / "cc-rev-1.jsonl"
+        cc_path.parent.mkdir(parents=True)
+        cc_lines = [
+            json.dumps({
+                "type": "user", "cwd": str(repo_root), "sessionId": "cc-rev-1",
+                "message": {
+                    "content": (
+                        "Act as the review sub-agent for this task.\n\n"
+                        f"Blind review of lane `dg-305-rev` in worktree `{wt_rev}`."
+                    ),
+                },
+            }),
+            json.dumps({
+                "type": "assistant", "cwd": str(repo_root), "sessionId": "cc-rev-1",
+                "timestamp": "2026-12-08T10:10:00Z",
+                "message": {
+                    "id": "m-cc-1", "model": "claude-fable-5-2",
+                    "usage": {"input_tokens": 200, "output_tokens": 40, "cache_read_input_tokens": 0},
+                    "content": [],
+                },
+            }),
+        ]
+        cc_path.write_text("\n".join(cc_lines) + "\n", encoding="utf-8")
+        cc_recs = ClaudeCodeAdapter(t3_db_path=db_path).parse_lines(cc_path, cc_lines, {}, "h")
+        self.assertEqual(1, len(cc_recs))
+        self.assertEqual("subagent", cc_recs[0].agent_role)
+        self.assertEqual("review", cc_recs[0].task_role)
+        self.assertEqual(str(wt_rev), cc_recs[0].project)
+
+        # 4. Claude Code native subagent .meta.json agentType fallback.
+        native_sub = home / ".claude" / "projects" / "dg" / "parent-1" / "subagents" / "agent-sub1.jsonl"
+        native_sub.parent.mkdir(parents=True)
+        native_sub.with_suffix(".meta.json").write_text(json.dumps({"agentType": "reviewer"}), encoding="utf-8")
+        native_lines = [
+            json.dumps({"type": "user", "cwd": str(repo_root), "message": {"content": "Check this diff."}}),
+            json.dumps({
+                "type": "assistant", "cwd": str(repo_root), "timestamp": "2026-12-08T10:12:00Z",
+                "message": {
+                    "id": "m-nat-1", "model": "claude-fable-5-2",
+                    "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 0},
+                    "content": [],
+                },
+            }),
+        ]
+        native_sub.write_text("\n".join(native_lines) + "\n", encoding="utf-8")
+        nat_recs = ClaudeCodeAdapter(t3_db_path=db_path).parse_lines(native_sub, native_lines, {}, "h")
+        self.assertEqual("review", nat_recs[0].task_role)
+
+    def test_coordinator_attribution_lanefather_role_inference_and_unknown_miss_backfill(self) -> None:
+        home = self.tmp / "home-coord"
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+        repo_dg = self.tmp / "data-grid"
+        wt_lane = repo_dg / ".claude" / "worktrees" / "lane-dg-305"
+        wt_integrate = repo_dg / ".claude" / "worktrees" / "integrate-2026-12-08"
+        wt_lane.mkdir(parents=True)
+        wt_integrate.mkdir(parents=True)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p-dg", str(repo_dg)))
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("coord-thread-1", "p-dg", json.dumps({"title": "Orchestrate data-grid"})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (
+                    "thread:delegated-task:child-1",
+                    "p-dg",
+                    json.dumps({"lineage": {"parentThreadId": "coord-thread-1", "relationshipToParent": "subagent"}}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                (
+                    "pt-coord",
+                    "coord-thread-1",
+                    "antigravity",
+                    json.dumps({"nativeThreadRef": {"nativeId": "native-coord-1"}}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        t3_idx = T3WorkspaceIndex.from_sqlite(db_path, providers=None)
+        coord_sessions = t3_idx.coordinator_sessions()
+        self.assertEqual(str(repo_dg), coord_sessions.get("coord-thread-1"))
+        self.assertEqual(str(repo_dg), coord_sessions.get("native-coord-1"))
+
+        lanes_dir = self.tmp / "lanes-coord"
+        lanes_dir.mkdir()
+        (lanes_dir / "dg-305.json").write_text(
+            json.dumps({
+                "id": "dg-305", "status": "landed", "common_dir": str(repo_dg / ".git"),
+                "worktree": str(wt_lane), "agents": [],
+                "specifier": {"session": "spec-sess-1"},
+            }),
+            encoding="utf-8",
+        )
+        (lanes_dir / "dg-305.review.json").write_text(
+            json.dumps({"lane": "dg-305", "session": "rev-sess-1"}),
+            encoding="utf-8",
+        )
+        lane_idx = LaneIndex(
+            load_lanes([lanes_dir]),
+            session_aliases=t3_idx.session_aliases(),
+            coordinator_sessions=coord_sessions,
+        )
+
+        # Coordinator main turn on known project -> lane_id="coordinator" (excluded from per_landed_lane).
+        coord_rec = RequestRecord(
+            provider="antigravity", request_id="r-coord", time="2026-12-08T10:00:00Z", day="2026-12-08",
+            host="h", project=str(repo_dg), session_id="coord-thread-1", agent_id="native-coord-1",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=1000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        # Coordinator main turn on an UNRELATED repo stays unattributed!
+        unrelated_rec = RequestRecord(
+            provider="antigravity", request_id="r-unrel", time="2026-12-08T10:01:00Z", day="2026-12-08",
+            host="h", project="/Users/test/unrelated-repo", session_id="coord-thread-1", agent_id="native-coord-1",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=1000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        # Integrate worktree turn -> lane_id="coordinator".
+        integrate_rec = RequestRecord(
+            provider="antigravity", request_id="r-int", time="2026-12-08T10:02:00Z", day="2026-12-08",
+            host="h", project=str(wt_integrate), session_id="other-main", agent_id="other-main",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=1000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        # Lanefather review/specifier session matching infers task_role when empty.
+        rev_rec = RequestRecord(
+            provider="claude-code", request_id="r-rev", time="2026-12-08T10:03:00Z", day="2026-12-08",
+            host="h", project="", session_id="rev-sess-1", agent_id="rev-sess-1",
+            agent_role="subagent", agent_type="subagent", transcript_path="",
+            model="claude-fable-5-2", effort="high",
+            input_tokens=1000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        spec_rec = RequestRecord(
+            provider="claude-code", request_id="r-spec", time="2026-12-08T10:04:00Z", day="2026-12-08",
+            host="h", project="", session_id="spec-sess-1", agent_id="spec-sess-1",
+            agent_role="subagent", agent_type="subagent", transcript_path="",
+            model="claude-fable-5-2", effort="high",
+            input_tokens=1000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+        )
+
+        lane_idx.attribute([coord_rec, unrelated_rec, integrate_rec, rev_rec, spec_rec])
+        self.assertEqual("coordinator", coord_rec.lane_id)
+        self.assertEqual("data-grid", coord_rec.lane_project)
+        self.assertEqual("", unrelated_rec.lane_id)
+        self.assertEqual("coordinator", integrate_rec.lane_id)
+        self.assertEqual("data-grid", integrate_rec.lane_project)
+        self.assertEqual("dg-305", rev_rec.lane_id)
+        self.assertEqual("review", rev_rec.task_role)
+        self.assertEqual("dg-305", spec_rec.lane_id)
+        self.assertEqual("specify", spec_rec.task_role)
+
+        rep = build_report(
+            [coord_rec, unrelated_rec, integrate_rec, rev_rec, spec_rec],
+            load_pricing(self.tmp / "missing.toml"),
+            lane_index=lane_idx,
+        )
+        self.assertEqual("coordinator", rep["by_lane"]["coordinator"]["status"])
+        self.assertEqual(1, rep["per_landed_lane"]["count"])  # Only dg-305, NOT coordinator!
+        self.assertIn("review", rep["by_role"])
+        self.assertIn("specify", rep["by_role"])
+
+    def test_effort_change_unmarked_compaction_and_stored_unknown_miss_backfill(self) -> None:
+        anth = policy_for_provider("claude-code")
+        goog = policy_for_provider("antigravity")
+
+        # Effort change classifies as effort_change.
+        self.assertEqual(
+            (True, "effort_change"),
+            detect_cache_miss(
+                is_first=False, context_tokens=60_000, prev_context_tokens=55_000,
+                input_tokens=55_000, cache_read_tokens=5_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=15.0,
+                prev_model="m", model="m", compacted=False, prev_effort="medium", effort="high",
+                policy=anth,
+            ),
+        )
+        # Massive unmarked context collapse (< 50% of prev_context_tokens) classifies as compaction.
+        self.assertEqual(
+            (True, "compaction"),
+            detect_cache_miss(
+                is_first=False, context_tokens=40_000, prev_context_tokens=120_000,
+                input_tokens=38_000, cache_read_tokens=2_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=15.0,
+                prev_model="m", model="m", compacted=False, policy=goog,
+            ),
+        )
+        # Stored stale 'unknown' cache misses are reclassified on read when gap_seconds is present.
+        stale_ag = RequestRecord(
+            provider="antigravity", request_id="r-ag", time="2026-12-08T10:00:00Z", day="2026-12-08",
+            host="h", project="", session_id="s1", agent_id="a1", agent_role="subagent",
+            agent_type="antigravity", transcript_path="", model="gemini-4-neon-medium", effort="medium",
+            input_tokens=60_000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+            gap_seconds=45.0, cache_miss=True, cache_miss_reason="unknown",
+        )
+        stale_cc_ttl = RequestRecord(
+            provider="claude-code", request_id="r-cc", time="2026-12-08T10:10:00Z", day="2026-12-08",
+            host="h", project="", session_id="s2", agent_id="a2", agent_role="subagent",
+            agent_type="subagent", transcript_path="", model="claude-fable-5-2", effort="high",
+            input_tokens=5_000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=55_000,
+            gap_seconds=600.0, cache_miss=True, cache_miss_reason="unknown",
+        )
+        stale_no_gap = RequestRecord(
+            provider="antigravity", request_id="r-nogap", time="2026-12-08T10:15:00Z", day="2026-12-08",
+            host="h", project="", session_id="s3", agent_id="a3", agent_role="main",
+            agent_type="antigravity", transcript_path="", model="gemini-4-neon-medium", effort="medium",
+            input_tokens=60_000, output_tokens=100, cache_read_tokens=0, cache_write_tokens=0,
+            gap_seconds=None, cache_miss=True, cache_miss_reason="unknown",
+        )
+        self.assertEqual("implicit_eviction", classify_unknown_cache_miss(stale_ag, goog))
+        self.assertEqual("wake_after_ttl", classify_unknown_cache_miss(stale_cc_ttl, anth))
+        self.assertEqual("unknown", classify_unknown_cache_miss(stale_no_gap, goog))
+
+        # Verify RollupStore.read_records applies the backfill end-to-end.
+        state_dir = self.tmp / "state-backfill"
+        daily_dir = state_dir / "daily"
+        daily_dir.mkdir(parents=True)
+        (daily_dir / "2026-12-08.jsonl").write_text(
+            "\n".join(json.dumps(r.to_dict()) for r in (stale_ag, stale_cc_ttl, stale_no_gap)) + "\n",
+            encoding="utf-8",
+        )
+        loaded = RollupStore(state_dir).read_records()
+        by_id = {r.request_id: r for r in loaded}
+        self.assertEqual("implicit_eviction", by_id["r-ag"].cache_miss_reason)
+        self.assertEqual("wake_after_ttl", by_id["r-cc"].cache_miss_reason)
+        self.assertEqual("unknown", by_id["r-nogap"].cache_miss_reason)
 
 
 if __name__ == "__main__":

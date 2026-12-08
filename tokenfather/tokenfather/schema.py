@@ -10,6 +10,7 @@ from typing import Any, cast
 CACHE_MISS_MIN_CONTEXT = 30_000
 CACHE_MISS_WRITE_RATIO = 0.5
 CACHE_MISS_WARM_READ_RATIO = 0.8
+CACHE_MISS_COMPACTION_DROP_RATIO = 0.5
 SHORT_TTL_SECONDS = 300.0
 LONG_TTL_SECONDS = 3600.0
 
@@ -59,14 +60,39 @@ TASK_ROLE_ALIASES: dict[str, str] = {
     "implementation": "implement",
     "reviewer": "review",
     "specifier": "specify",
+    "specification": "specify",
     "advisor": "specify",
     "critic": "critique",
+    "auditor": "audit",
+    "designer": "design",
+    "researcher": "research",
+    "scouting": "scout",
 }
 TASK_ROLE_LINE_RE = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*role[ \t]*:\*\*|(?:\*\*)?role(?:\*\*)?[ \t]*:)[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})\b",
     re.IGNORECASE | re.MULTILINE,
 )
 TASK_ROLE_TAG_RE = re.compile(r"\[role[ \t]*:[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})\]", re.IGNORECASE)
+TASK_ROLE_SUBAGENT_RE = re.compile(
+    r"^[ \t]*(?:act as|you are(?: running as)?)[ \t]+(?:a |an |the )?([A-Za-z][A-Za-z0-9_-]{0,31})[ \t]+sub-?agent\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TITLE_ROLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^\s*(?:implementer|implement)\b", re.IGNORECASE), "implement"),
+    (re.compile(r"^\s*(?:fix\s+(?:[a-z0-9_-]+\s+){0,3}review\s+findings|fix\s+p[0-3]\b)", re.IGNORECASE), "implement"),
+    (
+        re.compile(
+            r"\b(?:blind\s+(?:[a-z0-9_-]+\s+){0,2}review|code\s+review|delta\s+review|cross[- ]model\s+review)\b",
+            re.IGNORECASE,
+        ),
+        "review",
+    ),
+    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?review(?:er)?\s*[:(]", re.IGNORECASE), "review"),
+    (re.compile(r"(?:^|[\s:(])specifier\b", re.IGNORECASE), "specify"),
+    (re.compile(r"\bcouncil\s+critique\b|^\s*critique\b", re.IGNORECASE), "critique"),
+    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?scout\s*[:(]|^\s*scout\b", re.IGNORECASE), "scout"),
+    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?audit(?:or)?\s*[:(]|^\s*audit\b|\bauditor\b", re.IGNORECASE), "audit"),
+)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 
 
@@ -95,22 +121,51 @@ def _strip_fenced_blocks(text: str) -> str:
     return "\n".join(out)
 
 
+def normalize_task_role(raw: Any) -> str:
+    """Normalize a raw task role string into CANONICAL_TASK_ROLES, or return ''."""
+    if not isinstance(raw, str):
+        return ""
+    lower = raw.strip().lower()
+    if not lower:
+        return ""
+    candidate = TASK_ROLE_ALIASES.get(lower, lower)
+    return candidate if candidate in CANONICAL_TASK_ROLES else ""
+
+
 def extract_task_role(text: str) -> str:
-    """Parse a canonical `Role: <role>` header from the first user message, or return ''."""
+    """Parse a canonical `Role: <role>` header or `Act as the <role> sub-agent` opener, or return ''."""
     if not text:
         return ""
     cleaned = _strip_fenced_blocks(text)
     best: tuple[int, str] | None = None
     for pattern in (TASK_ROLE_LINE_RE, TASK_ROLE_TAG_RE):
         for match in pattern.finditer(cleaned):
-            raw = match.group(1).lower()
-            candidate = TASK_ROLE_ALIASES.get(raw, raw)
-            if candidate in CANONICAL_TASK_ROLES:
+            candidate = normalize_task_role(match.group(1))
+            if candidate:
                 pos = match.start()
                 if best is None or pos < best[0]:
                     best = (pos, candidate)
                 break
-    return best[1] if best is not None else ""
+    if best is not None:
+        return best[1]
+    for match in TASK_ROLE_SUBAGENT_RE.finditer(cleaned):
+        candidate = normalize_task_role(match.group(1))
+        if candidate:
+            return candidate
+    return ""
+
+
+def extract_task_role_from_title(title: str) -> str:
+    """Fallback role extraction from a delegated subagent thread title when the prompt had no role header."""
+    if not title or not title.strip():
+        return ""
+    explicit = extract_task_role(title)
+    if explicit:
+        return explicit
+    for pattern, role in _TITLE_ROLE_PATTERNS:
+        if pattern.search(title):
+            return role
+    return ""
 
 
 def as_dict(value: Any) -> dict[str, Any] | None:
@@ -217,6 +272,18 @@ def classify_tools(tools: list[str], shell_commands: list[str]) -> tuple[bool, b
     return is_wait, is_small_read
 
 
+def _effective_cache_ttl(
+    cache_write_ttl_buckets: dict[str, int],
+    agent_role: str,
+    policy: ProviderCachePolicy,
+) -> float:
+    short_tokens = cache_write_ttl_buckets.get("short", 0)
+    long_tokens = cache_write_ttl_buckets.get("long", 0)
+    if short_tokens or long_tokens:
+        return policy.short_bucket_ttl_seconds if short_tokens > long_tokens else policy.long_bucket_ttl_seconds
+    return policy.subagent_ttl_seconds if agent_role == "subagent" else policy.main_ttl_seconds
+
+
 def detect_cache_miss(
     *,
     is_first: bool,
@@ -232,9 +299,11 @@ def detect_cache_miss(
     model: str,
     compacted: bool,
     prefix_mutated: bool = False,
+    prev_effort: str | None = None,
+    effort: str = "",
     policy: ProviderCachePolicy = DEFAULT_CACHE_POLICY,
 ) -> tuple[bool, str]:
-    """Classify whether a request suffered a cache miss and why (fathers#199, fathers#261).
+    """Classify whether a request suffered a cache miss and why (fathers#199, fathers#261, fathers#305).
 
     Rule: not the agent's first request, context > 30K, uncached context (input + cache write) > 50% of context,
     and prior context was not mostly served from cache (< 80% of prev_context_tokens).
@@ -248,16 +317,15 @@ def detect_cache_miss(
         return False, ""
     if prev_model and model and prev_model != model:
         return True, "model_switch"
-    if compacted:
+    if compacted or (
+        prev_context_tokens > 0 and context_tokens < prev_context_tokens * CACHE_MISS_COMPACTION_DROP_RATIO
+    ):
         return True, "compaction"
     if prefix_mutated:
         return True, "prefix_mutated"
-    short_tokens = cache_write_ttl_buckets.get("short", 0)
-    long_tokens = cache_write_ttl_buckets.get("long", 0)
-    if short_tokens or long_tokens:
-        ttl = policy.short_bucket_ttl_seconds if short_tokens > long_tokens else policy.long_bucket_ttl_seconds
-    else:
-        ttl = policy.subagent_ttl_seconds if agent_role == "subagent" else policy.main_ttl_seconds
+    if prev_effort and effort and prev_effort != effort:
+        return True, "effort_change"
+    ttl = _effective_cache_ttl(cache_write_ttl_buckets, agent_role, policy)
     if gap_seconds is not None and gap_seconds > ttl:
         if agent_role == "main" and gap_seconds > policy.main_ttl_seconds:
             return True, "resume"
@@ -265,6 +333,20 @@ def detect_cache_miss(
     if policy.implicit_cache and cache_write_tokens == 0 and gap_seconds is not None and gap_seconds <= ttl:
         return True, "implicit_eviction"
     return True, "unknown"
+
+
+def classify_unknown_cache_miss(rec: RequestRecord, policy: ProviderCachePolicy) -> str:
+    """Re-classify a stored `'unknown'` cache miss using the current provider TTL/implicit-cache policy."""
+    if not rec.cache_miss or rec.cache_miss_reason not in ("", "unknown") or rec.gap_seconds is None:
+        return rec.cache_miss_reason
+    ttl = _effective_cache_ttl(rec.cache_write_ttl_buckets, rec.agent_role, policy)
+    if rec.gap_seconds > ttl:
+        if rec.agent_role == "main" and rec.gap_seconds > policy.main_ttl_seconds:
+            return "resume"
+        return "wake_after_ttl"
+    if policy.implicit_cache and rec.cache_write_tokens == 0 and rec.gap_seconds <= ttl:
+        return "implicit_eviction"
+    return rec.cache_miss_reason or "unknown"
 
 
 def _empty_int_dict() -> dict[str, int]:

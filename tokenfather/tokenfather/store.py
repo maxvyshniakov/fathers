@@ -12,9 +12,19 @@ from fathers_common.atomic import atomic_write
 
 from . import events
 from .adapters import ProviderAdapter, default_adapters
-from .adapters.t3 import load_t3_session_aliases
+from .adapters.t3 import load_t3_lane_context
 from .attribution import LaneIndex, discover_lane_dirs, load_lanes
-from .schema import RequestRecord, as_dict, as_list, host_name, nonneg_int, valid_daily_row
+from .pricing import policy_for_provider
+from .schema import (
+    ProviderCachePolicy,
+    RequestRecord,
+    as_dict,
+    as_list,
+    classify_unknown_cache_miss,
+    host_name,
+    nonneg_int,
+    valid_daily_row,
+)
 
 
 def default_state_dir() -> Path:
@@ -244,9 +254,11 @@ class RollupStore:
                 host = host_name()
 
                 discovered_lane_dirs = discover_lane_dirs(root_home, lane_dirs)
+                t3_aliases, t3_coordinators = load_t3_lane_context(root_home)
                 lane_index = LaneIndex(
                     load_lanes(discovered_lane_dirs),
-                    session_aliases=load_t3_session_aliases(root_home),
+                    session_aliases=t3_aliases,
+                    coordinator_sessions=t3_coordinators,
                 )
 
                 files_scanned = 0
@@ -334,6 +346,7 @@ class RollupStore:
         until: str | None = None,
         project: str | None = None,
         lane_index: LaneIndex | None = None,
+        cache_policies: dict[str, ProviderCachePolicy] | None = None,
     ) -> list[RequestRecord]:
         """Read normalized RequestRecords from daily/*.jsonl, filtering by time range and project."""
         if not self.daily_dir.is_dir():
@@ -374,11 +387,18 @@ class RollupStore:
                     continue
                 if until_dt and rec_dt and rec_dt >= until_dt:
                     continue
-                if lane_index is not None and not rec.lane_id:
-                    lane = lane_index.match(rec)
-                    if lane is not None:
+                if lane_index is not None and (not rec.lane_id or not rec.task_role):
+                    lane, inferred_role = lane_index.match_with_role(rec)
+                    if lane is not None and not rec.lane_id:
                         rec.lane_id = lane.lane_id
                         rec.lane_project = lane.project
+                    if inferred_role and not rec.task_role:
+                        rec.task_role = inferred_role
+                if rec.cache_miss and rec.cache_miss_reason in ("", "unknown") and rec.gap_seconds is not None:
+                    rec.cache_miss_reason = classify_unknown_cache_miss(
+                        rec,
+                        policy_for_provider(rec.provider, cache_policies),
+                    )
                 if project:
                     needle = project.lower()
                     haystack = f"{rec.project} {rec.lane_project}".lower()
