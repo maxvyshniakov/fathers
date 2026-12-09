@@ -14,10 +14,19 @@ from ..schema import (
     classify_tools,
     detect_cache_miss,
     extract_task_role,
+    extract_task_role_from_title,
     format_timestamp,
+    normalize_task_role,
     parse_timestamp,
 )
-from .t3 import SUBAGENT_HEADER_RE, T3WorkspaceIndex, resolve_t3_db_path
+from .t3 import (
+    SUBAGENT_HEADER_RE,
+    T3WorkspaceIndex,
+    can_apply_prompt_worktree,
+    extract_prompt_worktree,
+    infer_home_from_transcript,
+    resolve_t3_db_path,
+)
 
 CLAUDE_CODE_T3_PROVIDERS: tuple[str, ...] = ("claudeAgent", "claude-code")
 
@@ -120,10 +129,15 @@ class ClaudeCodeAdapter:
         prev_time_str: str | None = raw_prev_time if isinstance(raw_prev_time, str) and raw_prev_time else None
         raw_prev_model = cursor.get("prev_model")
         prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
+        raw_prev_effort = cursor.get("prev_effort")
+        prev_effort: str | None = raw_prev_effort if isinstance(raw_prev_effort, str) and raw_prev_effort else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
         compacted = cursor.get("compacted") is True
         raw_cwd = cursor.get("cwd")
         cwd = raw_cwd if isinstance(raw_cwd, str) else ""
+        raw_explicit_cwd = cursor.get("explicit_cwd")
+        explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
+        effective_home = infer_home_from_transcript(path, self._home)
         raw_session_id = cursor.get("session_id")
         session_id = (
             raw_session_id
@@ -132,6 +146,7 @@ class ClaudeCodeAdapter:
         )
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
+        meta_task_role = normalize_task_role(meta_agent_type) if meta_agent_type else ""
         raw_first_user = cursor.get("first_user_seen")
         first_user_seen = (
             raw_first_user
@@ -182,6 +197,15 @@ class ClaudeCodeAdapter:
                         parsed_role = extract_task_role(user_text)
                         if parsed_role:
                             task_role = parsed_role
+                        elif not task_role:
+                            if agent_role == "subagent" and t3_info is not None and t3_info.title:
+                                task_role = extract_task_role_from_title(t3_info.title)
+                            if not task_role and meta_task_role:
+                                task_role = meta_task_role
+                        if agent_role == "subagent" and not explicit_cwd:
+                            prompt_wt = extract_prompt_worktree(user_text, home=effective_home)
+                            if prompt_wt:
+                                explicit_cwd = prompt_wt
                 continue
 
             if rec_type != "assistant":
@@ -216,6 +240,11 @@ class ClaudeCodeAdapter:
                         "_updated": False,
                         "_prev_time": last_entry.get("prev_time"),
                         "_prev_model": last_entry.get("prev_model"),
+                        "_prev_effort": (
+                            last_entry.get("prev_effort")
+                            if isinstance(last_entry.get("prev_effort"), str) and last_entry.get("prev_effort")
+                            else None
+                        ),
                         "_prev_context_tokens": _as_int(last_entry.get("prev_context_tokens")),
                     }
                     order.append(msg_id)
@@ -308,12 +337,31 @@ class ClaudeCodeAdapter:
             ref_prev_time_str: str | None = entry.get("_prev_time") if from_prev else prev_time_str
             ref_prev_time = parse_timestamp(ref_prev_time_str) if ref_prev_time_str else None
             ref_prev_model: str | None = entry.get("_prev_model") if from_prev else prev_model
+            raw_entry_prev_effort = entry.get("_prev_effort")
+            ref_prev_effort: str | None = (
+                raw_entry_prev_effort
+                if from_prev and isinstance(raw_entry_prev_effort, str) and raw_entry_prev_effort
+                else (None if from_prev else prev_effort)
+            )
             ref_prev_context = _as_int(entry.get("_prev_context_tokens")) if from_prev else prev_context_tokens
 
             gap_seconds: float | None = None
             is_first = ref_prev_time is None
             if ref_prev_time is not None:
                 gap_seconds = max(0.0, (moment - ref_prev_time).total_seconds())
+
+            if not task_role and agent_role == "subagent" and t3_info is not None and t3_info.title:
+                task_role = extract_task_role_from_title(t3_info.title)
+            if not task_role and meta_task_role:
+                task_role = meta_task_role
+
+            entry_cwd = str(entry["cwd"])
+            if (
+                explicit_cwd
+                and not (t3_info is not None and t3_info.worktree_path)
+                and can_apply_prompt_worktree(entry_cwd, explicit_cwd)
+            ):
+                entry_cwd = explicit_cwd
 
             context_tokens = input_tokens + cache_read + cache_write_total
             miss, reason = detect_cache_miss(
@@ -329,6 +377,8 @@ class ClaudeCodeAdapter:
                 prev_model=ref_prev_model,
                 model=str(entry["model"]),
                 compacted=bool(entry["compacted"]),
+                prev_effort=ref_prev_effort,
+                effort=str(entry["effort"]),
                 policy=self.cache_policy,
             )
             is_wait, is_small_read = classify_tools(entry["tools"], entry["shell_commands"])
@@ -339,7 +389,7 @@ class ClaudeCodeAdapter:
                 time=ts_str,
                 day=day,
                 host=host,
-                project=str(entry["cwd"]),
+                project=entry_cwd,
                 session_id=str(entry["session_id"]),
                 agent_id=agent_id,
                 agent_role=agent_role,
@@ -375,20 +425,25 @@ class ClaudeCodeAdapter:
                 "compacted": bool(entry["compacted"]),
                 "prev_time": ref_prev_time_str,
                 "prev_model": ref_prev_model,
+                "prev_effort": ref_prev_effort,
                 "prev_context_tokens": ref_prev_context,
             }
             prev_time_str = ts_str
             prev_context_tokens = context_tokens
             if entry["model"]:
                 prev_model = str(entry["model"])
+            if entry["effort"]:
+                prev_effort = str(entry["effort"])
 
         cursor["seen_ids"] = seen_order[-5000:]
         cursor["last_entry"] = last_entry
         cursor["prev_time"] = prev_time_str
         cursor["prev_model"] = prev_model
+        cursor["prev_effort"] = prev_effort
         cursor["prev_context_tokens"] = prev_context_tokens
         cursor["compacted"] = compacted
         cursor["cwd"] = cwd
+        cursor["explicit_cwd"] = explicit_cwd
         cursor["session_id"] = session_id
         cursor["agent_role"] = agent_role
         cursor["task_role"] = task_role

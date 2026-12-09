@@ -15,6 +15,7 @@ from ..schema import (
     classify_tools,
     detect_cache_miss,
     extract_task_role,
+    extract_task_role_from_title,
     format_timestamp,
     parse_timestamp,
 )
@@ -22,6 +23,8 @@ from .t3 import (
     SUBAGENT_HEADER_RE,
     T3ThreadInfo,
     T3WorkspaceIndex,
+    can_apply_prompt_worktree,
+    extract_prompt_worktree,
     infer_home_from_transcript,
     is_ignored_path,
     resolve_t3_db_path,
@@ -117,10 +120,14 @@ class CodexAdapter:
         prev_time = parse_timestamp(prev_time_str) if prev_time_str else None
         raw_prev_model = cursor.get("prev_model")
         prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
+        raw_prev_effort = cursor.get("prev_effort")
+        prev_effort: str | None = raw_prev_effort if isinstance(raw_prev_effort, str) and raw_prev_effort else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
         compacted = cursor.get("compacted") is True
         raw_cwd = cursor.get("cwd")
         cwd = raw_cwd if isinstance(raw_cwd, str) else ""
+        raw_explicit_cwd = cursor.get("explicit_cwd")
+        explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
         raw_session_id = cursor.get("session_id")
         session_id = raw_session_id if isinstance(raw_session_id, str) and raw_session_id else path.stem
         raw_model = cursor.get("model")
@@ -244,6 +251,12 @@ class CodexAdapter:
                         parsed_role = extract_task_role(user_text)
                         if parsed_role:
                             task_role = parsed_role
+                        elif agent_role == "subagent" and t3_info is not None and t3_info.title and not task_role:
+                            task_role = extract_task_role_from_title(t3_info.title)
+                        if agent_role == "subagent" and not explicit_cwd:
+                            prompt_wt = extract_prompt_worktree(user_text, home=effective_home)
+                            if prompt_wt:
+                                explicit_cwd = prompt_wt
                 continue
 
             if rec_type == "event_msg" and payload.get("type") == "user_message" and not first_user_seen:
@@ -255,6 +268,12 @@ class CodexAdapter:
                     parsed_role = extract_task_role(msg_text)
                     if parsed_role:
                         task_role = parsed_role
+                    elif agent_role == "subagent" and t3_info is not None and t3_info.title and not task_role:
+                        task_role = extract_task_role_from_title(t3_info.title)
+                    if agent_role == "subagent" and not explicit_cwd:
+                        prompt_wt = extract_prompt_worktree(msg_text, home=effective_home)
+                        if prompt_wt:
+                            explicit_cwd = prompt_wt
                 continue
 
             usage_dict: dict[str, Any] | None = None
@@ -340,6 +359,17 @@ class CodexAdapter:
             if prev_time is not None:
                 gap_seconds = max(0.0, (moment - prev_time).total_seconds())
 
+            if not task_role and agent_role == "subagent" and t3_info is not None and t3_info.title:
+                task_role = extract_task_role_from_title(t3_info.title)
+
+            turn_cwd = cwd
+            if (
+                explicit_cwd
+                and not (t3_info is not None and t3_info.worktree_path)
+                and can_apply_prompt_worktree(turn_cwd, explicit_cwd)
+            ):
+                turn_cwd = explicit_cwd
+
             context_tokens = non_cached_input + cache_read + cache_write
             miss, reason = detect_cache_miss(
                 is_first=is_first,
@@ -354,6 +384,8 @@ class CodexAdapter:
                 prev_model=prev_model,
                 model=model,
                 compacted=compacted,
+                prev_effort=prev_effort,
+                effort=effort,
                 policy=self.cache_policy,
             )
             compacted = False
@@ -365,7 +397,7 @@ class CodexAdapter:
                 time=ts_str,
                 day=day,
                 host=host,
-                project=cwd,
+                project=turn_cwd,
                 session_id=session_id,
                 agent_id=session_id,
                 agent_role=agent_role,
@@ -395,15 +427,19 @@ class CodexAdapter:
             prev_context_tokens = context_tokens
             if model:
                 prev_model = model
+            if effort:
+                prev_effort = effort
 
         cursor["seen_ids"] = seen_order[-5000:]
         cursor["line_offset"] = line_offset + len(lines)
         cursor["emitted_tc"] = emitted_tc[-50:]
         cursor["prev_time"] = prev_time_str
         cursor["prev_model"] = prev_model
+        cursor["prev_effort"] = prev_effort
         cursor["prev_context_tokens"] = prev_context_tokens
         cursor["compacted"] = compacted
         cursor["cwd"] = cwd
+        cursor["explicit_cwd"] = explicit_cwd
         cursor["session_id"] = session_id
         cursor["model"] = model
         cursor["effort"] = effort
