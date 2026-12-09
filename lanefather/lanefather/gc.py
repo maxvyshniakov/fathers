@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, field
+import datetime
 import fcntl
 import fnmatch
 import io
@@ -52,6 +53,7 @@ OWN_WORK = ("commit", "merge", "cherry-pick", "rebase", "pull", "revert", "am")
 _LOG_FILE = re.compile(r"(?P<label>.+)-\d{8}T\d{6}\.log")
 _SECONDS_PER_DAY = 86400
 _BYTES_PER_MIB = 1024 * 1024
+RELEASE_WORKTREE_MAX_AGE_SECONDS = 7 * _SECONDS_PER_DAY
 
 
 @dataclass(frozen=True)
@@ -316,9 +318,16 @@ class Project:
                 result.removed.append({"kind": "scratch", "path": target_real, "bytes": size})
                 result.freed += size
 
-    def _sweep_release_worktrees(self, dry_run: bool, result: Result) -> None:
-        """Sweep finished or orphaned `release-*` worktrees under `<store.directory>/worktrees` (fathers#304).
-        Spares worktrees belonging to unfinished promote records and never follows symlinks."""
+    def _sweep_release_worktrees(
+        self,
+        dry_run: bool,
+        result: Result,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Sweep finished, superseded, expired, or orphaned `release-*` worktrees under `<store.directory>/worktrees`
+        (fathers#304). Spares worktrees belonging to active/held promotes and recent non-superseded unfinished
+        promotes, fails closed if promote state is a symlink or unreadable, and never follows symlinks."""
         store_dir = self._store.directory
         wt_dir = self._store.release_worktrees_dir
         if store_dir.is_symlink() or wt_dir.is_symlink():
@@ -330,26 +339,96 @@ class Project:
         if not lifetimes.within_dir(wt_dir, store_dir):
             result.kept.append({"path": str(wt_dir), "reason": "outside state directory"})
             return
-        active_prefixes: set[str] = set()
-        active_paths: set[str] = set()
         promote_dir = self._store.promote_dir
-        if promote_dir.is_dir() and not promote_dir.is_symlink():
-            with contextlib.suppress(OSError):
-                for rec_path in sorted(promote_dir.glob("promote-*.json")):
-                    raw = state.read_json(rec_path)
-                    if raw is None:
-                        # Unreadable promote record: spare matching prefix conservatively.
-                        stem_sha = rec_path.stem.removeprefix("promote-")
-                        if stem_sha:
-                            active_prefixes.add(stem_sha[:10])
-                        continue
-                    if raw.get("status") != "completed":
-                        raw_sha = raw.get("sha")
-                        if isinstance(raw_sha, str) and raw_sha:
-                            active_prefixes.add(raw_sha[:10])
-                        raw_wt = raw.get("worktree")
-                        if isinstance(raw_wt, str) and raw_wt:
-                            active_paths.add(os.path.realpath(raw_wt))
+        if promote_dir.is_symlink():
+            result.kept.append({"path": str(promote_dir), "reason": "symbolic link"})
+            return
+        held_prefixes: set[str] = set()
+        try:
+            with os.scandir(store_dir) as it:
+                for lock_entry in it:
+                    if (
+                        lock_entry.name.startswith(".promote-")
+                        and lock_entry.name.endswith(".lock")
+                        and _lock_held(Path(lock_entry.path))
+                    ):
+                        lock_sha = lock_entry.name.removeprefix(".promote-").removesuffix(".lock")
+                        if lock_sha:
+                            held_prefixes.add(lock_sha[:10])
+        except OSError as error:
+            result.errors.append(f"{store_dir}: {error}")
+            return
+        promoted_refs = [
+            ref
+            for b in self._settings.promoted
+            for ref in (f"refs/heads/{b}", f"refs/remotes/origin/{b}")
+        ]
+        promoted_heads = [
+            head
+            for head in git(self._root, "for-each-ref", "--format=%(objectname)", *promoted_refs).splitlines()
+            if head
+        ]
+        active_prefixes: set[str] = set(held_prefixes)
+        active_paths: set[str] = set()
+        now_ts = time.time() if now is None else now
+        if promote_dir.exists():
+            if not promote_dir.is_dir():
+                result.errors.append(f"{promote_dir}: not a directory")
+                return
+            try:
+                with os.scandir(promote_dir) as it:
+                    rec_entries = sorted(
+                        (e for e in it if e.name.startswith("promote-") and e.name.endswith(".json")),
+                        key=lambda e: e.name,
+                    )
+            except OSError as error:
+                result.errors.append(f"{promote_dir}: {error}")
+                return
+            for rec_entry in rec_entries:
+                rec_path = Path(rec_entry.path)
+                stem_sha = rec_path.stem.removeprefix("promote-")
+                if rec_entry.is_symlink():
+                    if stem_sha:
+                        active_prefixes.add(stem_sha[:10])
+                    continue
+                try:
+                    text = rec_path.read_text(encoding="utf-8")
+                    rec_mtime = rec_path.stat().st_mtime
+                except OSError as error:
+                    result.errors.append(f"{rec_path}: {error}")
+                    return
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = None
+                if not isinstance(parsed, dict):
+                    if stem_sha:
+                        active_prefixes.add(stem_sha[:10])
+                    continue
+                raw = cast(dict[str, Any], parsed)
+                if raw.get("status") == "completed":
+                    continue
+                raw_sha = raw.get("sha")
+                sha_str = raw_sha if isinstance(raw_sha, str) and raw_sha else stem_sha
+                prefix = sha_str[:10] if sha_str else ""
+                if prefix and prefix in held_prefixes:
+                    raw_wt = raw.get("worktree")
+                    if isinstance(raw_wt, str) and raw_wt:
+                        active_paths.add(os.path.realpath(raw_wt))
+                    continue
+                superseded = bool(sha_str) and any(
+                    git_ok(self._root, "merge-base", "--is-ancestor", sha_str, head)
+                    for head in promoted_heads
+                )
+                record_ts = _promote_record_timestamp(raw, rec_mtime)
+                expired = (now_ts - record_ts) > RELEASE_WORKTREE_MAX_AGE_SECONDS
+                if superseded or expired:
+                    continue
+                if prefix:
+                    active_prefixes.add(prefix)
+                raw_wt = raw.get("worktree")
+                if isinstance(raw_wt, str) and raw_wt:
+                    active_paths.add(os.path.realpath(raw_wt))
         try:
             with os.scandir(wt_dir) as it:
                 entries = sorted(it, key=lambda e: e.name)
@@ -720,6 +799,20 @@ def _record_scratch_reals(records: list[state.Record]) -> set[str]:
             with contextlib.suppress(OSError):
                 found.add(os.path.realpath(path))
     return found
+
+
+def _promote_record_timestamp(raw: dict[str, Any], fallback_mtime: float) -> float:
+    for key in ("updated", "started"):
+        val = raw.get(key)
+        if isinstance(val, str) and val:
+            try:
+                parsed = datetime.datetime.fromisoformat(val)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=datetime.UTC)
+                return parsed.timestamp()
+            except ValueError:
+                continue
+    return fallback_mtime
 
 
 def _lock_held(lock_path: Path) -> bool:

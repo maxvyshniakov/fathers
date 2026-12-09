@@ -369,7 +369,20 @@ def release_worktree(store: state.Store, common: str, sha: str) -> str:
     return os.path.realpath(target)
 
 
-def remove_release_worktree(store: state.Store, common: str, sha: str) -> bool:
+def _safe_getcwd() -> str | None:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def remove_release_worktree(
+    store: state.Store,
+    common: str,
+    sha: str,
+    *,
+    caller_cwd: str | None = None,
+) -> bool:
     """Remove the durable release worktree for `sha` under `<state_dir>/worktrees/`, pruning its Git
     worktree admin entry. Returns True when a worktree or admin entry was removed."""
     main = main_checkout(common)
@@ -379,6 +392,16 @@ def remove_release_worktree(store: state.Store, common: str, sha: str) -> bool:
     if target.is_symlink():
         raise LaneError(f"{target} is a symbolic link; refuse to remove release worktree")
     path = os.path.realpath(target)
+    for check_cwd in (caller_cwd, _safe_getcwd()):
+        if not check_cwd:
+            continue
+        cwd_real = os.path.realpath(check_cwd)
+        if cwd_real == path or cwd_real.startswith(path + os.sep):
+            print(
+                f"lane: warning: keeping release worktree {path} because caller cwd is inside it",
+                file=sys.stderr,
+            )
+            return False
     listed = worktree_list(main)
     entry = next(
         (w for w in listed[1:] if w["path"] == path or os.path.realpath(w.get("listed", w["path"])) == path),

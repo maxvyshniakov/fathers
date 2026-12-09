@@ -58,6 +58,7 @@ from .gitops import (
     common_dir,
     git,
     git_ok,
+    main_checkout,
     move_branch,
     normalize_tmpdir,
     tracking,
@@ -753,7 +754,7 @@ def step_prune_landed(run: PromoteRun) -> None:
 
 def step_after_promote(run: PromoteRun) -> None:
     after_promote(run.cwd, run.sha, run.store.project)
-    for message in review.start_audit_reviews(run.store, run.cwd, run.exempt_lanes):
+    for message in review.start_audit_reviews(run.store, main_checkout(run.common), run.exempt_lanes):
         print(f"lane: {message}", flush=True)
 
 
@@ -765,7 +766,7 @@ def step_release_comments(run: PromoteRun) -> None:
 
 def step_overall_review(run: PromoteRun) -> None:
     if run.ship and run.ship_base:
-        message = review.start_overall_review(run.store, run.cwd, run.sha, run.ship_base)
+        message = review.start_overall_review(run.store, main_checkout(run.common), run.sha, run.ship_base)
         print(f"lane: {message}")
         run.step_evidence["overall_review"] = {"ship_base": run.ship_base, "message": message}
 
@@ -851,6 +852,7 @@ def promote_sha(run: PromoteRun) -> int:
                 f"promote refused: an unfinished --ship promote of {run.sha[:10]} already pushed{base_note}; "
                 f"finish it with {run.store.prog} promote {run.sha[:10]} --ship"
             )
+        orig_cwd = run.cwd
         deploy_steps = {f"deploy:{step.name}" for step in run.store.project.deploy}
         promote_record: dict[str, Any]
         if existing is not None and _can_resume(existing, run):
@@ -866,8 +868,19 @@ def promote_sha(run: PromoteRun) -> int:
                 run.pushed = True
             if promote_record.get("exempt_lanes"):
                 run.exempt_lanes = list(promote_record["exempt_lanes"])
-            if run.use_worktree or promote_record.get("worktree"):
-                run.worktree = worktrees.release_worktree(run.store, run.common, run.sha)
+            wants_worktree = run.use_worktree or bool(promote_record.get("worktree"))
+            if wants_worktree:
+                planned_wt = os.path.realpath(run.store.release_worktree_path(run.sha))
+                promote_record["worktree"] = planned_wt
+            run.record = promote_record
+            _save_promote_record(run)
+            if wants_worktree:
+                try:
+                    run.worktree = worktrees.release_worktree(run.store, run.common, run.sha)
+                except BaseException:
+                    promote_record.update(status="failed", updated=journal.now())
+                    _save_promote_record(run)
+                    raise
                 promote_record["worktree"] = run.worktree
                 run.cwd = run.worktree
             recorded_steps: dict[str, dict[str, Any]] = promote_record["steps"]
@@ -889,9 +902,7 @@ def promote_sha(run: PromoteRun) -> int:
                 and existing.get("pushed")
             ):
                 run.ship_base = existing["ship_base"]
-            if run.use_worktree:
-                run.worktree = worktrees.release_worktree(run.store, run.common, run.sha)
-                run.cwd = run.worktree
+            planned_wt = os.path.realpath(run.store.release_worktree_path(run.sha)) if run.use_worktree else None
             now = journal.now()
             promote_record = {
                 "version": PROMOTE_RECORD_VERSION,
@@ -903,7 +914,7 @@ def promote_sha(run: PromoteRun) -> int:
                 "install": run.install,
                 "deploy": run.deploy,
                 "ship_base": run.ship_base,
-                **({"worktree": run.worktree} if run.worktree is not None else {}),
+                **({"worktree": planned_wt} if planned_wt is not None else {}),
                 "pushed": run.pushed,
                 "status": "running",
                 "started": now,
@@ -912,6 +923,17 @@ def promote_sha(run: PromoteRun) -> int:
                 "steps": {},
                 "exempt_lanes": [],
             }
+            run.record = promote_record
+            _save_promote_record(run)
+            if run.use_worktree:
+                try:
+                    run.worktree = worktrees.release_worktree(run.store, run.common, run.sha)
+                except BaseException:
+                    promote_record.update(status="failed", updated=journal.now())
+                    _save_promote_record(run)
+                    raise
+                promote_record["worktree"] = run.worktree
+                run.cwd = run.worktree
             start_index = 0
         if run.worktree is not None:
             print(f"lane: release worktree {run.worktree}", flush=True)
@@ -952,7 +974,14 @@ def promote_sha(run: PromoteRun) -> int:
             promote_record.update(status="completed", finished=finished, updated=finished)
             _save_promote_record(run)
             if run.worktree is not None or promote_record.get("worktree"):
-                worktrees.remove_release_worktree(run.store, run.common, run.sha)
+                try:
+                    worktrees.remove_release_worktree(run.store, run.common, run.sha, caller_cwd=orig_cwd)
+                except (OSError, LaneError) as error:
+                    print(
+                        f"lane: warning: could not remove release worktree for {run.sha[:10]} ({error}); "
+                        f"run `{run.store.prog} gc` to clean it up",
+                        file=sys.stderr,
+                    )
         else:
             promote_record.update(status="failed", updated=journal.now())
             _save_promote_record(run)

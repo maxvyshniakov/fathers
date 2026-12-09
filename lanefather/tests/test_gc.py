@@ -1100,3 +1100,107 @@ class T3WorktreeGcTests(GcCase):
         self.assertTrue(wt_active.is_dir(), "unfinished promote release worktree must be spared")
         self.assertTrue(sym.is_symlink(), "symlink must never be followed or deleted")
         self.assertTrue((outside / "keep.txt").is_file())
+
+    def test_gc_sweeps_superseded_and_expired_failed_release_worktrees(self):
+        import datetime
+
+        from lanefather import config, state, worktrees
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        # Superseded SHA: already on main (promoted branch).
+        sha_superseded = self.git(self.repo, "rev-parse", "main")
+        # Expired SHA: on integration, not promoted, but record is 10 days old.
+        sha_expired = self.commit(self.integration, {"lib/gc-rel-expired.txt": "old\n"}, "rel expired")
+
+        wt_superseded = Path(worktrees.release_worktree(store, common, sha_superseded))
+        wt_expired = Path(worktrees.release_worktree(store, common, sha_expired))
+
+        store.promote_dir.mkdir(parents=True, exist_ok=True)
+        now_iso = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store.promote_run_path(sha_superseded).write_text(
+            json.dumps({
+                "version": 1,
+                "sha": sha_superseded,
+                "status": "failed",
+                "worktree": str(wt_superseded),
+                "updated": now_iso,
+            }),
+            encoding="utf-8",
+        )
+        store.promote_run_path(sha_expired).write_text(
+            json.dumps({
+                "version": 1,
+                "sha": sha_expired,
+                "status": "failed",
+                "worktree": str(wt_expired),
+                "updated": old_iso,
+            }),
+            encoding="utf-8",
+        )
+
+        report = self.collect()
+        removed_paths = {item["path"] for item in report["removed"] if item["kind"] == "release_worktree"}
+        self.assertEqual(removed_paths, {str(wt_superseded.resolve()), str(wt_expired.resolve())})
+        self.assertFalse(wt_superseded.exists())
+        self.assertFalse(wt_expired.exists())
+
+    def test_gc_spares_release_worktree_with_held_promote_lock(self):
+        import fcntl
+
+        from lanefather import config, state, worktrees
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        sha_locked = self.git(self.repo, "rev-parse", "main")
+        wt_locked = Path(worktrees.release_worktree(store, common, sha_locked))
+        # No promote record exists yet (simulating startup race), only the held .promote-<sha>.lock.
+        lock_path = store.directory / f".promote-{sha_locked}.lock"
+        with open(lock_path, "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                report = self.collect()
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        removed_paths = {item["path"] for item in report["removed"] if item["kind"] == "release_worktree"}
+        self.assertNotIn(str(wt_locked.resolve()), removed_paths)
+        self.assertTrue(wt_locked.is_dir())
+
+    def test_gc_fails_closed_when_promote_dir_is_symlink_or_unreadable(self):
+        from unittest import mock
+
+        from lanefather import config, gc, state, worktrees
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        sha_keep = self.commit(self.integration, {"lib/gc-rel-fc.txt": "fc\n"}, "rel fail closed")
+        wt_keep = Path(worktrees.release_worktree(store, common, sha_keep))
+
+        # 1. promote_dir is a symlink -> skip release worktree sweep entirely.
+        real_target = self.tmp / "sym-promote-dir"
+        real_target.mkdir()
+        os.symlink(real_target, store.promote_dir)
+        try:
+            report_sym = self.collect()
+            self.assertTrue(wt_keep.is_dir(), "symlink promote_dir must fail closed and spare release worktrees")
+            self.assertTrue(any(k["path"] == str(store.promote_dir) for k in report_sym["kept"]))
+        finally:
+            store.promote_dir.unlink()
+
+        # 2. promote_dir raises OSError when scanned -> fail closed and spare release worktrees.
+        store.promote_dir.mkdir(parents=True, exist_ok=True)
+        real_scandir = os.scandir
+
+        def _failing_scandir(path: Any = "."):
+            if Path(path) == store.promote_dir:
+                raise PermissionError("unreadable promote dir")
+            return real_scandir(path)
+
+        with (
+            mock.patch.dict(os.environ, self.env, clear=False),
+            mock.patch("lanefather.gc.os.scandir", side_effect=_failing_scandir),
+        ):
+            report_err = gc.Project(str(self.repo), config.DEFAULT).run().as_dict()
+        self.assertTrue(wt_keep.is_dir(), "unreadable promote_dir must fail closed and spare release worktrees")
+        self.assertTrue(any("unreadable promote dir" in err for err in report_err["errors"]))

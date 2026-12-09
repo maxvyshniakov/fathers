@@ -756,7 +756,14 @@ def _is_review_gate_override(command_name: str, refusals: list[str]) -> bool:
     return False
 
 
-_REFUSAL_LANE_RE = re.compile(r"\blane\s+([A-Za-z0-9][A-Za-z0-9_-]*)(?=[\s:;,.]|$)")
+_REFUSAL_LANE_PREFIX_RE = re.compile(r"^lane\s+([A-Za-z0-9][A-Za-z0-9_-]*)(?=[\s:(]|$)")
+_REFUSAL_BATCH_LANE_RE = re.compile(r"^batch review\s+\S+\s+\(covering\s+([A-Za-z0-9][A-Za-z0-9_-]*)\):")
+
+
+def _refusal_lane_id(text: str) -> str | None:
+    stripped = text.strip()
+    match = _REFUSAL_LANE_PREFIX_RE.match(stripped) or _REFUSAL_BATCH_LANE_RE.match(stripped)
+    return match.group(1) if match else None
 
 
 def _override_category(raw_category: Any, reason: Any) -> str | None:
@@ -767,17 +774,44 @@ def _override_category(raw_category: Any, reason: Any) -> str | None:
     return journal.override_category(reason)
 
 
-def _backfilled_lanes(override_entries: list[dict[str, Any]]) -> set[str]:
+def _backfilled_lanes(
+    window_records: list[state.Record],
+    all_events: list[dict[str, Any]],
+) -> set[str]:
+    window_lane_ids = {
+        lane_id for record in window_records if (lane_id := _as_str(record.get("id"))) is not None
+    }
+    if not window_lane_ids:
+        return set()
     lanes: set[str] = set()
-    for item in override_entries:
-        if item.get("category") != "backfill":
+    for record in window_records:
+        lane_id = _as_str(record.get("id"))
+        raw_overrides = _as_list(record.get("overrides"))
+        if lane_id is None or not raw_overrides:
             continue
-        lane_id = _as_str(item.get("lane"))
-        if lane_id is not None:
-            lanes.add(lane_id)
+        for raw_entry in raw_overrides:
+            entry = _as_dict(raw_entry)
+            if entry is None:
+                continue
+            if _override_category(entry.get("category"), entry.get("reason")) == "backfill":
+                lanes.add(lane_id)
+                break
+    for ev in all_events:
+        if ev.get("kind") != "override":
             continue
-        for text in cast(list[str], item.get("refusals", [])):
-            for matched in _REFUSAL_LANE_RE.findall(text):
+        details = _as_dict(ev.get("details")) or {}
+        if _override_category(details.get("category"), details.get("reason")) != "backfill":
+            continue
+        subject = _as_dict(ev.get("subject")) or {}
+        sub_type = _as_str(subject.get("type"))
+        sub_id = _as_str(subject.get("id"))
+        if sub_type == "lane" and sub_id is not None:
+            if sub_id in window_lane_ids:
+                lanes.add(sub_id)
+            continue
+        for text in _refusal_strings(details.get("refusals")):
+            matched = _refusal_lane_id(text)
+            if matched is not None and matched in window_lane_ids:
                 lanes.add(matched)
     return lanes
 
@@ -1244,7 +1278,7 @@ def stats(store: state.Store, days: float | None = 7, lane: str | None = None) -
 
     slotfather_available, by_lease, by_run = slots.lease_history()
     override_entries = _collect_overrides(window_records, window_events, cutoff, lane)
-    backfilled = _backfilled_lanes(override_entries)
+    backfilled = _backfilled_lanes(window_records, all_events)
     lane_flow, lane_batches, promoted_lanes = _lane_flow_stats(
         store, window_records, all_events, lines, cutoff, slotfather_available, by_lease, by_run, backfilled
     )

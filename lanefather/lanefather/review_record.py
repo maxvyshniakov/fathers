@@ -704,14 +704,16 @@ def covering_delta(
         return None
     if not (git_ok(main, "cat-file", "-e", delta_tip) and git_ok(main, "cat-file", "-e", target_tip)):
         return None
+    actual_delta_tree = _git_read(main, "rev-parse", "--verify", "--quiet", f"{delta_tip}^{{tree}}")
     raw_delta_tree = delta.get("tree")
-    if "tree" in delta and (not isinstance(raw_delta_tree, str) or not raw_delta_tree):
-        return None
-    delta_tree = (
-        raw_delta_tree
-        if isinstance(raw_delta_tree, str) and raw_delta_tree
-        else _git_read(main, "rev-parse", "--verify", "--quiet", f"{delta_tip}^{{tree}}")
-    )
+    if "tree" in delta:
+        if not isinstance(raw_delta_tree, str) or not raw_delta_tree:
+            return None
+        if not actual_delta_tree or raw_delta_tree != actual_delta_tree:
+            return None
+        delta_tree = raw_delta_tree
+    else:
+        delta_tree = actual_delta_tree
     resolved_target_tree = target_tree or _git_read(main, "rev-parse", "--verify", "--quiet", f"{target_tip}^{{tree}}")
     if _is_tip_covered(main, delta_tip, delta_tree, target_tip, resolved_target_tree, set(), integration_heads):
         return delta
@@ -2448,6 +2450,22 @@ class ReviewRecord:
                                         f"--mark {number} fixed:{detail}: commit {fix_sha[:10]} has the same tree as "
                                         f"the delta-reviewed commit {ref_sha[:10]}; commit a real fix first"
                                     )
+                                if ref_sha == delta_tip:
+                                    mark_int_heads = integration_heads or (
+                                        _resolve_integration_heads(
+                                            main, record, landed_info=landed_info, target_tip=fix_sha
+                                        )
+                                        if record is not None
+                                        else []
+                                    )
+                                    if _is_tip_covered(
+                                        main, ref_sha, ref_tree, fix_sha, fix_tree, set(), mark_int_heads
+                                    ):
+                                        raise LaneError(
+                                            f"--mark {number} fixed:{detail}: commit {fix_sha[:10]} only adds clean "
+                                            f"integration merges on top of the delta-reviewed commit {ref_sha[:10]}; "
+                                            "commit a real fix first"
+                                        )
                         else:
                             if is_landed and (
                                 (target_tip and fix_sha == target_tip)

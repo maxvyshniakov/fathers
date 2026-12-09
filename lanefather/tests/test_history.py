@@ -1041,6 +1041,83 @@ class StatsMetricsTests(ScratchCase):
             self.assertEqual(report["overrides"]["total"], 1)
             self.assertEqual(report["overrides"]["backfill"], 1)
 
+    def test_backfilled_lanes_pre_cutoff_override_and_anchored_refusal_matching(self) -> None:
+        import datetime
+        import os
+        from unittest import mock
+
+        from lanefather import config, history, state
+
+        now = datetime.datetime.now(datetime.UTC)
+        old_base = now - datetime.timedelta(days=10)
+        recent_base = now - datetime.timedelta(hours=2)
+        state_dir = self.tmp / "bf-anchor-state"
+        state_dir.mkdir()
+        store = state.Store(config.DEFAULT, directory=state_dir)
+        events_path = self.tmp / "bf-anchor-events.jsonl"
+
+        # 1. Lane backfilled BEFORE the 7-day cutoff, promoted WITHIN the 7-day window.
+        (state_dir / "bf-old.json").write_text(json.dumps({
+            "id": "bf-old",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(old_base, 0),
+            "landed": {"at": self._iso(old_base, 10), "merge": "33330001"},
+            "promoted": {"at": self._iso(recent_base, 10), "sha": "44440001"},
+            "overrides": [{
+                "at": self._iso(old_base, 10),
+                "reason": "backfill: pre-cutoff historical lane",
+                "category": "backfill",
+                "refusals": ["no finished review"],
+            }],
+        }), encoding="utf-8")
+
+        # 2. Ordinary lane in window whose ID ("dg-12") appears mid-sentence in another lane's refusal finding title.
+        (state_dir / "dg-12.json").write_text(json.dumps({
+            "id": "dg-12",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(recent_base, 0),
+            "landed": {"at": self._iso(recent_base, 15), "merge": "33330002"},
+            "promoted": {"at": self._iso(recent_base, 20), "sha": "44440001"},
+            "overrides": [],
+        }), encoding="utf-8")
+
+        # Commit-scope backfill event naming phantom lane "ghost-99" at prefix and mentioning "fix lane dg-12" in title.
+        events_path.write_text(
+            json.dumps({
+                "time": self._iso(recent_base, 25),
+                "kind": "override",
+                "subject": {"type": "commit", "id": "44440001"},
+                "details": {
+                    "command": "promote",
+                    "reason": "backfill: legacy promote",
+                    "category": "backfill",
+                    "refusals": [
+                        "lane ghost-99 (dg-1): finding #1 P1: fix lane dg-12",
+                    ],
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(events_path)}),
+            mock.patch("lanefather.slots.command", return_value=None),
+        ):
+            report = history.stats(store, days=7)
+            # bf-old is tagged backfilled despite its pre-cutoff override; dg-12 is NOT falsely matched;
+            # phantom ghost-99 is NOT counted in health.backfilled_lanes.
+            self.assertEqual(report["outcomes"]["total"], 2)
+            self.assertEqual(report["outcomes"]["landed"], 1)
+            self.assertEqual(report["outcomes"]["backfilled"], 1)
+            self.assertEqual(report["health"]["backfilled_lanes"], 1)
+            self.assertEqual(report["lane_flow"]["lanes"], 1)
+            # Windowed override count only sees the in-window promote backfill event, not the 10-day-old lane override.
+            self.assertEqual(report["overrides"]["backfill"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

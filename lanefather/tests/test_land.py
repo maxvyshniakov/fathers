@@ -1183,6 +1183,101 @@ class PostMergePlanReuseTests(LaneCase):
         ledger_text = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
         self.assertNotIn("override ", ledger_text)
 
+    def test_land_refuses_covering_delta_with_unmarked_blocking_partial_evidence_or_bad_tree(self) -> None:
+        """fathers#304: covering_delta never short-circuits past unmarked blocking findings, PartialEvidence,
+        or a mismatched delta['tree']."""
+        # 1. Unmarked blocking P1 in finished delta -> refused even after clean integration merge.
+        wt_unmarked = self.created("dm-blk", "lib/**")
+        p1 = self.commit(wt_unmarked, {"lib/blk.txt": "p1\n"}, "primary")
+        p1_tree = self.git(wt_unmarked, "rev-parse", f"{p1}^{{tree}}")
+        d1 = self.commit(wt_unmarked, {"lib/blk.txt": "p1\nd1\n"}, "delta")
+        d1_tree = self.git(wt_unmarked, "rev-parse", f"{d1}^{{tree}}")
+        (self.state / "dm-blk.review.json").write_text(json.dumps({
+            "kind": "lane",
+            "status": "finished",
+            "pre_land": True,
+            "tip": p1,
+            "tree": p1_tree,
+            "reviewer": "claude-fable",
+            "findings": [],
+            "delta": {
+                "kind": "delta",
+                "status": "finished",
+                "base": p1,
+                "tip": d1,
+                "tree": d1_tree,
+                "reviewer": "claude-fable",
+                "findings": [{"n": 1, "severity": "P1", "title": "blocking delta bug", "file": "lib/blk.txt"}],
+            },
+        }), encoding="utf-8")
+        self.commit(self.integration, {"docs/blk-other.md": "o\n"}, "other")
+        self.git(wt_unmarked, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+        self.lane("check", "dm-blk")
+        out_blk = self.lane("land", "dm-blk", ok=False)
+        self.assertIn("unmarked", out_blk.lower())
+
+        # 2. PartialEvidence finished delta -> refused.
+        wt_pe = self.created("dm-pe", "native/**")
+        p2 = self.commit(wt_pe, {"native/pe.txt": "p2\n"}, "primary2")
+        p2_tree = self.git(wt_pe, "rev-parse", f"{p2}^{{tree}}")
+        d2 = self.commit(wt_pe, {"native/pe.txt": "p2\nd2\n"}, "delta2")
+        d2_tree = self.git(wt_pe, "rev-parse", f"{d2}^{{tree}}")
+        (self.state / "dm-pe.review.json").write_text(json.dumps({
+            "kind": "lane",
+            "status": "finished",
+            "pre_land": True,
+            "tip": p2,
+            "tree": p2_tree,
+            "reviewer": "claude-fable",
+            "findings": [],
+            "delta": {
+                "kind": "delta",
+                "status": "finished",
+                "base": p2,
+                "tip": d2,
+                "tree": d2_tree,
+                "reviewer": "claude-fable",
+                "recovered": True,
+                "complete": False,
+                "incomplete_reasons": ["missing historical proof"],
+                "findings": [],
+            },
+        }), encoding="utf-8")
+        self.commit(self.integration, {"docs/pe-other.md": "o2\n"}, "other2")
+        self.git(wt_pe, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+        self.lane("check", "dm-pe")
+        out_pe = self.lane("land", "dm-pe", ok=False)
+        self.assertIn("incomplete", out_pe.lower())
+
+        # 3. Mismatched delta["tree"] -> covering_delta rejects it, so land refuses as unreviewed.
+        wt_badtree = self.created("dm-badtree", "web/**")
+        p3 = self.commit(wt_badtree, {"web/bt.txt": "p3\n"}, "primary3")
+        p3_tree = self.git(wt_badtree, "rev-parse", f"{p3}^{{tree}}")
+        d3 = self.commit(wt_badtree, {"web/bt.txt": "p3\nd3\n"}, "delta3")
+        (self.state / "dm-badtree.review.json").write_text(json.dumps({
+            "kind": "lane",
+            "status": "finished",
+            "pre_land": True,
+            "tip": p3,
+            "tree": p3_tree,
+            "reviewer": "claude-fable",
+            "findings": [],
+            "delta": {
+                "kind": "delta",
+                "status": "finished",
+                "base": p3,
+                "tip": d3,
+                "tree": p3_tree,  # mismatched: points to primary tree instead of delta_tip^{tree}
+                "reviewer": "claude-fable",
+                "findings": [],
+            },
+        }), encoding="utf-8")
+        self.commit(self.integration, {"docs/bt-other.md": "o3\n"}, "other3")
+        self.git(wt_badtree, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+        self.lane("check", "dm-badtree")
+        out_bt = self.lane("land", "dm-badtree", ok=False)
+        self.assertIn("unreviewed", out_bt.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

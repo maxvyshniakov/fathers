@@ -2979,7 +2979,89 @@ def pre_land_review_problem(
         main=main,
         integration_heads=[int_head] if int_head else (),
     )
-    if covering is not None and covering.get("status") == review_record.ReceiptPhase.FINISHED.value:
+    if covering is not None:
+        delta_verdict = review_record.derive_verdict(
+            covering, panel_required=store.project.review_panel_required
+        )
+        if isinstance(delta_verdict, review_record.PartialPanel):
+            missing_list = ", ".join(delta_verdict.missing_members)
+            return (
+                f"lane {lane_id}'s delta review is incomplete (missing panel members: {missing_list}); "
+                f"rerun {prog} review {lane_id} --force-reason <why>"
+            )
+        if isinstance(delta_verdict, review_record.PartialEvidence):
+            reasons_text = "; ".join(delta_verdict.reasons)
+            return (
+                f"lane {lane_id}'s delta review evidence is incomplete ({reasons_text}); "
+                f"rerun {prog} review {lane_id} --force-reason <why>"
+            )
+        if not isinstance(delta_verdict, (review_record.Complete, review_record.Unmarked)):
+            return (
+                f"lane {lane_id}'s delta review is not complete ({type(delta_verdict).__name__}); "
+                f"rerun {prog} review {lane_id} --force-reason <why>"
+            )
+        if isinstance(delta_verdict, review_record.Unmarked):
+            blocks = store.project.review_blocks
+            blocking = [
+                f for f in delta_verdict.unmarked
+                if review_class.blocks_gate(f.get("severity", "P2"), blocks)
+            ]
+            if blocking:
+                nums = ", ".join(f"#{f['n']}" for f in blocking)
+                shown_blocks = (
+                    tuple(dict.fromkeys(("P0", *blocks)))
+                    if any(f.get("severity") == "P0" for f in blocking)
+                    else blocks
+                )
+                return (
+                    f"lane {lane_id}'s delta review has unmarked {'/'.join(shown_blocks)} findings ({nums}): "
+                    f"mark each first ({review_record.mark_help(lane_id, prog=prog)})"
+                )
+        raw_delta_tip = covering.get("tip")
+        delta_tip = raw_delta_tip if isinstance(raw_delta_tip, str) else ""
+        raw_delta_tree = covering.get("tree")
+        delta_tree = (
+            raw_delta_tree
+            if isinstance(raw_delta_tree, str) and raw_delta_tree
+            else (
+                git(main, "rev-parse", "--verify", "--quiet", f"{delta_tip}^{{tree}}", check=False)
+                if delta_tip
+                else ""
+            )
+        )
+        delta_fixed_shas: set[str] = set()
+        for finding in delta_verdict.findings:
+            raw_mark: Any = finding.get("mark")
+            if not isinstance(raw_mark, dict):
+                continue
+            mark = cast(dict[str, Any], raw_mark)
+            if mark.get("kind") != "fixed":
+                continue
+            merge_sha: Any = mark.get("merge")
+            if not isinstance(merge_sha, str) or not review_record.OID_RE.fullmatch(merge_sha):
+                return (
+                    f"lane {lane_id}'s delta review finding #{finding.get('n')} has an invalid fixed commit SHA; "
+                    f"re-mark it or rerun {prog} review {lane_id} --force-reason <why>"
+                )
+            delta_fixed_shas.add(merge_sha)
+        for fix_sha in sorted(delta_fixed_shas):
+            if not git_ok(main, "merge-base", "--is-ancestor", fix_sha, tip):
+                return (
+                    f"lane {lane_id} tip {tip[:10]} does not contain fix commit {fix_sha[:10]} from delta review; "
+                    f"restore the fix or rerun {prog} review {lane_id} --force-reason <why>"
+                )
+        if fixed_shas and reviewed_tree and delta_tree and delta_tree == reviewed_tree:
+            return (
+                f"lane {lane_id} delta-reviewed tree at {delta_tip[:10]} matches the unfixed pre-land reviewed commit "
+                f"{reviewed_tip[:10]} despite findings marked fixed; commit the fix or rerun "
+                f"{prog} review {lane_id} --force-reason <why>"
+            )
+        if delta_fixed_shas and (tip == delta_tip or (delta_tree and tree == delta_tree)):
+            return (
+                f"lane {lane_id} tree at {tip[:10]} matches the unfixed delta-reviewed commit "
+                f"{delta_tip[:10]} despite delta findings marked fixed; commit the fix or rerun "
+                f"{prog} review {lane_id} --force-reason <why>"
+            )
         return None
     visited: set[str] = set()
     queue: list[str] = [tip]

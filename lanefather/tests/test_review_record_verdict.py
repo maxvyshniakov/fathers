@@ -390,3 +390,42 @@ class DeltaMergeCoverageTests(LaneCase):
         store = state.Store(config.DEFAULT, directory=self.state)
         rev = review_record.ReviewRecord.load(store, "dm-badtip", record=self.record("dm-badtip"))
         self.assertIsInstance(rev.verdict, review_record.Stale)
+
+    def test_covering_delta_rejects_mismatched_delta_tree(self) -> None:
+        from lanefather import config, review_record, state
+
+        worktree, primary_tip, _delta_tip = self._setup_delta_lane("dm-badtree")
+        primary_tree = self.git(worktree, "rev-parse", f"{primary_tip}^{{tree}}")
+        receipt_path = self.state / "dm-badtree.review.json"
+        raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+        raw["delta"]["tree"] = primary_tree
+        receipt_path.write_text(json.dumps(raw), encoding="utf-8")
+
+        self.commit(self.integration, {"docs/bt.md": "bt\n"}, "bt integration commit")
+        self.git(worktree, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        rev = review_record.ReviewRecord.load(store, "dm-badtree", record=self.record("dm-badtree"))
+        self.assertIsInstance(rev.verdict, review_record.Stale)
+
+    def test_mark_delta_finding_fixed_refuses_clean_integration_merge(self) -> None:
+        from lanefather import config, review_record, state
+        from lanefather.errors import LaneError
+
+        worktree, _primary_tip, _delta_tip = self._setup_delta_lane(
+            "dm-fix-merge",
+            delta_findings=[{"n": 1, "severity": "P1", "title": "delta bug", "file": "lib/api.txt"}],
+        )
+        # Advance integration on an unrelated file and merge cleanly into the lane.
+        self.commit(self.integration, {"docs/unrelated-fix.md": "u\n"}, "unrelated integration commit")
+        self.git(worktree, "merge", "--no-ff", "-m", "Merge integrate/q", "integrate/q")
+        merge_sha = self.git(worktree, "rev-parse", "HEAD")
+
+        store = state.Store(config.DEFAULT, directory=self.state)
+        rec = self.record("dm-fix-merge")
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        with self.assertRaises(LaneError) as ctx:
+            review_record.ReviewRecord.mark_label(
+                store, "dm-fix-merge", common, [("1", f"fixed:{merge_sha}")], record=rec
+            )
+        self.assertIn("clean integration merges", str(ctx.exception))

@@ -993,6 +993,102 @@ class ReleaseWorktreeTests(LaneCase):
             with self.subTest(bad_worktree=bad_worktree), self.assertRaisesRegex(LaneError, "invalid or damaged"):
                 promote.load_promote_record(store, sha)
 
+    def test_promote_ship_worktree_spawns_reviews_in_main_checkout(self):
+        from lanefather import gitops, review
+
+        tip = self.landed("rel-ship-wt", {"lib/ship-wt.txt": "ship\n"})
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        expected_main = gitops.main_checkout(common)
+        seen_cwds: dict[str, str] = {}
+
+        def _fake_audit(_store: Any, cwd: str, _exempt: Any) -> list[str]:
+            seen_cwds["audit"] = cwd
+            return []
+
+        def _fake_overall(_store: Any, cwd: str, _sha: str, _ship_base: str) -> str:
+            seen_cwds["overall"] = cwd
+            return "started overall review"
+
+        with (
+            unittest.mock.patch.object(review, "start_audit_reviews", side_effect=_fake_audit),
+            unittest.mock.patch.object(review, "start_overall_review", side_effect=_fake_overall),
+        ):
+            code, stdout, stderr = run_in_process_streams(
+                ["promote", tip, "--ship", "--no-push", "--wait", "0", "--worktree", "--json"],
+                self.integration,
+                self.env,
+            )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(seen_cwds.get("audit"), expected_main)
+        self.assertEqual(seen_cwds.get("overall"), expected_main)
+        self.assertTrue(pathlib.Path(expected_main).is_dir())
+        self.assertFalse(pathlib.Path(payload["worktree"]).exists())
+
+    def test_remove_release_worktree_skips_when_caller_cwd_is_inside(self):
+        from lanefather import config, state, worktrees
+
+        tip = self.landed("rel-cwd-guard", {"lib/cwd-guard.txt": "x\n"})
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        store = state.Store(config.DEFAULT, directory=self.state)
+        wt_path = worktrees.release_worktree(store, common, tip)
+        self.assertTrue(pathlib.Path(wt_path).is_dir())
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            removed = worktrees.remove_release_worktree(store, common, tip, caller_cwd=wt_path)
+        self.assertFalse(removed)
+        self.assertTrue(pathlib.Path(wt_path).is_dir())
+        self.assertIn("warning", stderr_buf.getvalue().lower())
+
+        # Cleanup outside the worktree succeeds.
+        self.assertTrue(worktrees.remove_release_worktree(store, common, tip, caller_cwd=str(self.repo)))
+        self.assertFalse(pathlib.Path(wt_path).exists())
+
+    def test_promote_worktree_persists_running_record_before_creating_worktree(self):
+        from lanefather import worktrees
+
+        tip = self.landed("rel-order", {"lib/rel-order.txt": "o\n"})
+        expected_wt = str((self.state / "worktrees" / f"release-{tip[:10]}").resolve())
+        record_path = self.state / "promote" / f"promote-{tip}.json"
+        observed: dict[str, Any] = {}
+        real_release_wt = worktrees.release_worktree
+
+        def _spy_release_wt(store: Any, common: str, sha: str) -> str:
+            observed["exists_before"] = record_path.is_file()
+            if record_path.is_file():
+                observed["record_before"] = json.loads(record_path.read_text(encoding="utf-8"))
+            return real_release_wt(store, common, sha)
+
+        with unittest.mock.patch.object(worktrees, "release_worktree", side_effect=_spy_release_wt):
+            code, stdout, stderr = run_in_process_streams(
+                ["promote", tip, "--no-push", "--wait", "0", "--worktree", "--json"],
+                self.integration,
+                self.env,
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(observed.get("exists_before"))
+        self.assertEqual(observed["record_before"]["status"], "running")
+        self.assertEqual(observed["record_before"]["worktree"], expected_wt)
+        self.assertEqual(json.loads(stdout)["status"], "completed")
+
+    def test_promote_worktree_cleanup_error_still_emits_json_and_exits_zero(self):
+        from lanefather import worktrees
+
+        tip = self.landed("rel-cleanup-err", {"lib/rel-cleanup-err.txt": "c\n"})
+        with unittest.mock.patch.object(worktrees, "remove_release_worktree", side_effect=OSError("device busy")):
+            code, stdout, stderr = run_in_process_streams(
+                ["promote", tip, "--no-push", "--wait", "0", "--worktree", "--json"],
+                self.integration,
+                self.env,
+            )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertIn("could not remove release worktree", stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
