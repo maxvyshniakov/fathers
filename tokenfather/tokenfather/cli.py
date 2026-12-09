@@ -13,9 +13,9 @@ from fathers_common.errors import FAILED, Refused, Usage, refuse, say
 
 from . import __version__, events
 from . import changelog as _changelog
-from .adapters.t3 import load_t3_session_aliases
+from .adapters.t3 import load_t3_lane_context
 from .attribution import LaneIndex, discover_lane_dirs, load_lanes
-from .pricing import load_pricing
+from .pricing import load_pricing, load_provider_cache_policies
 from .report import build_report, build_status, format_report, format_status
 from .store import RollupStore
 
@@ -147,14 +147,24 @@ def cmd_report(args: Any) -> int:
     if args.until is not None and parse_timestamp(args.until) is None:
         raise Usage(f"invalid --until timestamp: {args.until!r}", "report")
     store = RollupStore(Path(args.state_dir) if args.state_dir else None)
+    models_path = Path(args.models) if args.models else None
     if not args.no_collect:
-        store.collect()
+        store.collect(models_path=models_path)
+    t3_aliases, t3_coordinators = load_t3_lane_context()
     lane_index = LaneIndex(
         load_lanes(discover_lane_dirs()),
-        session_aliases=load_t3_session_aliases(),
+        session_aliases=t3_aliases,
+        coordinator_sessions=t3_coordinators,
     )
-    records = store.read_records(since=args.since, until=args.until, project=args.project, lane_index=lane_index)
-    pricing = load_pricing(Path(args.models) if args.models else None)
+    cache_policies = load_provider_cache_policies(models_path)
+    records = store.read_records(
+        since=args.since,
+        until=args.until,
+        project=args.project,
+        lane_index=lane_index,
+        cache_policies=cache_policies,
+    )
+    pricing = load_pricing(models_path)
     rep = build_report(
         records,
         pricing,
@@ -172,11 +182,13 @@ def cmd_report(args: Any) -> int:
 
 def cmd_status(args: Any) -> int:
     store = RollupStore(Path(args.state_dir) if args.state_dir else None)
+    t3_aliases, t3_coordinators = load_t3_lane_context()
     lane_index = LaneIndex(
         load_lanes(discover_lane_dirs()),
-        session_aliases=load_t3_session_aliases(),
+        session_aliases=t3_aliases,
+        coordinator_sessions=t3_coordinators,
     )
-    records = store.read_records(lane_index=lane_index)
+    records = store.read_records(lane_index=lane_index, cache_policies=load_provider_cache_policies())
     pricing = load_pricing()
     snapshot = build_status(records, pricing, lane_index=lane_index)
     if args.json:

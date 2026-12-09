@@ -21,15 +21,21 @@ from ..schema import (
     classify_tools,
     detect_cache_miss,
     extract_task_role,
+    extract_task_role_from_title,
     format_timestamp,
     nonneg_int,
+    normalize_task_role,
     parse_timestamp,
     valid_daily_row,
 )
 from .t3 import (
+    PROMPT_WORKTREE_HEADER_RE,
     SUBAGENT_HEADER_RE,
     T3ThreadInfo,
     T3WorkspaceIndex,
+    can_apply_prompt_worktree,
+    clean_extracted_path,
+    extract_prompt_worktree,
     infer_home_from_transcript,
     is_ignored_path,
     resolve_t3_db_path,
@@ -44,7 +50,7 @@ __all__ = [
 
 EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
 WORKSPACE_RE = re.compile(r"(?:Command Working Directory:\s*|Active Workspaces:\s*\n-\s*)(/\S+)")
-WORKTREE_HEADER_RE = re.compile(r"(?:^|\n)\s*Worktree:\s*(/\S+)")
+WORKTREE_HEADER_RE = PROMPT_WORKTREE_HEADER_RE
 GIT_C_RE = re.compile(r"""git\s+-C\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 CD_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"(/[^"]+)"|'(/[^']+)'|(/\S+))""")
 WORKTREE_PATH_RE = re.compile(r"^(.+/\.claude/worktrees/[^/]+)(?:/.*)?$")
@@ -153,8 +159,7 @@ def _is_ignored_path(path_str: str, *, home: Path | None = None) -> bool:
 
 
 def _clean_extracted_path(raw: str) -> str:
-    cleaned = raw.strip().strip("\"'`()[]{},;<>")
-    return cleaned.rstrip(".,;:")
+    return clean_extracted_path(raw)
 
 
 def _infer_repo_root(raw_path: str, cache: dict[str, str], *, home: Path | None = None) -> str:
@@ -220,20 +225,35 @@ def _first_str(*values: Any) -> str:
     return ""
 
 
-def _extract_text_workspace(content: str, *, home: Path | None = None) -> tuple[str, bool]:
+def _extract_text_workspace(
+    content: str,
+    *,
+    home: Path | None = None,
+    current_cwd: str = "",
+    allow_inline_worktree: bool = False,
+) -> tuple[str, bool]:
     """Return `(path, is_pinned)`: explicit `Worktree:` headers and worktree/review-checkout paths pin `explicit_cwd`;
     ambient `<user_information>` main checkouts update fallback `cwd` without shadowing per-turn `read_cwd`."""
+    ws_candidate = ""
+    ws = WORKSPACE_RE.search(content)
+    if ws:
+        cleaned_ws = _clean_extracted_path(ws.group(1))
+        if not _is_ignored_path(cleaned_ws, home=home):
+            ws_candidate = cleaned_ws
+    effective_cwd = current_cwd or ws_candidate
+
     wt = WORKTREE_HEADER_RE.search(content)
     if wt:
         candidate = _clean_extracted_path(wt.group(1))
-        if not _is_ignored_path(candidate, home=home):
+        if not _is_ignored_path(candidate, home=home) and can_apply_prompt_worktree(effective_cwd, candidate):
             return candidate, True
-    ws = WORKSPACE_RE.search(content)
-    if ws:
-        candidate = _clean_extracted_path(ws.group(1))
-        if not _is_ignored_path(candidate, home=home):
-            pinned = bool(WORKTREE_PATH_RE.match(candidate) or extract_review_checkout_root(candidate))
-            return candidate, pinned
+    if allow_inline_worktree:
+        inline_wt = extract_prompt_worktree(content, home=home)
+        if inline_wt and can_apply_prompt_worktree(effective_cwd, inline_wt):
+            return inline_wt, True
+    if ws_candidate:
+        pinned = bool(WORKTREE_PATH_RE.match(ws_candidate) or extract_review_checkout_root(ws_candidate))
+        return ws_candidate, pinned
     return "", False
 
 
@@ -327,9 +347,18 @@ class AntigravityAdapter:
         prev_time = parse_timestamp(prev_time_str) if prev_time_str else None
         raw_prev_model = cursor.get("prev_model")
         prev_model: str | None = raw_prev_model if isinstance(raw_prev_model, str) and raw_prev_model else None
+        raw_prev_effort = cursor.get("prev_effort")
+        prev_effort: str | None = raw_prev_effort if isinstance(raw_prev_effort, str) and raw_prev_effort else None
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
 
         effective_home = infer_home_from_transcript(path, self._home)
+        t3_worktree = (
+            t3_info.worktree_path
+            if t3_info is not None
+            and t3_info.worktree_path
+            and not _is_ignored_path(t3_info.worktree_path, home=effective_home)
+            else ""
+        )
         t3_workspace = (
             t3_info.workspace
             if t3_info is not None and not _is_ignored_path(t3_info.workspace, home=effective_home)
@@ -346,7 +375,9 @@ class AntigravityAdapter:
             meta_cwd = ""
         raw_explicit_cwd = cursor.get("explicit_cwd")
         explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
-        if not explicit_cwd and t3_workspace and (
+        if t3_worktree:
+            explicit_cwd = t3_worktree
+        elif not explicit_cwd and t3_workspace and (
             WORKTREE_PATH_RE.match(t3_workspace) or extract_review_checkout_root(t3_workspace)
         ):
             explicit_cwd = t3_workspace
@@ -379,6 +410,7 @@ class AntigravityAdapter:
         )
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
+        meta_task_role = normalize_task_role(meta.get("role"))
         raw_first_user = cursor.get("first_user_seen")
         first_user_seen = (
             raw_first_user
@@ -463,18 +495,35 @@ class AntigravityAdapter:
                     if full_obj is not None and isinstance(full_obj.get("content"), str):
                         content = full_obj["content"]
                 if isinstance(content, str):
-                    extracted_ws, is_pinned = _extract_text_workspace(content, home=effective_home)
-                    if extracted_ws:
-                        cwd = extracted_ws
-                        if is_pinned:
-                            explicit_cwd = extracted_ws
                     if t3_info is None and SUBAGENT_HEADER_RE.search(content):
                         agent_role = "subagent"
+                    is_first_subagent_user = (
+                        step_type == "USER_INPUT" and not first_user_seen and agent_role == "subagent"
+                    )
+                    if not t3_worktree:
+                        extracted_ws, is_pinned = _extract_text_workspace(
+                            content,
+                            home=effective_home,
+                            current_cwd=cwd,
+                            allow_inline_worktree=is_first_subagent_user and not explicit_cwd,
+                        )
+                        if extracted_ws:
+                            if is_pinned:
+                                if not explicit_cwd:
+                                    cwd = extracted_ws
+                                    explicit_cwd = extracted_ws
+                            else:
+                                cwd = extracted_ws
                     if step_type == "USER_INPUT" and not first_user_seen and content.strip():
                         first_user_seen = True
                         parsed_role = extract_task_role(content)
                         if parsed_role:
                             task_role = parsed_role
+                        elif not task_role:
+                            if agent_role == "subagent" and t3_info is not None and t3_info.title:
+                                task_role = extract_task_role_from_title(t3_info.title)
+                            if not task_role and meta_task_role:
+                                task_role = meta_task_role
                     if step_type == "SYSTEM_MESSAGE":
                         sys_exit = SYSTEM_COMMAND_EXIT_RE.match(content)
                         if sys_exit:
@@ -606,6 +655,11 @@ class AntigravityAdapter:
             if prev_time is not None:
                 gap_seconds = max(0.0, (moment - prev_time).total_seconds())
 
+            if not task_role and agent_role == "subagent" and t3_info is not None and t3_info.title:
+                task_role = extract_task_role_from_title(t3_info.title)
+            if not task_role and meta_task_role:
+                task_role = meta_task_role
+
             context_tokens = input_tokens + cache_read + cache_write
             miss, reason = detect_cache_miss(
                 is_first=is_first,
@@ -621,6 +675,8 @@ class AntigravityAdapter:
                 model=model,
                 compacted=compacted,
                 prefix_mutated=prefix_mutated,
+                prev_effort=prev_effort,
+                effort=effort,
                 policy=self.cache_policy,
             )
             compacted = False
@@ -668,12 +724,15 @@ class AntigravityAdapter:
             prev_context_tokens = context_tokens
             if model:
                 prev_model = model
+            if effort:
+                prev_effort = effort
             last_record_dict = records[-1].to_dict()
 
         cursor["seen_ids"] = seen_order[-5000:]
         cursor["line_offset"] = line_offset + len(lines)
         cursor["prev_time"] = prev_time_str
         cursor["prev_model"] = prev_model
+        cursor["prev_effort"] = prev_effort
         cursor["prev_context_tokens"] = prev_context_tokens
         cursor["compacted"] = compacted
         cursor["prefix_mutated"] = prefix_mutated

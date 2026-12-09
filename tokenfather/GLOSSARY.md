@@ -24,7 +24,7 @@ in the [fathers glossary](../GLOSSARY.md).
 - **Causal cache miss**: a non-first request with context over 30,000 tokens where uncached context
   (`input_tokens + cache_write_tokens`) exceeds 50% of context and prior context was not mostly served from cache
   (`cache_read_tokens < 80%` of prior context). Classified by cause (`cache_miss_reason`): `model_switch`, `compaction`,
-  `prefix_mutated`, `resume`, `wake_after_ttl`, or `unknown`.
+  `prefix_mutated`, `effort_change`, `resume`, `wake_after_ttl`, `implicit_eviction`, or `unknown`.
 - **Price weight**: relative per-token multiplier (`input`, `output`, `cache_read`, `cache_write_short`,
   `cache_write_long`, `cache_write_default`, scaled by `tier_multiplier`) loaded from `models.toml` (or built-in
   defaults) to compute comparable `weighted_units` across models and providers.
