@@ -48,6 +48,7 @@ __all__ = [
     "Swept",
     "Trend",
     "TruncatedDetails",
+    "WaitReply",
     "WaitingLong",
     "YieldAsked",
     "Yielded",
@@ -289,8 +290,25 @@ class _AdviseReplyBase(TypedDict):
 
 
 class AdviseReply(_AdviseReplyBase, total=False):
-    """`slotfather advise [--json]` response (version 1); `weight` is added by the CLI."""
+    """`slotfather advise [--json]` response (version 1); `weight` is added by the CLI (`source`:
+    `"declared"`, `"history"`, `"calibrated"`, or `"default"`)."""
     weight: dict[str, Any]
+
+
+class _WaitReplyBase(TypedDict):
+    v: int
+    ready: bool
+    matched: bool
+    waited: float
+    slots: int
+    held: int
+    waiting: int
+    available: int
+
+
+class WaitReply(_WaitReplyBase, total=False):
+    """`slotfather wait --json` response (version 1); `reason` is present on timeout (`ready: False`)."""
+    reason: str
 
 
 # events.jsonl contracts (Godfather shared event schema v1)

@@ -83,7 +83,9 @@ class SavedBytesTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         patcher = mock.patch.dict(os.environ, {"SLOTFATHER_DIR": str(self.dir), "SLOTFATHER_LEGACY_DIRS": "",
-                                               "SLOTFATHER_CORES": "12", "SLOTFATHER_MEMORY_GIB": "32"})
+                                               "SLOTFATHER_CORES": "12", "SLOTFATHER_MEMORY_GIB": "32",
+                                               "SLOTFATHER_CGROUP": "",
+                                               "SLOTFATHER_CGROUP_ROOT": str(self.dir / "no-cgroup")})
         patcher.start()
         self.addCleanup(patcher.stop)
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -131,6 +132,9 @@ DURATION_KNOBS = ("limit", "fallback", "interactive", "batch", "yield_after", "i
 
 
 WARN_REPEAT = 900  # seconds between a long waiter's repeated "waiting ..." lines once it has waited warn_wait
+
+
+PROGRESS_INTERVAL = 60.0  # seconds between repeated wait-progress updates when the wait reason changes (fathers#306)
 
 
 # Always saved; the rest only when not the default. `limit` left the base when its default went from 2700 to 0:
@@ -352,6 +356,26 @@ def number_setting(name: str, default: float) -> float:
         return float(setting(name) or default)
     except ValueError:
         return default
+
+
+def quiet() -> bool:
+    """Whether SLOTFATHER_QUIET suppresses routine wait-progress and advisory stderr output (fathers#306).
+    Truthy values: 1, true, yes, on (case-insensitive); falsy/unset (0, false, no, off, empty, or other): False."""
+    raw = (setting("QUIET") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def progress_interval() -> float:
+    """SLOTFATHER_PROGRESS_INTERVAL in seconds: minimum spacing between repeated wait-progress dumps (0: off).
+    Negative, non-finite, or non-numeric values fall back to PROGRESS_INTERVAL."""
+    raw = setting("PROGRESS_INTERVAL")
+    if raw is None or not raw.strip():
+        return PROGRESS_INTERVAL
+    try:
+        value = float(raw)
+    except ValueError:
+        return PROGRESS_INTERVAL
+    return value if math.isfinite(value) and value >= 0 else PROGRESS_INTERVAL
 
 
 

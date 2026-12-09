@@ -5,24 +5,35 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
+import math
 import os
 from pathlib import Path
 import signal
 import sys
 import threading
 import time
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from . import config as _config
 from . import entry as _entry
 from . import labels as _labels
 from . import leases as _leases
+from . import lineage as _lineage
 from . import process as _process
 from . import queue as _queue
 from . import settings as _settings
 from . import state as _state
 
 T = TypeVar("T")
+
+
+def _check_nonneg_finite(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _config.SlotError(f"{name} must be a non-negative finite number")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise _config.SlotError(f"{name} must be a non-negative finite number")
+    return result
 
 
 def read(path: Path) -> dict[str, Any]:
@@ -35,30 +46,38 @@ def read(path: Path) -> dict[str, Any]:
 
 def wait_until(ready: Callable[[], T | None], *, refresh: Callable[[], str | None] | None = None,
                deadline: float | None = None, between: Callable[[str | None], None] | None = None,
-               changed: Callable[[str | None], None] | None = None, back_off: bool = False,
+               changed: Callable[[str | None], bool | None] | None = None, back_off: bool = False,
                polling: tuple[float, float] | None = None) -> T | None:
     """Poll a readiness check. Queue refreshes grow apart while the reason stays the same. A waiter can report
-    or give up between checks. A deadline bounds pauses and returns None if it comes first."""
+    or give up between checks. A deadline bounds pauses, runs one final check at expiry, and returns None if the
+    condition is still unmet."""
     poll, poll_max = polling or _config.poll_settings()
-    said, interval, look, waiting = None, poll, 0.0, None
+    said: str | None = None
+    seen: str | None = None
+    interval, look, waiting = poll, 0.0, None
     while True:
         if refresh is not None and time.monotonic() >= look:
             waiting = refresh()
-            interval = min(interval * 1.5, poll_max) if back_off or waiting == said else poll
+            interval = min(interval * 1.5, poll_max) if back_off or waiting == seen else poll
+            seen = waiting
             look = time.monotonic() + interval
         found = ready()
         if found is not None:
             return found
         if deadline is not None and time.monotonic() >= deadline:
-            return None
+            if refresh is not None:
+                waiting = refresh()
+            return ready()
         if between is not None:
             between(waiting)
         if not back_off and waiting != said:
-            if changed is not None:
-                changed(waiting)
-            said = waiting
+            emitted = True if changed is None else changed(waiting) is not False
+            if emitted:
+                said = waiting
         now = time.monotonic()
         if deadline is not None and now >= deadline:
+            if refresh is not None:
+                waiting = refresh()
             return ready()  # another process could have granted the request while we reported its wait
         pause = poll if refresh is None else min(poll, max(0.0, look - now))
         time.sleep(pause if deadline is None else min(pause, deadline - now))
@@ -66,7 +85,7 @@ def wait_until(ready: Callable[[], T | None], *, refresh: Callable[[], str | Non
 
 def wait_held(path: Path, again: bool = False, deadline: float | None = None,
               between: Callable[[str | None], None] | None = None,
-              changed: Callable[[str | None], None] | None = None, *,
+              changed: Callable[[str | None], bool | None] | None = None, *,
               admit: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
               timeout_error: Callable[[str | None], _config.SlotTimeout] | None = None) -> dict[str, Any]:
     """Wait for the request to hold its slots. Queue refreshes grant and reap only with a trusted process table.
@@ -113,17 +132,20 @@ def held_again(path: Path) -> None:
     wait_held(path, again=True)
 
 
-def yield_now(path: Path, out: Any = sys.stderr) -> bool:
+def yield_now(path: Path, out: Any = sys.stderr, *, quiet: bool | None = None) -> bool:
     """Yields the held lease at `path` if it was asked to (leases.yield_lease()) and waits until it is held again:
     True then; False at once when nothing asked."""
     found = _leases.yield_lease(path)
     if found is None:
         return False
     entry, asker = found
-    print(f"slot: {entry.get('label')} yielded {entry['count']} slot(s) to {asker.get('label')}; it resumes when "
-          f"they are free", file=out, flush=True)
+    is_quiet = _config.quiet() if quiet is None else quiet
+    if not is_quiet:
+        print(f"slot: {entry.get('label')} yielded {entry['count']} slot(s) to {asker.get('label')}; it resumes when "
+              f"they are free", file=out, flush=True)
     held_again(path)
-    print(f"slot: {entry.get('label')} resumes with {entry['count']} slot(s)", file=out, flush=True)
+    if not is_quiet:
+        print(f"slot: {entry.get('label')} resumes with {entry['count']} slot(s)", file=out, flush=True)
     return True
 
 
@@ -154,13 +176,13 @@ class Lease:
         asked. Cheap (one stat and a small read); call it between steps."""
         return None if self.path is None or self.inherited else _state.asked(self.path)
 
-    def yield_slots(self, out: Any = sys.stderr) -> bool:
+    def yield_slots(self, out: Any = sys.stderr, *, quiet: bool | None = None) -> bool:
         """Yields the lease if it was asked to: back among the waiters, just behind the waiter that asked, until it is
         granted again; returns True then, False at once when nothing asked (or the asker no longer waits). Call it
         only between steps, with none of the lease's own work running."""
         if self.path is None or self.inherited:
             return False
-        return yield_now(self.path, out=out)
+        return yield_now(self.path, out=out, quiet=quiet)
 
     def release(self, *, left_reason: str | None = None) -> None:
         if self.path is not None and not self.inherited:
@@ -208,18 +230,25 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
             note: str = "", meta: dict[str, str] | None = None, yieldable: bool = False, *,
             priority: str | None = None, ticket: str | int | None = None,
             session: dict[str, Any] | None = None, naming: dict[str, str] | None = None,
-            max_count: int | None = None) -> Lease:
+            max_count: int | None = None, quiet: bool | None = None,
+            progress_interval: float | None = None) -> Lease:
     """Wait in the queue for `count` slots (at most the total); the lease is held by this process until released.
     Raises SlotTimeout, having left the queue, when `wait` seconds pass first. `note` follows the first word that
     the request waits. `meta` (key -> text) goes on the queue entry and the history line; a process that inherits
     a lease keeps that lease's metadata and adds none. A `yieldable` lease may be asked to yield for interactive
     waiters (see Lease.yield_slots(); the README's client protocol); it never is otherwise. `session` makes the
     lease a measurement session's (session.py): {"name", "idle", and "expect" where given}; a live request of the
-    same session name refuses it."""
+    same session name refuses it. With `quiet` (or SLOTFATHER_QUIET=1), routine wait-progress and grant lines are
+    suppressed on `out`; otherwise repeated reason-change dumps are bounded by `progress_interval` (default
+    SLOTFATHER_PROGRESS_INTERVAL / config.PROGRESS_INTERVAL; fathers#306)."""
     if count != "all" and (type(count) is not int or count < 1):
         raise _config.SlotError("count must be a positive integer or all")
     if max_count is not None and (count == "all" or type(max_count) is not int or max_count < int(count)):
         raise _config.SlotError("max_count must be an integer at least count")
+    if progress_interval is None:
+        interval = _config.progress_interval()
+    else:
+        interval = _check_nonneg_finite(progress_interval, "progress_interval")
     meta = _entry.checked_meta(meta)
     if priority is not None and priority not in _config.PRIORITIES:
         raise _config.SlotError(f"priority is one of {', '.join(_config.PRIORITIES)}")
@@ -247,7 +276,9 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
     previous_term = signal.signal(signal.SIGTERM, terminate) if main_thread else None
     queued = time.monotonic()
     warned: list[float] = []  # when it last said it waits long (WARN_REPEAT)
-    said: list[str | None] = [None]  # the reason it last said it waits for
+    said: list[str | None] = [None]  # the reason it last emitted
+    is_quiet = _config.quiet() if quiet is None else quiet
+    last_report: list[float] = []
 
     def timeout_error(waiting: str | None) -> _config.SlotTimeout:
         assert wait is not None  # a deadline exists only for a bounded wait
@@ -263,25 +294,35 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
                 report = _query.long_wait_report(directory, path)
                 if report:  # the client's own stderr, and queue.log (EVENTS): a long wait does not go unnoticed
                     line, facts = report
-                    print(f"slot: {line}", file=out, flush=True)
+                    if not is_quiet:
+                        print(f"slot: {line}", file=out, flush=True)
                     _leases.waiting_long(directory, path, read(path), line, facts)
 
-    def changed(waiting: str | None) -> None:
-        print(f"slot: {label} waits for {count} slot(s): {waiting or 'earlier requests first'}", file=out, flush=True)
+    def changed(waiting: str | None) -> bool:
+        if is_quiet:
+            said[0] = waiting or "earlier requests first"
+            return True
+        now_mono = time.monotonic()
+        if last_report and interval > 0 and now_mono - last_report[-1] < interval:
+            return False  # defer until interval elapses so a persistent reason change is never lost
+        first = said[0] is None
+        said[0] = waiting or "earlier requests first"
+        print(f"slot: {label} waits for {count} slot(s): {said[0]}", file=out, flush=True)
         from . import query as _query  # only a request that waits loads the views
         with contextlib.suppress(_config.ProcessTableError):  # a display must never cost the request its place
             for line in _query.status_lines(directory):
                 print(f"  {line}", file=out, flush=True)
-        if note and said[0] is None:
+        last_report.append(now_mono)
+        if note and first:
             print(f"slot: {note}", file=out, flush=True)
-        said[0] = waiting
+        return True
 
     try:
         current = wait_held(path, deadline=deadline, between=between, changed=changed, timeout_error=timeout_error)
         lease.held = True
         if isinstance(current.get("count"), int) and current["count"] >= 1:
             count = lease.count = current["count"]  # the capacity changed while it waited (plan())
-        if said[0]:
+        if last_report and not is_quiet:
             print(f"slot: granted {count} slot(s) to {label}", file=out, flush=True)
         return lease
     except BaseException as exc:
@@ -300,3 +341,158 @@ def acquire(count: int | str, label: str, command: str = "", out: Any = sys.stde
 
 def terminate(signum: int, _frame: Any) -> None:
     raise SystemExit(128 + signum)
+
+
+class WaitTimeout(_config.SlotTimeout):
+    """Raised by wait_for_queue() when the deadline passes before the condition is met; carries the JSON payload."""
+
+    def __init__(self, message: str, result: dict[str, Any]):
+        super().__init__(message)
+        self.result = result
+
+
+def _pid_matching_leases(snap: Any, pid: int, expected_start: str | None) -> list[tuple[str, str]]:
+    """Return `(lease_path, lease_id)` pairs in `snap.found`, `snap.reserved`, and `snap.legacy` that `pid`
+    belongs to, respecting `expected_start` so a recycled PID never matches."""
+    live_start = snap.table[pid][1] if pid in snap.table else None
+    if expected_start is not None and live_start is not None and live_start != expected_start:
+        return []
+    all_entries: list[tuple[Path, dict[str, Any], bool]] = [
+        *((path, entry, True) for path, entry in snap.found),
+        *((path, entry, True) for path, entry, _ in snap.reserved),
+        *((path, entry, False) for path, entry, _ in snap.legacy),
+    ]
+    if not all_entries:
+        return []
+    lease_specs = [
+        _process.Lease(str(path), entry.get("pid") if type(entry.get("pid")) is int else None, is_current)
+        for path, entry, is_current in all_entries
+    ]
+    parents = _lineage.parents_of(snap.table)
+    membership = _process.lease_membership(parents, lease_specs, [pid])
+    matched_indices = {idx for idx, _via in membership.leases.get(pid, [])}
+    matched: list[tuple[str, str]] = []
+    for idx, (path, entry, _is_current) in enumerate(all_entries):
+        direct = entry.get("pid") == pid
+        if idx not in matched_indices and not direct:
+            continue
+        if direct and expected_start is not None and entry.get("start") not in (None, expected_start):
+            continue
+        matched.append((str(path), _entry.lease_id(path.stem, entry)))
+    return matched
+
+
+def wait_for_queue(*, slots: int | str | None = None, pid: int | None = None, start: str | None = None,
+                   label: str | None = None, drain: bool = False, timeout: float | None = None,
+                   quiet: bool | None = None, out: Any = sys.stderr) -> dict[str, Any]:
+    """Block until a queue condition is met without polling `status` in a loop or spamming heartbeat lines
+    (fathers#306): `--pid PID [--start START]` (no live/legacy/reserved lease for that PID), `--label L` (no live
+    entry with `label` or `label_given` matching L), `--drain` (no held or waiting entries; includes an outer lease
+    when called nested), or `-n N|all` (at least N gated slots available, default 1). Raises WaitTimeout (a
+    SlotTimeout subclass carrying the JSON result payload) when `timeout` elapses first."""
+    from . import query as _query
+
+    if type(drain) is not bool:
+        raise _config.SlotError("drain must be a boolean")
+    modes = (slots is not None) + (pid is not None) + (label is not None) + bool(drain)
+    if modes > 1:
+        raise _config.SlotError("wait takes at most one of slots, pid, label, or drain")
+    if start is not None:
+        if pid is None:
+            raise _config.SlotError("start requires pid")
+        if type(cast(object, start)) is not str or not start.strip():
+            raise _config.SlotError("start must be a non-empty string")
+    if slots is not None and slots != "all" and (type(slots) is not int or slots < 1):
+        raise _config.SlotError("slots must be a positive integer or 'all'")
+    if pid is not None and (type(pid) is not int or pid <= 0):
+        raise _config.SlotError("pid must be a positive integer")
+    if label is not None and (type(cast(object, label)) is not str or not label):
+        raise _config.SlotError("label must be a non-empty string")
+    if timeout is not None:
+        timeout = _check_nonneg_finite(timeout, "timeout")
+
+    directory = _config.state_dir()
+    is_quiet = _config.quiet() if quiet is None else quiet
+    started = time.monotonic()
+    deadline = None if timeout is None else started + timeout
+    latest: list[dict[str, Any] | None] = [None]
+    last_snap: list[tuple[int, int, int, int]] = [(0, 0, 0, 0)]
+    last_reason: list[str] = ["queue busy"]
+    announced: list[bool] = []
+    saw_busy: list[bool] = [False]
+    pinned_start: list[str | None] = [start]
+    pinned_leases: list[set[tuple[str, str]] | None] = [None]
+    checked_capacity: list[bool] = [False]
+
+    def build_result(ready_flag: bool, slots_total: int, held_count: int, waiting_count: int, avail: int,
+                     reason: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "v": 1,
+            "ready": ready_flag,
+            "matched": saw_busy[0],
+            "waited": round(max(0.0, time.monotonic() - started), 2),
+            "slots": slots_total,
+            "held": held_count,
+            "waiting": waiting_count,
+            "available": avail,
+        }
+        if not ready_flag and reason is not None:
+            payload["reason"] = reason
+        return payload
+
+    def refresh() -> str | None:
+        try:
+            snap = _query.pid_look(directory, pid) if pid is not None else _query.look(directory)
+        except _config.ProcessTableError:
+            return last_reason[0]
+        _, waiting_entries = _entry.split(snap.live)
+        waiting_count = len(waiting_entries)
+        avail = snap.admission().room("", "", gated=True)
+        last_snap[0] = (snap.slots, snap.held, waiting_count, avail)
+        if pid is not None:
+            matches = _pid_matching_leases(snap, pid, pinned_start[0])
+            if pinned_leases[0] is not None:
+                matches = [item for item in matches if item in pinned_leases[0]]
+            elif matches:
+                pinned_leases[0] = set(matches)
+                if pinned_start[0] is None and pid in snap.table:
+                    pinned_start[0] = snap.table[pid][1]
+            satisfied = not matches
+            reason = f"pid {pid} still in queue"
+        elif label is not None:
+            satisfied = not any(label in (e.get("label"), e.get("label_given")) for e in snap.live)
+            reason = f"{label} still in queue"
+        elif drain:
+            satisfied = snap.held == 0 and waiting_count == 0
+            reason = f"{snap.held} held, {waiting_count} waiting"
+        else:
+            if not checked_capacity[0]:
+                checked_capacity[0] = True
+                if type(slots) is int and slots > snap.slots:
+                    raise _config.SlotError(
+                        f"requested {slots} slot(s), but machine capacity is {snap.slots}"
+                    )
+            needed = snap.slots if slots == "all" else (1 if slots is None else min(int(slots), snap.slots))
+            satisfied = avail >= needed
+            reason = f"{avail}/{needed} slot(s) available"
+        if satisfied:
+            latest[0] = build_result(True, snap.slots, snap.held, waiting_count, avail)
+            return None
+        saw_busy[0] = True
+        latest[0] = None
+        last_reason[0] = reason
+        if not is_quiet and not announced:
+            print(f"slot: waiting: {reason}", file=out, flush=True)
+            announced.append(True)
+        return reason
+
+    def ready() -> dict[str, Any] | None:
+        return latest[0]
+
+    found = wait_until(ready, refresh=refresh, deadline=deadline, back_off=True)
+    if found is None:
+        assert timeout is not None
+        slots_total, held_count, waiting_count, avail = last_snap[0]
+        payload = build_result(False, slots_total, held_count, waiting_count, avail, reason=last_reason[0])
+        raise WaitTimeout(f"wait timed out after {timeout:g} s: {last_reason[0]}", payload)
+    return found

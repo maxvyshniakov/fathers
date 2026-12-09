@@ -40,8 +40,9 @@ its label family, instead of `-n` ([core-weighted requests](scheduling.md#core-w
 line's `count` is the slots it took. `advise [--cores C|auto]` adds `weight`:
 
 - `slots`, `cores`, `source`: the slots that hold `cores` cores now, and where `cores` came from: `"declared"`
-  (`--cores C`), `"history"` (the family's median measured use) or `"default"` (too few measured runs: one slot,
-  `cores` `null`).
+  (`--cores C`), `"history"` (the family's median measured use), `"calibrated"` (a built-in CPU-calibrated command
+  profile when history has fewer than 5 runs; fathers#306), or `"default"` (too few measured runs and no matching
+  calibrated profile: one slot, `cores` `null`).
 - `cores_per_slot`, `family`, `measured`: this machine's cores per slot, the label family and its measured runs
   counted (the last 20, at least 5; `0` otherwise).
 - `slots_p50`, `cores_p50`, `cores_p90`, `slots_needed`, `over_ask`, `under_ask`: as `stats --json`'s `asks` rows
@@ -320,6 +321,31 @@ with the start time the caller saw (`status --json`'s `start`):
   `asked-to-yield-for=`, and the holder yields at its next check (`slotfather yield`). Nothing stops a holder. It
   refuses a pid whose start differs, a pid that holds no lease, a lease that did not take `--yieldable` or has
   yielded `YIELDS_MAX` times, and a queue with no such waiter; asked twice, it says it was already asked.
+
+## Waiting for queue state
+
+`slotfather wait [-n N|all | --pid PID [--start START] | --label L | --drain] [--timeout S] [--quiet] [--json]`
+(fathers#306) blocks quietly until a queue condition is met without polling `status` in a loop:
+
+- `-n N|all` (default `1`): waits until at least `N` gated slots are available (`Admission.room(..., gated=True)`,
+  applying memory, CPU load, memory budget, and group-cap gates); refuses `N` above machine capacity.
+- `--pid PID [--start START]`: waits until no live, reserved, or legacy lease belongs to `PID` (matching
+  `status --json --pid`). Pins `(pid, start)` and lease identity on first sight (or honours explicit `--start`) so a
+  recycled PID never wedges the wait.
+- `--label L`: waits until no live entry has `label` or `label_given` equal to `L`.
+- `--drain`: waits until no entries are held or waiting (`held == 0` and `waiting == 0`; when called nested inside a
+  lease, the outer lease is included and keeps the queue non-empty).
+
+`slotfather wait --json` (`contract.WaitReply`, `v: 1`) prints one JSON object on both success (exit `0`, `ready: true`)
+and `--timeout` expiry (exit `75`, `ready: false`, after a final check at the deadline):
+
+- `v`, `ready`, `matched`, `waited`: schema version (`1`), whether the condition was met, whether the target or busy
+  state was observed while waiting (`false` if the target was not in the queue or slots were already ready on the first
+  check — callers waiting on `--pid` or `--label` should note that `matched: false` may mean the target either already
+  finished or had not queued yet), and seconds waited.
+- `slots`, `held`, `waiting`, `available`: queue capacity, held slots, waiting entry count, and gated available slots at
+  the final check.
+- `reason` (timeout only): why the condition was still unmet when the deadline expired.
 
 ## Waiting on a lock
 

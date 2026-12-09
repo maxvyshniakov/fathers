@@ -36,4 +36,4 @@ def capabilities() -> dict[str, Any]:
     if found is not None:
         dashboard["changelog"] = found
     return {"v": VERSION, "tool": "slotfather", "version": _version.VERSION, "dashboard": dashboard,
-            "features": ["slot-range"], "run": {"slot_range": True}}
+            "features": ["slot-range", "wait", "quiet"], "run": {"slot_range": True}}

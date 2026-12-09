@@ -72,8 +72,11 @@ slotfather run --cores 6 -- npx playwright test   # the slots six cores need
 
 A request waits until it can start, holds its slots while the command runs, then
 returns the command’s exit status. Nested calls reuse the ancestor’s lease. `--cores C` asks for the slots that C
-cores need instead of `-n`, and `--cores auto` for those its label family's measured runs used; `run` warns when that
-use is far above what its slots hold ([core-weighted requests](docs/scheduling.md#core-weighted-requests)).
+cores need instead of `-n`, and `--cores auto` (or plain `slotfather run` without `-n`) uses the label family's
+measured runs when available, falling back to built-in calibrated CPU profiles for known multi-core commands
+(`test:storybook`, `typecheck`, `check:consumer`, `lane-check`); `run` warns when that use is far above what its slots
+hold ([core-weighted requests](docs/scheduling.md#core-weighted-requests)). Pass `--quiet` (`-q`, or
+`SLOTFATHER_QUIET=1`) to suppress routine wait-progress and advisory stderr lines.
 Use `--wait 60` to give up after a minute with exit code 75. A measurement series drains the queue once with a
 [session](docs/sessions.md): `slotfather session start --label perf`, then `slotfather run --session perf -- ...`.
 Without `--label` the request is named after its project, command and lane, such as `straylight · lane 743 ·
@@ -103,6 +106,7 @@ work; an otherwise idle machine can still start its first request.
 slotfather                         # in a terminal: the live dashboard (runs godfather)
 slotfather status                  # a plain-text queue summary
 slotfather status --json --pid 4242 # find a process’s lease
+slotfather wait -n 1 --timeout 60   # block quietly until a gated slot is free (or --pid/--label/--drain)
 slotfather procs --json --pid 4242  # read-only process, lease and session ancestry
 ```
 

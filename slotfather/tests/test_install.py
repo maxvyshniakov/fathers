@@ -682,7 +682,7 @@ class SharedQueueInstallTests(unittest.TestCase):
         # Any HOME, one queue: a job that moved HOME still shares it.
         env = {k: v for k, v in os.environ.items() if not k.startswith("SLOTFATHER")}
         env.update(HOME=str(self.tmp / "elsewhere"), SLOTFATHER_LEGACY_DIRS="", SLOTFATHER_CORES="6",
-                   SLOTFATHER_MEMORY_GIB="11.68")
+                   SLOTFATHER_MEMORY_GIB="11.68", SLOTFATHER_CGROUP_ROOT=str(self.tmp / "no-cgroup"))
         saved = subprocess.run([str(self.system_bin / "slotfather"), "slots", "memory", "5"], env=env,
                                capture_output=True, text=True, timeout=20)
         self.assertEqual("2 slots (saved: one per 5 GiB of 11.7 GiB)", saved.stdout.strip(), saved.stderr)
