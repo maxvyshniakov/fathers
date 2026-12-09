@@ -1,0 +1,33 @@
+# Repository facts for the shared Lanefather / Package-Kit workflow.
+project = "sid-kit"
+command = "lanefather"
+state_dir = "~/.local/state/lanefather/lanes"
+coding_standards = "AGENTS.md"
+report_doc = "docs/agents/orchestration.md"
+queue_name = "Sid-Kit engineering queue"
+
+[checks]
+verify = "scripts/verify.mjs"
+slot_env = "PACKAGE_KIT_SLOT"
+
+# Measured Nov 2026 on the 8-core / 6-slot Linux VM: leasing 3 slots ran Vitest with 1 worker and hit a 5.0 GiB V8 OOM
+# on 329+ test files, while 4 slots gave 2 workers and halved peak heap. Browser, control, and story steps lease at least
+# two slots (fathers#173: on one slot 70 % of lane checks ran browser checks one at a time, and all 61 recorded 15-minute
+# timeouts came from that; gate audit, 2026-11-24; sid-kit#123). scripts/test-gate-steps.mjs holds these floors here.
+[checks.min_slots]
+"verify:unit%20tests" = 4
+"browser:browser%20checks*" = 2
+"browser:control%20checks*" = 2
+"browser:perf%20checks" = 2
+"browser:story%20checks" = 2
+
+[admission]
+provider = "slotfather"
+
+# Issue lifecycle: label `integrated` after a green post-merge smoke, comment the land,
+# close via "Fixes #N" when the merge reaches main, comment the published version.
+[tickets]
+integrated_label = true
+land_comment = true
+fixes_trailer = false  # off until lanefather#26 (umbrella tickets, --partial lands)
+release_comment = true

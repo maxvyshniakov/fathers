@@ -95,6 +95,7 @@ def policy_summary(project: config.Config | None = None) -> dict[str, Any]:
         'toolchain': bool(cfg.toolchain and cfg.toolchain_pin),
         'toolchain_name': cfg.toolchain_name,
         'min_slots': dict(cfg.min_slots),
+        'pre_push_slots': cfg.pre_push_slots,
     }
 
 

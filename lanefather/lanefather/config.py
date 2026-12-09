@@ -27,6 +27,7 @@ CONFIG_NAME = ".lanefather.toml"
 # set (lanefather#24).
 PRIORITIES = ("interactive", "normal", "batch")
 SLOT_PHASES = ("check", "post-merge", "gate", "rerun", "perf")
+PRE_PUSH_DEFAULT_SLOTS = 2
 
 
 @dataclass(frozen=True)
@@ -242,6 +243,17 @@ class Config:
         """Whether this project uses Lanefather's built-in declarative verify runner (fathers#303)."""
         return bool(self.check_steps) and not self.verify_explicit
 
+    @property
+    def min_slots_floor(self) -> int:
+        """Highest slot floor declared under `[checks.min_slots]`, or 0 when none is set (fathers#303)."""
+        return max((count for _, count in self.min_slots), default=0)
+
+    @property
+    def pre_push_slots(self) -> int:
+        """Slots requested by `lanefather hooks pre-push`: at least `[checks] slots` (default 2) and
+        `min_slots_floor` (fathers#303)."""
+        return max(self.check_slots or PRE_PUSH_DEFAULT_SLOTS, self.min_slots_floor)
+
 
 def _strings(data: dict[str, Any], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
     value = data.get(key, default)
@@ -327,6 +339,7 @@ TOP_KEYS = ("project", "command", "state_dir", "legacy_env_prefix", "shared_env"
             "coding_standards", "rules_dir", "steering", "unclaimed", "merge_config", "checks", "lane", "gate",
             "promote", "hooks", "env", "gc", "admission", "tickets", "slots", "review", "done")
 DECLARATIVE_CHECK_KEYS = ("steps", "inert", "runner", "canary", "smoke", "slots", "worker_memory", "prepare")
+DECLARATIVE_ONLY_KEYS = tuple(k for k in DECLARATIVE_CHECK_KEYS if k != "slots")
 _STEP_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*$")
 _STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite")
 
@@ -738,7 +751,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     if lane_specifier not in ("optional", "required"):
         raise LaneError(f"{CONFIG_NAME}: [lane] specifier must be 'optional' or 'required'")
     verify_explicit = "verify" in checks
-    has_declarative = any(key in checks for key in DECLARATIVE_CHECK_KEYS)
+    has_declarative = any(key in checks for key in DECLARATIVE_ONLY_KEYS)
     if verify_explicit and has_declarative:
         raise LaneError(
             f"{CONFIG_NAME}: [checks] cannot combine custom 'verify' with declarative '[[checks.steps]]' settings"
@@ -761,6 +774,14 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     if raw_check_slots is not None and (type(raw_check_slots) is not int or raw_check_slots < 1):
         raise LaneError(f"{CONFIG_NAME}: [checks] slots must be a positive integer")
     check_slots: int | None = raw_check_slots
+    min_slots = _min_slots(checks)
+    if check_slots is not None and min_slots:
+        pattern, floor = max(min_slots, key=lambda item: item[1])
+        if check_slots < floor:
+            raise LaneError(
+                f"{CONFIG_NAME}: [checks] slots = {check_slots} is below the [checks.min_slots] floor "
+                f"{floor} ({pattern!r})"
+            )
     check_worker_memory = _positive_float(checks, "worker_memory", "checks")
     check_prepare = _argv(checks, "prepare", "checks", allow_empty=True) if "prepare" in checks else ()
     return Config(
@@ -795,7 +816,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         toolchain_name=_string(checks, "toolchain_name", default.toolchain_name) or default.toolchain_name,
         slot_env=_string(checks, "slot_env", default.slot_env),
         gate_only=_strings(checks, "gate_only", default.gate_only),
-        min_slots=_min_slots(checks),
+        min_slots=min_slots,
         review_blocks=_severities(review),
         review_panel=_panel(review),
         review_panel_required=panel_required,

@@ -217,6 +217,66 @@ class HooksTests(unittest.TestCase):
         leftover = [p.name for p in wt_admin.iterdir()] if wt_admin.is_dir() else []
         self.assertEqual([n for n in leftover if n.startswith("lanefather-pre-push-")], [])
 
+    def test_pre_push_lease_requests_min_slots_floor(self) -> None:
+        fixture = Path(__file__).resolve().parent / "fixtures" / "sid-kit.lanefather.toml"
+        sid_cfg = config.load(fixture)
+        captured: list[tuple[int | str, dict[str, object] | None]] = []
+
+        def fake_wrap(
+            count: int | str,
+            label: str,
+            argv: list[str],
+            *,
+            priority: str = "normal",
+            meta: dict[str, object] | None = None,
+            **_kwargs: object,
+        ) -> list[str]:
+            del label, argv, priority
+            captured.append((count, meta))
+            return [sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(0)"]
+
+        with (
+            mock.patch.object(slots, "command", return_value="/usr/bin/slotfather"),
+            mock.patch.object(slots, "leased", return_value=False),
+            mock.patch.object(slots, "total", return_value=6),
+            mock.patch.object(slots, "wrap", side_effect=fake_wrap),
+        ):
+            rc = hooks._lease_pre_push(self.repo, sid_cfg, "", ["origin", "url"], self.env)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured[-1], (4, {"phase": "pre-push", "min_slots": 4}))
+
+        # Explicit [checks] slots = 6 above the 4 floor requests 6.
+        cfg_six = config.parse(
+            {
+                "project": "sid-kit",
+                "checks": {
+                    "verify": "scripts/verify.mjs",
+                    "slots": 6,
+                    "min_slots": {"verify:unit%20tests": 4},
+                },
+            }
+        )
+        with (
+            mock.patch.object(slots, "command", return_value="/usr/bin/slotfather"),
+            mock.patch.object(slots, "leased", return_value=False),
+            mock.patch.object(slots, "total", return_value=6),
+            mock.patch.object(slots, "wrap", side_effect=fake_wrap),
+        ):
+            rc_six = hooks._lease_pre_push(self.repo, cfg_six, "", ["origin", "url"], self.env)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_six, 0)
+        self.assertEqual(captured[-1], (6, {"phase": "pre-push", "min_slots": 4}))
+
+        # Machine with fewer slots than the floor clamps to machine capacity instead of queueing forever.
+        with (
+            mock.patch.object(slots, "command", return_value="/usr/bin/slotfather"),
+            mock.patch.object(slots, "leased", return_value=False),
+            mock.patch.object(slots, "total", return_value=3),
+            mock.patch.object(slots, "wrap", side_effect=fake_wrap),
+        ):
+            rc_clamped = hooks._lease_pre_push(self.repo, sid_cfg, "", ["origin", "url"], self.env)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_clamped, 0)
+        self.assertEqual(captured[-1], (3, {"phase": "pre-push", "min_slots": 4}))
+
 
 if __name__ == "__main__":
     unittest.main()

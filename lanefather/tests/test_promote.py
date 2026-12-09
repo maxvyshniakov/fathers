@@ -15,7 +15,7 @@ from typing import Any
 import unittest
 import unittest.mock
 
-from support import FAKE_PLAN, FIXTURE_CONFIG, ROOT, LaneCase, close_process
+from support import FAKE_PLAN, FIXTURE_CONFIG, ROOT, LaneCase, close_process, run_in_process_streams
 
 
 class PromoteGateTests(LaneCase):
@@ -851,6 +851,243 @@ class SingleBranchNoRustProjectTests(LaneCase):
             capture_output=True).returncode, 1)
         # Smoke checkout used the configured `.worktrees` root too.
         self.assertTrue((self.repo / ".worktrees" / "smoke-0").exists())
+
+
+class ReleaseWorktreeTests(LaneCase):
+    """fathers#304: durable release worktrees under <state_dir>/worktrees/ for promote --worktree."""
+
+    def setUp(self):
+        super().setUp()
+        self.git(self.repo, "branch", "dev")
+
+    def landed(self, lane_id: str, changes: dict[str, str]) -> str:
+        worktree = self.created(lane_id, *changes)
+        self.commit(worktree, changes)
+        self.lane("check", lane_id)
+        self.lane("review", lane_id)
+        self.lane("land", lane_id)
+        return self.tip()
+
+    def test_release_worktree_is_created_under_state_dir(self):
+        tip = self.landed("rel-wt", {"lib/rel.txt": "rel\n"})
+        code, stdout, stderr = run_in_process_streams(
+            ["promote", tip, "--no-push", "--wait", "0", "--worktree", "--json"],
+            self.integration,
+            self.env,
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        expected = str((self.state / "worktrees" / f"release-{tip[:10]}").resolve())
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["worktree"], expected)
+        # Completed promote removes the release worktree after finishing.
+        self.assertFalse(pathlib.Path(expected).exists())
+        record = json.loads((self.state / "promote" / f"promote-{tip}.json").read_text())
+        self.assertEqual(record["worktree"], expected)
+
+    def test_release_worktree_removed_on_completed_kept_on_failed(self):
+        tip = self.landed("rel-fail", {"lib/rel-fail.txt": "x\n"})
+        expected = (self.state / "worktrees" / f"release-{tip[:10]}").resolve()
+        # Force the batch gate to fail so promote ends in failed status and keeps the worktree.
+        self.env["FIXTURE_ENVIRONMENT"] = "1"
+        self.lane("promote", tip, "--no-push", "--wait", "0", "--worktree", ok=False)
+        self.assertTrue(expected.is_dir(), "failed promote must keep its release worktree for resume")
+        rec_failed = json.loads((self.state / "promote" / f"promote-{tip}.json").read_text())
+        self.assertEqual(rec_failed["status"], "failed")
+        self.assertEqual(rec_failed["worktree"], str(expected))
+
+        # Now let the gate pass and resume: promote completes and removes the release worktree.
+        self.env.pop("FIXTURE_ENVIRONMENT", None)
+        out = self.lane("promote", tip, "--no-push", "--wait", "0", "--worktree")
+        self.assertIn(f"Promoted {tip[:10]}", out)
+        self.assertFalse(expected.exists(), "completed promote must remove its release worktree")
+
+    def test_promote_resume_recreates_missing_release_worktree(self):
+        tip = self.landed("rel-resume", {"lib/rel-resume.txt": "r\n"})
+        expected = (self.state / "worktrees" / f"release-{tip[:10]}").resolve()
+        self.env["FIXTURE_ENVIRONMENT"] = "1"
+        self.lane("promote", tip, "--no-push", "--wait", "0", "--worktree", ok=False)
+        self.assertTrue(expected.is_dir())
+
+        # Simulate a reboot or manual wipe of the release worktree directory while admin entry remains.
+        shutil.rmtree(expected)
+        self.assertFalse(expected.exists())
+
+        # Resume without passing --worktree (the record remembers it): recreates cleanly, completes, and removes.
+        self.env.pop("FIXTURE_ENVIRONMENT", None)
+        code, stdout, stderr = run_in_process_streams(
+            ["promote", tip, "--no-push", "--wait", "0", "--json"],
+            self.integration,
+            self.env,
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["worktree"], str(expected))
+        self.assertFalse(expected.exists())
+
+    def test_promote_record_without_worktree_key_still_loads(self):
+        from lanefather import config, promote, state
+
+        sha = "a" * 40
+        store = state.Store(config.DEFAULT, directory=self.state)
+        path = store.promote_run_path(sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({
+                "version": 1,
+                "sha": sha,
+                "branches": ["dev"],
+                "remote": "origin",
+                "ship": False,
+                "no_push": True,
+                "install": False,
+                "deploy": None,
+                "ship_base": None,
+                "pushed": False,
+                "status": "failed",
+                "started": "2026-12-08T00:00:00Z",
+                "updated": "2026-12-08T00:00:00Z",
+                "finished": None,
+                "steps": {},
+                "exempt_lanes": [],
+            }),
+            encoding="utf-8",
+        )
+        loaded = promote.load_promote_record(store, sha)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertIsNone(loaded["worktree"])
+
+    def test_promote_record_non_string_worktree_is_refused(self):
+        from lanefather import config, promote, state
+        from lanefather.errors import LaneError
+
+        sha = "b" * 40
+        store = state.Store(config.DEFAULT, directory=self.state)
+        path = store.promote_run_path(sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for bad_worktree in (123, True, "", ["path"]):
+            path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "sha": sha,
+                    "branches": ["dev"],
+                    "remote": "origin",
+                    "ship": False,
+                    "no_push": True,
+                    "install": False,
+                    "deploy": None,
+                    "ship_base": None,
+                    "worktree": bad_worktree,
+                    "pushed": False,
+                    "status": "failed",
+                    "started": "2026-12-08T00:00:00Z",
+                    "updated": "2026-12-08T00:00:00Z",
+                    "finished": None,
+                    "steps": {},
+                    "exempt_lanes": [],
+                }),
+                encoding="utf-8",
+            )
+            with self.subTest(bad_worktree=bad_worktree), self.assertRaisesRegex(LaneError, "invalid or damaged"):
+                promote.load_promote_record(store, sha)
+
+    def test_promote_ship_worktree_spawns_reviews_in_main_checkout(self):
+        from lanefather import gitops, review
+
+        tip = self.landed("rel-ship-wt", {"lib/ship-wt.txt": "ship\n"})
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        expected_main = gitops.main_checkout(common)
+        seen_cwds: dict[str, str] = {}
+
+        def _fake_audit(_store: Any, cwd: str, _exempt: Any) -> list[str]:
+            seen_cwds["audit"] = cwd
+            return []
+
+        def _fake_overall(_store: Any, cwd: str, _sha: str, _ship_base: str) -> str:
+            seen_cwds["overall"] = cwd
+            return "started overall review"
+
+        with (
+            unittest.mock.patch.object(review, "start_audit_reviews", side_effect=_fake_audit),
+            unittest.mock.patch.object(review, "start_overall_review", side_effect=_fake_overall),
+        ):
+            code, stdout, stderr = run_in_process_streams(
+                ["promote", tip, "--ship", "--no-push", "--wait", "0", "--worktree", "--json"],
+                self.integration,
+                self.env,
+            )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(seen_cwds.get("audit"), expected_main)
+        self.assertEqual(seen_cwds.get("overall"), expected_main)
+        self.assertTrue(pathlib.Path(expected_main).is_dir())
+        self.assertFalse(pathlib.Path(payload["worktree"]).exists())
+
+    def test_remove_release_worktree_skips_when_caller_cwd_is_inside(self):
+        from lanefather import config, state, worktrees
+
+        tip = self.landed("rel-cwd-guard", {"lib/cwd-guard.txt": "x\n"})
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        store = state.Store(config.DEFAULT, directory=self.state)
+        wt_path = worktrees.release_worktree(store, common, tip)
+        self.assertTrue(pathlib.Path(wt_path).is_dir())
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            removed = worktrees.remove_release_worktree(store, common, tip, caller_cwd=wt_path)
+        self.assertFalse(removed)
+        self.assertTrue(pathlib.Path(wt_path).is_dir())
+        self.assertIn("warning", stderr_buf.getvalue().lower())
+
+        # Cleanup outside the worktree succeeds.
+        self.assertTrue(worktrees.remove_release_worktree(store, common, tip, caller_cwd=str(self.repo)))
+        self.assertFalse(pathlib.Path(wt_path).exists())
+
+    def test_promote_worktree_persists_running_record_before_creating_worktree(self):
+        from lanefather import worktrees
+
+        tip = self.landed("rel-order", {"lib/rel-order.txt": "o\n"})
+        expected_wt = str((self.state / "worktrees" / f"release-{tip[:10]}").resolve())
+        record_path = self.state / "promote" / f"promote-{tip}.json"
+        observed: dict[str, Any] = {}
+        real_release_wt = worktrees.release_worktree
+
+        def _spy_release_wt(store: Any, common: str, sha: str) -> str:
+            observed["exists_before"] = record_path.is_file()
+            if record_path.is_file():
+                observed["record_before"] = json.loads(record_path.read_text(encoding="utf-8"))
+            return real_release_wt(store, common, sha)
+
+        with unittest.mock.patch.object(worktrees, "release_worktree", side_effect=_spy_release_wt):
+            code, stdout, stderr = run_in_process_streams(
+                ["promote", tip, "--no-push", "--wait", "0", "--worktree", "--json"],
+                self.integration,
+                self.env,
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(observed.get("exists_before"))
+        self.assertEqual(observed["record_before"]["status"], "running")
+        self.assertEqual(observed["record_before"]["worktree"], expected_wt)
+        self.assertEqual(json.loads(stdout)["status"], "completed")
+
+    def test_promote_worktree_cleanup_error_still_emits_json_and_exits_zero(self):
+        from lanefather import worktrees
+
+        tip = self.landed("rel-cleanup-err", {"lib/rel-cleanup-err.txt": "c\n"})
+        with unittest.mock.patch.object(worktrees, "remove_release_worktree", side_effect=OSError("device busy")):
+            code, stdout, stderr = run_in_process_streams(
+                ["promote", tip, "--no-push", "--wait", "0", "--worktree", "--json"],
+                self.integration,
+                self.env,
+            )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertIn("could not remove release worktree", stderr)
 
 
 if __name__ == "__main__":

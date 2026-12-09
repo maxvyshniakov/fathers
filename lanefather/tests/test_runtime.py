@@ -175,6 +175,7 @@ class FreeDiskMinimumTests(unittest.TestCase):
             'toolchain': False,
             'toolchain_name': 'Rust toolchain',
             'min_slots': {},
+            'pre_push_slots': 2,
         })
 
     def test_capabilities_report_configured_project_policy(self):
@@ -208,6 +209,7 @@ class FreeDiskMinimumTests(unittest.TestCase):
             'toolchain': True,
             'toolchain_name': 'Node toolchain',
             'min_slots': {'browser': 2},
+            'pre_push_slots': 2,
         })
 
     def test_a_project_hook_reads_the_minimum_next_to_disk_free_gb(self):

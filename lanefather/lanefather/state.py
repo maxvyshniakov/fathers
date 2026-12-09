@@ -103,6 +103,15 @@ class Store:
     def promote_run_path(self, sha: str) -> Path:
         return self.promote_dir / f"promote-{sha}.json"
 
+    @property
+    def release_worktrees_dir(self) -> Path:
+        return self.directory / "worktrees"
+
+    def release_worktree_path(self, sha: str) -> Path:
+        if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
+            raise LaneError(f"release worktree sha {sha!r} must be a hex commit OID")
+        return self.release_worktrees_dir / f"release-{sha[:10]}"
+
     def logs_dir(self) -> Path:
         path = self.directory / "logs"
         path.mkdir(parents=True, exist_ok=True)
