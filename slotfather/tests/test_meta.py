@@ -76,8 +76,15 @@ class MetaTests(SlotCase):
         self.wait_for(lambda: path.exists() and path.read_text().strip(), "the orphan to start")
         pid = int(path.read_text())
         self.addCleanup(lambda: subprocess.run(["kill", str(pid)], capture_output=True))
-        self.wait_for(lambda: subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True,
-                                             text=True).stdout.strip() == "1", "launchd to adopt the orphan")
+        def adopted() -> bool:
+            ppid = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True,
+                                  text=True).stdout.strip()
+            if not ppid.isdigit():
+                return False
+            entries = json.loads(self.tool("status", "--json").stdout)["entries"]
+            return len(entries) == 1 and int(ppid) not in entries[0]["tree"]
+
+        self.wait_for(adopted, "init or a subreaper to adopt the orphan")
         found = json.loads(self.tool("status", "--json", "--pid", str(pid)).stdout)
         [entry] = found["entries"]
         self.assertEqual(("lane", "env"), (entry["label"], entry["via"]))

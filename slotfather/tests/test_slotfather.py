@@ -157,6 +157,8 @@ class SlotCase(unittest.TestCase):
                         SLOTFATHER_CORES="12", SLOTFATHER_MEMORY_GIB="64", SLOTFATHER_MEMORY_FILE=str(self.memory),
                         # the host's own load must not hold grants (fathers#184): tests that want it set it
                         SLOTFATHER_LOADAVG="0",
+                        # the host runner's own cgroup limit must not leak into tests that do not set one
+                        SLOTFATHER_CGROUP_ROOT=str(self.tmp / "no-cgroup"),
                         # a live sweep never reaches the machine's own Spawnfather (fathers#171): tests that forward
                         # name this repository's
                         SLOTFATHER_SPAWNFATHER=str(self.tmp / "no-spawnfather"),
