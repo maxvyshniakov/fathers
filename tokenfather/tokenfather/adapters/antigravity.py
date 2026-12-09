@@ -33,6 +33,7 @@ from .t3 import (
     SUBAGENT_HEADER_RE,
     T3ThreadInfo,
     T3WorkspaceIndex,
+    can_apply_prompt_worktree,
     clean_extracted_path,
     extract_prompt_worktree,
     infer_home_from_transcript,
@@ -228,25 +229,31 @@ def _extract_text_workspace(
     content: str,
     *,
     home: Path | None = None,
+    current_cwd: str = "",
     allow_inline_worktree: bool = False,
 ) -> tuple[str, bool]:
     """Return `(path, is_pinned)`: explicit `Worktree:` headers and worktree/review-checkout paths pin `explicit_cwd`;
     ambient `<user_information>` main checkouts update fallback `cwd` without shadowing per-turn `read_cwd`."""
+    ws_candidate = ""
+    ws = WORKSPACE_RE.search(content)
+    if ws:
+        cleaned_ws = _clean_extracted_path(ws.group(1))
+        if not _is_ignored_path(cleaned_ws, home=home):
+            ws_candidate = cleaned_ws
+    effective_cwd = current_cwd or ws_candidate
+
     wt = WORKTREE_HEADER_RE.search(content)
     if wt:
         candidate = _clean_extracted_path(wt.group(1))
-        if not _is_ignored_path(candidate, home=home):
+        if not _is_ignored_path(candidate, home=home) and can_apply_prompt_worktree(effective_cwd, candidate):
             return candidate, True
     if allow_inline_worktree:
         inline_wt = extract_prompt_worktree(content, home=home)
-        if inline_wt:
+        if inline_wt and can_apply_prompt_worktree(effective_cwd, inline_wt):
             return inline_wt, True
-    ws = WORKSPACE_RE.search(content)
-    if ws:
-        candidate = _clean_extracted_path(ws.group(1))
-        if not _is_ignored_path(candidate, home=home):
-            pinned = bool(WORKTREE_PATH_RE.match(candidate) or extract_review_checkout_root(candidate))
-            return candidate, pinned
+    if ws_candidate:
+        pinned = bool(WORKTREE_PATH_RE.match(ws_candidate) or extract_review_checkout_root(ws_candidate))
+        return ws_candidate, pinned
     return "", False
 
 
@@ -345,6 +352,13 @@ class AntigravityAdapter:
         prev_context_tokens = _as_int(cursor.get("prev_context_tokens"))
 
         effective_home = infer_home_from_transcript(path, self._home)
+        t3_worktree = (
+            t3_info.worktree_path
+            if t3_info is not None
+            and t3_info.worktree_path
+            and not _is_ignored_path(t3_info.worktree_path, home=effective_home)
+            else ""
+        )
         t3_workspace = (
             t3_info.workspace
             if t3_info is not None and not _is_ignored_path(t3_info.workspace, home=effective_home)
@@ -361,7 +375,9 @@ class AntigravityAdapter:
             meta_cwd = ""
         raw_explicit_cwd = cursor.get("explicit_cwd")
         explicit_cwd = raw_explicit_cwd if isinstance(raw_explicit_cwd, str) and raw_explicit_cwd else ""
-        if not explicit_cwd and t3_workspace and (
+        if t3_worktree:
+            explicit_cwd = t3_worktree
+        elif not explicit_cwd and t3_workspace and (
             WORKTREE_PATH_RE.match(t3_workspace) or extract_review_checkout_root(t3_workspace)
         ):
             explicit_cwd = t3_workspace
@@ -394,10 +410,7 @@ class AntigravityAdapter:
         )
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
-        if not task_role:
-            meta_task_role = normalize_task_role(meta.get("role"))
-            if meta_task_role:
-                task_role = meta_task_role
+        meta_task_role = normalize_task_role(meta.get("role"))
         raw_first_user = cursor.get("first_user_seen")
         first_user_seen = (
             raw_first_user
@@ -487,22 +500,30 @@ class AntigravityAdapter:
                     is_first_subagent_user = (
                         step_type == "USER_INPUT" and not first_user_seen and agent_role == "subagent"
                     )
-                    extracted_ws, is_pinned = _extract_text_workspace(
-                        content,
-                        home=effective_home,
-                        allow_inline_worktree=is_first_subagent_user,
-                    )
-                    if extracted_ws:
-                        cwd = extracted_ws
-                        if is_pinned:
-                            explicit_cwd = extracted_ws
+                    if not t3_worktree:
+                        extracted_ws, is_pinned = _extract_text_workspace(
+                            content,
+                            home=effective_home,
+                            current_cwd=cwd,
+                            allow_inline_worktree=is_first_subagent_user and not explicit_cwd,
+                        )
+                        if extracted_ws:
+                            if is_pinned:
+                                if not explicit_cwd:
+                                    cwd = extracted_ws
+                                    explicit_cwd = extracted_ws
+                            else:
+                                cwd = extracted_ws
                     if step_type == "USER_INPUT" and not first_user_seen and content.strip():
                         first_user_seen = True
                         parsed_role = extract_task_role(content)
                         if parsed_role:
                             task_role = parsed_role
-                        elif agent_role == "subagent" and t3_info is not None and t3_info.title and not task_role:
-                            task_role = extract_task_role_from_title(t3_info.title)
+                        elif not task_role:
+                            if agent_role == "subagent" and t3_info is not None and t3_info.title:
+                                task_role = extract_task_role_from_title(t3_info.title)
+                            if not task_role and meta_task_role:
+                                task_role = meta_task_role
                     if step_type == "SYSTEM_MESSAGE":
                         sys_exit = SYSTEM_COMMAND_EXIT_RE.match(content)
                         if sys_exit:
@@ -636,6 +657,8 @@ class AntigravityAdapter:
 
             if not task_role and agent_role == "subagent" and t3_info is not None and t3_info.title:
                 task_role = extract_task_role_from_title(t3_info.title)
+            if not task_role and meta_task_role:
+                task_role = meta_task_role
 
             context_tokens = input_tokens + cache_read + cache_write
             miss, reason = detect_cache_miss(

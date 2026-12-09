@@ -82,16 +82,23 @@ _TITLE_ROLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^\s*(?:fix\s+(?:[a-z0-9_-]+\s+){0,3}review\s+findings|fix\s+p[0-3]\b)", re.IGNORECASE), "implement"),
     (
         re.compile(
-            r"\b(?:blind\s+(?:[a-z0-9_-]+\s+){0,2}review|code\s+review|delta\s+review|cross[- ]model\s+review)\b",
+            r"^\s*(?:blind\s+(?:[a-z0-9_-]+\s+){0,2}review|delta\s+review|cross[- ]model\s+review)\b"
+            r"|^\s*code\s+review\s*(?:[:(-]|\bof\b|\bfor\b)",
             re.IGNORECASE,
         ),
         "review",
     ),
     (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?review(?:er)?\s*[:(]", re.IGNORECASE), "review"),
-    (re.compile(r"(?:^|[\s:(])specifier\b", re.IGNORECASE), "specify"),
-    (re.compile(r"\bcouncil\s+critique\b|^\s*critique\b", re.IGNORECASE), "critique"),
-    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?scout\s*[:(]|^\s*scout\b", re.IGNORECASE), "scout"),
-    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?audit(?:or)?\s*[:(]|^\s*audit\b|\bauditor\b", re.IGNORECASE), "audit"),
+    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?specifier\s*[:(]|^\s*specifier\b(?!-)", re.IGNORECASE), "specify"),
+    (
+        re.compile(
+            r"^\s*council\s+critique\b|^\s*(?:[a-z0-9_-]+\s+)?critique\s*[:(]|^\s*critique\s+(?:of|for)\b",
+            re.IGNORECASE,
+        ),
+        "critique",
+    ),
+    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?scout\s*[:(]|^\s*scout\b(?!-)", re.IGNORECASE), "scout"),
+    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?audit(?:or)?\s*[:(]|^\s*audit\b(?!-)", re.IGNORECASE), "audit"),
 )
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 
@@ -317,19 +324,19 @@ def detect_cache_miss(
         return False, ""
     if prev_model and model and prev_model != model:
         return True, "model_switch"
-    if compacted or (
-        prev_context_tokens > 0 and context_tokens < prev_context_tokens * CACHE_MISS_COMPACTION_DROP_RATIO
-    ):
+    if compacted:
         return True, "compaction"
     if prefix_mutated:
         return True, "prefix_mutated"
-    if prev_effort and effort and prev_effort != effort:
-        return True, "effort_change"
     ttl = _effective_cache_ttl(cache_write_ttl_buckets, agent_role, policy)
     if gap_seconds is not None and gap_seconds > ttl:
         if agent_role == "main" and gap_seconds > policy.main_ttl_seconds:
             return True, "resume"
         return True, "wake_after_ttl"
+    if prev_context_tokens > 0 and context_tokens < prev_context_tokens * CACHE_MISS_COMPACTION_DROP_RATIO:
+        return True, "compaction"
+    if prev_effort and effort and prev_effort != effort:
+        return True, "effort_change"
     if policy.implicit_cache and cache_write_tokens == 0 and gap_seconds is not None and gap_seconds <= ttl:
         return True, "implicit_eviction"
     return True, "unknown"

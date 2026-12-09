@@ -147,15 +147,15 @@ def cmd_report(args: Any) -> int:
     if args.until is not None and parse_timestamp(args.until) is None:
         raise Usage(f"invalid --until timestamp: {args.until!r}", "report")
     store = RollupStore(Path(args.state_dir) if args.state_dir else None)
+    models_path = Path(args.models) if args.models else None
     if not args.no_collect:
-        store.collect()
+        store.collect(models_path=models_path)
     t3_aliases, t3_coordinators = load_t3_lane_context()
     lane_index = LaneIndex(
         load_lanes(discover_lane_dirs()),
         session_aliases=t3_aliases,
         coordinator_sessions=t3_coordinators,
     )
-    models_path = Path(args.models) if args.models else None
     cache_policies = load_provider_cache_policies(models_path)
     records = store.read_records(
         since=args.since,

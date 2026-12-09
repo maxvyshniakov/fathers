@@ -5,8 +5,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fathers_common.reviews import extract_review_checkout_root
-
 from ..pricing import policy_for_provider
 from ..schema import (
     ProviderCachePolicy,
@@ -22,9 +20,9 @@ from ..schema import (
     parse_timestamp,
 )
 from .t3 import (
-    PROMPT_WORKTREE_PATH_RE,
     SUBAGENT_HEADER_RE,
     T3WorkspaceIndex,
+    can_apply_prompt_worktree,
     extract_prompt_worktree,
     infer_home_from_transcript,
     resolve_t3_db_path,
@@ -148,8 +146,7 @@ class ClaudeCodeAdapter:
         )
         raw_task_role = cursor.get("task_role")
         task_role = raw_task_role if isinstance(raw_task_role, str) else ""
-        if not task_role and meta_agent_type:
-            task_role = normalize_task_role(meta_agent_type)
+        meta_task_role = normalize_task_role(meta_agent_type) if meta_agent_type else ""
         raw_first_user = cursor.get("first_user_seen")
         first_user_seen = (
             raw_first_user
@@ -200,8 +197,11 @@ class ClaudeCodeAdapter:
                         parsed_role = extract_task_role(user_text)
                         if parsed_role:
                             task_role = parsed_role
-                        elif agent_role == "subagent" and t3_info is not None and t3_info.title and not task_role:
-                            task_role = extract_task_role_from_title(t3_info.title)
+                        elif not task_role:
+                            if agent_role == "subagent" and t3_info is not None and t3_info.title:
+                                task_role = extract_task_role_from_title(t3_info.title)
+                            if not task_role and meta_task_role:
+                                task_role = meta_task_role
                         if agent_role == "subagent" and not explicit_cwd:
                             prompt_wt = extract_prompt_worktree(user_text, home=effective_home)
                             if prompt_wt:
@@ -240,7 +240,11 @@ class ClaudeCodeAdapter:
                         "_updated": False,
                         "_prev_time": last_entry.get("prev_time"),
                         "_prev_model": last_entry.get("prev_model"),
-                        "_prev_effort": last_entry.get("prev_effort"),
+                        "_prev_effort": (
+                            last_entry.get("prev_effort")
+                            if isinstance(last_entry.get("prev_effort"), str) and last_entry.get("prev_effort")
+                            else None
+                        ),
                         "_prev_context_tokens": _as_int(last_entry.get("prev_context_tokens")),
                     }
                     order.append(msg_id)
@@ -333,7 +337,12 @@ class ClaudeCodeAdapter:
             ref_prev_time_str: str | None = entry.get("_prev_time") if from_prev else prev_time_str
             ref_prev_time = parse_timestamp(ref_prev_time_str) if ref_prev_time_str else None
             ref_prev_model: str | None = entry.get("_prev_model") if from_prev else prev_model
-            ref_prev_effort: str | None = entry.get("_prev_effort") if from_prev else prev_effort
+            raw_entry_prev_effort = entry.get("_prev_effort")
+            ref_prev_effort: str | None = (
+                raw_entry_prev_effort
+                if from_prev and isinstance(raw_entry_prev_effort, str) and raw_entry_prev_effort
+                else (None if from_prev else prev_effort)
+            )
             ref_prev_context = _as_int(entry.get("_prev_context_tokens")) if from_prev else prev_context_tokens
 
             gap_seconds: float | None = None
@@ -343,10 +352,14 @@ class ClaudeCodeAdapter:
 
             if not task_role and agent_role == "subagent" and t3_info is not None and t3_info.title:
                 task_role = extract_task_role_from_title(t3_info.title)
+            if not task_role and meta_task_role:
+                task_role = meta_task_role
 
             entry_cwd = str(entry["cwd"])
-            if explicit_cwd and not (
-                PROMPT_WORKTREE_PATH_RE.search(entry_cwd) or extract_review_checkout_root(entry_cwd)
+            if (
+                explicit_cwd
+                and not (t3_info is not None and t3_info.worktree_path)
+                and can_apply_prompt_worktree(entry_cwd, explicit_cwd)
             ):
                 entry_cwd = explicit_cwd
 

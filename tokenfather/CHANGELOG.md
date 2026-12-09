@@ -60,13 +60,18 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
     `agentType`/metadata roles, and `LaneIndex` infers `review`/`specify` roles from Lanefather review receipts and
     specifier links when `task_role` is empty.
   - `AntigravityAdapter`, `ClaudeCodeAdapter`, and `CodexAdapter` extract backticked/bulleted `Worktree:` headers and
-    inline subagent `.claude/worktrees/...` / review-checkout paths from first user prompts; `T3WorkspaceIndex` exposes
-    coordinator parent threads (`coordinator_sessions()`); and `LaneIndex` attributes `integrate/*` worktrees and
-    coordinator threads on known Lanefather projects to `lane_id="coordinator"` (`status="coordinator"`, excluded from
-    `per_landed_lane`) while keeping unrelated repositories unattributed.
+    inline subagent `.claude/worktrees/...` / review-checkout paths from first user prompts (only when the turn cwd is
+    empty or the main checkout of that same repo, never overriding an explicit T3 `worktreePath`); `T3WorkspaceIndex`
+    exposes coordinator parent threads (`coordinator_sessions()`, subagent children only); and `LaneIndex` maps
+    cleaned-up repo-scoped `/.claude/worktrees/lane-<id>` worktrees back to their owning lane and attributes
+    `integrate/*` worktrees and coordinator threads on known Lanefather project roots to `lane_id="coordinator"`
+    (`status="coordinator"`, excluded from `per_landed_lane` and `by_day`/`by_week` lane counts) while keeping
+    unrelated repositories unattributed.
   - `detect_cache_miss` classifies `effort_change` (tracked via `prev_effort` across adapters) and >50% unmarked
-    context collapses as `compaction`, and `RollupStore.read_records` backfills stale stored `"unknown"` cache misses
-    using current provider TTL/implicit-cache policies (`classify_unknown_cache_miss`).
+    context collapses as `compaction` (after explicit `model_switch`/`compacted`/`prefix_mutated` and TTL expiry), and
+    `RollupStore.read_records` backfills stale stored `"unknown"` cache misses to `implicit_eviction` / TTL using
+    current provider policies (`classify_unknown_cache_miss`), while `collect --rebuild` separates `compaction` and
+    `effort_change`.
 - `T3WorkspaceIndex` now exposes bidirectional `thread_id <-> nativeId` session aliases (`session_aliases()`,
   `native_ids_for_thread()`, and all-provider `from_sqlite(..., providers=None)`), wired through `LaneIndex`,
   `RollupStore.collect`, and CLI `report`/`status` so `t3-thread://v2/<ws>/<id>` review and specifier refs attribute

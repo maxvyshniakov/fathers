@@ -5,6 +5,7 @@ from collections.abc import Iterable, Mapping
 import contextlib
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -27,6 +28,7 @@ PROMPT_WORKTREE_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 PROMPT_WORKTREE_PATH_RE = re.compile(r"(/[^\s`\"'<>()]+/\.claude/worktrees/[^/\s`\"'<>()]+)")
+_WORKTREE_REPO_ROOT_RE = re.compile(r"^(.+?)/\.claude/worktrees/[^/]+(?:/.*)?$")
 PROMPT_ABS_PATH_RE = re.compile(r"(/[^\s`\"'<>()]+)")
 HOME_IGNORED_RE = re.compile(
     r"^/(?:home|Users)/[^/]+/(?:\.t3(?:/|$)|\.gemini(?:/|$)|\.claude/skills(?:/|$)|\.agents(?:/|$)|\.config(?:/|$)|mastack(?:/|$))"
@@ -79,6 +81,34 @@ def extract_prompt_worktree(text: str, *, home: Path | None = None) -> str:
     return ""
 
 
+def can_apply_prompt_worktree(current_cwd: str, prompt_worktree: str) -> bool:
+    """Return True when a prompt-extracted worktree/review path may replace `current_cwd`.
+
+    Allowed only when `current_cwd` is empty, or (for `.claude/worktrees/<name>` paths) when
+    `current_cwd` is the main checkout of that same repository, or (for detached review checkouts)
+    when `current_cwd` is not already a worktree or review checkout.
+    """
+    if not prompt_worktree:
+        return False
+    norm_cwd = current_cwd.rstrip("/")
+    if not norm_cwd:
+        return True
+    if PROMPT_WORKTREE_PATH_RE.search(norm_cwd) or extract_review_checkout_root(norm_cwd):
+        return False
+    wt_match = _WORKTREE_REPO_ROOT_RE.match(prompt_worktree.rstrip("/"))
+    if wt_match:
+        wt_repo = wt_match.group(1)
+        if norm_cwd == wt_repo or norm_cwd.startswith(wt_repo + "/"):
+            return True
+        try:
+            real_cwd = os.path.realpath(norm_cwd)
+            real_repo = os.path.realpath(wt_repo)
+            return real_cwd == real_repo or real_cwd.startswith(real_repo + os.sep)
+        except OSError:
+            return False
+    return bool(extract_review_checkout_root(prompt_worktree))
+
+
 def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, str) or not raw:
         return None
@@ -97,6 +127,7 @@ class T3ThreadInfo:
     is_subagent: bool
     title: str = ""
     is_coordinator: bool = False
+    worktree_path: str = ""
 
 
 class T3WorkspaceIndex:
@@ -198,7 +229,7 @@ class T3WorkspaceIndex:
                 if isinstance(project_id, str) and isinstance(workspace_root, str) and workspace_root:
                     projects[project_id] = workspace_root
 
-            threads: dict[str, tuple[str, bool, str]] = {}
+            threads: dict[str, tuple[str, bool, str, str]] = {}
             parent_thread_ids: set[str] = set()
             for thread_id, project_id, payload_json in conn.execute(
                 "SELECT thread_id, project_id, payload_json FROM orchestration_v2_projection_threads"
@@ -214,14 +245,14 @@ class T3WorkspaceIndex:
                 lineage = as_dict(payload.get("lineage")) if payload is not None else None
                 raw_rel = lineage.get("relationshipToParent") if lineage is not None else None
                 rel = raw_rel.lower() if isinstance(raw_rel, str) else ""
-                raw_parent = lineage.get("parentThreadId") if lineage is not None else None
-                if isinstance(raw_parent, str) and raw_parent.strip():
-                    parent_thread_ids.add(raw_parent.strip())
                 is_subagent = (
                     thread_id.startswith(("thread:delegated-task:", "thread:subagent:"))
                     or rel == "subagent"
                 )
-                threads[thread_id] = (workspace, is_subagent, title)
+                raw_parent = lineage.get("parentThreadId") if lineage is not None else None
+                if is_subagent and isinstance(raw_parent, str) and raw_parent.strip():
+                    parent_thread_ids.add(raw_parent.strip())
+                threads[thread_id] = (workspace, is_subagent, title, worktree_path)
 
             if providers is None:
                 provider_rows = conn.execute(
@@ -238,7 +269,7 @@ class T3WorkspaceIndex:
             by_conv_id: dict[str, T3ThreadInfo] = {}
             thread_native_ids: dict[str, list[str]] = {}
             coordinator_workspaces: dict[str, str] = {}
-            for tid, (ws, is_sub, _title) in threads.items():
+            for tid, (ws, is_sub, _title, _wt) in threads.items():
                 if not is_sub and tid in parent_thread_ids:
                     coordinator_workspaces[tid] = ws
             for thread_id, payload_json in provider_rows:
@@ -252,7 +283,7 @@ class T3WorkspaceIndex:
                 if not isinstance(native_id, str) or not native_id:
                     continue
                 default_sub = thread_id.startswith(("thread:delegated-task:", "thread:subagent:"))
-                workspace, is_subagent, title = threads.get(thread_id, ("", default_sub, ""))
+                workspace, is_subagent, title, worktree_path = threads.get(thread_id, ("", default_sub, "", ""))
                 is_coordinator = (not is_subagent) and (thread_id in parent_thread_ids)
                 by_conv_id[native_id] = T3ThreadInfo(
                     thread_id=thread_id,
@@ -260,6 +291,7 @@ class T3WorkspaceIndex:
                     is_subagent=is_subagent,
                     title=title,
                     is_coordinator=is_coordinator,
+                    worktree_path=worktree_path,
                 )
                 if is_coordinator:
                     coordinator_workspaces[thread_id] = workspace

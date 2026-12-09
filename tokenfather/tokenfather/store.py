@@ -13,7 +13,7 @@ from fathers_common.atomic import atomic_write
 from . import events
 from .adapters import ProviderAdapter, default_adapters
 from .adapters.t3 import load_t3_lane_context
-from .attribution import LaneIndex, discover_lane_dirs, load_lanes
+from .attribution import COORDINATOR_LANE_ID, LaneIndex, discover_lane_dirs, load_lanes
 from .pricing import policy_for_provider
 from .schema import (
     ProviderCachePolicy,
@@ -387,13 +387,18 @@ class RollupStore:
                     continue
                 if until_dt and rec_dt and rec_dt >= until_dt:
                     continue
-                if lane_index is not None and (not rec.lane_id or not rec.task_role):
-                    lane, inferred_role = lane_index.match_with_role(rec)
-                    if lane is not None and not rec.lane_id:
-                        rec.lane_id = lane.lane_id
-                        rec.lane_project = lane.project
-                    if inferred_role and not rec.task_role:
-                        rec.task_role = inferred_role
+                if lane_index is not None:
+                    if rec.lane_id in ("", COORDINATOR_LANE_ID):
+                        lane, inferred_role = lane_index.match_with_role(rec)
+                        if lane is not None and (not rec.lane_id or lane.lane_id != COORDINATOR_LANE_ID):
+                            rec.lane_id = lane.lane_id
+                            rec.lane_project = lane.project
+                        if inferred_role and not rec.task_role:
+                            rec.task_role = inferred_role
+                    elif not rec.task_role:
+                        inferred_role = lane_index.infer_role(rec)
+                        if inferred_role:
+                            rec.task_role = inferred_role
                 if rec.cache_miss and rec.cache_miss_reason in ("", "unknown") and rec.gap_seconds is not None:
                     rec.cache_miss_reason = classify_unknown_cache_miss(
                         rec,

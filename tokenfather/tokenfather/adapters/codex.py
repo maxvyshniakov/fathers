@@ -6,8 +6,6 @@ from pathlib import Path
 import re
 from typing import Any
 
-from fathers_common.reviews import extract_review_checkout_root
-
 from ..pricing import policy_for_provider
 from ..schema import (
     ProviderCachePolicy,
@@ -22,10 +20,10 @@ from ..schema import (
     parse_timestamp,
 )
 from .t3 import (
-    PROMPT_WORKTREE_PATH_RE,
     SUBAGENT_HEADER_RE,
     T3ThreadInfo,
     T3WorkspaceIndex,
+    can_apply_prompt_worktree,
     extract_prompt_worktree,
     infer_home_from_transcript,
     is_ignored_path,
@@ -365,8 +363,10 @@ class CodexAdapter:
                 task_role = extract_task_role_from_title(t3_info.title)
 
             turn_cwd = cwd
-            if explicit_cwd and not (
-                PROMPT_WORKTREE_PATH_RE.search(turn_cwd) or extract_review_checkout_root(turn_cwd)
+            if (
+                explicit_cwd
+                and not (t3_info is not None and t3_info.worktree_path)
+                and can_apply_prompt_worktree(turn_cwd, explicit_cwd)
             ):
                 turn_cwd = explicit_cwd
 

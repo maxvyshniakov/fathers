@@ -10,9 +10,13 @@ import re
 from typing import Any
 from urllib.parse import unquote
 
-from fathers_common.reviews import candidate_lane_ids_from_review_label, parse_review_checkout_name
+from fathers_common.reviews import (
+    candidate_lane_ids_from_review_label,
+    extract_review_checkout_root,
+    parse_review_checkout_name,
+)
 
-from .schema import RequestRecord, as_dict, as_list, normalize_task_role
+from .schema import RequestRecord, as_dict, as_list
 
 T3_THREAD_REF_PREFIX = "t3-thread://"
 COORDINATOR_LANE_ID = "coordinator"
@@ -53,6 +57,15 @@ class LaneMeta:
     review_sessions: tuple[str, ...] = ()
     review_checkouts: tuple[str, ...] = ()
     specifier_sessions: tuple[str, ...] = ()
+    common_dir: str = ""
+
+
+def _repo_root_from_common_dir(common_dir: str) -> str:
+    if not common_dir:
+        return ""
+    p = Path(common_dir)
+    root = p.parent if p.name == ".git" else p
+    return str(root).rstrip("/")
 
 
 def _project_from_common_dir(common_dir: str) -> str:
@@ -196,7 +209,8 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
                 if raw_agents is not None
                 else ()
             )
-            project = str(data.get("project") or _project_from_common_dir(str(data.get("common_dir") or "")))
+            common_dir = str(data.get("common_dir") or "")
+            project = str(data.get("project") or _project_from_common_dir(common_dir))
             rev_sessions, rev_checkouts = reviews.get(lane_id, ([], []))
             spec_sessions: list[str] = []
             spec_dict = as_dict(data.get("specifier"))
@@ -222,6 +236,7 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
                 review_sessions=unique_sessions,
                 review_checkouts=unique_checkouts,
                 specifier_sessions=unique_spec_sessions,
+                common_dir=common_dir,
             ))
     return found
 
@@ -246,8 +261,9 @@ class LaneIndex:
         self.review_checkout_paths: set[str] = set()
         self.by_worktree: list[tuple[str, LaneMeta]] = []
         self.known_projects: set[str] = {lane.project for lane in lanes if lane.project}
-        self._known_projects_lower: dict[str, str] = {p.lower(): p for p in self.known_projects}
-        self._known_project_roots: dict[str, str] = {}
+        self._realpath_cache: dict[str, str] = {}
+        known_roots_map: dict[str, str] = {}
+        self._project_roots_by_project: dict[str, set[str]] = {}
         self.coordinator_sessions: dict[str, str] = {}
 
         if coordinator_sessions:
@@ -266,6 +282,17 @@ class LaneIndex:
         session_role_hints: dict[str, set[str]] = {}
         seen_worktrees: set[tuple[str, str, str]] = set()
 
+        def _register_project_root(raw_root: str, proj: str) -> None:
+            norm = raw_root.rstrip("/")
+            if not norm or not proj:
+                return
+            known_roots_map[norm] = proj
+            self._project_roots_by_project.setdefault(proj, set()).add(norm)
+            resolved = self._realpath(norm).rstrip("/")
+            if resolved and resolved != norm:
+                known_roots_map[resolved] = proj
+                self._project_roots_by_project.setdefault(proj, set()).add(resolved)
+
         def _claim_session(sid: str, lane_key: tuple[str, str], lane: LaneMeta, role_hint: str = "") -> None:
             if not sid:
                 return
@@ -282,26 +309,27 @@ class LaneIndex:
         for lane in lanes:
             lane_key = (lane.project, lane.lane_id)
             self._by_bare_id.setdefault(lane.lane_id, []).append(lane)
+            if lane.common_dir and lane.project:
+                _register_project_root(_repo_root_from_common_dir(lane.common_dir), lane.project)
             if lane.worktree and lane.project:
                 root_match = _WORKTREE_ROOT_SPLIT_RE.match(lane.worktree)
                 if root_match:
-                    self._known_project_roots[root_match.group(1)] = lane.project
+                    _register_project_root(root_match.group(1), lane.project)
             for agent in lane.agents:
-                agent_role_hint = normalize_task_role(agent.get("role"))
                 tp = agent.get("transcript_path")
                 if isinstance(tp, str) and tp:
                     transcript_claims.setdefault(tp, {})[lane_key] = lane
-                    resolved_tp = os.path.realpath(tp)
+                    resolved_tp = self._realpath(tp)
                     transcript_claims.setdefault(resolved_tp, {})[lane_key] = lane
                 sub = agent.get("subagent_id")
                 if isinstance(sub, str) and sub:
                     subagent_claims.setdefault(sub, {})[lane_key] = lane
                 sess = agent.get("session_id")
                 if isinstance(sess, str) and sess:
-                    _claim_session(sess, lane_key, lane, agent_role_hint)
+                    _claim_session(sess, lane_key, lane)
                 tid = agent.get("thread_id")
                 if isinstance(tid, str) and tid:
-                    _claim_session(tid, lane_key, lane, agent_role_hint)
+                    _claim_session(tid, lane_key, lane)
             for rev_sess in lane.review_sessions:
                 if rev_sess:
                     _claim_session(rev_sess, lane_key, lane, "review")
@@ -316,7 +344,7 @@ class LaneIndex:
             for checkout in lane.review_checkouts:
                 if not checkout:
                     continue
-                for candidate in (checkout, os.path.realpath(checkout)):
+                for candidate in (checkout, self._realpath(checkout)):
                     self.review_checkout_paths.add(candidate)
                     co_key = (candidate, lane.project, lane.lane_id)
                     if co_key not in seen_worktrees:
@@ -334,17 +362,29 @@ class LaneIndex:
         for sess_id, claimed in session_claims.items():
             if len(claimed) == 1:
                 self.by_session[sess_id] = next(iter(claimed.values()))
-                hints = session_role_hints.get(sess_id)
-                if hints and len(hints) == 1:
-                    self.session_roles[sess_id] = next(iter(hints))
+        for sess_id, hints in session_role_hints.items():
+            if len(hints) == 1:
+                self.session_roles[sess_id] = next(iter(hints))
 
-        # Longest worktree/checkout path first so nested paths match the most specific worktree.
+        # Longest root/worktree/checkout path first so nested paths match the most specific root.
+        self._known_project_roots: list[tuple[str, str]] = sorted(
+            known_roots_map.items(),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
         self.by_worktree.sort(key=lambda item: len(item[0]), reverse=True)
+
+    def _realpath(self, path: str) -> str:
+        cached = self._realpath_cache.get(path)
+        if cached is None:
+            cached = os.path.realpath(path)
+            self._realpath_cache[path] = cached
+        return cached
 
     def get_lane(self, lane_id: str, project: str = "") -> LaneMeta | None:
         if (project, lane_id) in self.by_id:
             return self.by_id[(project, lane_id)]
-        if lane_id == COORDINATOR_LANE_ID and (not project or project in self.known_projects):
+        if lane_id == COORDINATOR_LANE_ID:
             return LaneMeta(lane_id=COORDINATOR_LANE_ID, project=project, status="coordinator", worktree="", agents=())
         if not project:
             matches = self._by_bare_id.get(lane_id) or []
@@ -353,40 +393,61 @@ class LaneIndex:
         return None
 
     def _project_for_path(self, raw_path: str) -> str:
-        """Resolve a repo or worktree path to a known Lanefather project name, or return ''."""
-        if not raw_path or not self.known_projects:
+        """Resolve a repo or worktree path to a known Lanefather project root, or return ''."""
+        if not raw_path or not self._known_project_roots:
             return ""
         candidates = [raw_path]
-        resolved = os.path.realpath(raw_path)
+        resolved = self._realpath(raw_path)
         if resolved != raw_path:
             candidates.append(resolved)
         for cand in candidates:
             norm = cand.rstrip("/")
-            for root, proj in self._known_project_roots.items():
+            for root, proj in self._known_project_roots:
                 if norm == root or norm.startswith(root + os.sep):
                     return proj
-            split = _WORKTREE_ROOT_SPLIT_RE.match(norm)
-            base = split.group(1) if split else norm
-            base_name = Path(base).name.lower()
-            if base_name in self._known_projects_lower:
-                return self._known_projects_lower[base_name]
         return ""
+
+    def _lane_matches_repo_root(self, lane: LaneMeta, wt_parent_repo: str) -> bool:
+        norm_repo = wt_parent_repo.rstrip("/")
+        if not norm_repo:
+            return False
+        real_repo = self._realpath(norm_repo).rstrip("/")
+        lane_roots: set[str] = set()
+        if lane.common_dir:
+            root = _repo_root_from_common_dir(lane.common_dir)
+            if root:
+                lane_roots.add(root)
+                lane_roots.add(self._realpath(root).rstrip("/"))
+        if lane.worktree:
+            wt_split = _WORKTREE_ROOT_SPLIT_RE.match(lane.worktree)
+            if wt_split:
+                root = wt_split.group(1).rstrip("/")
+                lane_roots.add(root)
+                lane_roots.add(self._realpath(root).rstrip("/"))
+        if not lane_roots and lane.project:
+            lane_roots = set(self._project_roots_by_project.get(lane.project, ()))
+        if lane_roots:
+            return norm_repo in lane_roots or real_repo in lane_roots
+        if lane.project:
+            return Path(norm_repo).name.lower() == lane.project.lower()
+        return False
 
     def _match_worktree_lane_path(self, raw_path: str) -> LaneMeta | None:
         """Map a `/.claude/worktrees/lane-<id>` path back to its owning lane even after worktree cleanup."""
         match = _WORKTREE_LANE_RE.search(raw_path)
         if not match:
             return None
+        split = _WORKTREE_ROOT_SPLIT_RE.match(raw_path.rstrip("/"))
+        if not split:
+            return None
+        wt_parent_repo = split.group(1)
         candidate_id = match.group(1)
         matches = self._by_bare_id.get(candidate_id)
         if not matches:
             return None
-        if len(matches) == 1:
-            return matches[0]
-        lower_path = raw_path.lower()
-        proj_matches = [lane for lane in matches if lane.project and lane.project.lower() in lower_path]
-        if len(proj_matches) == 1:
-            return proj_matches[0]
+        scoped = [lane for lane in matches if self._lane_matches_repo_root(lane, wt_parent_repo)]
+        if len(scoped) == 1:
+            return scoped[0]
         return None
 
     def _match_review_checkout_path(self, raw_path: str) -> LaneMeta | None:
@@ -410,23 +471,45 @@ class LaneIndex:
                     return proj_matches[0]
         return None
 
+    def _session_role_for_record(self, record: RequestRecord) -> str:
+        if record.session_id and record.session_id in self.session_roles:
+            return self.session_roles[record.session_id]
+        if record.agent_id and record.agent_id in self.session_roles:
+            return self.session_roles[record.agent_id]
+        return ""
+
+    def infer_role(self, record: RequestRecord) -> str:
+        """Fast role-only inference from session_roles and review-checkout paths without transcript realpath."""
+        session_role = self._session_role_for_record(record)
+        if session_role:
+            return session_role
+        if record.project:
+            if record.project in self.review_checkout_paths or extract_review_checkout_root(record.project):
+                return "review"
+            for wt in self.review_checkout_paths:
+                if record.project.startswith(wt + os.sep):
+                    return "review"
+        return ""
+
     def match_with_role(self, record: RequestRecord) -> tuple[LaneMeta | None, str]:
+        session_role = self._session_role_for_record(record)
         # 1. Exact 1:1 agent/reviewer metadata matches (transcript_path -> subagent_id -> session_id/thread_id).
         if record.transcript_path:
             if record.transcript_path in self.by_transcript:
-                return self.by_transcript[record.transcript_path], ""
-            resolved_tp = os.path.realpath(record.transcript_path)
+                return self.by_transcript[record.transcript_path], session_role
+            resolved_tp = self._realpath(record.transcript_path)
             if resolved_tp in self.by_transcript:
-                return self.by_transcript[resolved_tp], ""
+                return self.by_transcript[resolved_tp], session_role
         if record.agent_id and record.agent_id in self.by_subagent:
-            return self.by_subagent[record.agent_id], ""
+            return self.by_subagent[record.agent_id], session_role
         if record.session_id and record.session_id in self.by_session:
-            return self.by_session[record.session_id], self.session_roles.get(record.session_id, "")
+            return self.by_session[record.session_id], session_role
         if record.agent_id and record.agent_id != record.session_id and record.agent_id in self.by_session:
-            return self.by_session[record.agent_id], self.session_roles.get(record.agent_id, "")
+            return self.by_session[record.agent_id], session_role
         # 2. Fallback: lane's worktree or recorded review checkout path against the request's project/cwd.
+        resolved_cwd = ""
         if record.project:
-            resolved_cwd = os.path.realpath(record.project)
+            resolved_cwd = self._realpath(record.project)
             for wt, lane in self.by_worktree:
                 if (
                     resolved_cwd == wt
@@ -434,15 +517,15 @@ class LaneIndex:
                     or record.project == wt
                     or record.project.startswith(wt + os.sep)
                 ):
-                    role_hint = "review" if wt in self.review_checkout_paths else ""
+                    role_hint = "review" if wt in self.review_checkout_paths else session_role
                     return lane, role_hint
             wt_lane = self._match_worktree_lane_path(record.project)
             if wt_lane is not None:
-                return wt_lane, ""
+                return wt_lane, session_role
             if resolved_cwd != record.project:
                 wt_lane = self._match_worktree_lane_path(resolved_cwd)
                 if wt_lane is not None:
-                    return wt_lane, ""
+                    return wt_lane, session_role
             checkout_lane = self._match_review_checkout_path(record.project)
             if checkout_lane is not None:
                 return checkout_lane, "review"
@@ -462,9 +545,24 @@ class LaneIndex:
                         worktree="",
                         agents=(),
                     ),
-                    "",
+                    session_role,
                 )
         if record.agent_role == "main":
+            # Never attribute explicit lane-* worktrees or detached review checkouts to coordinator;
+            # leave them unattributed so late binding upgrades them once the lane JSON exists.
+            if record.project and (
+                _WORKTREE_LANE_RE.search(record.project)
+                or extract_review_checkout_root(record.project)
+                or (
+                    resolved_cwd
+                    and resolved_cwd != record.project
+                    and (
+                        _WORKTREE_LANE_RE.search(resolved_cwd)
+                        or extract_review_checkout_root(resolved_cwd)
+                    )
+                )
+            ):
+                return None, session_role
             coord_ws: str | None = None
             if record.session_id and record.session_id in self.coordinator_sessions:
                 coord_ws = self.coordinator_sessions[record.session_id]
@@ -485,9 +583,9 @@ class LaneIndex:
                             worktree="",
                             agents=(),
                         ),
-                        "",
+                        session_role,
                     )
-        return None, ""
+        return None, session_role
 
     def match(self, record: RequestRecord) -> LaneMeta | None:
         return self.match_with_role(record)[0]

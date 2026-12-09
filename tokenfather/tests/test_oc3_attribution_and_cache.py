@@ -1475,6 +1475,599 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
         self.assertEqual("wake_after_ttl", by_id["r-cc"].cache_miss_reason)
         self.assertEqual("unknown", by_id["r-nogap"].cache_miss_reason)
 
+    def test_metadata_role_does_not_override_prompt_role_or_skip_worktree(self) -> None:
+        home = self.tmp / "home-meta-role"
+        repo_root = self.tmp / "data-grid"
+        wt_spec = repo_root / ".claude" / "worktrees" / "lane-spec-1"
+        wt_spec.mkdir(parents=True)
+
+        # 1. Claude Code native subagent: agentType="reviewer" + Role: specify + Worktree: header.
+        native_sub = home / ".claude" / "projects" / "dg" / "parent-1" / "subagents" / "agent-spec.jsonl"
+        native_sub.parent.mkdir(parents=True)
+        native_sub.with_suffix(".meta.json").write_text(json.dumps({"agentType": "reviewer"}), encoding="utf-8")
+        cc_lines = [
+            json.dumps({
+                "type": "user", "cwd": str(repo_root),
+                "message": {"content": f"Role: specify\nWorktree: {wt_spec}\nWrite the spec."},
+            }),
+            json.dumps({
+                "type": "assistant", "cwd": str(repo_root), "timestamp": "2026-12-08T11:00:00Z",
+                "message": {
+                    "id": "m-spec-1", "model": "claude-fable-5-2",
+                    "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 0},
+                    "content": [],
+                },
+            }),
+        ]
+        native_sub.write_text("\n".join(cc_lines) + "\n", encoding="utf-8")
+        cc_recs = ClaudeCodeAdapter().parse_lines(native_sub, cc_lines, {}, "h")
+        self.assertEqual(1, len(cc_recs))
+        self.assertEqual("specify", cc_recs[0].task_role)
+        self.assertEqual(str(wt_spec), cc_recs[0].project)
+
+        # 2. Antigravity: metadata.json role="reviewer" + Role: specify in first USER_INPUT.
+        ag_brain = home / ".t3" / "userdata" / "providers" / "antigravity" / "h" / "brain" / "conv-meta"
+        ag_logs = ag_brain / ".system_generated" / "logs"
+        ag_logs.mkdir(parents=True)
+        (ag_brain / "metadata.json").write_text(
+            json.dumps({"role": "reviewer", "agent_role": "subagent", "cwd": str(repo_root)}),
+            encoding="utf-8",
+        )
+        ag_path = ag_logs / "transcript.jsonl"
+        ag_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT",
+                "content": f"Role: specify\nWorktree: {wt_spec}\nWrite the spec.",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T11:05:00Z",
+                "model": "gemini-4-carbon-high", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20,
+            }),
+        ]
+        ag_path.write_text("\n".join(ag_lines) + "\n", encoding="utf-8")
+        ag_recs = AntigravityAdapter().parse_lines(ag_path, ag_lines, {}, "h")
+        self.assertEqual(1, len(ag_recs))
+        self.assertEqual("specify", ag_recs[0].task_role)
+        self.assertEqual(str(wt_spec), ag_recs[0].project)
+
+        # Antigravity fallback to metadata.json role="reviewer" when first USER_INPUT has no Role: header.
+        ag_fallback_brain = home / ".t3" / "userdata" / "providers" / "antigravity" / "h" / "brain" / "conv-meta-fb"
+        ag_fallback_logs = ag_fallback_brain / ".system_generated" / "logs"
+        ag_fallback_logs.mkdir(parents=True)
+        (ag_fallback_brain / "metadata.json").write_text(
+            json.dumps({"role": "reviewer", "agent_role": "subagent"}),
+            encoding="utf-8",
+        )
+        fb_lines = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Inspect this diff."}),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T11:06:00Z",
+                "model": "gemini-4-carbon-high", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20,
+            }),
+        ]
+        fb_path = ag_fallback_logs / "transcript.jsonl"
+        fb_path.write_text("\n".join(fb_lines) + "\n", encoding="utf-8")
+        fb_recs = AntigravityAdapter().parse_lines(fb_path, fb_lines, {}, "h")
+        self.assertEqual("review", fb_recs[0].task_role)
+
+    def test_coordinator_upgrade_on_read_and_no_coordinator_for_lane_or_review_checkouts(self) -> None:
+        repo_dg = self.tmp / "data-grid"
+        wt_lane = repo_dg / ".claude" / "worktrees" / "lane-dg-400"
+        wt_lane.mkdir(parents=True)
+
+        lanes_dir = self.tmp / "lanes-upgrade"
+        lanes_dir.mkdir()
+        (lanes_dir / "dg-existing.json").write_text(
+            json.dumps({
+                "id": "dg-existing", "status": "landed", "common_dir": str(repo_dg / ".git"),
+                "worktree": None, "agents": [],
+            }),
+            encoding="utf-8",
+        )
+        idx_before = LaneIndex(
+            load_lanes([lanes_dir]),
+            coordinator_sessions={"coord-sess": str(repo_dg)},
+        )
+
+        # Before dg-400.json exists, explicit lane-* worktree or review checkout stays unattributed (NOT coordinator).
+        lane_wt_rec = RequestRecord(
+            provider="antigravity", request_id="r-wt", time="2026-12-08T12:00:00Z", day="2026-12-08",
+            host="h", project=str(wt_lane), session_id="coord-sess", agent_id="coord-sess",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        review_co_rec = RequestRecord(
+            provider="antigravity", request_id="r-co", time="2026-12-08T12:01:00Z", day="2026-12-08",
+            host="h", project="/tmp/reviews/dg-400-checkout-99999", session_id="coord-sess", agent_id="coord-sess",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        self.assertIsNone(idx_before.match(lane_wt_rec))
+        self.assertIsNone(idx_before.match(review_co_rec))
+
+        # Stored row previously stamped lane_id="coordinator" upgrades to concrete lane on read once lane JSON exists.
+        (lanes_dir / "dg-400.json").write_text(
+            json.dumps({
+                "id": "dg-400", "status": "active", "common_dir": str(repo_dg / ".git"),
+                "worktree": str(wt_lane), "agents": [],
+            }),
+            encoding="utf-8",
+        )
+        idx_after = LaneIndex(
+            load_lanes([lanes_dir]),
+            coordinator_sessions={"coord-sess": str(repo_dg)},
+        )
+        stale_coord = RequestRecord(
+            provider="antigravity", request_id="r-stale-coord", time="2026-12-08T12:02:00Z", day="2026-12-08",
+            host="h", project=str(wt_lane), session_id="coord-sess", agent_id="coord-sess",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+            lane_id="coordinator", lane_project="data-grid",
+        )
+        still_coord = RequestRecord(
+            provider="antigravity", request_id="r-still-coord", time="2026-12-08T12:03:00Z", day="2026-12-08",
+            host="h", project=str(repo_dg), session_id="coord-sess", agent_id="coord-sess",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+            lane_id="coordinator", lane_project="data-grid",
+        )
+        state_dir = self.tmp / "state-coord-upgrade"
+        (state_dir / "daily").mkdir(parents=True)
+        (state_dir / "daily" / "2026-12-08.jsonl").write_text(
+            "\n".join(json.dumps(r.to_dict()) for r in (stale_coord, still_coord)) + "\n",
+            encoding="utf-8",
+        )
+        loaded = {r.request_id: r for r in RollupStore(state_dir).read_records(lane_index=idx_after)}
+        self.assertEqual("dg-400", loaded["r-stale-coord"].lane_id)
+        self.assertEqual("coordinator", loaded["r-still-coord"].lane_id)
+
+    def test_prompt_worktree_scoping_and_t3_worktree_precedence(self) -> None:
+        home = self.tmp / "home-wt-scope"
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+        repo_dg = self.tmp / "data-grid"
+        other_repo = self.tmp / "other-repo"
+        wt_lane_a = repo_dg / ".claude" / "worktrees" / "lane-a"
+        wt_integrate = repo_dg / ".claude" / "worktrees" / "integrate-2026-12-08"
+        wt_lane_a.mkdir(parents=True)
+        wt_integrate.mkdir(parents=True)
+        other_repo.mkdir(parents=True)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p-dg", str(repo_dg)))
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("p-other", str(other_repo)))
+            for tid, pid, wt in (
+                ("thread:delegated-task:ag-wt-a", "p-dg", str(wt_lane_a)),
+                ("thread:delegated-task:ag-other", "p-other", None),
+                ("thread:delegated-task:cc-wt-a", "p-dg", str(wt_lane_a)),
+                ("thread:delegated-task:cx-wt-a", "p-dg", str(wt_lane_a)),
+            ):
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                    (tid, pid, json.dumps({"worktreePath": wt, "lineage": {"relationshipToParent": "subagent"}})),
+                )
+            for pt_id, tid, prov, nid in (
+                ("pt-ag-a", "thread:delegated-task:ag-wt-a", "antigravity", "conv-ag-a"),
+                ("pt-ag-o", "thread:delegated-task:ag-other", "antigravity", "conv-ag-o"),
+                ("pt-cc-a", "thread:delegated-task:cc-wt-a", "claudeAgent", "cc-wt-a"),
+                ("pt-cx-a", "thread:delegated-task:cx-wt-a", "codex", "cx-wt-a"),
+            ):
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                    (pt_id, tid, prov, json.dumps({"nativeThreadRef": {"nativeId": nid}})),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 1. Antigravity: T3 worktreePath=lane-a must NOT be overridden when prompt cites integrate first.
+        ag_a_path = (
+            home / ".t3" / "userdata" / "providers" / "antigravity" / "h"
+            / "brain" / "conv-ag-a" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        ag_a_path.parent.mkdir(parents=True)
+        ag_a_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT",
+                "content": f"Compare against {wt_integrate} before editing {wt_lane_a}.",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T13:00:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10,
+            }),
+        ]
+        ag_a_path.write_text("\n".join(ag_a_lines) + "\n", encoding="utf-8")
+        ag_a_recs = AntigravityAdapter(t3_db_path=db_path).parse_lines(ag_a_path, ag_a_lines, {}, "h")
+        self.assertEqual(str(wt_lane_a), ag_a_recs[0].project)
+
+        # 2. Antigravity: unrelated repo cwd citing a data-grid lane path stays on other_repo.
+        ag_o_path = (
+            home / ".t3" / "userdata" / "providers" / "antigravity" / "h"
+            / "brain" / "conv-ag-o" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        ag_o_path.parent.mkdir(parents=True)
+        ag_o_lines = [
+            json.dumps({
+                "step_index": 0, "type": "USER_INPUT",
+                "content": f"Check how {wt_lane_a} implemented this pattern.",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-08T13:01:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10,
+            }),
+        ]
+        ag_o_path.write_text("\n".join(ag_o_lines) + "\n", encoding="utf-8")
+        ag_o_recs = AntigravityAdapter(t3_db_path=db_path).parse_lines(ag_o_path, ag_o_lines, {}, "h")
+        self.assertEqual(str(other_repo), ag_o_recs[0].project)
+
+        # 3. Claude Code: unrelated repo cwd citing a lane path stays on other_repo.
+        cc_path = home / ".claude" / "projects" / "other" / "cc-other.jsonl"
+        cc_path.parent.mkdir(parents=True)
+        cc_lines = [
+            json.dumps({
+                "type": "user", "cwd": str(other_repo), "sessionId": "cc-other",
+                "message": {"content": f"Act as the review sub-agent.\nCompare with {wt_lane_a}."},
+            }),
+            json.dumps({
+                "type": "assistant", "cwd": str(other_repo), "sessionId": "cc-other",
+                "timestamp": "2026-12-08T13:02:00Z",
+                "message": {
+                    "id": "m-cc-o", "model": "claude-fable-5-2",
+                    "usage": {"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 0},
+                    "content": [],
+                },
+            }),
+        ]
+        cc_path.write_text("\n".join(cc_lines) + "\n", encoding="utf-8")
+        cc_recs = ClaudeCodeAdapter(t3_db_path=db_path).parse_lines(cc_path, cc_lines, {}, "h")
+        self.assertEqual(str(other_repo), cc_recs[0].project)
+
+        # 4. Codex: unrelated repo cwd citing a lane path stays on other_repo; T3 worktreePath stays on lane-a.
+        cx_other = home / ".codex" / "sessions" / "2026" / "12" / "08" / "rollout-2026-12-08T13-03-00-cx-o.jsonl"
+        cx_other.parent.mkdir(parents=True)
+        cx_other_lines = [
+            json.dumps({
+                "timestamp": "2026-12-08T13:03:00Z", "type": "session_meta",
+                "payload": {"session_id": "cx-o", "cwd": str(other_repo)},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-08T13:03:01Z", "type": "event_msg",
+                "payload": {"type": "user_message", "message": f"Act as the review sub-agent.\nSee {wt_lane_a}."},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-08T13:03:05Z", "type": "token_usage_record",
+                "payload": {"response_id": "cx-r1", "usage": {"input_tokens": 100, "output_tokens": 10}},
+            }),
+        ]
+        cx_other.write_text("\n".join(cx_other_lines) + "\n", encoding="utf-8")
+        cx_o_recs = CodexAdapter(t3_db_path=db_path).parse_lines(cx_other, cx_other_lines, {}, "h")
+        self.assertEqual(str(other_repo), cx_o_recs[0].project)
+
+        cx_a = home / ".codex" / "sessions" / "2026" / "12" / "08" / "rollout-2026-12-08T13-04-00-cx-wt-a.jsonl"
+        cx_a_lines = [
+            json.dumps({
+                "timestamp": "2026-12-08T13:04:00Z", "type": "session_meta",
+                "payload": {"session_id": "cx-wt-a", "cwd": ""},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-08T13:04:01Z", "type": "event_msg",
+                "payload": {"type": "user_message", "message": f"Compare {wt_integrate} vs {wt_lane_a}."},
+            }),
+            json.dumps({
+                "timestamp": "2026-12-08T13:04:05Z", "type": "token_usage_record",
+                "payload": {"response_id": "cx-r2", "usage": {"input_tokens": 100, "output_tokens": 10}},
+            }),
+        ]
+        cx_a.write_text("\n".join(cx_a_lines) + "\n", encoding="utf-8")
+        cx_a_recs = CodexAdapter(t3_db_path=db_path).parse_lines(cx_a, cx_a_lines, {}, "h")
+        self.assertEqual(str(wt_lane_a), cx_a_recs[0].project)
+
+    def test_common_dir_roots_project_scoping_and_non_subagent_parent_threads(self) -> None:
+        repo_dg = self.tmp / "repos" / "data-grid"
+        monorepo_sub = repo_dg / "packages" / "data-grid"
+        monorepo_sub.mkdir(parents=True)
+
+        lanes_dir = self.tmp / "lanes-roots"
+        lanes_dir.mkdir()
+        # Landed lane with worktree=None: root must come from common_dir.
+        (lanes_dir / "dg-landed.json").write_text(
+            json.dumps({
+                "id": "dg-landed", "status": "landed", "common_dir": str(repo_dg / ".git"),
+                "worktree": None, "agents": [],
+            }),
+            encoding="utf-8",
+        )
+        idx = LaneIndex(load_lanes([lanes_dir]), coordinator_sessions={"coord-1": str(repo_dg)})
+
+        def _mk(proj: str, *, role: str = "main", sid: str = "coord-1") -> RequestRecord:
+            return RequestRecord(
+                provider="antigravity", request_id="r", time="2026-12-08T14:00:00Z", day="2026-12-08",
+                host="h", project=proj, session_id=sid, agent_id=sid,
+                agent_role=role, agent_type="antigravity", transcript_path="",
+                model="gemini-4-neon-medium", effort="medium",
+                input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+            )
+
+        # 1. common_dir root matches repo root and monorepo subdir even when worktree is None.
+        m_root = idx.match(_mk(str(repo_dg)))
+        self.assertIsNotNone(m_root)
+        assert m_root is not None
+        self.assertEqual("coordinator", m_root.lane_id)
+        self.assertEqual("data-grid", m_root.project)
+
+        m_sub = idx.match(_mk(str(monorepo_sub)))
+        self.assertIsNotNone(m_sub)
+        assert m_sub is not None
+        self.assertEqual("coordinator", m_sub.lane_id)
+        self.assertEqual("data-grid", m_sub.project)
+
+        # 2. Unrelated paths sharing only bare basename must NOT match data-grid!
+        self.assertIsNone(idx.match(_mk("/srv/forks/data-grid")))
+        self.assertIsNone(idx.match(_mk("/srv/other/packages/data-grid")))
+
+        # 3. Cleaned-up lane-<id> worktree fallback is scoped to the lane's parent repo.
+        m_wt_ok = idx.match(_mk(f"{repo_dg}/.claude/worktrees/lane-dg-landed", role="subagent", sid="s-other"))
+        self.assertIsNotNone(m_wt_ok)
+        assert m_wt_ok is not None
+        self.assertEqual("dg-landed", m_wt_ok.lane_id)
+        self.assertIsNone(idx.match(_mk("/Users/test/other-repo/.claude/worktrees/lane-dg-landed", sid="s-other")))
+        self.assertIsNone(idx.match(_mk("/srv/forks/data-grid/.claude/worktrees/lane-dg-landed", sid="s-other")))
+
+        # 4. Non-subagent fork/handoff with parentThreadId must NOT mark parent as coordinator.
+        db_path = self.tmp / "fork-test.sqlite"
+        _create_t3_sqlite(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("parent-forked", "proj-dg", json.dumps({"title": "Normal thread"})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (
+                    "child-fork",
+                    "proj-dg",
+                    json.dumps({"lineage": {"parentThreadId": "parent-forked", "relationshipToParent": "fork"}}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (
+                    "child-handoff",
+                    "proj-dg",
+                    json.dumps({"lineage": {"parentThreadId": "parent-forked", "relationshipToParent": "handoff"}}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        t3_idx = T3WorkspaceIndex.from_sqlite(db_path, providers=None)
+        self.assertNotIn("parent-forked", t3_idx.coordinator_sessions())
+
+    def test_coordinator_excluded_from_day_week_lane_counts_and_keeps_coordinator_status(self) -> None:
+        coord_rec = RequestRecord(
+            provider="antigravity", request_id="r-c", time="2026-12-08T15:00:00Z", day="2026-12-08",
+            host="h", project="/Users/test/pruned-proj", session_id="c1", agent_id="c1",
+            agent_role="main", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+            lane_id="coordinator", lane_project="pruned-proj",
+        )
+        lane_rec = RequestRecord(
+            provider="antigravity", request_id="r-l", time="2026-12-08T15:05:00Z", day="2026-12-08",
+            host="h", project="/Users/test/pruned-proj/.claude/worktrees/lane-l1", session_id="l1", agent_id="l1",
+            agent_role="subagent", agent_type="antigravity", transcript_path="",
+            model="gemini-4-neon-medium", effort="medium",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+            lane_id="l1", lane_project="pruned-proj",
+        )
+        pricing = load_pricing(self.tmp / "missing.toml")
+
+        # 1. With lane_index=None: coordinator status is still "coordinator", and by_day/by_week count only real lanes.
+        rep_none = build_report([coord_rec, lane_rec], pricing, lane_index=None)
+        self.assertEqual("coordinator", rep_none["by_lane"]["coordinator"]["status"])
+        self.assertEqual(1, rep_none["by_day"]["2026-12-08"]["lanes"])
+        self.assertEqual(1, rep_none["by_week"]["2026-W50"]["lanes"])
+
+        # 2. With empty LaneIndex (old project lanes pruned): coordinator status is still "coordinator".
+        rep_pruned = build_report([coord_rec], pricing, lane_index=LaneIndex([]))
+        self.assertEqual("coordinator", rep_pruned["by_lane"]["coordinator"]["status"])
+        self.assertEqual(0, rep_pruned["by_day"]["2026-12-08"]["lanes"])
+        self.assertEqual(0, rep_pruned["by_week"]["2026-W50"]["lanes"])
+
+    def test_session_roles_survive_multi_lane_specifiers_overall_reviews_and_transcript_matches(self) -> None:
+        lanes_dir = self.tmp / "lanes-roles"
+        lanes_dir.mkdir()
+        tp_rev = str(self.tmp / "rev-transcript.jsonl")
+        (lanes_dir / "l1.json").write_text(
+            json.dumps({
+                "id": "l1", "status": "active", "common_dir": "/Users/test/fathers/.git",
+                "agents": [{"kind": "claude-code", "transcript_path": tp_rev, "subagent_id": "sub-rev-1"}],
+                "specifier": {"session": "multi-spec-sess"},
+            }),
+            encoding="utf-8",
+        )
+        (lanes_dir / "l2.json").write_text(
+            json.dumps({
+                "id": "l2", "status": "active", "common_dir": "/Users/test/fathers/.git",
+                "agents": [],
+                "specifier": {"session": "multi-spec-sess"},
+            }),
+            encoding="utf-8",
+        )
+        (lanes_dir / "l1.review.json").write_text(
+            json.dumps({"lane": "l1", "session": "single-rev-sess"}),
+            encoding="utf-8",
+        )
+        (lanes_dir / "_overall.batch.review.json").write_text(
+            json.dumps({"kind": "overall", "covers": ["l1", "l2"], "session": "overall-rev-sess"}),
+            encoding="utf-8",
+        )
+        idx = LaneIndex(load_lanes([lanes_dir]))
+
+        # Multi-lane to-spec session: lane withheld (None), role "specify" preserved!
+        spec_rec = RequestRecord(
+            provider="claude-code", request_id="r-ms", time="2026-12-08T16:00:00Z", day="2026-12-08",
+            host="h", project="", session_id="multi-spec-sess", agent_id="multi-spec-sess",
+            agent_role="subagent", agent_type="subagent", transcript_path="",
+            model="claude-fable-5-2", effort="high",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        lane_ms, role_ms = idx.match_with_role(spec_rec)
+        self.assertIsNone(lane_ms)
+        self.assertEqual("specify", role_ms)
+
+        # Multi-lane _overall.*.review.json session: lane withheld (None), role "review" preserved!
+        overall_rec = RequestRecord(
+            provider="claude-code", request_id="r-ov", time="2026-12-08T16:01:00Z", day="2026-12-08",
+            host="h", project="", session_id="overall-rev-sess", agent_id="overall-rev-sess",
+            agent_role="subagent", agent_type="subagent", transcript_path="",
+            model="claude-fable-5-2", effort="high",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        lane_ov, role_ov = idx.match_with_role(overall_rec)
+        self.assertIsNone(lane_ov)
+        self.assertEqual("review", role_ov)
+
+        # by_transcript and by_subagent matches also consult session_roles.
+        tp_rec = RequestRecord(
+            provider="claude-code", request_id="r-tp", time="2026-12-08T16:02:00Z", day="2026-12-08",
+            host="h", project="", session_id="single-rev-sess", agent_id="sub-rev-1",
+            agent_role="subagent", agent_type="subagent", transcript_path=tp_rev,
+            model="claude-fable-5-2", effort="high",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        lane_tp, role_tp = idx.match_with_role(tp_rec)
+        self.assertIsNotNone(lane_tp)
+        assert lane_tp is not None
+        self.assertEqual("l1", lane_tp.lane_id)
+        self.assertEqual("review", role_tp)
+
+        sub_rec = RequestRecord(
+            provider="claude-code", request_id="r-sub", time="2026-12-08T16:03:00Z", day="2026-12-08",
+            host="h", project="", session_id="single-rev-sess", agent_id="sub-rev-1",
+            agent_role="subagent", agent_type="subagent", transcript_path="",
+            model="claude-fable-5-2", effort="high",
+            input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+        )
+        lane_sub, role_sub = idx.match_with_role(sub_rec)
+        self.assertIsNotNone(lane_sub)
+        assert lane_sub is not None
+        self.assertEqual("l1", lane_sub.lane_id)
+        self.assertEqual("review", role_sub)
+
+    def test_title_role_fallback_false_positives_and_cache_miss_precedence_and_cursor_safety(self) -> None:
+        # 1. Title fallback must NOT misclassify ordinary task titles as review/audit/critique.
+        for non_role_title in (
+            "Address blind review findings for dg-1",
+            "Code review dashboard UI",
+            "Fix flaky auditor test",
+            "Critique-driven refactor",
+        ):
+            self.assertEqual("", extract_task_role_from_title(non_role_title), non_role_title)
+
+        # 2. Cache-miss precedence: TTL expiry and explicit prefix_mutated beat unmarked compaction & effort_change.
+        goog = policy_for_provider("antigravity")
+        anth = policy_for_provider("claude-code")
+        self.assertEqual(
+            (True, "prefix_mutated"),
+            detect_cache_miss(
+                is_first=False, context_tokens=40_000, prev_context_tokens=120_000,
+                input_tokens=38_000, cache_read_tokens=2_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=15.0,
+                prev_model="m", model="m", compacted=False, prefix_mutated=True,
+                prev_effort="medium", effort="high", policy=goog,
+            ),
+        )
+        self.assertEqual(
+            (True, "resume"),
+            detect_cache_miss(
+                is_first=False, context_tokens=40_000, prev_context_tokens=120_000,
+                input_tokens=38_000, cache_read_tokens=2_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=4000.0,
+                prev_model="m", model="m", compacted=False,
+                prev_effort="medium", effort="high", policy=goog,
+            ),
+        )
+        # Boundary test around 0.5 drop ratio: exact 0.5 is NOT unmarked compaction; < 0.5 IS compaction.
+        self.assertEqual(
+            (True, "unknown"),
+            detect_cache_miss(
+                is_first=False, context_tokens=50_000, prev_context_tokens=100_000,
+                input_tokens=48_000, cache_read_tokens=2_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=15.0,
+                prev_model="m", model="m", compacted=False, policy=anth,
+            ),
+        )
+        self.assertEqual(
+            (True, "compaction"),
+            detect_cache_miss(
+                is_first=False, context_tokens=49_999, prev_context_tokens=100_000,
+                input_tokens=47_999, cache_read_tokens=2_000, cache_write_tokens=0,
+                cache_write_ttl_buckets={}, agent_role="main", gap_seconds=15.0,
+                prev_model="m", model="m", compacted=False, policy=anth,
+            ),
+        )
+
+        # 3. Claude Code cursor boundary: non-string last_entry["prev_effort"] is ignored safely.
+        cc_path = self.tmp / "cc-corrupt-effort.jsonl"
+        corrupt_cursor: dict[str, object] = {
+            "seen_ids": ["m1"],
+            "prev_time": "2026-12-08T10:00:00Z",
+            "prev_model": "claude-fable-5-2",
+            "prev_effort": "high",
+            "prev_context_tokens": 55_000,
+            "last_entry": {
+                "msg_id": "m1",
+                "timestamp": "2026-12-08T10:00:10Z",
+                "cwd": "/repo",
+                "session_id": "s1",
+                "model": "claude-fable-5-2",
+                "effort": "high",
+                "usage": {"input_tokens": 55_000, "output_tokens": 10, "cache_read_input_tokens": 0},
+                "tools": [],
+                "shell_commands": [],
+                "compacted": False,
+                "prev_time": "2026-12-08T10:00:00Z",
+                "prev_model": "claude-fable-5-2",
+                "prev_effort": 123,
+                "prev_context_tokens": 55_000,
+            },
+        }
+        stream_line = json.dumps({
+            "type": "assistant", "sessionId": "s1", "cwd": "/repo", "timestamp": "2026-12-08T10:00:10Z",
+            "effort": "high",
+            "message": {
+                "id": "m1", "model": "claude-fable-5-2",
+                "usage": {"input_tokens": 55_000, "output_tokens": 50, "cache_read_input_tokens": 0},
+                "content": [],
+            },
+        })
+        recs = ClaudeCodeAdapter().parse_lines(cc_path, [stream_line], corrupt_cursor, "h")
+        self.assertEqual(1, len(recs))
+        self.assertEqual("unknown", recs[0].cache_miss_reason)
+
+        # 4. cli.cmd_report forwards --models to store.collect(models_path=...).
+        custom_models = self.tmp / "custom-models.toml"
+        custom_models.write_text("[providers.anthropic]\ncache_ttl_minutes = 60\n", encoding="utf-8")
+        buf = io.StringIO()
+        with (
+            mock.patch.object(RollupStore, "collect") as mock_collect,
+            mock.patch.object(RollupStore, "read_records", return_value=[]),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = cli.main([
+                "report", "--state-dir", str(self.tmp / "st-cli"),
+                "--models", str(custom_models), "--json",
+            ])
+        self.assertEqual(0, rc)
+        mock_collect.assert_called_once_with(models_path=custom_models)
+
 
 if __name__ == "__main__":
     unittest.main()

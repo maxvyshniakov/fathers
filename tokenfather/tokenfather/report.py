@@ -4,7 +4,7 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
-from .attribution import LaneIndex
+from .attribution import COORDINATOR_LANE_ID, LaneIndex
 from .pricing import PricingTable
 from .schema import RequestRecord, parse_timestamp
 
@@ -193,25 +193,30 @@ def build_report(
         day_bucket = by_day.setdefault(rec.day, {"requests": 0, "weighted_units": 0.0, "lanes": set()})
         day_bucket["requests"] += 1
         day_bucket["weighted_units"] += comp["total"]
-        if rec.lane_id:
+        if rec.lane_id and rec.lane_id != COORDINATOR_LANE_ID:
             day_bucket["lanes"].add((rec.lane_project, rec.lane_id))
 
         week = _iso_week(rec.day)
         week_bucket = by_week.setdefault(week, {"requests": 0, "weighted_units": 0.0, "lanes": set()})
         week_bucket["requests"] += 1
         week_bucket["weighted_units"] += comp["total"]
-        if rec.lane_id:
+        if rec.lane_id and rec.lane_id != COORDINATOR_LANE_ID:
             week_bucket["lanes"].add((rec.lane_project, rec.lane_id))
 
         # By lane (disambiguated by (project, lane_id) across projects)
         if rec.lane_id:
             lane_meta = lane_index.get_lane(rec.lane_id, rec.lane_project) if lane_index else None
             lane_proj = rec.lane_project or (lane_meta.project if lane_meta else "")
+            lane_status = (
+                "coordinator"
+                if rec.lane_id == COORDINATOR_LANE_ID
+                else (lane_meta.status if lane_meta else "unknown")
+            )
             lane_key = (lane_proj, rec.lane_id)
             lane_row = by_lane.setdefault(lane_key, {
                 "lane_id": rec.lane_id,
                 "project": lane_proj,
-                "status": lane_meta.status if lane_meta else "unknown",
+                "status": lane_status,
                 "requests": 0,
                 "weighted_units": 0.0,
                 "turns_by_role": {},
