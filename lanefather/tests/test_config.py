@@ -547,7 +547,6 @@ class SeamTests(ConfigCase):
         # Mutual exclusion between explicit [checks] verify and declarative keys.
         for bad, msg in (
             ('[checks]\nverify = "verify.sh"\ninert = ["README.md"]\n', "cannot combine custom 'verify'"),
-            ('[checks]\nverify = "verify.sh"\nslots = 2\n', "cannot combine custom 'verify'"),
             ('[checks]\nverify = "verify.sh"\n[[checks.steps]]\nname = "a"\ncommand = ["true"]\n',
              "cannot combine custom 'verify'"),
             ('[checks]\nsteps = []\n', "non-empty array of tables"),
@@ -565,7 +564,7 @@ class SeamTests(ConfigCase):
              "canary references unknown step 'nope'"),
             ('[checks]\nsmoke = ["nope"]\n[[checks.steps]]\nname = "a"\ncommand = ["true"]\n',
              "smoke references unknown step 'nope'"),
-            ('[checks]\nslots = 0\n', "declarative keys require at least one"),
+            ('[checks]\nslots = 0\n', "slots must be a positive integer"),
             ('[checks]\ninert = ["README.md"]\n', "declarative keys require at least one"),
             ('[checks]\nslots = 0\n[[checks.steps]]\nname = "a"\ncommand = ["true"]\n',
              "slots must be a positive integer"),
@@ -584,6 +583,50 @@ class SeamTests(ConfigCase):
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(LaneError, msg):
                 self.use(bad)
+
+    def test_checks_slots_allowed_beside_custom_verify(self) -> None:
+        cfg = self.use("""
+            [checks]
+            verify = "scripts/verify.mjs"
+            slots = 6
+            [checks.min_slots]
+            "verify:unit%20tests" = 4
+            """)
+        self.assertEqual(cfg.verify, "scripts/verify.mjs")
+        self.assertFalse(cfg.uses_builtin_verify)
+        self.assertEqual(cfg.check_slots, 6)
+        self.assertEqual(cfg.min_slots_floor, 4)
+        self.assertEqual(cfg.pre_push_slots, 6)
+
+    def test_checks_slots_below_min_slots_floor_is_rejected(self) -> None:
+        with self.assertRaisesRegex(
+            LaneError,
+            r"\[checks\] slots = 2 is below the \[checks\.min_slots\] floor 4 \('verify:unit%20tests'\)",
+        ):
+            self.use("""
+                [checks]
+                verify = "scripts/verify.mjs"
+                slots = 2
+                [checks.min_slots]
+                "verify:unit%20tests" = 4
+                "browser:story%20checks" = 2
+                """)
+
+    def test_sid_kit_config_pre_push_slots_is_four(self) -> None:
+        fixture = pathlib.Path(__file__).resolve().parent / "fixtures" / "sid-kit.lanefather.toml"
+        cfg = config.load(fixture)
+        self.assertEqual(cfg.project, "sid-kit")
+        self.assertIsNone(cfg.check_slots)
+        self.assertEqual(cfg.min_slots_floor, 4)
+        self.assertEqual(cfg.pre_push_slots, 4)
+
+    def test_pre_push_slots_defaults_to_two_without_floor(self) -> None:
+        cfg = self.use("""
+            [checks]
+            verify = "scripts/verify.mjs"
+            """)
+        self.assertEqual(cfg.min_slots_floor, 0)
+        self.assertEqual(cfg.pre_push_slots, 2)
 
 
 if __name__ == "__main__":

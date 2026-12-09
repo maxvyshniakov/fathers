@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any
 
@@ -12,6 +13,19 @@ from . import config, events, state
 from .gitops import main_checkout
 
 LEDGER_TIME = "%Y-%m-%dT%H:%M:%SZ"
+BACKFILL_PREFIX = "backfill:"
+LEGACY_BACKFILL_RE = re.compile(r"^historical\s+(?:finished\s+)?landed\s+lane\b", re.IGNORECASE)
+
+
+def override_category(reason: Any) -> str | None:
+    """Return `'backfill'` when `reason` is a string tagging a historical backfill override, else `None`.
+    Non-string values are never coerced (fathers#304)."""
+    if not isinstance(reason, str):
+        return None
+    cleaned = reason.strip()
+    if cleaned.lower().startswith(BACKFILL_PREFIX) or LEGACY_BACKFILL_RE.match(cleaned):
+        return "backfill"
+    return None
 
 
 def now() -> str:
@@ -61,14 +75,20 @@ def override(command: str, record: state.Record | None, reason: str | None, refu
     for `done` and a repeated `review`; nor without a record: `promote` and `findings` override a commit's gate, named
     by `subject`) and write the warn ledger line of kind `override`, `override <command> <id>[ <qualifier>]: <reason>
     (<described>, by default the refusals joined by '; ')`. Returns the override entry."""
+    category = override_category(reason)
     entry: dict[str, Any] = {"at": now(), "reason": reason, "refusals": refusals}
+    if category is not None:
+        entry["category"] = category
     if record is not None and audited:
         record.setdefault("overrides", []).append(entry)
     about = str(record["id"] if record is not None else (subject or {}).get("id"))
     target = f"{about} {qualifier}" if qualifier else about
+    event_details: dict[str, Any] = {"command": command, "reason": reason, "refusals": refusals, **(details or {})}
+    if category is not None:
+        event_details["category"] = category
     ledger(f"override {command} {target}: {reason} ({'; '.join(refusals) if described is None else described})",
            kind="override", level="warn", lane=record, subject=None if record is not None else subject,
-           details={"command": command, "reason": reason, "refusals": refusals, **(details or {})},
+           details=event_details,
            store=store, directory=directory, project=project)
     return entry
 

@@ -449,7 +449,7 @@ class SpecifierGateTests(LaneCase):
         self.assertIn("health", report)
         self.assertEqual(set(report["health"]), {
             "ok", "promoted_lanes", "promoted_without_finished_review",
-            "promoted_without_finished_review_share", "unreadable_review_answers", "warnings",
+            "promoted_without_finished_review_share", "unreadable_review_answers", "backfilled_lanes", "warnings",
         })
 
         spec = report["specifier"]

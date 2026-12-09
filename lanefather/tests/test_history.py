@@ -284,7 +284,7 @@ class StatsMetricsTests(ScratchCase):
 
             # outcomes
             self.assertEqual(report["outcomes"], {
-                "total": 4, "landed": 2, "parked": 1, "abandoned": 0,
+                "total": 4, "landed": 2, "backfilled": 0, "parked": 1, "abandoned": 0,
                 "dropped": 0, "active": 1, "planned": 0, "other": 0,
             })
 
@@ -327,6 +327,7 @@ class StatsMetricsTests(ScratchCase):
                 "promoted_without_finished_review": 0,
                 "promoted_without_finished_review_share": 0.0,
                 "unreadable_review_answers": 0,
+                "backfilled_lanes": 0,
                 "warnings": [],
             })
 
@@ -510,7 +511,7 @@ class StatsMetricsTests(ScratchCase):
             report = history.stats(store, days=7)
             self.assertEqual(report["v"], 1)
             self.assertEqual(report["outcomes"], {
-                "total": 3, "landed": 1, "parked": 0, "abandoned": 0,
+                "total": 3, "landed": 1, "backfilled": 0, "parked": 0, "abandoned": 0,
                 "dropped": 1, "active": 0, "planned": 0, "other": 1,
             })
             self.assertEqual(report["lane_flow"]["to_land"]["count"], 1)
@@ -898,6 +899,224 @@ class StatsMetricsTests(ScratchCase):
                 history.command(argparse.Namespace(days=7, lane=None, json=False), store)
             text = buf.getvalue()
             self.assertIn("p0 1, p1 1, p2 1, p3 0", text)
+
+    def test_stats_excludes_backfill_overrides_from_health_gate_and_landed_counts(self) -> None:
+        import argparse
+        import contextlib
+        import datetime
+        import io
+        import os
+        from unittest import mock
+
+        from lanefather import config, history, state
+
+        base = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=2)
+        state_dir = self.tmp / "backfill-state"
+        state_dir.mkdir()
+        store = state.Store(config.DEFAULT, directory=state_dir)
+        events_path = self.tmp / "backfill-events.jsonl"
+
+        # 1. Legacy backfill lane (no category key; matches "Historical finished landed lane ...").
+        (state_dir / "bf-legacy.json").write_text(json.dumps({
+            "id": "bf-legacy",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 0),
+            "landed": {"at": self._iso(base, 10), "merge": "11110001"},
+            "promoted": {"at": self._iso(base, 20), "sha": "99990001"},
+            "overrides": [{
+                "at": self._iso(base, 10),
+                "reason": "Historical finished landed lane already merged in origin/dev (abc1234)",
+                "refusals": ["no finished review"],
+            }],
+        }), encoding="utf-8")
+
+        # 2. Tagged backfill: lane (explicit category="backfill").
+        (state_dir / "bf-tagged.json").write_text(json.dumps({
+            "id": "bf-tagged",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 5),
+            "landed": {"at": self._iso(base, 15), "merge": "11110002"},
+            "promoted": {"at": self._iso(base, 25), "sha": "99990001"},
+            "overrides": [{
+                "at": self._iso(base, 15),
+                "reason": "backfill: already shipped in origin/main",
+                "category": "backfill",
+                "refusals": ["no finished review"],
+            }],
+        }), encoding="utf-8")
+
+        # 3. Ordinary landed lane with a real override (must be counted everywhere).
+        (state_dir / "real-lane.json").write_text(json.dumps({
+            "id": "real-lane",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 10),
+            "landed": {"at": self._iso(base, 40), "merge": "11110003"},
+            "promoted": {"at": self._iso(base, 50), "sha": "99990001"},
+            "overrides": [{
+                "at": self._iso(base, 40),
+                "reason": "urgent hotfix",
+                "refusals": ["no finished review"],
+            }],
+        }), encoding="utf-8")
+
+        events_path.write_text("", encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(events_path)}),
+            mock.patch("lanefather.slots.command", return_value=None),
+        ):
+            report = history.stats(store, days=7)
+            self.assertEqual(report["outcomes"]["total"], 3)
+            self.assertEqual(report["outcomes"]["landed"], 1)
+            self.assertEqual(report["outcomes"]["backfilled"], 2)
+            self.assertEqual(report["lane_flow"]["lanes"], 1)
+            self.assertEqual(report["lane_flow"]["to_land"]["count"], 1)
+            self.assertEqual(report["lane_flow"]["to_promote"]["count"], 1)
+            self.assertEqual(report["specifier"]["lanes"], 1)
+            self.assertEqual(report["overrides"]["total"], 1)
+            self.assertEqual(report["overrides"]["lane"], 1)
+            self.assertEqual(report["overrides"]["promote"], 0)
+            self.assertEqual(report["overrides"]["backfill"], 2)
+            self.assertEqual(report["overrides"]["reasons"], [{"reason": "urgent hotfix", "count": 1}])
+            self.assertEqual(report["review"]["gate"], {"held": 1, "overridden": 1})
+            self.assertEqual(report["review"]["promoted_lanes"], 1)
+            self.assertEqual(report["review"]["promoted_without_finished_review"], 1)
+            self.assertEqual(report["health"]["promoted_lanes"], 1)
+            self.assertEqual(report["health"]["promoted_without_finished_review"], 1)
+            self.assertEqual(report["health"]["backfilled_lanes"], 2)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                history.command(argparse.Namespace(days=7, lane=None, json=False), store)
+            text = buf.getvalue()
+            self.assertIn("backfill 2 (excluded)", text)
+            self.assertIn("2 backfilled", text)
+
+    def test_non_string_override_category_is_ignored_not_coerced(self) -> None:
+        import datetime
+        import os
+        from unittest import mock
+
+        from lanefather import config, history, state
+
+        base = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=1)
+        state_dir = self.tmp / "badcat-state"
+        state_dir.mkdir()
+        store = state.Store(config.DEFAULT, directory=state_dir)
+        events_path = self.tmp / "badcat-events.jsonl"
+        events_path.write_text("", encoding="utf-8")
+
+        (state_dir / "badcat.json").write_text(json.dumps({
+            "id": "badcat",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(base, 0),
+            "landed": {"at": self._iso(base, 10), "merge": "22220001"},
+            "overrides": [{
+                "at": self._iso(base, 10),
+                "reason": "ordinary reason",
+                "category": 123,
+                "refusals": ["no finished review"],
+            }, {
+                "at": self._iso(base, 11),
+                "reason": "backfill: legacy with bool category",
+                "category": True,
+                "refusals": ["no finished review"],
+            }],
+        }), encoding="utf-8")
+
+        with (
+            mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(events_path)}),
+            mock.patch("lanefather.slots.command", return_value=None),
+        ):
+            report = history.stats(store, days=7)
+            # First entry has non-string category=123 and ordinary reason -> NOT backfill (counted in total).
+            # Second entry has non-string category=True -> ignored, falls back to reason prefix -> backfill!
+            self.assertEqual(report["overrides"]["total"], 1)
+            self.assertEqual(report["overrides"]["backfill"], 1)
+
+    def test_backfilled_lanes_pre_cutoff_override_and_anchored_refusal_matching(self) -> None:
+        import datetime
+        import os
+        from unittest import mock
+
+        from lanefather import config, history, state
+
+        now = datetime.datetime.now(datetime.UTC)
+        old_base = now - datetime.timedelta(days=10)
+        recent_base = now - datetime.timedelta(hours=2)
+        state_dir = self.tmp / "bf-anchor-state"
+        state_dir.mkdir()
+        store = state.Store(config.DEFAULT, directory=state_dir)
+        events_path = self.tmp / "bf-anchor-events.jsonl"
+
+        # 1. Lane backfilled BEFORE the 7-day cutoff, promoted WITHIN the 7-day window.
+        (state_dir / "bf-old.json").write_text(json.dumps({
+            "id": "bf-old",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(old_base, 0),
+            "landed": {"at": self._iso(old_base, 10), "merge": "33330001"},
+            "promoted": {"at": self._iso(recent_base, 10), "sha": "44440001"},
+            "overrides": [{
+                "at": self._iso(old_base, 10),
+                "reason": "backfill: pre-cutoff historical lane",
+                "category": "backfill",
+                "refusals": ["no finished review"],
+            }],
+        }), encoding="utf-8")
+
+        # 2. Ordinary lane in window whose ID ("dg-12") appears mid-sentence in another lane's refusal finding title.
+        (state_dir / "dg-12.json").write_text(json.dumps({
+            "id": "dg-12",
+            "common_dir": "/repo/.git",
+            "status": "done",
+            "outcome": "landed",
+            "created": self._iso(recent_base, 0),
+            "landed": {"at": self._iso(recent_base, 15), "merge": "33330002"},
+            "promoted": {"at": self._iso(recent_base, 20), "sha": "44440001"},
+            "overrides": [],
+        }), encoding="utf-8")
+
+        # Commit-scope backfill event naming phantom lane "ghost-99" at prefix and mentioning "fix lane dg-12" in title.
+        events_path.write_text(
+            json.dumps({
+                "time": self._iso(recent_base, 25),
+                "kind": "override",
+                "subject": {"type": "commit", "id": "44440001"},
+                "details": {
+                    "command": "promote",
+                    "reason": "backfill: legacy promote",
+                    "category": "backfill",
+                    "refusals": [
+                        "lane ghost-99 (dg-1): finding #1 P1: fix lane dg-12",
+                    ],
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.dict(os.environ, {"LANEFATHER_EVENTS": str(events_path)}),
+            mock.patch("lanefather.slots.command", return_value=None),
+        ):
+            report = history.stats(store, days=7)
+            # bf-old is tagged backfilled despite its pre-cutoff override; dg-12 is NOT falsely matched;
+            # phantom ghost-99 is NOT counted in health.backfilled_lanes.
+            self.assertEqual(report["outcomes"]["total"], 2)
+            self.assertEqual(report["outcomes"]["landed"], 1)
+            self.assertEqual(report["outcomes"]["backfilled"], 1)
+            self.assertEqual(report["health"]["backfilled_lanes"], 1)
+            self.assertEqual(report["lane_flow"]["lanes"], 1)
+            # Windowed override count only sees the in-window promote backfill event, not the 10-day-old lane override.
+            self.assertEqual(report["overrides"]["backfill"], 1)
 
 
 if __name__ == "__main__":

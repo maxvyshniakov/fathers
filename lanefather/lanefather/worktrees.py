@@ -32,6 +32,7 @@ from .gitops import common_dir, git, git_ok, main_checkout, normalize_tmpdir, wo
 
 GATE_WORKTREE = "batch-gate"
 SMOKE_WORKTREE = "smoke"
+RELEASE_WORKTREE_PREFIX = "release-"
 _SMOKE_NAME_RE = re.compile(rf"{re.escape(SMOKE_WORKTREE)}-\d+")
 BUN_INSTALL_TIMEOUT = 120
 
@@ -331,6 +332,91 @@ def gate_worktree(common: str, sha: str, project: config.Config = config.DEFAULT
         ensure_claude_excluded(common, path)
         git(main, "worktree", "add", "-q", "--detach", path, sha)
     return path
+
+
+def release_worktree(store: state.Store, common: str, sha: str) -> str:
+    """Durable promote/release worktree under `<state_dir>/worktrees/release-<sha10>` (fathers#304).
+    Reuses a listed worktree at that path, prunes and re-adds a listed-but-missing one, and refuses
+    symlinks or non-worktree paths."""
+    main = main_checkout(common)
+    if store.directory.is_symlink():
+        raise LaneError(f"{store.directory} is a symbolic link; refuse to create release worktree")
+    root = store.release_worktrees_dir
+    if root.is_symlink():
+        raise LaneError(f"{root} is a symbolic link; refuse to create release worktree")
+    root.mkdir(parents=True, exist_ok=True)
+    target = store.release_worktree_path(sha)
+    if target.is_symlink():
+        raise LaneError(f"{target} is a symbolic link; refuse to use as release worktree")
+    path = os.path.realpath(target)
+    listed = worktree_list(main)
+    entry = next(
+        (w for w in listed[1:] if w["path"] == path or os.path.realpath(w.get("listed", w["path"])) == path),
+        None,
+    )
+    if entry is not None:
+        if os.path.isdir(path) and not target.is_symlink():
+            prev_head = git(path, "rev-parse", "HEAD", check=False) or None
+            git(path, "checkout", "-q", "--force", "--detach", sha)
+            sync_bun_lock(path, prev_head, sha)
+            return path
+        w_listed = entry.get("listed", path)
+        git(main, "worktree", "remove", "--force", "--", w_listed, check=False)
+        _prune_admin_entry(common, w_listed, entry.get("path", path))
+    elif os.path.lexists(target):
+        raise LaneError(f"{path} exists but is not a worktree of {main}; move it aside")
+    git(main, "worktree", "add", "-q", "--detach", str(target), sha)
+    return os.path.realpath(target)
+
+
+def _safe_getcwd() -> str | None:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def remove_release_worktree(
+    store: state.Store,
+    common: str,
+    sha: str,
+    *,
+    caller_cwd: str | None = None,
+) -> bool:
+    """Remove the durable release worktree for `sha` under `<state_dir>/worktrees/`, pruning its Git
+    worktree admin entry. Returns True when a worktree or admin entry was removed."""
+    main = main_checkout(common)
+    if store.directory.is_symlink() or store.release_worktrees_dir.is_symlink():
+        return False
+    target = store.release_worktree_path(sha)
+    if target.is_symlink():
+        raise LaneError(f"{target} is a symbolic link; refuse to remove release worktree")
+    path = os.path.realpath(target)
+    for check_cwd in (caller_cwd, _safe_getcwd()):
+        if not check_cwd:
+            continue
+        cwd_real = os.path.realpath(check_cwd)
+        if cwd_real == path or cwd_real.startswith(path + os.sep):
+            print(
+                f"lane: warning: keeping release worktree {path} because caller cwd is inside it",
+                file=sys.stderr,
+            )
+            return False
+    listed = worktree_list(main)
+    entry = next(
+        (w for w in listed[1:] if w["path"] == path or os.path.realpath(w.get("listed", w["path"])) == path),
+        None,
+    )
+    if entry is None and not os.path.lexists(target):
+        return False
+    if entry is not None:
+        w_listed = entry.get("listed", path)
+        git(main, "worktree", "remove", "--force", "--", w_listed, check=False)
+        _prune_admin_entry(common, w_listed, entry.get("path", path))
+        if os.path.exists(target) and not target.is_symlink():
+            shutil.rmtree(target)
+        return True
+    return False
 
 
 def _review_checkout_in_use(

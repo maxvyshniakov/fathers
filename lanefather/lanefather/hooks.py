@@ -308,17 +308,26 @@ def _lease_pre_push(
 ) -> int | None:
     if slots.leased() or slots.command() is None:
         return None
-    requested = project.check_slots or 2
+    requested = project.pre_push_slots
+    try:
+        capacity = slots.total()
+    except slots.Unavailable:
+        capacity = None
+    if capacity is not None and capacity > 0:
+        requested = min(requested, capacity)
     inner: list[str] = [sys.executable, "-P", "-m", "lanefather"]
     if project.path is not None:
         inner.extend(["--config", str(project.path)])
     inner.extend(["hooks", "pre-push", *remote_args])
+    meta: dict[str, Any] = {"phase": "pre-push"}
+    if project.min_slots_floor:
+        meta["min_slots"] = project.min_slots_floor
     wrapped = slots.wrap(
         requested,
         f"{project.project} pre-push",
         inner,
         priority="interactive",
-        meta={"phase": "pre-push"},
+        meta=meta,
     )
     child = subprocess.Popen(
         wrapped,
