@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import re
 import sys
 from typing import Any, cast
 
@@ -108,12 +109,14 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "wait",
-        "wait [-n N|all | --pid PID | --label L | --drain] [--timeout S] [--quiet] [--json]",
+        "wait [-n N|all | --pid PID [--start START] | --label L | --drain] [--timeout S] [--quiet] [--json]",
         "block quietly until slots are free or a queued/running request finishes",
         options=(
             OptionSpec(("-n", "--slots"), metavar="N|all",
-                       help="wait until at least N slots are available (default 1)"),
+                       help="wait until at least N gated slots are available (default 1)"),
             OptionSpec(("--pid",), metavar="PID", help="wait until PID is no longer in the queue"),
+            OptionSpec(("--start",), metavar="START", help="process start time as reported by status --json",
+                       missing_value="--start takes the process's start time, as status --json gives it"),
             OptionSpec(("-l", "--label"), metavar="L", help="wait until no entry with label L is in the queue"),
             OptionSpec(("--drain",), help="wait until no entries are held or waiting"),
             OptionSpec(("--timeout",), metavar="S", help="give up after S seconds (exit 75)"),
@@ -123,8 +126,11 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "yield",
-        "yield",
+        "yield [--quiet]",
         "inside a yieldable lease: yield if asked",
+        options=(
+            OptionSpec(("-q", "--quiet"), help="suppress yield status messages on stderr"),
+        ),
     ),
     CommandSpec(
         "lock",
@@ -538,21 +544,32 @@ def run_command(values: dict[str, Any], positionals: list[str], after_dash: list
     from .entry import parse_meta
     if session is not None:
         if counted or cores is not None or priority or ticket or yieldable or wait is not None:
-            raise UsageError("run --session takes only --label and --meta: the session's lease is already held", "run")
+            raise UsageError(
+                "run --session takes only --label, --meta, and --quiet: the session's lease is already held", "run"
+            )
         from .session import run_inside
-        return run_inside(session, cmd, label if labelled else None, parse_meta(pairs))
+        return run_inside(session, cmd, label if labelled else None, parse_meta(pairs), quiet=quiet)
     return _runner.run(count, label, cmd, wait, parse_meta(pairs), yieldable, priority=priority, ticket=ticket,
                        labelled=labelled, max_count=max_count, cores=cores, counted=counted, quiet=quiet)
 
 
 def wait_command(values: dict[str, Any], positionals: list[str], after_dash: list[str]) -> int:
-    """`slotfather wait [-n N|all | --pid PID | --label L | --drain] [--timeout S] [--quiet] [--json]`."""
+    """`slotfather wait [-n N|all | --pid PID [--start START] | --label L | --drain]`
+    `[--timeout S] [--quiet] [--json]`."""
     if positionals or after_dash:
         bad = (positionals or after_dash)[0]
         raise UsageError(f"unexpected argument {bad!r} for wait", "wait")
     modes = sum(1 for flag in ("--slots", "--pid", "--label", "--drain") if flag in values)
     if modes > 1:
         raise UsageError("wait takes at most one of -n, --pid, --label, or --drain", "wait")
+    start: str | None = None
+    if "--start" in values:
+        if "--pid" not in values:
+            raise UsageError("--start requires --pid", "wait")
+        raw_start = str(values["--start"])
+        if not raw_start.strip():
+            raise UsageError("--start takes the process's start time, as status --json gives it", "wait")
+        start = raw_start
     slots: int | str | None = None
     if "--slots" in values:
         raw_slots = str(values["--slots"])
@@ -568,22 +585,34 @@ def wait_command(values: dict[str, Any], positionals: list[str], after_dash: lis
         if not raw_pid.isascii() or not raw_pid.isdigit() or int(raw_pid) <= 0:
             raise UsageError(f"--pid takes a positive integer, not {raw_pid!r}", "wait")
         pid = int(raw_pid)
-    label: str | None = str(values["--label"]) if "--label" in values else None
+    label: str | None = None
+    if "--label" in values:
+        raw_label = str(values["--label"])
+        if not raw_label:
+            raise UsageError("--label takes a non-empty label", "wait")
+        label = raw_label
     drain = bool(values.get("--drain", False))
     timeout: float | None = None
     if "--timeout" in values:
         raw_timeout = str(values["--timeout"])
-        try:
-            timeout = float(raw_timeout)
-        except ValueError:
-            raise UsageError(f"--timeout takes seconds, not {raw_timeout!r}", "wait") from None
+        if not raw_timeout.isascii() or not re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)", raw_timeout):
+            raise UsageError(f"--timeout takes a non-negative number of seconds, not {raw_timeout!r}", "wait")
+        timeout = float(raw_timeout)
         if not math.isfinite(timeout) or timeout < 0:
             raise UsageError(f"--timeout takes a non-negative number of seconds, not {raw_timeout!r}", "wait")
     as_json = bool(values.get("--json", False))
     quiet = True if (values.get("--quiet") or as_json) else None
     from . import client as _client
     try:
-        result = _client.wait_for_queue(slots=slots, pid=pid, label=label, drain=drain, timeout=timeout, quiet=quiet)
+        result = _client.wait_for_queue(
+            slots=slots, pid=pid, start=start, label=label, drain=drain, timeout=timeout, quiet=quiet
+        )
+    except _client.WaitTimeout as error:
+        if as_json:
+            print(json.dumps(error.result, sort_keys=True))
+        else:
+            print(f"slot: {error}", file=sys.stderr)
+        return _config.TIMED_OUT
     except _config.SlotTimeout as error:
         print(f"slot: {error}", file=sys.stderr)
         return _config.TIMED_OUT
@@ -609,7 +638,8 @@ def yield_command(values: dict[str, Any], positionals: list[str], after_dash: li
         raise _config.SlotError(
             "yield runs inside a lease of this queue (SLOTFATHER_LEASE, or a holder among its ancestors)"
         )
-    if not _client.yield_now(found[0]):
+    is_quiet = True if values.get("--quiet") else _config.quiet()
+    if not _client.yield_now(found[0], quiet=is_quiet) and not is_quiet:
         print("slot: no yield requested", file=sys.stderr)
     return 0
 

@@ -359,13 +359,15 @@ def number_setting(name: str, default: float) -> float:
 
 
 def quiet() -> bool:
-    """Whether SLOTFATHER_QUIET suppresses routine wait-progress and advisory stderr output (fathers#306)."""
+    """Whether SLOTFATHER_QUIET suppresses routine wait-progress and advisory stderr output (fathers#306).
+    Truthy values: 1, true, yes, on (case-insensitive); falsy/unset (0, false, no, off, empty, or other): False."""
     raw = (setting("QUIET") or "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
 def progress_interval() -> float:
-    """SLOTFATHER_PROGRESS_INTERVAL in seconds: minimum spacing between repeated wait-progress dumps (0: off)."""
+    """SLOTFATHER_PROGRESS_INTERVAL in seconds: minimum spacing between repeated wait-progress dumps (0: off).
+    Negative, non-finite, or non-numeric values fall back to PROGRESS_INTERVAL."""
     raw = setting("PROGRESS_INTERVAL")
     if raw is None or not raw.strip():
         return PROGRESS_INTERVAL
@@ -373,7 +375,7 @@ def progress_interval() -> float:
         value = float(raw)
     except ValueError:
         return PROGRESS_INTERVAL
-    return max(0.0, value) if math.isfinite(value) else PROGRESS_INTERVAL
+    return value if math.isfinite(value) and value >= 0 else PROGRESS_INTERVAL
 
 
 

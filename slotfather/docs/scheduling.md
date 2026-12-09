@@ -119,12 +119,18 @@ asks for:
   capacity: `--cores 6` is 4 slots at 1.5 cores per slot, 2 at 3. It replaces `-n` (both together are refused);
   `SLOTFATHER_SLOTS` and `SLOTFATHER_LEASE_CORES` follow the slots it took.
 - `run --cores auto` takes the slots that hold the median cores its label family's last 20 measured runs used
-  (CPU seconds over wall seconds, as the history records them; at least 5 runs, else one slot), and says so on
-  stderr: `slot: --cores auto: browser requests used a median 6.0 cores over their last 6 runs; asking 2 slot(s)`.
-- Whatever it asked for, `run` warns once it holds its slots when the family's median use was at least 1.5 times
-  the cores those slots hold and more slots would hold it: `slot: warning: browser requests used a median 6.0 cores
-  (p90 7.2) over their last 12 runs; 1 slot holds 3 cores, 2 would hold that use (-n 2, or --cores auto)`. The
-  opposite hint, for a request far above its use, is in [statistics](statistics.md) (asks against use).
+  (CPU seconds over wall seconds, as the history records them; at least 5 runs), else a built-in calibrated CPU
+  profile for known multi-core command invocations (`test:storybook` ~5.0 cores, `typecheck` ~4.0 cores,
+  `check:consumer` ~4.0 cores, `lane-check` / `lanefather check` ~1.2 cores; clamped to machine capacity; fathers#306),
+  else one slot, and says so on stderr unless `--quiet` / `SLOTFATHER_QUIET=1` is set.
+- Plain `slotfather run` (when neither `-n` nor `--cores` is passed) uses the same weight lookup (`runtype.weight()`):
+  measured history when at least 5 runs exist, else the built-in calibrated profile for matching command invocations,
+  else one slot. Explicit `-n N` and `--cores C` always take precedence.
+- Whatever it asked for, `run` warns once it holds its slots when the family's median use (or calibrated profile when
+  history has fewer than 5 runs) was at least 1.5 times the cores those slots hold and more slots would hold it:
+  `slot: warning: browser requests used a median 6.0 cores (p90 7.2) over their last 12 runs; 1 slot holds 3 cores, 2
+  would hold that use (-n 2, or --cores auto)`. The opposite hint, for a request far above its use, is in
+  [statistics](statistics.md) (asks against use).
 - `advise` reports the weighted slot count as `weight` (see [api](api.md), core weight), for `--cores C` or, by
   default, the family's measured use; `jobs` is unchanged.
 - `status` tags a held lease whose holder last measured its tree at 1.5 times its slots' cores or more:

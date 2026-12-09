@@ -309,15 +309,16 @@ def run(count: int | str, label: str, argv: list[str], wait: float | None = None
     elif not counted and not nested:
         with contextlib.suppress(Exception):
             from . import runtype as _runtype
-            profile = _runtype.calibrated_profile(label, command_str)
-            if profile is not None:
-                width = _runtype.machine_width()
-                if width is not None:
-                    calibrated_slots = _runtype.slots_for(profile[1], *width)
-                    count = calibrated_slots
-                    if calibrated_slots > 1 and not is_quiet:
-                        print(f"slot: calibrated {profile[0]} (~{profile[1]:g} cores): asking {calibrated_slots} "
-                              f"slot(s)", file=sys.stderr, flush=True)
+            found_weight = _runtype.weight(_config.state_dir(), label, command=command_str)
+            if found_weight["source"] == "history":
+                count = int(found_weight["slots"])
+            elif found_weight["source"] == "calibrated":
+                calibrated_slots = int(found_weight["slots"])
+                count = calibrated_slots
+                profile = _runtype.calibrated_profile(label, command_str)
+                if calibrated_slots > 1 and not is_quiet and profile is not None:
+                    print(f"slot: calibrated {profile[0]} (~{profile[1]:g} cores): asking {calibrated_slots} "
+                          f"slot(s)", file=sys.stderr, flush=True)
     try:
         background = _client.policy() == "background"
         note = _config.BATCH_NOTE if priority == "batch" else _config.ALL_NOTE if count == "all" else ""

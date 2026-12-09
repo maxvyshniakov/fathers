@@ -348,6 +348,7 @@ class LinuxGuardProcessTests(SlotCase):
         self.proc = self.tmp / "proc"
         self.use("calm")
         self.env["SLOTFATHER_PROC"] = str(self.proc)
+        self.env["SLOTFATHER_PROGRESS_INTERVAL"] = "0"
 
     def use(self, case: str):
         """Points the /proc the clients read at a fixture at once (a symlink renamed over the old one)."""

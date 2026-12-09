@@ -321,15 +321,18 @@ def command(argv: list[str]) -> int:
     raise _config.SlotError("session takes start --label NAME [...] or stop NAME")
 
 
-def register_run(directory: Path, name: str, argv: list[str], label: str | None) -> tuple[Path, dict[str, Any]]:
+def register_run(directory: Path, name: str, argv: list[str], label: str | None, *,
+                 quiet: bool | None = None) -> tuple[Path, dict[str, Any]]:
     """Wait for a session and register this run under the lock that confirms the session still holds its slots."""
     said = False
+    is_quiet = _config.quiet() if quiet is None else quiet
 
     def waiting(_reason: str | None) -> None:
         nonlocal said
         if not said:
-            print(f"slot: session {name} still waits for its slots; this run starts once it holds them",
-                  file=sys.stderr, flush=True)
+            if not is_quiet:
+                print(f"slot: session {name} still waits for its slots; this run starts once it holds them",
+                      file=sys.stderr, flush=True)
             said = True
 
     cmd = _events.command(" ".join(argv))
@@ -360,12 +363,13 @@ def register_run(directory: Path, name: str, argv: list[str], label: str | None)
     return path, _client.wait_held(path, between=waiting, admit=admit)
 
 
-def run_inside(name: str, argv: list[str], label: str | None = None, meta: dict[str, str] | None = None) -> int:
+def run_inside(name: str, argv: list[str], label: str | None = None, meta: dict[str, str] | None = None, *,
+               quiet: bool | None = None) -> int:
     """`run --session NAME -- COMMAND` runs COMMAND under the session's lease and records it as one of its runs."""
     directory = _config.state_dir()
     _state.require_own(directory, "a session run")
     me = os.getpid()
-    path, entry = register_run(directory, name, argv, label)
+    path, entry = register_run(directory, name, argv, label, quiet=quiet)
     try:
         git = _labels.git(os.getcwd())
     except OSError:

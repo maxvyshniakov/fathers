@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 from typing import Any, cast
 
 from . import config as _config
@@ -423,29 +424,161 @@ ASK_SHARE = 0.5  # a family "asks far above use" when its median use is at most 
 ASK_TAIL = 4000  # history lines read for the hint
 
 # Calibrated built-in CPU expectations (cores) for common workloads when history has too few measured runs
-# (fathers#306). Checked in order so CPU-heavy commands match before a generic `lane-*` wrapper label.
-CALIBRATED_HEAVY: tuple[tuple[str, float, re.Pattern[str]], ...] = (
-    ("test:storybook", 5.0, re.compile(r"(?<![a-z0-9])(?:test[:\-]storybook|storybook\s+test)(?![a-z0-9])",
-                                       re.IGNORECASE)),
-    ("typecheck", 4.0, re.compile(r"(?<![a-z0-9])typecheck(?![a-z0-9])|(?:^|[\s/])tsc(?:\s|$)", re.IGNORECASE)),
-    ("check:consumer", 4.0, re.compile(r"(?<![a-z0-9])check[:\-]consumer(?![a-z0-9])", re.IGNORECASE)),
-)
-CALIBRATED_LANE_CMD = re.compile(r"(?<![a-z0-9])(?:lane-check|lanefather\s+check)(?![a-z0-9])", re.IGNORECASE)
-CALIBRATED_LANE_LABEL = re.compile(r"(?:^| · )(?:lane-sk(?:$|[-_\s])|lane-check(?:$|[-_\s]))", re.IGNORECASE)
+# (fathers#306). Matched strictly against structured command/script invocations (never labels, flags, paths, or
+# shell comments). CPU-heavy commands take precedence over lane-check wrappers.
+CALIBRATED_SCRIPTS: dict[str, tuple[str, float]] = {
+    "test:storybook": ("test:storybook", 5.0),
+    "test-storybook": ("test:storybook", 5.0),
+    "typecheck": ("typecheck", 4.0),
+    "check:consumer": ("check:consumer", 4.0),
+    "check-consumer": ("check:consumer", 4.0),
+}
 CALIBRATED_LANE_CORES = 1.2
+_PKG_RUNNERS = frozenset({"bun", "npm", "pnpm", "yarn"})
+_PKG_EXEC = frozenset({"npx", "bunx"})
+_SCRIPT_RUNNERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "node", "bun", "python", "python3"})
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")"})
+_RUNNER_VALUE_FLAGS = frozenset({"-C", "--cwd", "--prefix", "--filter", "-F", "--dir", "-p", "--package"})
+
+
+def _split_shell_segments(text: str, depth: int = 0) -> list[list[str]]:
+    """Split a shell command string into individual command token lists, stripping `#` comments."""
+    if depth > 4 or not text.strip():
+        return []
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        raw_tokens = list(lexer)
+    except ValueError:
+        # Unbalanced quote: strip trailing comment and fall back to simple splitting.
+        raw_tokens = text.split("#", 1)[0].split()
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in raw_tokens:
+        if tok in _SHELL_SEPARATORS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    expanded: list[list[str]] = []
+    for seg in segments:
+        tokens = list(seg)
+        while tokens:
+            head = os.path.basename(tokens[0]).lower()
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+                tokens.pop(0)
+            elif head == "env":
+                tokens.pop(0)
+                while tokens and tokens[0].startswith("-"):
+                    flag = tokens.pop(0)
+                    if flag in ("-u", "-C", "--unset", "--chdir") and tokens:
+                        tokens.pop(0)
+            elif head in ("exec", "nohup", "command"):
+                tokens.pop(0)
+            else:
+                break
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0]).lower()
+        if exe in _config.SHELLS and len(tokens) >= 3 and re.fullmatch(r"-[a-z]*c", tokens[1]):
+            inner = tokens[2] if len(tokens) == 3 else " ".join(tokens[2:])
+            expanded.extend(_split_shell_segments(inner, depth + 1))
+        else:
+            expanded.append(tokens)
+    return expanded
+
+
+def _first_positional(args: list[str], value_flags: frozenset[str] = frozenset()) -> tuple[str | None, int]:
+    """Return `(token, index)` of the first non-flag argument in `args`, skipping option flags."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return (args[i + 1], i + 1) if i + 1 < len(args) else (None, i)
+        if tok.startswith("-"):
+            if tok in value_flags and i + 1 < len(args):
+                i += 2
+            else:
+                i += 1
+            continue
+        return tok, i
+    return None, len(args)
+
+
+def _match_segment(tokens: list[str]) -> tuple[str, float] | None:
+    """Match a single normalized command invocation to a calibrated `(profile_name, cores)` pair."""
+    if not tokens:
+        return None
+    exe = os.path.basename(tokens[0].rstrip("/")).lower()
+    args = tokens[1:]
+    if exe in _PKG_RUNNERS:
+        first, idx = _first_positional(args, _RUNNER_VALUE_FLAGS)
+        if first is None:
+            return None
+        first_low = first.lower()
+        if first_low in ("run", "run-script"):
+            script, _ = _first_positional(args[idx + 1:])
+            if script is not None and script.lower() in CALIBRATED_SCRIPTS:
+                return CALIBRATED_SCRIPTS[script.lower()]
+            return None
+        if first_low in ("x", "dlx"):
+            target, tidx = _first_positional(args[idx + 1:], _RUNNER_VALUE_FLAGS)
+            if target is not None:
+                return _match_segment([target, *args[idx + 1 + tidx + 1:]])
+            return None
+        if exe != "npm" and first_low in CALIBRATED_SCRIPTS:
+            return CALIBRATED_SCRIPTS[first_low]
+        # `bun tools/lanefather.mjs ...`
+        if exe == "bun" and os.path.basename(first.rstrip("/")).lower() in ("lane-check", "lanefather.mjs"):
+            return "lane-check", CALIBRATED_LANE_CORES
+        return None
+    if exe in _PKG_EXEC:
+        target, tidx = _first_positional(args, _RUNNER_VALUE_FLAGS)
+        if target is None:
+            return None
+        return _match_segment([target, *args[tidx + 1:]])
+    if exe in ("test-storybook", "test:storybook"):
+        return "test:storybook", 5.0
+    if exe == "storybook":
+        sub, _ = _first_positional(args)
+        if sub is not None and sub.lower() == "test":
+            return "test:storybook", 5.0
+        return None
+    if exe in ("lane-check", "lanefather.mjs"):
+        return "lane-check", CALIBRATED_LANE_CORES
+    if exe == "lanefather":
+        sub, _ = _first_positional(args)
+        if sub is not None and sub.lower() == "check":
+            return "lane-check", CALIBRATED_LANE_CORES
+        return None
+    if exe in _SCRIPT_RUNNERS:
+        script, _ = _first_positional(args)
+        if script is not None and os.path.basename(script.rstrip("/")).lower() in ("lane-check", "lanefather.mjs"):
+            return "lane-check", CALIBRATED_LANE_CORES
+    return None
 
 
 def calibrated_profile(label: str | None, command: str | None = None) -> tuple[str, float] | None:
     """Built-in calibrated `(profile_name, expected_cores)` for known CPU-heavy commands or lane-check wrappers
-    (fathers#306), or None when no built-in profile matches. CPU-heavy commands take precedence over lane labels."""
+    (fathers#306), or None when no built-in profile matches. Matched strictly from structured command/script
+    invocations (never from `label` alone, flags, paths, or comments). CPU-heavy commands take precedence over
+    lane-check wrappers."""
+    _ = label
     cmd_text = command if isinstance(command, str) else ""
-    label_text = label if isinstance(label, str) else ""
-    for name, expected, pattern in CALIBRATED_HEAVY:
-        if (cmd_text and pattern.search(cmd_text)) or (label_text and pattern.search(label_text)):
-            return name, expected
-    if (cmd_text and CALIBRATED_LANE_CMD.search(cmd_text)) or (label_text and CALIBRATED_LANE_LABEL.search(label_text)):
-        return "lane-check", CALIBRATED_LANE_CORES
-    return None
+    if not cmd_text.strip():
+        return None
+    best: tuple[str, float] | None = None
+    for seg in _split_shell_segments(cmd_text):
+        found = _match_segment(seg)
+        if found is None:
+            continue
+        if best is None or found[1] > best[1]:
+            best = found
+    return best
 
 
 def ask_median(values: list[float]) -> float | None:
