@@ -614,6 +614,14 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- Antigravity reviews no longer come back empty (fathers#307): headless `agy` ends its turn with an empty answer, and
+  status `SUCCESS`, at the first tool call that would need a permission prompt, which was any shell command, `git log`
+  and `git diff` included. Lanefather now starts it with read-only permissions for that session: `git diff`, `git log`
+  and `git show` run, and any other command, write, web or MCP call is refused without ending the review.
+- A failed or empty review says why (fathers#307): the error quotes the CLI, also when it wrote the reason to stdout
+  as Claude does for a used-up limit, and names the log with the run's exit code, stderr and stdout. An answer that a
+  refused permission cut off before its findings fails the review.
+
 - `lanefather hooks pre-push` leases at least the highest `[checks.min_slots]` floor (clamped to machine capacity when
   known), `[checks] slots` is allowed beside a custom `[checks] verify`, and explicit `slots` below a declared floor
   fails config validation (fathers#303).

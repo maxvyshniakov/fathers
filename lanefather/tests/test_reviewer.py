@@ -100,8 +100,8 @@ THREE_FAMILY_TABLE = textwrap.dedent("""\
 
 def agy_argv(model: str, effort: str) -> list[str]:
     """The built-in `agy` review command line after the executable (fathers#201)."""
-    return ["--model", model, "--effort", effort, "--mode", "plan", "--sandbox", "--disable-slash-commands",
-            "--print-timeout", "1740s", "--input-format", "stream-json", "--output-format", "stream-json", "-p="]
+    return ["--model", model, "--effort", effort, "--mode", "plan", "--sandbox",
+            "--settings", reviewer.agy_settings(), "--disable-slash-commands", "--print-timeout", "1740s", "--input-format", "stream-json", "--output-format", "stream-json", "-p="]
 
 
 # A `[cli.antigravity].review` command: logs like the stand-in agy, takes the raw prompt and writes the answer to -o.
@@ -267,6 +267,63 @@ class AntigravityReviewerTests(LaneCase):
         self.lane("review", "run", "--reviewer", "neon")
         self.assertEqual(self.antigravity_calls()[-1][2:], agy_argv("gemini-4-neon", "medium"))
         self.assertEqual(self.review("run")["status"], "finished")
+
+    def review_log(self, lane_id: str) -> str:
+        return (self.state / "reviews" / f"{lane_id}.log").read_text()
+
+    def test_a_shell_command_does_not_end_an_antigravity_review(self) -> None:
+        """fathers#307: headless `agy` ends the turn with an empty answer at the first command no permission rule
+        covers, so the read-only git commands are allowed and every other command has a deny rule, which the model
+        is told about and works around."""
+        self.table()
+        self.review_text.write_text(TWO_FINDINGS)
+        self.env["FIXTURE_ANTIGRAVITY_COMMANDS"] = json.dumps([
+            "git log --format=fuller a..b", "git diff --stat a...b", "git show HEAD:lib/api.txt",
+            "ls -la", "git status --short", "git difftool", "git -C . log", "gitk", "git log | head -1",
+            "git log $(echo HEAD)",
+        ])
+        self.landed("shell", "lib/shell.txt", "baz\n")
+        self.lane("review", "shell", "--reviewer", "neon")
+        receipt = self.review("shell")
+        self.assertEqual((receipt["status"], len(receipt["findings"])), ("finished", 2))
+        ran = [json.loads(line)["step_update"] for line in self.review_log("shell").splitlines()
+               if '"step_update"' in line]
+        self.assertEqual([step["state"] for step in ran], ["DONE"] * 3 + ["ERROR"] * 7)
+        self.assertIn("`git show`", (self.tmp / "antigravity.log.prompt").read_text())
+
+    def test_an_empty_or_cut_off_antigravity_answer_says_why_and_keeps_its_output(self) -> None:
+        """fathers#307: a turn ended by a permission nobody could grant is a failed run whatever text it left, never
+        a finished review; the receipt quotes the CLI and the log keeps exit code, stderr and stdout."""
+        self.table()
+        # No rule can cover a bare `git`: it stands for any permission the policy leaves to a prompt.
+        self.env["FIXTURE_ANTIGRAVITY_COMMANDS"] = json.dumps(["git"])
+        for lane_id, partial, expected in (
+            ("none", "", "Neon returned an empty review: "),
+            ("cut", "No findings so far; reading the log.", "the Neon run ended before its findings: "),
+        ):
+            with self.subTest(partial=partial):
+                self.env["FIXTURE_ANTIGRAVITY_PARTIAL"] = partial
+                self.landed(lane_id, f"lib/{lane_id}.txt", "baz\n")
+                output = self.lane("review", lane_id, "--reviewer", "neon", ok=False)
+                receipt = self.review(lane_id)
+                self.assertEqual(receipt["status"], "failed")
+                self.assertIn(expected + 'jetski: no output produced \u2014 a tool required the "command" permission',
+                              receipt["error"])
+                self.assertIn(str(self.state / "reviews" / f"{lane_id}.log"), output)
+                log = self.review_log(lane_id)
+                self.assertIn("== neon (gemini-4-neon): exit 0", log)
+                self.assertIn("--mode plan has no effect", log)
+                self.assertIn('"denied_actions"', log)
+
+    def test_a_failed_claude_run_quotes_the_reason_it_printed_on_stdout(self) -> None:
+        self.table()
+        self.env["FIXTURE_CLAUDE_LIMIT"] = "1"
+        self.landed("limit", "lib/limit.txt", "baz\n")
+        self.lane("review", "limit", "--reviewer", "fable", ok=False)
+        self.assertIn("the Fable run failed (exit 1): You've hit your Fable limit", self.review("limit")["error"])
+        log = self.review_log("limit")
+        self.assertIn("== fable (claude-fable-5-1): exit 1", log)
+        self.assertIn("You've hit your Fable limit", log)
 
     def test_an_antigravity_error_result_hands_the_review_to_the_next_choice(self) -> None:
         """`status: ERROR` (a used-up Gemini quota) fails the run with its error even when the stream is readable;

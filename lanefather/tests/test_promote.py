@@ -539,7 +539,8 @@ class SyncTests(LaneCase):
         """git as the owner in a terminal: no agent session, so the guard lets it through."""
         environment = {
             k: v for k, v in os.environ.items()
-            if k != "CLAUDECODE" and not k.startswith(("CODEX_", "ANTIGRAVITY_", "T3CODE_", "T3_", "LANDING_", "GIT_"))
+            if k != "CLAUDECODE"
+            and not k.startswith(("CLAUDE_", "CODEX_", "ANTIGRAVITY_", "T3CODE_", "T3_", "LANDING_", "GIT_"))
         }
         return subprocess.run(["git", *args], cwd=cwd, env=environment, check=True, capture_output=True,
                               text=True).stdout.strip()
