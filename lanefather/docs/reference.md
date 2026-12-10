@@ -721,12 +721,23 @@ reviewer off. Antigravity is also found through `ANTIGRAVITY_CLI_PATH` or `AGY_C
 its installer puts it (`~/.gemini/bin/agy`), then as the binary T3 Code bundles
 (`~/.t3/tools/antigravity-acp/<platform>/versions/<release>/antigravity`, the release `active.json` names).
 
-An Antigravity review runs `agy --model ID --effort E --mode plan --sandbox --disable-slash-commands --print-timeout
-1740s --input-format stream-json --output-format stream-json -p=` in the frozen checkout, the prompt as one
+An Antigravity review runs `agy --model ID --effort E --mode plan --sandbox --settings PERMISSIONS
+--disable-slash-commands --print-timeout 1740s --input-format stream-json --output-format stream-json -p=` in the
+frozen checkout, the prompt as one
 stream-json user message on stdin (a large diff never rides on the command line) and the answer the `response` of
 the stream's last `result` event. `agy --effort` takes `low` to `max`, so a `minimal` choice runs at `low`. A result
 with `status: ERROR` (a used-up quota) fails the run with its error, as does a run that changes the checkout (`git
 status` differs afterwards); a stream without a result is an empty answer. Either way the next candidate reviews.
+PERMISSIONS are rules for that session only: `git diff`, `git log` and `git show` run, and every other shell command,
+write, web or MCP call has a deny rule. Headless `agy` cannot prompt, so a call no rule covers (a file outside the
+checkout) ends its turn with an empty answer and `status: SUCCESS`, while a denied one only tells the model
+(fathers#307). `--mode plan` restricts nothing beside `--disable-slash-commands`.
+
+A failed run's error quotes the CLI: its stderr, else its stdout (where Claude reports a used-up limit). An empty
+answer, or one a refused permission cut off before its findings, is a failed run, never an approval. Each run's exit
+code, stderr and stdout are in `reviews/<label>.log` in the state directory (a lane's delta review:
+`<lane>.delta.log`), which the failure line names; the label's next review replaces it.
+
 The receipt keeps the run's `session` (the Antigravity conversation id) and `usage` (its token counts). The
 receipt's `options` names Mastack's option for the provider, `thought_level` for Google, though `agy` takes the
 value as `--effort`. `[cli.antigravity] review = [...]` in the models file replaces that command (`{cli}`, `{id}`,

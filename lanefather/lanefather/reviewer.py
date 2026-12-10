@@ -36,7 +36,10 @@ from .review_class import is_oracle_test_path
 
 ROLE_TIMEOUT = 15
 REVIEW_TIMEOUT = 30 * 60
-OPUS_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+# The git subcommands every reviewer may run; nothing else in a shell.
+REVIEW_GIT = ("diff", "log", "show")
+REFUSED_PERMISSION = "a tool permission was refused"
+OPUS_TOOLS = ",".join(("Read", "Grep", "Glob", *(f"Bash(git {name}:*)" for name in REVIEW_GIT)))
 MAX_INLINE_DIFF = 400_000
 DIFF_PATH_BATCH = 500
 MAX_FINDINGS = 8
@@ -264,12 +267,14 @@ class Slot:
 @dataclass(frozen=True)
 class Decoded:
     """A reviewer's answer read from its structured output: the review text, the run's own error (Antigravity's
-    `status: ERROR`), whether the output had no result at all, and the session and token usage it reported."""
+    `status: ERROR`), whether the output had no result at all, the session and token usage it reported, and whether
+    a tool permission nobody could grant ended the turn early (fathers#307)."""
     text: str
     error: str | None = None
     missing: bool = False
     session: str | None = None
     usage: dict[str, Any] | None = None
+    cut_off: bool = False
 
 
 @dataclass(frozen=True)
@@ -433,8 +438,8 @@ class Reviewer:
                           + f" on {request.base[:10]}...{request.tip[:10]}", flush=True)
                     job, answer_path = self._job(model, checkout, prompt_path, private / f"{attempt}-{model.alias}")
                     runs.append((slot, job, answer_path))
-                # An Antigravity run may not change the frozen checkout (fathers#201): plan mode and the sandbox
-                # should hold it read-only, and this says so when they do not.
+                # An Antigravity run may not change the frozen checkout (fathers#201): its permission rules and the
+                # sandbox should hold it read-only, and this says so when they do not.
                 guarded = any(s.entry["cli"] == "antigravity" for s, _, _ in runs)
                 before = _checkout_state(checkout) if guarded else ""
                 results = _run_together([job for _, job, _ in runs], checkout)
@@ -444,15 +449,16 @@ class Reviewer:
                 retry: list[Slot] = []
                 for (slot, job, answer_path), (status, seconds) in zip(runs, results, strict=True):
                     entry = slot.entry
-                    raw = job.stdout.read_text(errors="replace") if job.decode and job.stdout.exists() else ""
+                    raw = job.stdout.read_text(errors="replace") if job.stdout.exists() else ""
                     decoded = job.decode(raw) if job.decode else None
                     if decoded is not None:
                         answer_path.write_text(decoded.text)
                         entry.update({k: v for k, v in (("session", decoded.session), ("usage", decoded.usage)) if v})
                     text = answer_path.read_text(errors="replace") if answer_path.exists() else ""
                     with open(log, "a") as combined:
-                        combined.write(f"== {entry['reviewer']} ({entry['model']})\n"
-                                       + job.log.read_text(errors="replace") + raw)
+                        combined.write(f"== {entry['reviewer']} ({entry['model']}): exit {status}\n"
+                                       + _with_newline(job.log.read_text(errors="replace"))
+                                       + ("" if job.stdout == job.log else _with_newline(raw)))
                     entry["seconds"] = round(entry.get("seconds", 0) + seconds, 1)
                     name = entry["reviewer"].capitalize()
                     if changed != before and entry["cli"] == "antigravity":
@@ -461,15 +467,22 @@ class Reviewer:
                         exit_text = f" (exit {status})" if status else ""
                         failure = f"the {name} run failed{exit_text}: {decoded.error}"
                     elif status:
-                        failure = f"the {name} run failed (exit {status}): {_last_lines(job.log)}"
+                        failure = f"the {name} run failed (exit {status}): {_reason(job) or 'it gave no reason'}"
                     elif not text.strip():
+                        reason = _last_lines(job.log) or (
+                            REFUSED_PERMISSION if decoded is not None and decoded.cut_off else "")
                         failure = f"{name} returned an empty review" + (
-                            " (no result in its output)" if decoded is not None and decoded.missing else "")
+                            " (no result in its output)" if decoded is not None and decoded.missing else "") + (
+                            f": {reason}" if reason else "")
+                    elif decoded is not None and decoded.cut_off and not _extract_json_block(text)[1]:
+                        failure = (f"the {name} run ended before its findings: "
+                                   f"{_last_lines(job.log) or REFUSED_PERMISSION}")
                     else:
                         entry["status"] = "finished"
                         texts[id(slot)] = text
                         continue
-                    print(f"lane: review {label}: {entry['reviewer']} failed: {failure}", flush=True)
+                    print(f"lane: review {label}: {entry['reviewer']} failed: {failure} (raw output: {log})",
+                          flush=True)
                     spare = None if slot.candidates else _spare(slot, slots)
                     if slot.candidates:
                         entry["fallback"] = failure + (f": {spare.alias} reviews in its place" if spare else "")
@@ -660,16 +673,43 @@ def _antigravity_template_argv(antigravity: str, model: Model, checkout: str, ou
     return argv, writes_output
 
 
+def _other_word(words: list[str]) -> str:
+    """A regular expression for a word that is none of `words`, without lookahead, which `agy`'s engine (RE2) lacks:
+    it leaves the words' common spelling at the first different letter, or stops short of them."""
+    heads = sorted({word[0] for word in words if word})
+    if not heads:
+        return ".+"
+    branches = [f"[^{''.join(heads)}].*"]
+    branches += [head + _other_word([word[1:] for word in words if word.startswith(head)]) for head in heads]
+    return f"({'|'.join(branches)})" + ("" if "" in words else "?")
+
+
+def agy_settings() -> str:
+    """The session's `agy --settings`: read-only permissions that leave no shell command, write or fetch to a prompt
+    (fathers#307). Headless `agy` cannot prompt: a tool call no rule covers is refused and ends the turn with an empty
+    answer and status SUCCESS, while one a deny rule matches is a tool error the model works around. A deny rule wins
+    over an allow rule, so `command(*)` cannot close the list; each deny pattern matches word by word instead: a
+    first word other than `git`, a subcommand other than REVIEW_GIT's, and a line `agy` compares whole because it
+    holds a substitution (only such a line is one "word" with a space in it). Reading outside the checkout stays a
+    prompt: no rule can refuse that alone, so the prompt warns of it."""
+    return json.dumps({"permissions": {
+        "allow": [f"command(git {name})" for name in REVIEW_GIT],
+        "deny": [f"command(regex:{_other_word(['git'])})", f"command(regex:git {_other_word(list(REVIEW_GIT))})",
+                 r"command(regex:(?s).+\s.+)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"],
+    }})
+
+
 def _agy_argv(antigravity: str, model: Model) -> list[str]:
-    """The headless `agy` review (fathers#201): plan mode in the sandbox, no slash commands or skills, one
-    stream-json message in (the prompt can exceed one argument's limit) and the event stream out, and a time limit
-    that ends the turn with a result before Lanefather's own."""
+    """The headless `agy` review (fathers#201): read-only permissions (agy_settings) in the sandbox, no slash
+    commands or skills, one stream-json message in (the prompt can exceed one argument's limit) and the event stream
+    out, and a time limit that ends the turn with a result before Lanefather's own. Without slash commands `--mode
+    plan` restricts nothing (`agy` warns so); it keeps the session out of `auto` mode, the default."""
     base = shlex.split(antigravity) if " " in antigravity and not os.path.exists(antigravity) else [antigravity]
     # `agy --effort` takes low, medium, high, xhigh or max: Mastack's `minimal` runs as `low`.
     effort = "low" if model.effort == "minimal" else model.effort
     return [*base, "--model", model.id, "--effort", effort, "--mode", "plan", "--sandbox",
-            "--disable-slash-commands", "--print-timeout", f"{AGY_PRINT_TIMEOUT}s", "--input-format", "stream-json",
-            "--output-format", "stream-json", "-p="]
+            "--settings", agy_settings(), "--disable-slash-commands", "--print-timeout", f"{AGY_PRINT_TIMEOUT}s",
+            "--input-format", "stream-json", "--output-format", "stream-json", "-p="]
 
 
 def _agy_message(prompt: str) -> str:
@@ -704,7 +744,8 @@ def _agy_result(stream: str) -> Decoded:
         raw_error = result.get("error")
         error = (str(raw_error).strip() if raw_error else "") or "Antigravity reported an error"
     return Decoded("" if error else (response if isinstance(response, str) else ""), error,
-                   session=session if isinstance(session, str) and session else None, usage=usage or None)
+                   session=session if isinstance(session, str) and session else None, usage=usage or None,
+                   cut_off=bool(result.get("denied_actions")))
 
 
 def _checkout_state(checkout: str) -> str:
@@ -1069,6 +1110,13 @@ def _review_prompt(
             "around it;",
             "do not modify files.",
         ]
+    commands = ", ".join(f"`git {name}`" for name in REVIEW_GIT)
+    change_lines += [
+        "",
+        f"Your tools: read and search files inside this checkout, and run {commands}, each as one plain command",
+        "without a pipe, redirect or substitution. Do not try anything else, a path outside this checkout included:",
+        "it is refused, and may end the review without your answer.",
+    ]
     lines = [
         f"You review one change to the {cfg.project} repository before it reaches the owner's machine. Report",
         "correctness bugs and breaks of the coding standards below; no style nits and no praise.",
@@ -1343,9 +1391,21 @@ def _run_together(jobs: list[Job], cwd: str) -> list[tuple[int, float]]:
 
 
 
+def _with_newline(text: str) -> str:
+    return text if not text or text.endswith("\n") else text + "\n"
+
+
+def _reason(job: Job) -> str:
+    """Why a run failed, in the CLI's words: its stderr, else its stdout, where `claude -p` reports a used-up limit
+    (fathers#307)."""
+    return _last_lines(job.log) or _last_lines(job.stdout)
+
+
 def _last_lines(path: Path, count: int = 3) -> str:
+    """The last lines a CLI printed, without its own warnings when it said anything else."""
     try:
         lines = [line for line in path.read_text(errors="replace").splitlines() if line.strip()]
     except OSError:
         return ""
+    lines = [line for line in lines if not line.lower().startswith("warning:")] or lines
     return " / ".join(lines[-count:])[:500]

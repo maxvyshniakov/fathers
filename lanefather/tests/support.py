@@ -419,6 +419,9 @@ hold = os.environ.get("FIXTURE_REVIEW_HOLD")
 while hold and not os.path.exists(hold):
     time.sleep(0.05)
 meet("claude")
+if os.environ.get("FIXTURE_CLAUDE_LIMIT"):  # the real CLI says it on stdout, exit 1, nothing on stderr (fathers#307)
+    print("You've hit your Fable limit \u00b7 resets Dec 14 at 1am")
+    sys.exit(1)
 if os.environ.get("FIXTURE_CLAUDE_FAIL"):
     print("claude: API Error: overloaded", file=sys.stderr)
     sys.exit(1)
@@ -430,8 +433,12 @@ sys.stdout.write(pathlib.Path(os.environ.get("FIXTURE_CLAUDE_TEXT") or os.enviro
 # out, one NDJSON user message on stdin. FIXTURE_ANTIGRAVITY_MODE: ok (a result event with the review text, the
 # conversation id and usage), error (a result with status ERROR, as a used-up quota), empty (exit 0, no output),
 # fail (exit 1, stderr only), write (changes a file in the checkout, then answers).
+# FIXTURE_ANTIGRAVITY_COMMANDS (a JSON list) are the shell commands its model runs first, judged by the permissions in
+# `--settings` as agy 1.5.28 was seen to (fathers#307): a command a deny rule matches is refused and the turn goes on;
+# one no rule covers would need a prompt, so the turn ends there with status SUCCESS, an empty response,
+# `denied_actions` and the reason on stderr, exit 0. FIXTURE_ANTIGRAVITY_PARTIAL is the text such a turn had written.
 FAKE_ANTIGRAVITY = r'''#!/usr/bin/env python3
-import json, os, pathlib, signal, sys, time
+import json, os, pathlib, re, signal, sys, time
 ''' + MEET + r'''
 args = sys.argv[1:]
 log = os.environ["FIXTURE_ANTIGRAVITY_LOG"]
@@ -499,6 +506,40 @@ if mode == "error":
     print(json.dumps({"event": "result", "result": {"status": "ERROR", "conversation_id": "conv-fixture-1",
                       "error": "RESOURCE_EXHAUSTED: the Gemini quota is used up"}}))
     sys.exit(1)
+def matches(rule, command):
+    """A `command(...)` rule: words match as a prefix, literally or each as an anchored `regex:`; a line with a
+    substitution is compared whole instead."""
+    target = re.fullmatch(r"command\((.*)\)", rule, re.S)
+    if not target:
+        return False
+    pattern, is_regex = target[1].removeprefix("regex:"), target[1].startswith("regex:")
+    if pattern == "*":
+        return True
+    if "$(" in command or "`" in command:
+        return bool(re.fullmatch(pattern, command)) if is_regex else pattern == command
+    words, wanted = command.split(), pattern.split()
+    return len(words) >= len(wanted) and all(
+        re.fullmatch(want, word) if is_regex else want == word for want, word in zip(wanted, words))
+def decision(command):
+    rules = json.loads(options.get("--settings", "{}")).get("permissions", {})
+    parts = [command] if "$(" in command else [part.strip() for part in re.split(r"\|\||&&|[|;]", command)]
+    if any(matches(rule, part) for rule in rules.get("deny", []) for part in parts):
+        return "deny"
+    return "allow" if all(any(matches(rule, part) for rule in rules.get("allow", [])) for part in parts) else "ask"
+for command in json.loads(os.environ.get("FIXTURE_ANTIGRAVITY_COMMANDS", "[]")):
+    verdict = decision(command)
+    print(json.dumps({"event": "step_update", "step_update": {
+        "step_type": "tool", "tool_name": "run_command", "state": "DONE" if verdict == "allow" else "ERROR",
+        "tool_info": {"name": "run_command", "parameters": {"CommandLine": command}}}}))
+    if verdict == "ask":
+        print("warning: --mode plan has no effect while slash command expansion is disabled.", file=sys.stderr)
+        print('jetski: no output produced \u2014 a tool required the "command" permission that headless mode cannot '
+              "prompt for, so it was auto-denied.", file=sys.stderr)
+        print(json.dumps({"event": "result", "result": {
+            "status": "SUCCESS", "response": os.environ.get("FIXTURE_ANTIGRAVITY_PARTIAL", ""),
+            "conversation_id": "conv-fixture-1",
+            "denied_actions": [{"action": "command", "display_name": "Bash"}]}}))
+        sys.exit(0)
 if mode == "write":
     pathlib.Path("written-by-agy.txt").write_text("a reviewer must not write\n")
 text = pathlib.Path(os.environ.get("FIXTURE_ANTIGRAVITY_TEXT") or os.environ["FIXTURE_REVIEW_TEXT"]).read_text()
