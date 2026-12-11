@@ -217,6 +217,38 @@ class HooksTests(unittest.TestCase):
         leftover = [p.name for p in wt_admin.iterdir()] if wt_admin.is_dir() else []
         self.assertEqual([n for n in leftover if n.startswith("lanefather-pre-push-")], [])
 
+    def test_pre_push_verifies_markdown_named_as_source_and_skips_other_markdown(self) -> None:
+        """fathers#308: the managed hook reads `[gate] md_source` like `stamp check` and promote."""
+        marker = self.tmp / "verified.txt"
+        base = self.write_files(
+            {
+                ".lanefather.toml": f"""\
+                    [gate]
+                    md_source = ["release-notes/**"]
+
+                    [[checks.steps]]
+                    name = "app"
+                    command = ["{sys.executable}", "-c", "import pathlib; pathlib.Path({str(marker)!r}).write_text('yes')"]
+                    """,
+            },
+            "base",
+        )
+        cfg = config.load(self.repo / ".lanefather.toml")
+        common = _git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        stamp.add(common, _git(self.repo, self.env, "rev-parse", f"{base}^{{tree}}"), base)
+
+        def push(sha: str) -> int:
+            with mock.patch.object(slots, "command", return_value=None):
+                return hooks.run_pre_push(
+                    f"refs/heads/dev {sha} refs/heads/dev {base}\n", ["origin", "file:///remote"], cfg,
+                    cwd=self.repo, env=self.env,
+                )
+
+        self.assertEqual(push(self.write_files({"docs/guide.md": "guide\n"}, "documentation")), 0)
+        self.assertFalse(marker.exists(), "documentation Markdown reuses the stamp")
+        self.assertEqual(push(self.write_files({"release-notes/1.0.0.md": "notes\n"}, "release notes")), 0)
+        self.assertTrue(marker.exists(), "Markdown named as source is verified")
+
     def test_pre_push_lease_requests_min_slots_floor(self) -> None:
         fixture = Path(__file__).resolve().parent / "fixtures" / "sid-kit.lanefather.toml"
         sid_cfg = config.load(fixture)

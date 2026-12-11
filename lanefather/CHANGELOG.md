@@ -8,6 +8,12 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `[gate] md_source` in `.lanefather.toml` names Markdown that counts as source, such as bundled release notes
+  (`md_source = ["release-notes/**"]`): a tree that differs from a stamped one there no longer counts as verified in
+  `lanefather stamp check`, `lanefather promote` and `lanefather hooks pre-push`, so promote runs the batch gate that a
+  stricter pre-push hook would ask for. Without the key every `.md` path stays documentation; a value that names no
+  path is refused (fathers#308).
+
 - Built-in declarative verification runner (`[[checks.steps]]`, `lanefather verify`) and managed Git hooks
   (`lanefather hooks sync`, `install`, `pre-push`) for repositories without a custom `verify.sh` or
   `@maxvyshniakov/package-kit` (fathers#303):

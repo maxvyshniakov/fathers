@@ -477,7 +477,8 @@ def run_pre_push(
 
     remaining: list[tuple[str, set[str]]] = []
     for sha, target_refs in pushed:
-        checked = stamp.check_tree(str(root), common, sha, stamp_file=local_project.stamp_file)
+        checked = stamp.check_tree(str(root), common, sha, stamp_file=local_project.stamp_file,
+                                   md_source=local_project.md_source)
         if checked.verified:
             print(f"pre-push: {sha[:10]} already verified (stamped)", flush=True)
             continue
