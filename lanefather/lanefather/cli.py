@@ -677,8 +677,9 @@ def parser(project: config.Config = config.DEFAULT) -> Parser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=results.command)
     p = add(root, commands, "stamp", "Tree-keyed verified-tree stamp ledger in the Git common directory with "
-            ".md-only equivalence (lanefather.stamp, fathers#48). Full verifiers call record (or start/finish) to "
-            "emit the standard stamp line; pre-push hooks and promote call check.", prog=prog)
+            ".md-only equivalence (lanefather.stamp, fathers#48), except for Markdown that [gate] md_source names as "
+            "source. Full verifiers call record (or start/finish) to emit "
+            "the standard stamp line; pre-push hooks and promote call check.", prog=prog)
     p.add_argument("action", choices=("record", "check", "list", "start", "finish", "abort", "complete"))
     p.add_argument("target", nargs="?", metavar="REV|STATE|TOKEN",
                    help="rev for record/check (default HEAD), snapshot for finish, or 32-hex token for abort/complete")

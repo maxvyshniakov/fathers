@@ -170,6 +170,9 @@ class Config:
     specifier: str = "required"
     stamp_tool: str = ""
     stamp_file: str = "verified-trees"
+    # [gate] md_source (fathers#308): the Markdown the project ships or builds from (bundled release notes); a change to
+    # it needs its own full gate, where other Markdown reuses the stamp of the tree before it.
+    md_source: tuple[str, ...] = ()
     pre_push_hook: str = ".githooks/pre-push"
     promoted: tuple[str, ...] = ("dev", "main")
     ship_refuses: str = ""
@@ -349,7 +352,7 @@ TABLE_KEYS = {
                "slot_env", "gate_only", "min_slots", *DECLARATIVE_CHECK_KEYS),
     "lane": ("cache_name", "worktrees_root", "targets", "target_label", "cache_partitions", "cache_depfiles",
              "specifier"),
-    "gate": ("stamp_tool", "stamp_file", "pre_push_hook"),
+    "gate": ("stamp_tool", "stamp_file", "md_source", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "hooks": ("process_scan", "project"),
     "gc": ("after_remove", "after_remove_report", "roots", "dirs", "branches", "collect_uncommitted_sessions",
@@ -604,6 +607,22 @@ def _stamp_file(gate: dict[str, Any], default: str) -> str:
     return value
 
 
+def _md_source(gate: dict[str, Any]) -> tuple[str, ...]:
+    """`[gate] md_source` (fathers#308). A pattern that could match no path is refused: it would leave the Markdown it
+    means to the `.md`-only stamp match without a word."""
+    raw: Any = gate.get("md_source", [])
+    items = cast(list[Any], raw) if isinstance(raw, list) else [raw]
+    for item in items:
+        if not isinstance(item, str):
+            raise LaneError(f"{CONFIG_NAME}: [gate] md_source must be a string or a list of strings")
+        segments = [part for part in item.split("/") if part]
+        if (not segments or item != item.strip() or item.startswith("!") or "\\" in item
+                or any(part in (".", "..") for part in segments) or item.count("{") != item.count("}")):
+            raise LaneError(f"{CONFIG_NAME}: [gate] md_source takes path globs relative to the repository top, such as "
+                            f"\"release-notes/**\", not {item!r}")
+    return tuple(str(item) for item in items)
+
+
 def _promoted(table: dict[str, Any], default: tuple[str, ...]) -> tuple[str, ...]:
     found = _strings(table, "branches", default)
     if not found or any(not b.strip() or b.startswith("-") or any(c.isspace() for c in b) for b in found):
@@ -834,6 +853,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         specifier=lane_specifier,
         stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
         stamp_file=_stamp_file(gate, default.stamp_file),
+        md_source=_md_source(gate),
         pre_push_hook=_string(gate, "pre_push_hook", default.pre_push_hook),
         promoted=_promoted(promote, default.promoted),
         ship_refuses=_string(promote, "ship_refuses", default.ship_refuses),

@@ -27,7 +27,9 @@ def verified(cwd: str, common: str, sha: str, project: config.Config = config.DE
     """Whether the SHA's tree is verified: with `stamp_tool = "builtin"`, checks the ledger and `.md`-only
     equivalence directly; otherwise checks the ledger and (with a custom `stamp_tool` + pre-push hook) delegates."""
     if project.stamp_tool == stamp.BUILTIN:
-        return stamp.check_tree(cwd, common, sha, stamp_file=project.stamp_file).verified
+        return stamp.check_tree(
+            cwd, common, sha, stamp_file=project.stamp_file, md_source=project.md_source
+        ).verified
     if git(cwd, "rev-parse", sha + "^{tree}") in stamped_trees(common, project):
         return True
     if not project.stamp_tool:
@@ -47,7 +49,8 @@ def verified_why(store: state.Store, cwd: str, sha: str) -> str:
     entry = result_store.full_green(store, tree, plan.toolchain_state(top, store.project))
     if entry is None:
         if store.project.stamp_tool == stamp.BUILTIN:
-            checked = stamp.check_tree(cwd, common_dir(cwd), sha, stamp_file=store.project.stamp_file)
+            checked = stamp.check_tree(cwd, common_dir(cwd), sha, stamp_file=store.project.stamp_file,
+                                       md_source=store.project.md_source)
             if checked.verified and checked.match == "md-only" and checked.matched_tree is not None:
                 return f"tree {tree[:10]} matches stamped tree {checked.matched_tree[:10]} (.md-only)"
         return f"tree {tree[:10]} is stamped"

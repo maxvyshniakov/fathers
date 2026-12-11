@@ -60,6 +60,24 @@ class PromoteGateTests(LaneCase):
         self.assertIn("already verified", self.lane("promote", tip, "--no-push", "--wait", "0"))
         self.assertEqual(len(self.verify_runs()), runs)
 
+    def test_promote_gates_markdown_named_as_source_and_reuses_the_stamp_for_other_markdown(self):
+        """fathers#308: bundled release notes changed alone; promote reused the stamp and the pre-push hook refused."""
+        config_text = FIXTURE_CONFIG.replace(
+            'stamp_tool = "tools/verified-tree.sh"', 'stamp_tool = "builtin"\nmd_source = ["release-notes/**"]'
+        )
+        self.commit(self.integration, {".lanefather.toml": config_text}, "name the bundled Markdown")
+        self.lane("promote", self.tip(), "--no-push", "--wait", "0")
+        runs = len(self.verify_runs())
+
+        self.commit(self.integration, {"docs/guide.md": "guide\n"}, "documentation")
+        self.assertIn("(.md-only)); no batch gate needed", self.lane("promote", self.tip(), "--no-push", "--wait", "0"))
+        self.assertEqual(len(self.verify_runs()), runs)
+
+        self.commit(self.integration, {"release-notes/1.2.0.md": "notes\n"}, "fold the release notes")
+        output = self.lane("promote", self.tip(), "--no-push", "--wait", "0")
+        self.assertIn("batch gate green", output)
+        self.assertEqual(len(self.verify_runs()), runs + 1)
+
     def test_promote_does_not_freeze_at_one_job_when_peers_hold_slots(self):
         """fathers#257: transient peer leases must not lock an interactive batch gate into --jobs 1."""
         sf_log_path = self.state / "slotfather.log"

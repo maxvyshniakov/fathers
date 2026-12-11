@@ -1,6 +1,7 @@
 """Tests for Lanefather's built-in verified-tree stamp ledger and CLI (lanefather.stamp, fathers#48)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,39 @@ class StampUnitTests(unittest.TestCase):
         sha_mdx, _ = _commit_files(self.repo, {"docs/page.mdx": "# mdx\n"}, "mdx change")
         self.assertFalse(stamp.check_tree(str(self.repo), self.common, sha_mdx).verified)
 
+    def test_markdown_named_as_source_needs_its_own_verification(self) -> None:
+        sha_base, tree_base = _commit_files(
+            self.repo, {"app.py": "1\n", "release-notes/1.0.0.md": "one\n", "guide.md": "guide\n"}, "base"
+        )
+        stamp.add(self.common, tree_base, sha_base)
+
+        def match(changes: Mapping[str, str | None], *md_source: str) -> str | None:
+            _run_git(self.repo, "reset", "--hard", "-q", sha_base)
+            sha, _ = _commit_files(self.repo, dict(changes))
+            return stamp.check_tree(str(self.repo), self.common, sha, md_source=md_source).match
+
+        notes = "release-notes/**"
+        cases: dict[str, dict[str, str | None]] = {
+            "added below": {"release-notes/unreleased/308.md": "new\n"},
+            "changed": {"release-notes/1.0.0.md": "two\n"},
+            "removed": {"release-notes/1.0.0.md": None},
+            "moved out": {"release-notes/1.0.0.md": None, "docs/1.0.0.md": "one\n"},
+            "beside documentation": {"release-notes/1.0.0.md": "two\n", "guide.md": "new\n"},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(match(changes, notes))
+                self.assertEqual(match(changes), "md-only")  # without the key, as before
+        self.assertEqual(match({"guide.md": "new\n", "docs/release-notes/a.md": "new\n"}, notes), "md-only")
+
+        # The glob rules of the other path keys: `*` stays in a segment, a name without wildcards is a file or a folder.
+        nested = {"release-notes/unreleased/308.md": "new\n"}
+        self.assertEqual(match(nested, "release-notes/*"), "md-only")
+        for pattern in ("release-notes", "release-notes/", "release-*/", "**/unreleased/*.md", "{app,release-notes}/**"):
+            with self.subTest(pattern):
+                self.assertIsNone(match(nested, pattern))
+        self.assertIsNone(match({"guide.md": "new\n"}, "docs/**", "guide.md"))
+
     def test_missing_stamped_tree_in_ledger_is_skipped_cleanly(self) -> None:
         sha1, tree1 = _commit_files(self.repo, {"a.py": "1\n"}, "base")
         stamp.add(self.common, "0" * 40, "1" * 40, "2026-01-01T00:00:00Z")
@@ -198,6 +232,15 @@ class StampUnitTests(unittest.TestCase):
         for bad in ("../../escaped", "sub/ledger", r"sub\ledger", ".hidden", "..", ""):
             with self.subTest(stamp_file=bad), self.assertRaisesRegex(LaneError, "stamp_file"):
                 config.parse({"gate": {"stamp_file": bad}})
+
+    def test_config_reads_md_source_and_refuses_values_that_name_no_path(self) -> None:
+        self.assertEqual(config.parse({}).md_source, ())
+        self.assertEqual(config.parse({"gate": {"md_source": "notes/**"}}).md_source, ("notes/**",))
+        self.assertEqual(config.parse({"gate": {"md_source": ["a/**", "B.md"]}}).md_source, ("a/**", "B.md"))
+        for bad in (True, 3, {"a": "b"}, ["a/**", 3], "", ["a/**", " "], ["/"], ["./a/**"], ["../a/**"], ["!a/**"],
+                    [" a/**"], [r"a\**"], ["{a/**"]):
+            with self.subTest(md_source=bad), self.assertRaisesRegex(LaneError, r"\[gate\] md_source "):
+                config.parse({"gate": {"md_source": bad}})
 
     def test_differential_parity_with_fixture_ledger(self) -> None:
         shipped_dir = self.tmp / "shipped"
@@ -307,6 +350,17 @@ class StampCLITests(unittest.TestCase):
         self.assertEqual(md_data["tree"], tree_md)
         self.assertEqual(md_data["matched_tree"], tree1)
         self.assertEqual(md_data["md_paths"], ["README.md"])
+
+        # `[gate] md_source` names Markdown that counts as source; an invalid value is refused, not ignored.
+        (self.repo / ".lanefather.toml").write_text('[gate]\nmd_source = ["README.md"]\n', encoding="utf-8")
+        source = self.run_cli("stamp", "check", "--json")
+        self.assertEqual(source.returncode, 1, source.stderr)
+        self.assertFalse(json.loads(source.stdout)["verified"])
+        (self.repo / ".lanefather.toml").write_text('[gate]\nmd_source = 3\n', encoding="utf-8")
+        invalid = self.run_cli("stamp", "check")
+        self.assertEqual((invalid.returncode, invalid.stdout), (1, ""))
+        self.assertIn("[gate] md_source", invalid.stderr)
+        (self.repo / ".lanefather.toml").unlink()
 
         # List shows the recorded entry in text and JSON.
         listed = self.run_cli("stamp", "list", "--json")

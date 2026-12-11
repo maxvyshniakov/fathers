@@ -3,7 +3,7 @@
 A full verification run stamps the committed Git tree hash in `<git common dir>/<stamp_file>` (default
 `verified-trees`), so every worktree of the clone shares the ledger and commit-message edits, amends or rebases
 with an identical tree stay verified. A tree that differs from a stamped tree only in `.md` files also counts as
-verified.
+verified, unless one of them is Markdown the project names as source (`[gate] md_source`, fathers#308).
 
 Row format (at most 50 entries retained, oldest evicted first):
   <tree> <commit> <timestamp>[ <token>]
@@ -27,7 +27,7 @@ from typing import Any
 
 from fathers_common.atomic import atomic_write
 
-from . import config
+from . import claims, config, review_class
 from .errors import LaneError, LaneUsageError
 from .gitops import common_dir, git, resolve
 
@@ -271,9 +271,22 @@ def finish(
     return True, "", entry
 
 
-def is_md_path(path: str) -> bool:
-    """Whether `path` is a Markdown documentation file for `.md`-only stamp equivalence (case-sensitive)."""
-    return path.endswith(".md")
+def is_md_path(path: str, md_source: Sequence[str] = ()) -> bool:
+    """Whether `path` is a Markdown documentation file for `.md`-only stamp equivalence (case-sensitive): not one the
+    globs of `[gate] md_source` name as source."""
+    return path.endswith(".md") and not any(_names_source(glob, path) for glob in md_source)
+
+
+def _names_source(glob: str, path: str) -> bool:
+    """Match `path` by the glob rules of the other path keys. A name without wildcards is that file or everything below
+    it, decided without asking HEAD, so every checkout of the clone gives one answer."""
+    return any(
+        review_class.path_matches_glob(
+            pattern if any(c in pattern for c in "*?[") and not pattern.endswith("/") else pattern.rstrip("/") + "/**",
+            path,
+        )
+        for pattern in claims.expand_braces(glob)
+    )
 
 
 def _diff_paths(cwd: str, tree_a: str, tree_b: str) -> list[str] | None:
@@ -297,8 +310,10 @@ def check_tree(
     rev: str = "HEAD",
     *,
     stamp_file: str = DEFAULT_STAMP_FILE,
+    md_source: Sequence[str] = (),
 ) -> CheckResult:
-    """Check whether `rev`'s tree is stamped or differs from a stamped tree only in `.md` files."""
+    """Check whether `rev`'s tree is stamped or differs from a stamped tree only in `.md` files that `md_source` does
+    not name as source."""
     tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
     if not tree:
         raise LaneUsageError(f"stamp: {rev} names no tree here")
@@ -313,7 +328,7 @@ def check_tree(
         paths = _diff_paths(cwd, candidate, tree)
         if not paths:
             continue
-        if all(is_md_path(path) for path in paths):
+        if all(is_md_path(path, md_source) for path in paths):
             return CheckResult(
                 verified=True,
                 tree=tree,
@@ -415,7 +430,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
 
     if action == "check":
         rev = target or "HEAD"
-        result = check_tree(cwd, common, rev, stamp_file=stamp_file)
+        result = check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=project.md_source)
         if as_json:
             print(json.dumps({
                 "v": VERSION,
