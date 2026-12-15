@@ -47,7 +47,19 @@ from fathers_common.worktrees import (
     worktree_activity,
 )
 
-from . import admission, config, done, journal, lifecycle, lifetimes, postmerge, review_record, state, worktrees
+from . import (
+    admission,
+    config,
+    done,
+    journal,
+    lifecycle,
+    lifetimes,
+    postmerge,
+    receipts,
+    review_record,
+    state,
+    worktrees,
+)
 from .errors import LaneError
 from .gitops import common_dir, git, git_ok, main_checkout, worktree_list
 
@@ -287,10 +299,11 @@ class Project:
             "bytes": freed_bytes,
         })
         result.freed += freed_bytes
-        updated = dict(record)
-        updated["worktree"] = None
-        updated["worktree_reaped"] = {"at": journal.now(), "bytes": freed_bytes}
-        self._store.save(updated)
+        def _mark_reaped(rec: state.Record) -> None:
+            rec["worktree"] = None
+            rec["worktree_reaped"] = {"at": journal.now(), "bytes": freed_bytes}
+
+        updated = self._store.update(lane_id, _mark_reaped)
         journal.ledger(
             f"gc reaped worktree of landed lane {lane_id} ({freed_bytes // _BYTES_PER_MIB} MiB)",
             kind="lane.worktree_reaped",
@@ -322,7 +335,7 @@ class Project:
         reaped_paths: set[str] = set()
         refused_reasons: dict[str, str] = {}
         for record in state.of_project(all_records, common):
-            if record.get("status") != "landed" or done.kept(record):
+            if not (lifecycle.awaiting_done(record) and not lifecycle.released(record)) or done.kept(record):
                 continue
             lane_id = str(record["id"])
             raw_wt = record.get("worktree")
@@ -345,7 +358,7 @@ class Project:
                 if tip and not any(git_ok(self._root, "merge-base", "--is-ancestor", tip, t) for t in upstream_targets):
                     continue
             smoke_phase, _ = postmerge.live_phase(record)
-            if smoke_phase is postmerge.PostMergePhase.RUNNING or _is_review_running(self._store, lane_id):
+            if smoke_phase is postmerge.PostMergePhase.RUNNING or _is_review_running(self._store, lane_id, record):
                 continue
             wt_real = os.path.realpath(raw_wt)
             if any(
@@ -479,9 +492,10 @@ class Project:
             )
             if owner is None:
                 return "lane-active"
+            is_landed_only = lifecycle.awaiting_done(owner) and not lifecycle.released(owner)
             if done.kept(owner):
-                return "landed-kept" if owner.get("status") == "landed" else "lane-kept"
-            if owner.get("status") == "landed":
+                return "landed-kept" if is_landed_only else "lane-kept"
+            if is_landed_only:
                 phase, _ = postmerge.live_phase(owner)
                 if phase is postmerge.PostMergePhase.RED:
                     return "landed-red-smoke"
@@ -1294,30 +1308,16 @@ def _last_activity(path: str) -> float:
     return worktree_activity(path, gitdir=gitdir)
 
 
-def _is_review_running(store: state.Store, lane_id: str) -> bool:
+def _is_review_running(store: state.Store, lane_id: str, record: state.Record | None = None) -> bool:
     """True when `lane_id` has a live primary or delta review process."""
-    raw = state.read_json(store.receipt_path(lane_id, "review"))
+    raw = receipts.read(store, lane_id, "review", record=record)
     if not isinstance(raw, dict):
         return False
-    pid: Any = raw.get("pid")
-    if (
-        raw.get("status") == "running"
-        and isinstance(pid, int)
-        and not isinstance(pid, bool)
-        and review_record.alive(pid)
-    ):
+    if review_record.receipt_phase(raw) is review_record.ReceiptPhase.RUNNING:
         return True
     raw_delta: Any = raw.get("delta")
     if isinstance(raw_delta, dict):
-        delta = cast(dict[str, Any], raw_delta)
-        dpid: Any = delta.get("pid")
-        if (
-            delta.get("status") == "running"
-            and isinstance(dpid, int)
-            and not isinstance(dpid, bool)
-            and review_record.alive(dpid)
-        ):
-            return True
+        return review_record.receipt_phase(cast(dict[str, Any], raw_delta)) is review_record.ReceiptPhase.RUNNING
     return False
 
 

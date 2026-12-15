@@ -97,7 +97,7 @@ def _stale_landed_info(
     now: datetime.datetime,
 ) -> dict[str, Any] | None:
     """Flag landed lanes older than 7 days that still hold a worktree, using record metadata only (fathers#311)."""
-    if record.get("status") != "landed":
+    if not (lifecycle.awaiting_done(record) and not lifecycle.released(record)):
         return None
     worktree = record.get("worktree")
     if not isinstance(worktree, str) or not worktree or isinstance(record.get("worktree_reaped"), dict):
