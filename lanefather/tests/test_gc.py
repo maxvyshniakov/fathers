@@ -1335,3 +1335,151 @@ class T3WorktreeGcTests(GcCase):
         self.assertFalse(wt_a.exists())
         self.assertTrue(wt_b.exists(), "collecting repo A must not remove sibling repo B directly")
         self.assertIn("feat/multi-a", self.branches(), "branch outside [gc] branches must outlive worktree")
+
+
+class StaleLandedAndSurfacingGcTests(GcCase):
+    """fathers#311: gc reaps >7d upstream-promoted landed lane worktrees and surfaces stale kept worktrees."""
+
+    def _make_landed_lane(
+        self,
+        lane_id: str,
+        *,
+        days_ago: int,
+        publish: bool = True,
+        keep: bool = False,
+        smoke_status: str = "green",
+        dirty: bool = False,
+    ) -> tuple[Path, str]:
+        import datetime
+
+        wt = Path(self.created(lane_id, f"lib/{lane_id}.txt"))
+        tip_sha = self.commit(wt, {f"lib/{lane_id}.txt": f"{lane_id}\n"}, f"work {lane_id}")
+        prev_sha = self.git(self.integration, "rev-parse", "HEAD")
+        self.git(self.integration, "merge", "-q", "--no-ff", "-m", f"Merge lane/{lane_id}", f"lane/{lane_id}")
+        merge_sha = self.git(self.integration, "rev-parse", "HEAD")
+        if publish:
+            self.publish(self.integration)
+        if dirty:
+            (wt / "untracked.txt").write_text("wip\n")
+        landed_at = (
+            datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days_ago)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec_path = self.state / f"{lane_id}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["status"] = "landed"
+        rec["landed"] = {
+            "at": landed_at,
+            "tip": tip_sha,
+            "previous": prev_sha,
+            "merge": merge_sha,
+            "integration": str(self.integration.resolve()),
+        }
+        rec["post_merge"] = {"status": smoke_status, "merge": merge_sha}
+        if keep:
+            rec["keep"] = True
+        rec_path.write_text(json.dumps(rec, indent=2) + "\n")
+        return wt, merge_sha
+
+    def test_gc_reaps_old_promoted_landed_lane_worktree_and_preserves_lifecycle(self) -> None:
+        wt_old, _ = self._make_landed_lane("old-unrev", days_ago=10, publish=True, smoke_status="green")
+        wt_young, _ = self._make_landed_lane("young-unrev", days_ago=3, publish=True, smoke_status="green")
+        wt_kept, _ = self._make_landed_lane("old-kept", days_ago=10, publish=True, keep=True)
+        wt_dirty, _ = self._make_landed_lane("old-dirty", days_ago=10, publish=True, dirty=True)
+        wt_running_smoke, _ = self._make_landed_lane("old-smoke", days_ago=10, publish=True, smoke_status="running")
+        rec_smoke = json.loads((self.state / "old-smoke.json").read_text())
+        rec_smoke["post_merge"]["pid"] = os.getpid()
+        (self.state / "old-smoke.json").write_text(json.dumps(rec_smoke, indent=2) + "\n")
+
+        wt_running_rev, _ = self._make_landed_lane("old-rev", days_ago=10, publish=True)
+        (self.state / "reviews").mkdir(parents=True, exist_ok=True)
+        (self.state / "reviews" / "old-rev.json").write_text(
+            json.dumps({"status": "running", "pid": os.getpid()})
+        )
+        # Create unpushed lane LAST so subsequent publish=True calls do not pull its merge into origin/main.
+        wt_unpushed, _ = self._make_landed_lane("old-local", days_ago=10, publish=False)
+
+        # Older Spawnfather without keep-branch must spare old-unrev.
+        self.env["FAKE_SPAWNFATHER_NO_KEEP_BRANCH"] = "1"
+        try:
+            rep_no_kb = self.collect("--dry-run")
+        finally:
+            self.env.pop("FAKE_SPAWNFATHER_NO_KEEP_BRANCH", None)
+        self.assertFalse(any(r.get("lane") == "old-unrev" for r in rep_no_kb["removed"]))
+
+        # Dry run reports only old-unrev as removed and does NOT duplicate it in kept.
+        preview = self.collect("--dry-run")
+        self.assertEqual(preview["errors"], [], preview)
+        removed_lanes = {r.get("lane") for r in preview["removed"] if r["kind"] == "landed_worktree"}
+        self.assertEqual(removed_lanes, {"old-unrev"}, preview)
+        self.assertNotIn(str(wt_old.resolve()), {k["path"] for k in preview["kept"]})
+        self.assertTrue(wt_old.is_dir(), "dry run must not delete worktree")
+
+        # Live gc reaps old-unrev, leaves status=landed + branch intact + worktree_reaped recorded.
+        report = self.collect()
+        self.assertEqual(report["errors"], [], report)
+        self.assertFalse(wt_old.exists(), "old promoted landed worktree should be reaped")
+        self.assertIn("lane/old-unrev", self.branches(), "branch ref must stay intact after worktree reap")
+        updated = json.loads((self.state / "old-unrev.json").read_text())
+        self.assertEqual(updated["status"], "landed")
+        self.assertIsNone(updated["worktree"])
+        self.assertIsInstance(updated.get("worktree_reaped"), dict)
+        self.assertIn("at", updated["worktree_reaped"])
+        self.assertIsInstance(updated["worktree_reaped"]["bytes"], int)
+        # All guarded lanes remain intact.
+        for spared in (wt_young, wt_kept, wt_unpushed, wt_dirty, wt_running_smoke, wt_running_rev):
+            self.assertTrue(spared.is_dir(), f"{spared} should have been spared")
+
+        # Ledger recorded lane.worktree_reaped.
+        ledger = (self.state / "ledger.log").read_text()
+        self.assertIn("gc reaped worktree of landed lane old-unrev", ledger)
+
+        # Post-reap: review --fix-lane points to start --fix-of <id>.
+        hand_err = self.lane("review", "old-unrev", "--fix-lane", ok=False)
+        self.assertIn("start --fix-of old-unrev", hand_err)
+
+        # Post-reap: review --record works without the worktree, and auto-done / done finishes the lane and
+        # removes the branch. Also verify smoke --rerun works without the worktree on a red-smoke reaped lane.
+        wt_red, _ = self._make_landed_lane("old-red-reaped", days_ago=10, publish=True, smoke_status="red")
+        self.collect()
+        self.assertFalse(wt_red.exists())
+        self.lane("smoke", "old-red-reaped", "--rerun")
+
+        report_file = self.tmp / "old-unrev-review.md"
+        report_file.write_text('# Review\n\nNo findings.\n\n```json\n{"findings": []}\n```\n')
+        self.lane("review", "old-unrev", "--record", str(report_file), "--reviewer", "sol", "--verdict", "approve")
+        if json.loads((self.state / "old-unrev.json").read_text())["status"] != "done":
+            self.lane("done", "old-unrev")
+        done_rec = json.loads((self.state / "old-unrev.json").read_text())
+        self.assertEqual(done_rec["status"], "done")
+        self.assertNotIn("lane/old-unrev", self.branches())
+
+    def test_gc_kept_items_include_code_age_bytes_and_prints_stale_summary(self) -> None:
+        wt_dirty = self.repo / ".claude" / "worktrees" / "agent-stale-dirty"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "worktree-agent-stale-dirty", str(wt_dirty), "integrate/q")
+        (wt_dirty / "wip.txt").write_text("dirty\n")
+        wt_unrev, _ = self._make_landed_lane("stale-unrev", days_ago=2, publish=True)
+
+        # Age both worktrees past 14 days so the text summary triggers.
+        old_ts = time.time() - 20 * 86400
+        for wt in (wt_dirty, wt_unrev):
+            gitdir = Path(self.git(wt, "rev-parse", "--absolute-git-dir"))
+            for p in (wt, gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"):
+                if p.exists():
+                    os.utime(p, (old_ts, old_ts))
+
+        report = self.collect("--dry-run")
+        kept_by_path = {k["path"]: k for k in report["kept"]}
+        dirty_item = kept_by_path[str(wt_dirty.resolve())]
+        self.assertEqual(dirty_item["code"], "dirty")
+        self.assertGreater(dirty_item["age_seconds"], 14 * 86400)
+        self.assertIsInstance(dirty_item["bytes"], int)
+
+        unrev_item = kept_by_path[str(wt_unrev.resolve())]
+        self.assertEqual(unrev_item["code"], "landed-unreviewed")
+        self.assertGreater(unrev_item["age_seconds"], 14 * 86400)
+        self.assertIsInstance(unrev_item["bytes"], int)
+
+        text = self.lane("gc", "--dry-run")
+        self.assertIn("2 worktrees kept over 14 days", text)
+        self.assertIn("1 dirty", text)
+        self.assertIn("1 landed-unreviewed", text)

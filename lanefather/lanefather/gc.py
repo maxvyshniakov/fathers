@@ -47,7 +47,7 @@ from fathers_common.worktrees import (
     worktree_activity,
 )
 
-from . import admission, config, done, lifecycle, lifetimes, review_record, state, worktrees
+from . import admission, config, done, journal, lifecycle, lifetimes, postmerge, review_record, state, worktrees
 from .errors import LaneError
 from .gitops import common_dir, git, git_ok, main_checkout, worktree_list
 
@@ -61,6 +61,8 @@ _LOG_FILE = re.compile(r"(?P<label>.+)-\d{8}T\d{6}\.log")
 _SECONDS_PER_DAY = 86400
 _BYTES_PER_MIB = 1024 * 1024
 RELEASE_WORKTREE_MAX_AGE_SECONDS = 7 * _SECONDS_PER_DAY
+LANDED_REAP_AGE_SECONDS = 7 * _SECONDS_PER_DAY
+STALE_KEPT_AGE_SECONDS = 14 * _SECONDS_PER_DAY
 
 
 @dataclass(frozen=True)
@@ -81,7 +83,7 @@ class Kept(Exception):
 @dataclass
 class Result:
     removed: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-    kept: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
+    kept: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     errors: list[str] = field(default_factory=list[str])
     freed: int = 0
 
@@ -117,8 +119,14 @@ class Project:
                                                  stop_inside=lifetimes.stop_inside(self._settings),
                                                  keep_branch=keep_branch_supported)
                 records = [r for r in all_records if not lifecycle.finished(r)]
+                reaped_landed = self._reap_old_landed_lanes(
+                    all_records, upstream(targets), dry_run, result
+                )
+                if reaped_landed and not dry_run:
+                    all_records = self._store.lanes(strict=True)
+                    records = [r for r in all_records if not lifecycle.finished(r)]
                 entries = worktree_list(self._root)
-                removed: set[str] = set()
+                removed: set[str] = set(reaped_landed)
                 prunable_entries: list[dict[str, str]] = []
                 pruned: set[str] = set()
                 live_candidates: list[dict[str, str]] = []
@@ -129,7 +137,7 @@ class Project:
                 )
                 for entry in entries[1:]:
                     path = entry["path"]
-                    if path in {main_real, state_real} or path.startswith(state_real + "/"):
+                    if path in reaped_landed or path in {main_real, state_real} or path.startswith(state_real + "/"):
                         continue
                     listed = entry.get("listed", path)
                     listed_anchor = os.path.join(os.path.realpath(os.path.dirname(listed)), os.path.basename(listed))
@@ -169,7 +177,7 @@ class Project:
                     path = entry["path"]
                     reason = self._keep(entry, targets, records, ignore_paths=pruned)
                     if reason:
-                        result.kept.append({"path": path, "reason": reason})
+                        result.kept.append(self._kept_entry(entry, reason, records))
                         continue
                     # Read again immediately before removal: don't act on an earlier state snapshot if Git changed.
                     current = next((w for w in worktree_list(self._root) if w["path"] == path), None)
@@ -179,13 +187,13 @@ class Project:
                         else "worktree disappeared"
                     )
                     if reason:
-                        result.kept.append({"path": path, "reason": reason})
+                        result.kept.append(self._kept_entry(current or entry, reason, records))
                         continue
                     assert current is not None
                     try:
                         self._remove(current, targets, dry_run, result)
                     except Kept as kept:
-                        result.kept.append({"path": path, "reason": f"Spawnfather keeps it: {kept}"})
+                        result.kept.append(self._kept_entry(current, f"Spawnfather keeps it: {kept}", records))
                         continue
                     except (LaneError, OSError) as error:
                         result.errors.append(f"{path}: {error}")
@@ -215,6 +223,219 @@ class Project:
             self._sweep_release_worktrees(dry_run, result)
             self._prune_logs(current_records, dry_run, result)
         return result
+
+    def _reap_old_landed_lanes(
+        self,
+        all_records: list[state.Record],
+        upstream_targets: list[str],
+        dry_run: bool,
+        result: Result,
+    ) -> set[str]:
+        """Reap worktrees of >7-day upstream-promoted `landed` lanes while leaving each lane `landed` and keeping
+        its branch ref intact (fathers#311)."""
+        if (
+            not upstream_targets
+            or self._spawnfather is None
+            or not self._spawnfather.supports_reap("keep-branch")
+        ):
+            return set()
+        common = common_dir(self._root)
+        main_real = os.path.realpath(self._root)
+        now = datetime.datetime.now(datetime.UTC)
+        reaped_paths: set[str] = set()
+        for record in state.of_project(all_records, common):
+            if record.get("status") != "landed" or done.kept(record):
+                continue
+            lane_id = str(record["id"])
+            raw_wt = record.get("worktree")
+            if (
+                not isinstance(raw_wt, str)
+                or not raw_wt
+                or os.path.islink(raw_wt)
+                or not os.path.isdir(raw_wt)
+            ):
+                continue
+            wt_real = os.path.realpath(raw_wt)
+            if wt_real in {main_real, self._invoked_from} or self._invoked_from.startswith(wt_real + "/"):
+                continue
+            raw_landed: Any = record.get("landed")
+            if not isinstance(raw_landed, dict):
+                continue
+            landed_info = cast(dict[str, Any], raw_landed)
+            landed_at_raw = landed_info.get("at")
+            merge = landed_info.get("merge")
+            if not isinstance(landed_at_raw, str) or not landed_at_raw or not isinstance(merge, str) or not merge:
+                continue
+            try:
+                landed_age = (now - journal.parse_time(landed_at_raw)).total_seconds()
+            except ValueError:
+                continue
+            if landed_age <= LANDED_REAP_AGE_SECONDS:
+                continue
+            if not any(git_ok(self._root, "merge-base", "--is-ancestor", merge, t) for t in upstream_targets):
+                continue
+            raw_branch = record.get("branch")
+            branch = raw_branch if isinstance(raw_branch, str) and raw_branch else None
+            if branch:
+                tip = git(self._root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+                if tip and not any(git_ok(self._root, "merge-base", "--is-ancestor", tip, t) for t in upstream_targets):
+                    continue
+            head = git(wt_real, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+            if not head or not any(
+                git_ok(self._root, "merge-base", "--is-ancestor", head, t) for t in upstream_targets
+            ):
+                continue
+            try:
+                dirty_out = git(wt_real, "--no-optional-locks", "status", "--porcelain")
+            except LaneError:
+                continue
+            if dirty_out.strip():
+                continue
+            smoke_phase, _ = postmerge.live_phase(record)
+            if smoke_phase is postmerge.PostMergePhase.RUNNING:
+                continue
+            if _is_review_running(self._store, lane_id):
+                continue
+            if any(
+                str(other["id"]) != lane_id
+                and not lifecycle.finished(other)
+                and isinstance(other.get("worktree"), str)
+                and other["worktree"]
+                and os.path.realpath(str(other["worktree"])) == wt_real
+                for other in all_records
+            ):
+                continue
+            scratch_dirs = [Path(p) for p in lifetimes.record_scratch_paths(record)]
+            canonical = lifetimes.canonical_scratch(record, self._store)
+            if canonical is not None and canonical not in scratch_dirs:
+                scratch_dirs.append(canonical)
+            known_bases = done.linked_base_checkouts(scratch_dirs, common)
+            if not dry_run:
+                done.clean_stale_base_checkouts(scratch_dirs, common)
+            unowned = [
+                problem
+                for problem in lifetimes.register(self._spawnfather, record, store=self._store)
+                if not (dry_run and done.is_known_base_refusal(problem, known_bases))
+            ]
+            if unowned:
+                continue
+            sizes = {p: worktrees.size(p) for _, p in lifetimes.lane_paths(record, store=self._store)}
+            wt_bytes = sizes.get(wt_real, 0)
+            proof = lifetimes.Evidence(
+                bases=tuple(upstream_targets),
+                disposable=self._settings.gc_disposable,
+                stop_inside=lifetimes.stop_inside(self._settings),
+                keep_branch=True,
+            )
+            try:
+                reaped = self._spawnfather.reap(
+                    lifetimes.owner(record),
+                    proof,
+                    dry_run=dry_run,
+                    reason=f"lanefather gc stale landed lane {lane_id}",
+                )
+            except (LaneError, OSError) as error:
+                result.errors.append(f"{wt_real}: {error}")
+                continue
+            kept_msgs = [
+                msg for msg in reaped.kept if not (dry_run and done.is_known_base_refusal(msg, known_bases))
+            ]
+            if kept_msgs:
+                continue
+            if not dry_run and os.path.exists(wt_real):
+                continue
+            freed_bytes = sum(sizes.get(p, 0) for p in reaped.removed) or wt_bytes
+            result.removed.append({
+                "kind": "landed_worktree",
+                "path": wt_real,
+                "lane": lane_id,
+                "branch": branch,
+                "bytes": freed_bytes,
+            })
+            result.freed += freed_bytes
+            reaped_paths.add(wt_real)
+            if not dry_run:
+                updated = dict(record)
+                updated["worktree"] = None
+                updated["worktree_reaped"] = {"at": journal.now(), "bytes": freed_bytes}
+                self._store.save(updated)
+                journal.ledger(
+                    f"gc reaped worktree of landed lane {lane_id} ({freed_bytes // _BYTES_PER_MIB} MiB)",
+                    kind="lane.worktree_reaped",
+                    lane=updated,
+                    details={"worktree": wt_real, "bytes": freed_bytes, "removed": reaped.removed},
+                    store=self._store,
+                )
+        return reaped_paths
+
+    def _kept_code(self, entry: dict[str, str], reason: str, records: list[state.Record]) -> str:
+        path, branch = entry["path"], entry.get("branch", "")
+        if reason == "a lane record that is not done owns it":
+            owner = next(
+                (
+                    r for r in records
+                    if os.path.realpath(str(r.get("worktree") or "/")) == path
+                    or (branch and r.get("branch") == branch)
+                ),
+                None,
+            )
+            if owner is None:
+                return "lane-active"
+            if done.kept(owner):
+                return "landed-kept" if owner.get("status") == "landed" else "lane-kept"
+            if owner.get("status") == "landed":
+                phase, _ = postmerge.live_phase(owner)
+                if phase is postmerge.PostMergePhase.RED:
+                    return "landed-red-smoke"
+                rev = review_record.ReviewRecord.load(self._store, str(owner["id"]), record=owner)
+                if not isinstance(rev.verdict, (review_record.Complete, review_record.Exempt)):
+                    return "landed-unreviewed"
+                return "landed-other"
+            return "lane-active"
+        if reason == "uncommitted or untracked changes":
+            return "dirty"
+        if reason.startswith("HEAD is not merged"):
+            return "unmerged"
+        if reason.startswith("active "):
+            return "young"
+        if reason.startswith("no commit of its own"):
+            return "no-own-work"
+        if reason.startswith("ignored files:"):
+            return "ignored-files"
+        if reason.startswith("locked"):
+            return "locked"
+        if reason.startswith(".keep"):
+            return "keep-file"
+        if reason.startswith("it holds "):
+            return "nested"
+        if reason.startswith("it has ") and reason.endswith(" checked out"):
+            return "integrate"
+        if reason.startswith("not a collected worktree"):
+            return "uncollected"
+        if reason.startswith("multi-repo T3 "):
+            return "t3-sibling"
+        if reason.startswith("Spawnfather keeps it:"):
+            return "spawnfather"
+        if reason == "missing or symbolic-link worktree":
+            return "symlink"
+        return "other"
+
+    def _kept_entry(self, entry: dict[str, str], reason: str, records: list[state.Record]) -> dict[str, Any]:
+        path = entry["path"]
+        listed = entry.get("listed", path)
+        code = self._kept_code(entry, reason, records)
+        age_seconds: int | None = None
+        size_bytes: int | None = None
+        if os.path.isdir(path) and not os.path.islink(path) and not os.path.islink(listed):
+            age_seconds = max(0, int(time.time() - _last_activity(path)))
+            size_bytes = worktrees.size(path)
+        return {
+            "path": path,
+            "reason": reason,
+            "code": code,
+            "age_seconds": age_seconds,
+            "bytes": size_bytes,
+        }
 
     def _sweep_scratch(self, all_records: list[state.Record], dry_run: bool, result: Result) -> None:
         """Sweep orphaned or finished-lane `*.scratch` directories under `store.directory` through Spawnfather
@@ -995,6 +1216,53 @@ def _last_activity(path: str) -> float:
     return worktree_activity(path, gitdir=gitdir)
 
 
+def _is_review_running(store: state.Store, lane_id: str) -> bool:
+    """True when `lane_id` has a live primary or delta review process."""
+    raw = state.read_json(store.reviews_dir / f"{lane_id}.json")
+    if not isinstance(raw, dict):
+        return False
+    pid: Any = raw.get("pid")
+    if (
+        raw.get("status") == "running"
+        and isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and review_record.alive(pid)
+    ):
+        return True
+    raw_delta: Any = raw.get("delta")
+    if isinstance(raw_delta, dict):
+        delta = cast(dict[str, Any], raw_delta)
+        dpid: Any = delta.get("pid")
+        if (
+            delta.get("status") == "running"
+            and isinstance(dpid, int)
+            and not isinstance(dpid, bool)
+            and review_record.alive(dpid)
+        ):
+            return True
+    return False
+
+
+def _stale_kept_summary(kept: list[dict[str, Any]]) -> str | None:
+    """One-line summary for worktrees kept longer than 14 days, or None when none exist (fathers#311)."""
+    stale = [
+        item for item in kept
+        if isinstance(item.get("age_seconds"), int) and item["age_seconds"] > STALE_KEPT_AGE_SECONDS
+    ]
+    if not stale:
+        return None
+    total_bytes = sum(int(item["bytes"]) for item in stale if isinstance(item.get("bytes"), int))
+    counts: dict[str, int] = {}
+    for item in stale:
+        code = str(item.get("code") or "other")
+        counts[code] = counts.get(code, 0) + 1
+    breakdown = ", ".join(
+        f"{count} {code}" for code, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+    noun = "worktree" if len(stale) == 1 else "worktrees"
+    return f"{len(stale)} {noun} kept over 14 days, {total_bytes / 1e9:.1f} GB: {breakdown}"
+
+
 def collect(args: Any, store: state.Store) -> int:
     result = Project(os.getcwd(), store.project).run(args.dry_run)
     if args.json:
@@ -1008,6 +1276,9 @@ def collect(args: Any, store: state.Store) -> int:
             print(f"{'would remove' if args.dry_run else 'removed'} {item['kind']} {item['path']}")
         for item in result.kept:
             print(f"keep {item['path']}: {item['reason']}")
+        summary = _stale_kept_summary(result.kept)
+        if summary is not None:
+            print(summary)
         for error in result.errors:
             print(f"error: {error}")
     return 0

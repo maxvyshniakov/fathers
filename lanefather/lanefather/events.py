@@ -55,6 +55,7 @@ KINDS: dict[str, str] = {
     "lane.kept": "keep, or keep --off, changed whether auto-done leaves the lane",
     "lane.scope_changed": "scope changed a lane's tickets, decisions or specs",
     "lane.done": "done removed the lane's worktree, branches and scratch",
+    "lane.worktree_reaped": "gc reaped the worktree of an old promoted landed lane while keeping the lane landed",
     "lane.dropped": "drop removed a lane that added nothing to its base",
     "lane.parked": "park saved the lane's branch tip on park/<id> and freed its worktree and claims",
     "lane.abandoned": "abandon removed an unlanded lane and freed its worktree and claims",

@@ -8,6 +8,17 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `lanefather gc` now reaps worktrees (along with their owned scratch and build directories via
+  `spawnfather reap --owner ... --keep-branch`, never `--override`) of unkept `landed` lanes older than 7 days whose
+  merge commit, branch tip, and worktree `HEAD` are all in `origin/<promoted>` and that have no running smoke/review or
+  other unfinished lane sharing the worktree (fathers#311). Each lane stays `landed` with its branch ref intact,
+  records `worktree_reaped: {at, bytes}`, and logs `lane.worktree_reaped`; subsequent `review`, `smoke --rerun`, and
+  `done` work without the worktree, and `review --fix-lane` points to `start --fix-of <id>`.
+- `lanefather gc --json` `kept` entries now include additive `code`, `age_seconds`, and `bytes` fields (staying `v: 1`),
+  `lanefather gc` text output appends a one-line summary when worktrees have been kept over 14 days, and
+  `lanefather status` flags `landed` lanes older than 7 days still holding a worktree with the exact next command
+  (fathers#311).
+
 - `[gate] md_source` in `.lanefather.toml` names Markdown that counts as source, such as bundled release notes
   (`md_source = ["release-notes/**"]`): a tree that differs from a stamped one there no longer counts as verified in
   `lanefather stamp check`, `lanefather promote` and `lanefather hooks pre-push`, so promote runs the batch gate that a

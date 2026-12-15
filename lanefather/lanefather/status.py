@@ -24,16 +24,17 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, cast
 
 from fathers_common.reviews import DELTA_LABEL_SUFFIX
 
-from . import admission, config, events, host, journal, lifecycle, receipts, registry, state
+from . import admission, config, done, events, host, journal, lifecycle, receipts, registry, state
 from .errors import LaneError
 from .gitops import main_checkout
 
 VERSION = 1
 POLL = 5
+STALE_LANDED_SECONDS = 7 * 86400
 LOG = re.compile(r"(?P<label>.+)-\d{8}T\d{6}\.log")
 
 
@@ -89,13 +90,57 @@ def newest_gate(directory: Path) -> dict[str, Any] | None:
     return receipts.newest_gate(state.Store(config.Config(), directory=directory))
 
 
+def _stale_landed_info(
+    record: state.Record,
+    entry: dict[str, Any],
+    prog: str,
+    now: datetime.datetime,
+) -> dict[str, Any] | None:
+    """Flag landed lanes older than 7 days that still hold a worktree, using record metadata only (fathers#311)."""
+    if record.get("status") != "landed":
+        return None
+    worktree = record.get("worktree")
+    if not isinstance(worktree, str) or not worktree or isinstance(record.get("worktree_reaped"), dict):
+        return None
+    raw_landed: Any = record.get("landed")
+    if not isinstance(raw_landed, dict):
+        return None
+    landed_info = cast(dict[str, Any], raw_landed)
+    landed_at_raw: Any = landed_info.get("at")
+    if not isinstance(landed_at_raw, str) or not landed_at_raw:
+        return None
+    try:
+        age_seconds = (now - journal.parse_time(landed_at_raw)).total_seconds()
+    except ValueError:
+        return None
+    if age_seconds <= STALE_LANDED_SECONDS:
+        return None
+    lane_id = str(record["id"])
+    raw_review: Any = entry.get("review")
+    review_dict = cast(dict[str, Any], raw_review) if isinstance(raw_review, dict) else {}
+    review_status = str(review_dict.get("status") or "")
+    if done.kept(record):
+        next_cmd = f"{prog} keep {lane_id} --off && {prog} done {lane_id}"
+    elif entry.get("post_merge") == "red":
+        next_cmd = f"{prog} smoke {lane_id} --accept <reason> && {prog} done {lane_id}"
+    elif review_status in ("not started", "failed", "stale"):
+        next_cmd = f"{prog} review {lane_id} (or {prog} done {lane_id})"
+    else:
+        next_cmd = f"{prog} done {lane_id}"
+    return {"age_days": int(age_seconds // 86400), "next": next_cmd}
+
+
 def lane_entry(record: state.Record, directory: Path, repo: str | None, trees: dict[str, str],
-               logs: dict[str, str], *, store: state.Store | None = None) -> dict[str, Any]:
+               logs: dict[str, str], *, store: state.Store | None = None,
+               now: datetime.datetime | None = None) -> dict[str, Any]:
     current = store or state.Store(config.Config(), directory=directory)
     tree = trees.get(str(record.get("branch", "")))
     entry = receipts.lane_view(current, record, tip_tree=tree, repository=repo, logs=logs).for_status()
     # fathers#237: its branch and worktree are gone, so it can only be dropped.
     entry["gone"] = tree is None and admission.gone(record)
+    stale = _stale_landed_info(record, entry, current.prog, now or datetime.datetime.now(datetime.UTC))
+    if stale is not None:
+        entry["stale_landed"] = stale
     return entry
 
 
@@ -172,8 +217,15 @@ def status(args: Any) -> int:
             if isinstance(review_info.get("recovery_hint"), str) and review_info["recovery_hint"]:
                 review_text += f" ({review_info['recovery_hint']})"
             spec_suffix = "  specifier undeclared" if lane.get("specifier") == "undeclared" else ""
+            stale_info = lane.get("stale_landed")
+            stale_suffix = (
+                f"  stale ({stale_info['age_days']}d, worktree): {stale_info['next']}"
+                if isinstance(stale_info, dict)
+                else ""
+            )
             print(f"    {lane['id']}  {lane['status']}  receipt {lane['receipt']['status']}"
-                  f"{post}  {review_text}{spec_suffix}" + (f"  gone: {admission.GONE}" if lane.get("gone") else ""))
+                  f"{post}  {review_text}{spec_suffix}{stale_suffix}"
+                  + (f"  gone: {admission.GONE}" if lane.get("gone") else ""))
         for row in project.get("damaged", []):
             print(f"    damaged {row['path']}: restore the record or remove the file; start, land, promote and gc "
                   "refuse until then")

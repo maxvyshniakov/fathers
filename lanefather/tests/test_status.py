@@ -141,3 +141,39 @@ class StatusTests(LaneCase):
         self.assertEqual(self.status()["projects"][0]["gate"],
                          {"sha": "b" * 40, "status": "red", "at": "2026-11-12T02:00:00Z"})
 
+    def test_status_flags_landed_lanes_older_than_7d_with_worktree_and_spares_fresh_or_reaped(self) -> None:
+        old_at = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_at = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _mark(lane_id: str, at: str, post_status: str = "green", reaped: bool = False) -> pathlib.Path:
+            wt = pathlib.Path(self.created(lane_id, f"lib/{lane_id}.txt"))
+            p = self.state / f"{lane_id}.json"
+            rec = json.loads(p.read_text())
+            rec["status"] = "landed"
+            rec["landed"] = {"at": at, "merge": self.tip()}
+            rec["post_merge"] = {"status": post_status, "merge": self.tip()}
+            if reaped:
+                rec["worktree"] = None
+                rec["worktree_reaped"] = {"at": fresh_at, "bytes": 1024}
+            p.write_text(json.dumps(rec, indent=2) + "\n")
+            return wt
+
+        wt_old = _mark("old-unrev", old_at, post_status="green")
+        wt_red = _mark("old-red", old_at, post_status="red")
+        wt_fresh = _mark("fresh-landed", fresh_at, post_status="green")
+        wt_reaped = _mark("old-reaped", old_at, post_status="green", reaped=True)
+        self.assertTrue(wt_old.is_dir() and wt_red.is_dir() and wt_fresh.is_dir() and wt_reaped.is_dir())
+
+        snap = self.status()
+        lanes_by_id = {lane["id"]: lane for lane in snap["projects"][0]["lanes"]}
+        self.assertIn("stale_landed", lanes_by_id["old-unrev"])
+        self.assertIn("review old-unrev", lanes_by_id["old-unrev"]["stale_landed"]["next"])
+        self.assertIn("stale_landed", lanes_by_id["old-red"])
+        self.assertIn("smoke old-red --accept", lanes_by_id["old-red"]["stale_landed"]["next"])
+        self.assertNotIn("stale_landed", lanes_by_id["fresh-landed"])
+        self.assertNotIn("stale_landed", lanes_by_id["old-reaped"])
+
+        text = self.lane("status", cwd=self.tmp)
+        self.assertIn("stale (10d, worktree):", text)
+        self.assertIn("smoke old-red --accept", text)
+

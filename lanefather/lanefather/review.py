@@ -2072,6 +2072,11 @@ def hand_over(args: Any, store: state.Store) -> int:
             "(must be active, landed or released)"
         )
     fix_id = f"{args.id}-review-fixes"
+    if isinstance(record.get("worktree_reaped"), dict):
+        raise LaneError(
+            f"hand-over refused: lane {args.id}'s worktree was reaped by {prog} gc; "
+            f"start a fresh fix lane with `{prog} start --fix-of {args.id}`"
+        )
     worktree = record.get("worktree")
     if not isinstance(worktree, str) or not worktree:
         worktree = lifecycle.resumable_hand_over_worktree(store, record, fix_id)

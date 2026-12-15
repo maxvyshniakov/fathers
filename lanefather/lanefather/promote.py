@@ -724,7 +724,8 @@ def step_prune_landed(run: PromoteRun) -> None:
         if not git_ok(run.cwd, "merge-base", "--is-ancestor", merge, run.sha):
             continue
         # Skip older lanes that were already on every promoted branch before this run started;
-        # `done --finished` / `gc` handle historical cleanup without spamming unrelated promotes.
+        # `done --finished` handles finished historical lanes, and `gc` reaps worktrees of old promoted
+        # landed lanes (>7 d) without closing unreviewed or red records (fathers#311).
         if all_branches_had_head and all(
             git_ok(run.cwd, "merge-base", "--is-ancestor", merge, old) for old in prev_shas
         ):

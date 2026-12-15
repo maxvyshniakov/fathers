@@ -563,7 +563,15 @@ unfinished pushed `--ship` record; a damaged or unreadable record is refused rat
 run starts fresh on a subsequent `promote` invocation. Passing `--worktree` runs the promote from a durable release
 worktree under `<state>/worktrees/release-<sha10>` recorded as `worktree` in `promote-<sha>.json` (fathers#304): it
 survives restarts, is recreated cleanly on resume if missing, is removed on completion (kept on failure for resume), and
-`lanefather gc` sweeps finished or orphaned `release-*` worktrees while sparing unfinished ones.
+`lanefather gc` sweeps finished or orphaned `release-*` worktrees while sparing unfinished ones. It also reaps worktrees
+(and their owned scratch and build directories via `spawnfather reap --owner lane:... --keep-branch`, requiring
+Spawnfather's `keep-branch` capability and never passing `--override`) of unkept `landed` lanes older than 7 days whose
+recorded merge, branch tip, and worktree `HEAD` are all ancestors of `origin/<promoted>` with no running smoke or
+review and no other unfinished lane sharing the worktree (fathers#311). Those lanes remain `landed` with their branch
+ref intact and record `worktree_reaped: {"at", "bytes"}` plus a `lane.worktree_reaped` ledger event; `review`,
+`smoke --rerun`, and `done` continue to work without the worktree, while `review --fix-lane` points to
+`start --fix-of <id>`. `gc --json` `kept` items carry additive `code`, `age_seconds`, and `bytes` fields (`v: 1`),
+and `gc` text ends with a one-line summary whenever worktrees have been kept longer than 14 days.
 
 ### Execution leases after promotion
 
