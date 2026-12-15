@@ -76,7 +76,8 @@
       "override",
       "stop-inside",
       "keep-branch",
-      "identity"
+      "identity",
+      "t3-thread-guard"
      ],
      "v": 1
     },

@@ -1277,9 +1277,57 @@ class T3WorktreeGcTests(GcCase):
         assert kept_custom is not None
         self.assertIn("not a collected worktree", kept_custom["reason"])
 
-        # 4. Restore default [gc] dirs -> with clean, merged, idle sibling, wt_a collects cleanly!
+        # 4. Older Spawnfather without t3-thread-guard keeps multi-repo T3 worktree (F5).
+        from unittest import mock
+
         cfg = self.integration / ".lanefather.toml"
         cfg.write_text(cfg.read_text().split("\n[gc]", 1)[0])
+        self.env["FAKE_SPAWNFATHER_NO_T3_THREAD_GUARD"] = "1"
+        try:
+            rep_old_sf = self.collect("--dry-run")
+        finally:
+            self.env.pop("FAKE_SPAWNFATHER_NO_T3_THREAD_GUARD", None)
+        kept_old_sf = next((k for k in rep_old_sf["kept"] if k["path"] == str(wt_a.resolve())), None)
+        self.assertIsNotNone(kept_old_sf, rep_old_sf)
+        assert kept_old_sf is not None
+        self.assertIn("lacks the multi-repo T3 thread process guard", kept_old_sf["reason"])
+
+        # 5. Custom worktrees_root with default [gc] dirs still collects multi-repo T3 worktree (F10).
+        base_cfg = cfg.read_text()
+        if "[lane]\n" in base_cfg:
+            cfg.write_text(base_cfg.replace("[lane]\n", '[lane]\nworktrees_root = ".worktrees"\n', 1))
+        else:
+            cfg.write_text(base_cfg + '\n[lane]\nworktrees_root = ".worktrees"\n')
+        rep_custom_root = self.collect("--dry-run")
+        self.assertIn(
+            str(wt_a.resolve()),
+            {r["path"] for r in rep_custom_root["removed"] if r["kind"] == "worktree"},
+            rep_custom_root,
+        )
+        cfg.write_text(base_cfg)
+
+        # 6. Symlinked t3-<id> directory fails closed in lanefather gc _keep (F1).
+        from lanefather import config, gc
+
+        real_t3 = self.tmp / "real-t3-dir"
+        real_t3.mkdir()
+        link_t3 = self.fake_home / ".t3" / "worktrees" / "workspace" / "t3-sym"
+        link_t3.symlink_to(real_t3)
+        wt_sym = link_t3 / self.repo.name
+        self.git(self.repo, "worktree", "add", "-q", "-b", "t3/sym-thread", str(wt_sym), "integrate/q")
+        self.commit(wt_sym, {"lib/sym.txt": "ok\n"}, "sym work")
+        self.publish(wt_sym)
+        age_wt(wt_sym.resolve())
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            proj = gc.Project(str(self.repo), config.load(self.integration / ".lanefather.toml"))
+            targets = ["refs/remotes/origin/main"]
+            sym_entry = {"path": str(wt_sym.resolve()), "listed": str(wt_sym), "branch": "t3/sym-thread"}
+            why_sym = proj._keep(sym_entry, targets, [])  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNotNone(why_sym)
+        assert why_sym is not None
+        self.assertIn("unreadable sibling", why_sym)
+
+        # 7. Restore default [gc] dirs -> with clean, merged, idle sibling, wt_a collects cleanly!
         rep_live = self.collect()
         self.assertEqual(rep_live["errors"], [], rep_live)
         removed_paths = {r["path"] for r in rep_live["removed"] if r["kind"] == "worktree"}

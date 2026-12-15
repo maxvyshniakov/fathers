@@ -178,6 +178,8 @@ def main(args):
             reap_caps = ["owner", "worktree", "base", "disposable", "override", "stop-inside", "identity"]
             if not os.environ.get("FAKE_SPAWNFATHER_NO_KEEP_BRANCH"):
                 reap_caps.insert(-1, "keep-branch")
+            if not os.environ.get("FAKE_SPAWNFATHER_NO_T3_THREAD_GUARD"):
+                reap_caps.append("t3-thread-guard")
             found["lifetimes"] = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"], "reap": reap_caps}
         print(json.dumps(found))
         return 0

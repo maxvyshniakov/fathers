@@ -681,13 +681,21 @@ class Project:
         nested = _nested_repository(path)
         if nested:
             return f"it holds a Git repository at {nested}"
-        t3_thread = inspect_t3_multi_repo_thread(path)
+        t3_thread = inspect_t3_multi_repo_thread(listed)
+        if t3_thread is None and listed != path:
+            t3_thread = inspect_t3_multi_repo_thread(path)
         if t3_thread is not None:
-            sib_reason = t3_thread_sibling_refusal(t3_thread, idle_seconds=IDLE_SECONDS)
+            sib_reason = t3_thread_sibling_refusal(
+                t3_thread,
+                idle_seconds=IDLE_SECONDS,
+                is_dead_lock=_dead_agent_lock,
+            )
             if sib_reason:
                 return sib_reason
         if self._spawnfather is None:
             return f"{lifetimes.INSTALL_HINT}; worktree use is unknown"
+        if t3_thread is not None and not self._spawnfather.supports_reap("t3-thread-guard"):
+            return f"{lifetimes.INSTALL_HINT}; older Spawnfather lacks the multi-repo T3 thread process guard"
         if branch and not self._branch_collected(branch) and not self._spawnfather.supports_reap("keep-branch"):
             return f"{lifetimes.INSTALL_HINT}; older Spawnfather would delete branch {branch}"
         return None
@@ -970,6 +978,13 @@ def _alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _dead_agent_lock(lock: str) -> bool:
+    if not lock.startswith("claude agent"):
+        return False
+    holder = re.search(r"\(pid (\d+)\)", lock)
+    return holder is not None and not _alive(int(holder[1]))
 
 
 def _last_activity(path: str) -> float:

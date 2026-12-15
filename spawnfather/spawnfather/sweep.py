@@ -646,6 +646,9 @@ def plist(command: list[str], interval: int, directory: Path) -> str:
         value = os.environ.get(primary) or os.environ.get(legacy)
         if value:
             environment[primary] = value
+    t3_home = os.environ.get("T3_HOME")
+    if t3_home:
+        environment["T3_HOME"] = os.path.abspath(os.path.expanduser(t3_home))
     data = {"Label": LABEL, "ProgramArguments": command, "StartInterval": interval, "RunAtLoad": True,
             "ProcessType": "Background", "LowPriorityIO": True, "Nice": 10, "EnvironmentVariables": environment,
             "StandardOutPath": str(directory / "sweep.out"), "StandardErrorPath": str(directory / "sweep.out")}

@@ -284,7 +284,7 @@ def capabilities(store: Store) -> dict[str, Any]:
     # What a requester that owns lifetimes through Spawnfather negotiates (Lanefather, fathers#171).
     lifetimes = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"],
                  "reap": ["owner", "worktree", "base", "disposable", "override", "stop-inside", "keep-branch",
-                          "identity"],
+                          "identity", "t3-thread-guard"],
                  "hand": ["owner", "kind"]}
     return {"v": 1, "tool": "spawnfather", "version": __version__, "commit": _release.commit().strip(" ()"),
             "dashboard": dashboard, "lifetimes": lifetimes}

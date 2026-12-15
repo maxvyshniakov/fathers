@@ -1019,58 +1019,135 @@ class SweepTests(WorktreeCase):
         wt_sib = wt_sib.resolve()
         self.make_idle(wt_main)
 
-        os.environ["T3_HOME"] = str(t3_home)
-        self.addCleanup(os.environ.pop, "T3_HOME", None)
+        with mock.patch.dict(os.environ, {"T3_HOME": str(t3_home)}, clear=False):
+            # 1. Sibling is fresh (<24h) -> clean, merged, idle wt_main is kept.
+            why = self.refusal(wt_main, idle=DAY)
+            self.assertIsNotNone(why)
+            assert why is not None
+            self.assertIn("multi-repo T3 sibling sib-repo active", why)
 
-        # 1. Sibling is fresh (<24h) -> clean, merged, idle wt_main is kept.
-        why = self.refusal(wt_main, idle=DAY)
-        self.assertIsNotNone(why)
-        assert why is not None
-        self.assertIn("multi-repo T3 sibling sib-repo active", why)
+            # 2. Sibling has unmerged commit even when idle -> wt_main is kept.
+            self.commit(wt_sib, "wip.txt")
+            self.make_idle(wt_sib)
+            why = self.refusal(wt_main, idle=DAY)
+            self.assertIsNotNone(why)
+            assert why is not None
+            self.assertIn("multi-repo T3 sibling sib-repo has unmerged commits", why)
 
-        # 2. Sibling has unmerged commit even when idle -> wt_main is kept.
-        self.commit(wt_sib, "wip.txt")
-        self.make_idle(wt_sib)
-        why = self.refusal(wt_main, idle=DAY)
-        self.assertIsNotNone(why)
-        assert why is not None
-        self.assertIn("multi-repo T3 sibling sib-repo has unmerged commits", why)
+            # --override lifts sibling refusal and records it in evidence.lifted (F10).
+            ev_sib = worktrees.Evidence(override="owner forces")
+            self.assertIsNone(self.refusal(wt_main, idle=DAY, evidence=ev_sib))
+            self.assertTrue(any("multi-repo T3 sibling sib-repo has unmerged commits" in w for w in ev_sib.lifted))
 
-        # 3. Push sibling commit to origin/main, then dirty sibling -> wt_main is kept.
-        self.git(wt_sib, "push", "-q", "origin", "HEAD:refs/heads/main")
-        self.git(wt_sib, "fetch", "-q", "origin")
-        (wt_sib / "dirty.txt").write_text("x\n")
-        self.make_idle(wt_sib)
-        why = self.refusal(wt_main, idle=DAY)
-        self.assertIsNotNone(why)
-        assert why is not None
-        self.assertIn("uncommitted or untracked changes", why)
-        (wt_sib / "dirty.txt").unlink()
-        self.make_idle(wt_sib)
+            # 3. Push sibling commit to origin/main, then dirty sibling -> wt_main is kept.
+            self.git(wt_sib, "push", "-q", "origin", "HEAD:refs/heads/main")
+            self.git(wt_sib, "fetch", "-q", "origin")
+            (wt_sib / "dirty.txt").write_text("x\n")
+            self.make_idle(wt_sib)
+            why = self.refusal(wt_main, idle=DAY)
+            self.assertIsNotNone(why)
+            assert why is not None
+            self.assertIn("uncommitted or untracked changes", why)
+            (wt_sib / "dirty.txt").unlink()
+            self.make_idle(wt_sib)
 
-        # 4. Process working in sibling or thread root keeps wt_main even when all siblings are clean/merged/idle.
-        items = worktrees.listing(str(self.repo)) or []
-        item = next(i for i in items if i["path"] == str(wt_main))
-        fake_proc = procs.Proc(pid=999999, ppid=1, pgid=999999, uid=os.getuid(), tty="", start="now",
-                               cmd="python3 agent.py")
-        fake_table = procs.Table({fake_proc.pid: fake_proc})
-        why_proc_sib = worktrees.refusal(item, str(self.repo), fake_table, {fake_proc.pid: str(wt_sib)}, items,
-                                         idle=DAY)
-        self.assertIsNotNone(why_proc_sib)
-        assert why_proc_sib is not None
-        self.assertIn("in use by pid 999999", why_proc_sib)
-        why_proc_root = worktrees.refusal(item, str(self.repo), fake_table, {fake_proc.pid: str(thread_dir.resolve())},
-                                          items, idle=DAY)
-        self.assertIsNotNone(why_proc_root)
-        assert why_proc_root is not None
-        self.assertIn("in use by pid 999999", why_proc_root)
+            # 4. Process working in sibling or thread root keeps wt_main even when all siblings are clean/merged/idle.
+            items = worktrees.listing(str(self.repo)) or []
+            item = next(i for i in items if i["path"] == str(wt_main))
+            fake_proc = procs.Proc(pid=999999, ppid=1, pgid=999999, uid=os.getuid(), tty="", start="now",
+                                   cmd="python3 agent.py")
+            fake_table = procs.Table({fake_proc.pid: fake_proc})
+            why_proc_sib = worktrees.refusal(item, str(self.repo), fake_table, {fake_proc.pid: str(wt_sib)}, items,
+                                             idle=DAY)
+            self.assertIsNotNone(why_proc_sib)
+            assert why_proc_sib is not None
+            self.assertIn("multi-repo T3 thread has process pid 999999", why_proc_sib)
+            why_proc_root = worktrees.refusal(item, str(self.repo), fake_table,
+                                              {fake_proc.pid: str(thread_dir.resolve())}, items, idle=DAY)
+            self.assertIsNotNone(why_proc_root)
+            assert why_proc_root is not None
+            self.assertIn("multi-repo T3 thread has process pid 999999", why_proc_root)
 
-        # 5. Once all siblings are clean, merged, idle, and unused, refusal clears and sweep removes wt_main.
-        self.assertIsNone(self.refusal(wt_main, idle=DAY))
-        report = self.run_sweep(dry_run=False)
-        removed_ids = {r["id"] for r in report["worktrees"]["removed"]}
-        self.assertIn(str(wt_main), removed_ids, report)
-        self.assertFalse(wt_main.exists())
+            # Running from sibling B with --override succeeds and does NOT add --force to git worktree remove (F7).
+            ev_proc = worktrees.Evidence(override="owner forces from sibling")
+            with (
+                mock.patch("os.getcwd", return_value=str(wt_sib)),
+                mock.patch("spawnfather.procs.read_or_none", return_value=fake_table),
+                mock.patch("spawnfather.procs.working_dirs_or_none", return_value={fake_proc.pid: str(wt_sib)}),
+            ):
+                steps = worktrees.plan({"kind": "worktree", "id": str(wt_main), "repo": str(self.repo)},
+                                       idle=DAY, evidence=ev_proc)
+            remove_cmd = next(cmd for cmd in steps if cmd[3:5] == ["worktree", "remove"])
+            self.assertNotIn("--force", remove_cmd)
+
+            # 5. Once all siblings are clean, merged, idle, and unused, refusal clears and sweep removes wt_main.
+            self.assertIsNone(self.refusal(wt_main, idle=DAY))
+            report = self.run_sweep(dry_run=False)
+            removed_ids = {r["id"] for r in report["worktrees"]["removed"]}
+            self.assertIn(str(wt_main), removed_ids, report)
+            self.assertFalse(wt_main.exists())
+
+    def test_multi_repo_t3_symlink_thread_and_project_dirs_refuse_and_plist_preserves_t3_home(self) -> None:
+        import plistlib
+
+        t3_home = self.tmp / "t3-sym-home"
+        sib_origin = self.tmp / "sym-sib-origin.git"
+        sib_repo = self.tmp / "sym-sib-repo"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sib_origin))
+        self.git(self.tmp, "init", "-q", "-b", "main", str(sib_repo))
+        (sib_repo / "README").write_text("sib\n")
+        self.git(sib_repo, "add", ".")
+        self.git(sib_repo, "commit", "-q", "-m", "init")
+        self.git(sib_repo, "remote", "add", "origin", str(sib_origin))
+        self.git(sib_repo, "push", "-q", "origin", "main")
+        self.git(sib_repo, "fetch", "-q", "origin")
+
+        # F1a: symlinked t3-<id> directory (created under T3 root, then moved behind a symlink so git lists the
+        # symlinked path while realpath resolves outside T3 root) fails closed at caller level.
+        real_thread = self.tmp / "real-thread-target"
+        link_proj = t3_home / "worktrees" / "proj-a"
+        link_proj.mkdir(parents=True)
+        link_thread = link_proj / "t3-symlinked"
+        wt_link = link_thread / "repo"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/sym-thread", str(wt_link), "origin/main")
+        shutil.move(str(link_thread), str(real_thread))
+        link_thread.symlink_to(real_thread)
+        self.make_idle(wt_link.resolve())
+
+        # F1b: symlinked <project> directory (moved to another location behind a symlink) still inspects siblings
+        # and refuses on dirty sibling.
+        ext_proj = self.tmp / "ext-proj-dir"
+        sym_proj = t3_home / "worktrees" / "proj-sym"
+        wt_ext = sym_proj / "t3-on-ext" / "repo"
+        wt_ext_sib = sym_proj / "t3-on-ext" / "sib"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/sym-proj", str(wt_ext), "origin/main")
+        self.git(sib_repo, "worktree", "add", "-q", "-b", "feat/sym-proj", str(wt_ext_sib), "origin/main")
+        shutil.move(str(sym_proj), str(ext_proj))
+        sym_proj.symlink_to(ext_proj)
+        (wt_ext_sib / "dirty.txt").write_text("wip\n")
+        self.make_idle(wt_ext.resolve())
+        self.make_idle(wt_ext_sib.resolve())
+
+        with mock.patch.dict(os.environ, {"T3_HOME": str(t3_home)}, clear=False):
+            why_link = self.refusal(wt_link.resolve(), idle=DAY)
+            self.assertIsNotNone(why_link)
+            assert why_link is not None
+            self.assertIn("unreadable sibling", why_link)
+
+            why_ext = self.refusal(wt_ext.resolve(), idle=DAY)
+            self.assertIsNotNone(why_ext)
+            assert why_ext is not None
+            self.assertIn("uncommitted or untracked changes", why_ext)
+
+        # F2: sweep.plist() preserves expanded T3_HOME when set and omits it when unset.
+        with mock.patch.dict(os.environ, {"T3_HOME": "~/.custom-t3-home"}, clear=False):
+            parsed = plistlib.loads(sweep.plist(["spawnfather", "sweep"], 3600, self.tmp).encode())
+            self.assertEqual(parsed["EnvironmentVariables"].get("T3_HOME"),
+                             os.path.abspath(os.path.expanduser("~/.custom-t3-home")))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("T3_HOME", None)
+            parsed_unset = plistlib.loads(sweep.plist(["spawnfather", "sweep"], 3600, self.tmp).encode())
+            self.assertNotIn("T3_HOME", parsed_unset["EnvironmentVariables"])
 
 
 if __name__ == "__main__":

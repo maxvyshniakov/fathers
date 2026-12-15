@@ -338,7 +338,8 @@ def t3_multi_repo_thread_dir(
     worktree shape `<T3 root>/<project>/t3-<id>/<repo>`, else `None` (fathers#310).
 
     Pure path-structure check (safe for missing/prunable worktrees and avoids `fnmatch` globs across `/`).
-    Respects `$T3_HOME` when `t3_root` is omitted.
+    Handles both a normal `<project>` directory and a symlinked `<project>` directory under `<T3 root>`, and
+    respects `$T3_HOME` when `t3_root` is omitted.
     """
     raw = os.fsdecode(path).rstrip("/")
     if not raw:
@@ -351,14 +352,22 @@ def t3_multi_repo_thread_dir(
         return None
     root_path = Path(os.fsdecode(t3_root)) if t3_root is not None else t3_worktrees_root()
     root_real = os.path.realpath(os.fsdecode(root_path))
-    gp_real = os.path.realpath(gp_dir)
+    gp_clean = gp_dir.rstrip("/")
+    gp_real = os.path.realpath(gp_clean)
     try:
         rel = Path(gp_real).relative_to(root_real)
     except ValueError:
-        return None
-    if len(rel.parts) != 1 or rel.parts[0] in ("", ".", ".."):
-        return None
-    return os.path.join(gp_real, thread_name)
+        rel = None
+    if rel is not None and len(rel.parts) == 1 and rel.parts[0] not in ("", ".", ".."):
+        return os.path.join(gp_real, thread_name)
+    # Lexical match when `<project>` itself is a symlink under `<T3 root>` (e.g. moved to another disk).
+    gp_parent, project_name = os.path.split(gp_clean)
+    if gp_parent and project_name not in ("", ".", "..") and os.path.realpath(gp_parent) == root_real:
+        lex_thread = os.path.join(root_real, project_name, thread_name)
+        if os.path.islink(lex_thread) or not os.path.isdir(gp_real):
+            return lex_thread
+        return os.path.join(gp_real, thread_name)
+    return None
 
 
 def inspect_t3_multi_repo_thread(
@@ -426,7 +435,8 @@ def _run_git_readonly(repo: str, *args: str, timeout: float = 10.0) -> tuple[int
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", repo, *args],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=timeout,
         )
         return proc.returncode, proc.stdout
@@ -466,6 +476,7 @@ def t3_thread_sibling_refusal(
     idle_seconds: float | None = None,
     now: float | None = None,
     is_merged: Callable[[str, str, Sequence[str]], bool] | None = None,
+    is_dead_lock: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Return a refusal reason if any sibling repo in `thread` is unreadable, locked, marked `.keep`, dirty,
     unmerged into its own repo's bases, or active within `idle_seconds`; else `None` (fathers#310)."""
@@ -478,12 +489,25 @@ def t3_thread_sibling_refusal(
         name = os.path.basename(sib) or sib
         if os.path.lexists(os.path.join(sib, ".keep")):
             return f"multi-repo T3 sibling {name} has .keep"
+        top_code, top_out = _run_git_readonly(sib, "rev-parse", "--show-toplevel")
+        top = top_out.strip() if top_code == 0 else ""
+        if not top or os.path.realpath(top) != os.path.realpath(sib):
+            return f"multi-repo T3 sibling {name} is unreadable"
         code, out = _run_git_readonly(sib, "rev-parse", "--absolute-git-dir")
         gitdir = out.strip() if code == 0 else ""
         if not gitdir:
             return f"multi-repo T3 sibling {name} is unreadable"
-        if os.path.lexists(os.path.join(gitdir, "locked")):
-            return f"multi-repo T3 sibling {name} is locked"
+        lock_path = os.path.join(gitdir, "locked")
+        if os.path.lexists(lock_path):
+            dead = False
+            if is_dead_lock is not None:
+                try:
+                    reason = Path(lock_path).read_text(encoding="utf-8", errors="replace").strip()
+                    dead = bool(reason) and is_dead_lock(reason)
+                except OSError:
+                    dead = False
+            if not dead:
+                return f"multi-repo T3 sibling {name} is locked"
         if idle_seconds is not None:
             since = max(0.0, now_ts - worktree_activity(sib, gitdir=gitdir))
             if since < idle_seconds:
@@ -491,10 +515,10 @@ def t3_thread_sibling_refusal(
                     f"multi-repo T3 sibling {name} active {since / 3600:.1f} h ago "
                     f"(under {idle_seconds / 3600:.0f} h)"
                 )
-        st_code, st_out = _run_git_readonly(sib, "status", "--porcelain")
+        st_code, st_out = _run_git_readonly(sib, "status", "--porcelain", "-z")
         if st_code != 0:
             return f"multi-repo T3 sibling {name} git status failed"
-        if st_out.strip():
+        if st_out:
             return f"multi-repo T3 sibling {name} has uncommitted or untracked changes"
         sib_bases = _sibling_default_bases(sib)
         if sib_bases is None:

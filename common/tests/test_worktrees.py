@@ -631,6 +631,103 @@ class T3MultiRepoThreadTests(unittest.TestCase):
         self._age_worktree(wt_b, 3 * 3600)
         self.assertIsNone(t3_thread_sibling_refusal(info, idle_seconds=7200))
 
+    def test_t3_multi_repo_edge_cases_symlink_project_broken_git_dead_lock_env_and_heads(self) -> None:
+        # 1. T3_HOME unset, empty, and tilde-prefixed.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("T3_HOME", None)
+            self.assertEqual(t3_worktrees_root(), pathlib.Path.home() / ".t3" / "worktrees")
+        with mock.patch.dict(os.environ, {"T3_HOME": ""}, clear=False):
+            self.assertEqual(t3_worktrees_root(), pathlib.Path.home() / ".t3" / "worktrees")
+        with mock.patch.dict(os.environ, {"T3_HOME": "~/.custom-t3"}, clear=False):
+            self.assertEqual(t3_worktrees_root(), pathlib.Path.home() / ".custom-t3" / "worktrees")
+
+        # 2. Symlinked <project> directory still resolves and checks siblings (F1).
+        repo_a = self._make_repo_with_origin("sym-a")
+        repo_b = self._make_repo_with_origin("sym-b")
+        ext_proj = self.tmp / "ext-disk-proj"
+        ext_thread = ext_proj / "t3-ext1"
+        wt_a = ext_thread / "sym-a"
+        wt_b = ext_thread / "sym-b"
+        self._git(repo_a, "worktree", "add", "-q", "-b", "feat/sym", str(wt_a), "origin/main")
+        self._git(repo_b, "worktree", "add", "-q", "-b", "feat/sym", str(wt_b), "origin/main")
+        sym_proj = self.t3_root / "proj-link"
+        sym_proj.symlink_to(ext_proj)
+        listed_a = sym_proj / "t3-ext1" / "sym-a"
+        (wt_b / "dirty.txt").write_text("wip\n", encoding="utf-8")
+        info_sym_proj = inspect_t3_multi_repo_thread(listed_a, t3_root=self.t3_root)
+        self.assertIsNotNone(info_sym_proj)
+        assert info_sym_proj is not None
+        self.assertEqual(info_sym_proj.siblings, (str(wt_b.resolve()),))
+        self.assertIn("uncommitted or untracked", t3_thread_sibling_refusal(info_sym_proj) or "")
+        (wt_b / "dirty.txt").unlink()
+
+        # 3. Dead agent lock callback allows dead lock, keeps real/unreadable lock (F6).
+        sib_gitdir = pathlib.Path(self._git(wt_b, "rev-parse", "--absolute-git-dir"))
+        lock_file = sib_gitdir / "locked"
+        lock_file.write_text("claude agent (pid 999999)\n", encoding="utf-8")
+        self.assertIn("locked", t3_thread_sibling_refusal(info_sym_proj) or "")
+        self.assertIsNone(
+            t3_thread_sibling_refusal(info_sym_proj, is_dead_lock=lambda reason: "pid 999999" in reason)
+        )
+        lock_file.write_text("manual lock\n", encoding="utf-8")
+        self.assertIn(
+            "locked",
+            t3_thread_sibling_refusal(info_sym_proj, is_dead_lock=lambda reason: "pid 999999" in reason) or "",
+        )
+        lock_file.unlink()
+
+        # 4. Sibling with broken .git inside an enclosing outer repo fails closed (F3).
+        outer = self.tmp / "outer-dotfiles"
+        self._git(self.tmp, "init", "-q", "-b", "main", str(outer))
+        (outer / ".gitignore").write_text("*\n", encoding="utf-8")
+        self._git(outer, "add", "-f", ".gitignore")
+        self._git(outer, "commit", "-q", "-m", "dotfiles")
+        outer_t3 = outer / "t3root"
+        outer_thread = outer_t3 / "proj" / "t3-corrupt"
+        broken_sib = outer_thread / "broken-repo"
+        (broken_sib / ".git").mkdir(parents=True)
+        good_wt = outer_thread / "sym-a"
+        self._git(repo_a, "worktree", "add", "-q", "-b", "feat/corrupt", str(good_wt), "origin/main")
+        info_broken = inspect_t3_multi_repo_thread(good_wt, t3_root=outer_t3)
+        assert info_broken is not None
+        self.assertIn("is unreadable", t3_thread_sibling_refusal(info_broken) or "")
+
+        # 5. Sibling with no origin (local main), detached HEAD, and unborn HEAD (F10).
+        thread_heads = self.t3_root / "proj" / "t3-heads"
+        local_sib = thread_heads / "local-only"
+        self._git(self.tmp, "init", "-q", "-b", "main", str(local_sib))
+        (local_sib / "a.txt").write_text("a\n", encoding="utf-8")
+        self._git(local_sib, "add", "a.txt")
+        self._git(local_sib, "commit", "-q", "-m", "local init")
+        self._git(local_sib, "checkout", "-q", "--detach", "HEAD")
+        wt_h = thread_heads / "sym-a"
+        self._git(repo_a, "worktree", "add", "-q", "-b", "feat/heads", str(wt_h), "origin/main")
+        info_heads = inspect_t3_multi_repo_thread(wt_h, t3_root=self.t3_root)
+        assert info_heads is not None
+        self.assertIsNone(t3_thread_sibling_refusal(info_heads))
+
+        unborn_sib = thread_heads / "unborn"
+        self._git(self.tmp, "init", "-q", "-b", "main", str(unborn_sib))
+        info_unborn = inspect_t3_multi_repo_thread(wt_h, t3_root=self.t3_root)
+        assert info_unborn is not None
+        self.assertIsNotNone(t3_thread_sibling_refusal(info_unborn))
+
+        # 6. UnicodeDecodeError is impossible under surrogateescape (F4): raw non-UTF-8 bytes in output survive.
+        with mock.patch("fathers_common.worktrees.subprocess.run") as fake_run:
+            fake_run.return_value = subprocess.CompletedProcess(
+                args=["git"], returncode=0, stdout="?? \udc80bad\0", stderr=""
+            )
+            fake_thread = T3MultiRepoThread(
+                thread_dir=str(ext_thread), repo_dir=str(wt_a), siblings=(str(wt_b),)
+            )
+            # First call is show-toplevel -> match wt_b, second is gitdir, third is status --porcelain -z.
+            fake_run.side_effect = [
+                subprocess.CompletedProcess(args=["git"], returncode=0, stdout=str(wt_b) + "\n", stderr=""),
+                subprocess.CompletedProcess(args=["git"], returncode=0, stdout=str(sib_gitdir) + "\n", stderr=""),
+                subprocess.CompletedProcess(args=["git"], returncode=0, stdout="?? \udc80bad\0", stderr=""),
+            ]
+            self.assertIn("uncommitted or untracked", t3_thread_sibling_refusal(fake_thread) or "")
+
 
 if __name__ == "__main__":
     unittest.main()

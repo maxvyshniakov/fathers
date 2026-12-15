@@ -34,6 +34,9 @@ event names the reason and what it lifted:
   is not promoted yet): work merged only locally into another branch is not merged;
 - no process inside: none whose working directory is in it or whose command names it. Not seen: a process that
   started inside and changed directory, or one that only holds files open in it;
+- for multi-repo T3 Code thread worktrees (`<T3 root>/<project>/t3-<id>/<repo>`, fathers#310): every sibling Git
+  repository in the same `t3-<id>/` folder must be readable, unlocked (dead agent locks excepted), free of `.keep`,
+  clean, merged into its own bases, and (when `idle` is set) idle, and no process may work anywhere under `t3-<id>/`;
 - for the sweep's unowned worktrees only: idle for WORKTREE_IDLE, 24 h (its folder, HEAD, index and HEAD log
   unchanged), and no Lanefather lane that is not done names it (lanes from Lanefather's project registry; when that
   cannot be read, no worktree under a `.claude/worktrees/` folder is removed). That read of Lanefather's files stays
@@ -502,20 +505,24 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
                     "refuses them, and forcing it would lose their checkouts; remove it by hand")
         return None
 
-    t3_thread = inspect_t3_multi_repo_thread(path)
-    proc_path = (
-        t3_thread.thread_dir
-        if t3_thread is not None and path.startswith(t3_thread.thread_dir.rstrip("/") + "/")
-        else path
-    )
+    listed = str(item.get("listed") or path)
+    t3_thread = inspect_t3_multi_repo_thread(listed)
+    if t3_thread is None and listed != path:
+        t3_thread = inspect_t3_multi_repo_thread(path)
 
     def t3_siblings() -> str | None:
         if t3_thread is None:
             return None
-        return t3_thread_sibling_refusal(t3_thread, idle_seconds=idle, now=now, is_merged=merged)
+        return t3_thread_sibling_refusal(
+            t3_thread,
+            idle_seconds=idle,
+            now=now,
+            is_merged=merged,
+            is_dead_lock=dead_agent_lock,
+        )
 
     def processes() -> str | None:
-        split = users(proc_path, table, cwds, exclude)
+        split = users(path, table, cwds, exclude)
         if split is None:
             return "whether a process works inside it cannot be told"
         found["users"] = split
@@ -525,14 +532,30 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         split = found.get("users", ([], []))
         return f"in use by {'; '.join(split[0][:3])}" if split[0] else None
 
+    def t3_thread_in_use() -> str | None:
+        if t3_thread is None:
+            return None
+        scopes = [t3_thread.thread_dir]
+        listed_parent = os.path.dirname(listed.rstrip("/"))
+        if listed_parent and listed_parent not in scopes:
+            scopes.append(listed_parent)
+        hits: list[str] = []
+        for scope in scopes:
+            split = users(scope, table, cwds, exclude)
+            if split is None:
+                return None
+            for proc_desc in split[0]:
+                if proc_desc not in hits:
+                    hits.append(proc_desc)
+        return f"multi-repo T3 thread has process {'; '.join(hits[:3])}" if hits else None
+
     here = os.path.realpath(os.getcwd())
     checks: list[tuple[bool, Callable[[], str | None]]] = [
         (True, lambda: "the main worktree" if item.get("main") or item.get("bare") else None),
         (True, lambda: "missing or a symbolic link" if os.path.islink(str(item.get("listed") or path))
          or os.path.islink(path) or not os.path.isdir(path) else None),
         (False, lock),
-        (True, lambda: "spawnfather runs inside it"
-         if here == proc_path or here.startswith(proc_path + "/") else None),
+        (True, lambda: "spawnfather runs inside it" if here == path or here.startswith(path + "/") else None),
         (True, lambda: f"it has {branch} checked out" if branch in PROTECTED or branch.startswith("integrate/")
          else None),
         (False, lambda: keep_file(path)),
@@ -547,6 +570,7 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         (True, repository),
         (True, processes),
         (False, in_use),
+        (False, t3_thread_in_use),
     ]
     for integrity, check in checks:
         why = check()
