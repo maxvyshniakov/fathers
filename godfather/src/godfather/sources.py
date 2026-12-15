@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, NamedTuple, Protocol, cast
@@ -46,6 +47,7 @@ SNAPSHOT_TIMEOUT: float | None = 5.0
 SETTINGS_TIMEOUT: float | None = 5.0
 ACTION_TIMEOUT = 30.0  # seconds an action may take (SPEC 24)
 PROCESS_TIMEOUT = 2.0  # seconds `ps` may take for the whole process table
+WINDOWSERVER_TIMEOUT = 10.0  # seconds `pgrep`/`top` may take for macOS WindowServer's Mach port count
 DISCOVERY_EVERY = 60.0  # seconds between capability checks of a tool
 RESOLVE_EVERY = 10.0  # seconds between looks at where a tool's executable resolves
 MAX_REPLY = 4 * 1024 * 1024  # a snapshot stays under 4 MiB
@@ -126,6 +128,8 @@ class Runner(Protocol):
     def process_cwd(self, pid: Any) -> str | None: ...
 
     def process_table(self) -> list[PsRow] | None: ...
+
+    def windowserver_ports(self) -> int | None: ...
 
     def local_host(self) -> str | None: ...
 
@@ -230,6 +234,31 @@ class SystemRunner:
             rows.append((pid, ppid, cpu, rss, name))
         return rows
 
+    def windowserver_ports(self) -> int | None:
+        if sys.platform != "darwin":
+            return None
+        env = dict(os.environ, LC_ALL="C")
+        try:
+            pgrep = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=WINDOWSERVER_TIMEOUT,
+                                   stdin=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if pgrep.returncode != 0:
+            return None
+        pid = parse_windowserver_pid(pgrep.stdout)
+        if pid is None:
+            return None
+        try:
+            top = subprocess.run(["top", "-l", "1", "-pid", str(pid), "-stats", "pid,ports"],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 timeout=WINDOWSERVER_TIMEOUT, stdin=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if top.returncode != 0:
+            return None
+        return parse_windowserver_ports(top.stdout, pid)
+
     def local_host(self) -> str | None:
         return None
 
@@ -322,6 +351,15 @@ class FixtureRunner:
                     rows.append((int(pid), int(ppid), cpu_val, int(rss), str(name)))
         return rows
 
+    def windowserver_ports(self) -> int | None:
+        try:
+            found: Any = json.loads((self.root / "host.json").read_text(encoding="utf-8")).get("windowserver_ports")
+        except (OSError, ValueError, AttributeError):
+            return None
+        if isinstance(found, bool) or not isinstance(found, int) or found < 0:
+            return None
+        return found
+
     def local_host(self) -> str | None:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             named = json.loads((self.root / "host.json").read_text(encoding="utf-8")).get("host")
@@ -384,6 +422,35 @@ def process_table() -> list[PsRow] | None:
     directory: no tool owns the machine's process table. In fixture mode DIR/host.json's `processes`
     (`[[pid, ppid, cpu, rss_kb, name], ...]`), None without it; a malformed row is skipped."""
     return default_runner().process_table()
+
+
+def parse_windowserver_pid(stdout: str) -> int | None:
+    """The first WindowServer pid from `pgrep -x WindowServer` output, or None."""
+    for line in stdout.splitlines():
+        token = line.strip()
+        if token.isdigit():
+            pid = int(token)
+            if pid > 0:
+                return pid
+    return None
+
+
+def parse_windowserver_ports(stdout: str, pid: int) -> int | None:
+    """WindowServer's Mach port count from `top -l 1 -pid <pid> -stats pid,ports` output, or None."""
+    target = str(pid)
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == target:
+            raw = parts[1].rstrip("+-")
+            if raw.isdigit():
+                return int(raw)
+    return None
+
+
+def windowserver_ports() -> int | None:
+    """macOS WindowServer Mach port count; None outside macOS or on any command/parse error.
+    In fixture mode DIR/host.json's `windowserver_ports` integer, None without it."""
+    return default_runner().windowserver_ports()
 
 
 # Pure capability helpers (kept acyclic in `sources`: no imports from `events` or `adapters.*`)

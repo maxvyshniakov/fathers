@@ -6,6 +6,12 @@ Versions and release rules: [README.md](README.md#versions).
 
 ### Added
 
+- MACHINE shows a read-only macOS WindowServer Mach port gauge (`ws`, against XNU's `305,834` / `0x4aaaa`
+  `OS_REASON_PORT_SPACE` limit), sampled asynchronously on its own background thread every 180 s via `pgrep` and `top`
+  (10 s timeout, keeping the last good reading across up to 3 consecutive misses): normal below `100k`, warning in
+  yellow from `100k` (`WindowServer ports high`), and critical in red from `200k`
+  (`WindowServer ports critical · relogin recommended`). Omitted on non-macOS hosts or when unavailable.
+
 - EVENTS formats Slotfather's `lease.over_cores` event (`over cores` in `warn` style, with `peak X.Y > Z` in
   `SLOTS LOG` and peak, mean and over-budget duration in `FULL LOG` / `EVENT DETAILS`), keeping the accompanying
   `lease.released` run row intact (fathers#282).

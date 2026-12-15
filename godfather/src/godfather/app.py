@@ -188,6 +188,10 @@ class Screen:
         self.fresh: set[str] = set()  # the sources whose log gained a line in the last load: polled again soon
         self.table: list[PsRow] | None = None  # the machine's processes, read while unleased load is high
         self.table_at = -math.inf
+        self.ws_ports: int | None = None  # macOS WindowServer Mach port count, sampled on a slow background thread
+        self.ws_ports_at = -math.inf
+        self.ws_ports_misses = 0
+        self.ws_ports_inflight = False
 
     @property
     def runner(self) -> _sources.Runner:
@@ -272,6 +276,9 @@ class Screen:
         top = self.unleased(model)
         if top is not None:
             model["unleased_top"] = top
+        ws_ports = self.windowserver_ports()
+        if ws_ports is not None:
+            model["windowserver_ports"] = ws_ports
         if state.state == "stale" and state.failed_at is not None:
             model["stale_since"] = datetime.datetime.fromtimestamp(state.failed_at, datetime.UTC)
         return model, state.problem if state.state == "stale" else None
@@ -292,6 +299,55 @@ class Screen:
         if self.table is None:
             return None
         return _machine.unleased_top(self.table, model["holders"])
+
+    def _record_windowserver_ports(self, ports: int | None, now: float) -> None:
+        """Applies one WindowServer sample under `self.lock`: keeps the last good count across transient misses."""
+        with self.lock:
+            self.ws_ports_inflight = False
+            if self.closed:
+                return
+            self.ws_ports_at = now
+            if ports is not None:
+                self.ws_ports = ports
+                self.ws_ports_misses = 0
+                return
+            self.ws_ports_misses += 1
+            if self.ws_ports_misses >= WINDOWSERVER_MAX_MISSES:
+                self.ws_ports = None
+
+    def _poll_windowserver_ports(self) -> None:
+        ports: int | None = None
+        try:
+            ports = self._runner.windowserver_ports() if self._runner is not None else _sources.windowserver_ports()
+        except Exception:
+            ports = None
+        self._record_windowserver_ports(ports, time.monotonic())
+
+    def _windowserver_sync(self) -> bool:
+        """Fixture mode reads a local JSON file (instant); live mode samples on its own background thread."""
+        if isinstance(self._runner, _sources.FixtureRunner):
+            return True
+        return self._runner is None and _sources.fixtures() is not None
+
+    def windowserver_ports(self) -> int | None:
+        """macOS WindowServer Mach port count, sampled off-thread at most every WINDOWSERVER_EVERY seconds so slow
+        `top` probes never stall `load()`. Keeps the last good count across transient misses up to
+        WINDOWSERVER_MAX_MISSES; None outside macOS or before the first live sample completes."""
+        with self.lock:
+            if self.closed:
+                return None
+            now = time.monotonic()
+            due = not self.ws_ports_inflight and (now - self.ws_ports_at >= WINDOWSERVER_EVERY)
+            if not due:
+                return self.ws_ports
+            self.ws_ports_inflight = True
+            current = self.ws_ports
+        if self._windowserver_sync():
+            self._poll_windowserver_ports()
+            with self.lock:
+                return None if self.closed else self.ws_ports
+        threading.Thread(target=self._poll_windowserver_ports, name="godfather-ws-ports", daemon=True).start()
+        return current
 
     def load_tool(self, name: str) -> _state.Tool:
         """Another tool's snapshot, polled once (discovery first when it is due): its Tool for the reducer."""
@@ -795,6 +851,8 @@ def terminal_size(fd: int) -> os.terminal_size:
 ACTOR = f"godfather/{_version.VERSION}"  # GODFATHER_ACTOR for every action (SPEC 24)
 TOOL_DEBOUNCE = 0.25  # seconds after a tool's event before its snapshot is polled (SPEC 9)
 UNLEASED_EVERY = 5.0  # seconds between looks at the machine's processes while unleased load is high (fathers#203)
+WINDOWSERVER_EVERY = 180.0  # seconds between macOS WindowServer Mach port samples
+WINDOWSERVER_MAX_MISSES = 3  # consecutive misses before clearing the last good WindowServer port count
 RELOAD_FROM_ENV = "GODFATHER_RELOADED_FROM"
 RESUME_PAGE_ENV = "GODFATHER_RESUME_PAGE"
 

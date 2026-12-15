@@ -22,6 +22,9 @@ SPARK = "▁▂▃▄▅▆▇█"
 CHART_TITLE = "slots held"  # what the history chart shows (fathers#140)
 HISTORY_WINDOW = 3600  # seconds of queue.log the utilisation strip rebuilds; a model's `history_window` overrides it
 PRESSURE_LEVELS = {1: ("normal", 1), 2: ("warning", 2), 4: ("critical", 3)}  # kern.memorystatus_vm_pressure_level
+WINDOWSERVER_PORT_LIMIT = 305_834  # 0x4aaaa: macOS XNU OS_REASON_PORT_SPACE SIGKILL cliff
+WINDOWSERVER_PORT_WARN = 100_000
+WINDOWSERVER_PORT_CRITICAL = 200_000
 Step = tuple[datetime.datetime, datetime.datetime, int]
 
 
@@ -141,13 +144,55 @@ def admission_note(model: Model) -> list[Part]:
 
 
 class Resource(NamedTuple):
-    """A MACHINE row: its short label, how full (None: unknown), its used/total value in full and short, and whether
-    it is critical by the rules that turn its bar red."""
+    """A MACHINE row: its short label, how full (None: unknown), its used/total value in full and short, whether
+    it is critical by the rules that turn its bar red, and optional severity (`ok`, `warn`, `critical`)."""
     label: str
     fraction: float | None
     value: str
     short: str
     critical: bool
+    severity: str = "ok"
+
+
+def windowserver_ports_of(model: Model) -> int | None:
+    """Validated non-negative macOS WindowServer Mach port count from `model`, or None."""
+    raw: Any = model.get("windowserver_ports")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
+
+
+def windowserver_port_level(ports: int) -> str:
+    """Severity of macOS WindowServer Mach port count: ok (<100k), warn (>=100k), critical (>=200k)."""
+    if ports >= WINDOWSERVER_PORT_CRITICAL:
+        return "critical"
+    if ports >= WINDOWSERVER_PORT_WARN:
+        return "warn"
+    return "ok"
+
+
+def ports_text(count: int) -> str:
+    """Compact Mach port count for MACHINE: 950, 8.9k, 42k, 125k, 306k."""
+    if count < 1_000:
+        return str(count)
+    if count < 10_000:
+        return f"{count / 1_000:.1f}k"
+    return f"{round(count / 1_000)}k"
+
+
+def windowserver_border_notice(ports: int) -> tuple[tuple[str, ...], str] | None:
+    """Bottom-border warning variants (longest first) and style when WindowServer Mach ports are high or critical."""
+    level = windowserver_port_level(ports)
+    if level == "critical":
+        return (
+            ("WindowServer ports critical · relogin recommended",
+             "WS ports critical · relogin",
+             "relogin recommended"),
+            "bad",
+        )
+    if level == "warn":
+        return (("WindowServer ports high", "WS ports high"), "warn")
+    return None
 
 
 def machine_resources(model: Model) -> list[Resource]:
@@ -189,23 +234,35 @@ def machine_resources(model: Model) -> list[Resource]:
     else:
         found.append(Resource("swap", None, "off" if memory.get("swap_total") == 0 else "?",
                               "off" if memory.get("swap_total") == 0 else "?", False))
+    ws_ports = windowserver_ports_of(model)
+    if ws_ports is not None:
+        level = windowserver_port_level(ws_ports)
+        short_text = ports_text(ws_ports)
+        limit_text = ports_text(WINDOWSERVER_PORT_LIMIT)
+        found.append(Resource("ws", min(1.0, ws_ports / WINDOWSERVER_PORT_LIMIT),
+                              f"{short_text}/{limit_text}", short_text, level == "critical", level))
     return found
 
 
 def draw_resource_rows(canvas: Canvas, area: Rect, resources: list[Resource]) -> None:
-    """The three rows in the area: health mark, label, a bar, and the value right-aligned in one column as wide as
+    """The resource rows in the area: health mark, label, a bar, and the value right-aligned in one column as wide as
     the longest, so every bar has the same length; short values (`23/32G`) where full ones leave no bar."""
     bar_width, shortened = _layout.resource_bars(area.width, max(text_width(item.value) for item in resources),
                                                  max(text_width(item.short) for item in resources))
     values = [resource.short if shortened else resource.value for resource in resources]
     health = _common.marks_of(canvas).health
     for line, (resource, value) in enumerate(zip(resources, values, strict=True), area.y):
-        canvas.put(line, area.x, health["hot" if resource.critical else "ok"], "text", 2)
+        is_critical = resource.critical or resource.severity == "critical"
+        is_warn = not is_critical and resource.severity == "warn"
+        mark_key = "hot" if is_critical else "warn" if is_warn else "ok"
+        canvas.put(line, area.x, health[mark_key], "text", 2)
         canvas.put(line, area.x + 3, resource.label, "dim")
         if bar_width and resource.fraction is not None:
-            canvas.segments(line, area.x + _layout.MACHINE_LABEL,
-                            ramp_bar(resource.fraction, bar_width, resource.critical, canvas.theme.track), bar_width)
-        canvas.put(line, area.x + area.width - text_width(value), value, "text")
+            bar_parts = (_common.bar(resource.fraction, bar_width, "warn", canvas.theme.track)
+                         if is_warn else ramp_bar(resource.fraction, bar_width, is_critical, canvas.theme.track))
+            canvas.segments(line, area.x + _layout.MACHINE_LABEL, bar_parts, bar_width)
+        value_style = "bad" if resource.severity == "critical" else "warn" if is_warn else "text"
+        canvas.put(line, area.x + area.width - text_width(value), value, value_style)
 
 
 def draw_machine(canvas: Canvas, rect: Rect, model: Model) -> None:
@@ -216,20 +273,32 @@ def draw_machine(canvas: Canvas, rect: Rect, model: Model) -> None:
             break
     slots = int(model["slots"])
     resources = machine_resources(model)
-    inside = _layout.machine(rect, max(text_width(resource.value) for resource in resources))
+    inside = _layout.machine(rect, max(text_width(resource.value) for resource in resources), rows=len(resources))
     if inside.rows is not None:
         draw_resource_rows(canvas, inside.rows, resources)
     elif inside.compact is not None:
         canvas.segments(inside.compact.y, inside.compact.x, compact_resources(
-            [(resource.label, resource.fraction, resource.value, resource.critical) for resource in resources],
-            inside.compact.width, [resource.short for resource in resources], _common.marks_of(canvas),
-            canvas.theme.track), inside.compact.width)
+            resources, inside.compact.width, _common.marks_of(canvas), canvas.theme.track), inside.compact.width)
+    top: list[TreeRow] = []
     if inside.chart is not None:
         top = unleased_rows(model)
         if top:
             draw_unleased(canvas, inside.chart, top, titled=inside.side)
         else:
             draw_chart(canvas, inside.chart, model, slots, titled=inside.side)
+    ws_ports = windowserver_ports_of(model)
+    notice = windowserver_border_notice(ws_ports) if ws_ports is not None else None
+    if notice is not None and rect.height >= 2 and rect.width >= 6:
+        variants, style = notice
+        stacked_chart = inside.chart is not None and not top and not inside.side
+        left_edge = rect.x + 2 + (text_width(f" {CHART_TITLE} ") + 2 if stacked_chart else 0)
+        right_edge = rect.x + rect.width - 2
+        for text in variants:
+            size = text_width(text) + 2
+            if right_edge - size >= left_edge:
+                canvas.segments(rect.y + rect.height - 1, right_edge - size,
+                                [(" ", "text"), (text, style), (" ", "text")], size)
+                break
 
 
 # fathers#203: while the load outside leases is high, the chart's place names the processes behind it
@@ -416,29 +485,48 @@ def gigabytes(value_mb: float | None, total: bool = False) -> str:
     return (f"{value:.1f}".rstrip("0").rstrip(".") or "0") if total else f"{value:.1f}"
 
 
-def compact_resources(resources: list[tuple[str, float | None, str, bool]], width: int,
-                      shorts: list[str] | None, marks: _common.Marks, track: str) -> list[Part]:
-    """Load, memory and swap on one line (owner, 2026-11-12) when MACHINE is too short for their rows: short ramp
-    bars (6 to 4 cells, red when critical), else the numbers alone, a critical one in red; at the narrowest the
-    short values (`23/32G`), then no marks. Never drops one."""
-    parts: list[Part] = []
+def compact_resources(resources: Sequence[Resource], width: int, marks: _common.Marks, track: str) -> list[Part]:
+    """Load, memory, swap (and WindowServer ports on macOS) on one line (owner, 2026-11-12) when MACHINE is too short
+    for their rows: short ramp bars (6 to 4 cells, yellow when warn, red when critical), else the numbers alone; at the
+    narrowest the short values (`23/32G`), then no marks. Prioritises a warning/critical `ws` entry first so its count
+    is never clipped, and omits a normal `ws` entry cleanly rather than truncating it mid-number."""
+    ordered = list(resources)
+    ws_index = next((i for i, item in enumerate(ordered) if item.label == "ws"), None)
+    if ws_index is not None and ordered[ws_index].severity in ("warn", "critical"):
+        ordered.insert(0, ordered.pop(ws_index))
     forms = [(6, " · ", True, False), (5, " · ", True, False), (4, " · ", True, False), (0, " · ", True, False),
              (0, "  ", True, False), (0, " ", True, False), (0, " ", True, True), (0, " ", False, False),
              (0, " ", False, True)]
-    for bar_width, separator, marked, shortened in forms:
-        parts = []
-        for index, (label, fraction, raw_value, critical) in enumerate(resources):
-            value = shorts[index] if shortened and shorts else raw_value
-            if index:
-                parts.append((separator, "dim"))
-            if marked:
-                parts.append((marks.health["hot" if critical else "ok"] + " ", "text"))
-            parts.append((label + " ", "dim"))
-            if bar_width and fraction is not None:
-                parts += ramp_bar(fraction, bar_width, critical, track) + [(" ", "text")]
-            parts.append((value, "bad" if critical and not bar_width else "text"))
-        if sum(text_width(text) for text, _ in parts) <= width:
-            break
+
+    def render_set(items: Sequence[Resource]) -> tuple[list[Part], bool]:
+        parts: list[Part] = []
+        for bar_width, separator, marked, shortened in forms:
+            parts = []
+            for index, resource in enumerate(items):
+                value = resource.short if shortened else resource.value
+                is_critical = resource.critical or resource.severity == "critical"
+                is_warn = not is_critical and resource.severity == "warn"
+                if index:
+                    parts.append((separator, "dim"))
+                if marked:
+                    mark_key = "hot" if is_critical else "warn" if is_warn else "ok"
+                    parts.append((marks.health[mark_key] + " ", "text"))
+                parts.append((resource.label + " ", "dim"))
+                if bar_width and resource.fraction is not None:
+                    bar_parts = (_common.bar(resource.fraction, bar_width, "warn", track)
+                                 if is_warn else ramp_bar(resource.fraction, bar_width, is_critical, track))
+                    parts += bar_parts + [(" ", "text")]
+                value_style = ("bad" if (resource.severity == "critical" or (is_critical and not bar_width))
+                               else "warn" if is_warn else "text")
+                parts.append((value, value_style))
+            if sum(text_width(text) for text, _ in parts) <= width:
+                return parts, True
+        return parts, False
+
+    parts, fits = render_set(ordered)
+    if not fits and ws_index is not None and resources[ws_index].severity not in ("warn", "critical"):
+        trimmed, _ = render_set([item for item in ordered if item.label != "ws"])
+        return trimmed
     return parts
 
 

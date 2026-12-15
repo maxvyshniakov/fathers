@@ -265,32 +265,35 @@ def tab_order(panels: dict[str, Rect]) -> tuple[str, ...]:
 
 class Machine(NamedTuple):
     side: bool  # the chart beside the rows (else under them)
-    rows: Rect | None  # the three resource rows
-    compact: Rect | None  # or, short of rows, one line with all three
+    rows: Rect | None  # the resource rows (3 normally, 4 on macOS with WindowServer ports)
+    compact: Rect | None  # or, short of rows, one compact line of resources
     chart: Rect | None  # the chart's rows; its axis line is the row under them
 
 
 def machine_side_by_side(width: int) -> bool:
-    """Whether MACHINE is wide enough for its chart beside the three rows rather than under them (owner)."""
+    """Whether MACHINE is wide enough for its chart beside the resource rows rather than under them (owner)."""
     return width >= MACHINE_SIDE_WIDTH
 
 
 def machine_height(width: int) -> int:
-    """MACHINE's natural height at this width: shorter with the chart beside the rows."""
+    """MACHINE's natural height at this width: shorter with the chart beside the rows. Stacked keeps MACHINE_HEIGHT
+    (so a 4th macOS WindowServer row takes one chart row rather than shrinking DETAILS)."""
     return MACHINE_SIDE_HEIGHT if machine_side_by_side(width) else MACHINE_HEIGHT
 
 
-def machine(panel: Rect, values: int) -> Machine:
-    """MACHINE's inside; `values` is the widest resource value. Wide (owner, 2026-11-12): the chart beside the rows,
-    its rows level with theirs, its axis under it alone. Stacked: a blank row, the rows, the chart and its axis line,
-    which the bottom frame follows directly; the chart has CHART_ROWS at MACHINE's natural height and every row a
-    taller panel gives it (one column's bottom row beside a taller DETAILS, fathers#169). Short of rows the chart gives
-    up height first, 4 → 3 → 2 rows and then entirely (never one row); then the blank rows; then the rows become one
-    compact line. Without the chart a blank row stays under the rows as well as over them (owner); with room for one
-    only, it is the lower one."""
+def machine(panel: Rect, values: int, rows: int = MACHINE_RESOURCES) -> Machine:
+    """MACHINE's inside; `values` is the widest resource value, `rows` the number of resource rows (3 by default, 4
+    on macOS with the WindowServer port gauge). Wide (owner, 2026-11-12): the chart beside the rows, its rows level
+    with theirs, its axis under it alone. Stacked: a blank row, the rows, the chart and its axis line, which the bottom
+    frame follows directly; the chart has CHART_ROWS at MACHINE's natural height and every row a taller panel gives it
+    (one column's bottom row beside a taller DETAILS, fathers#169). Short of rows the chart gives up height first,
+    4 → 3 → 2 rows and then entirely (never one row); then the blank rows; then the rows become one compact line.
+    Without the chart a blank row stays under the rows as well as over them (owner); with room for one only, it is
+    the lower one."""
     y, x, height, width = panel
-    inner, interior, rows = width - 6, height - 2, MACHINE_RESOURCES
-    if machine_side_by_side(width) and interior >= 1 + rows + 1:
+    inner, interior = width - 6, height - 2
+    side_min = max(1 + MACHINE_RESOURCES + 1, 1 + rows)
+    if machine_side_by_side(width) and interior >= side_min:
         metrics = MACHINE_LABEL + MACHINE_BAR_SIDE + 1 + values
         return Machine(True, Rect(y + 2, x + 3, rows, metrics), None,
                        Rect(y + 2, x + 3 + metrics + MACHINE_GAP, min(CHART_ROWS, interior - 2),

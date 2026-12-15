@@ -109,6 +109,11 @@ full pages one key away.
       to the top unleased processes: name, pid, cpu and memory, the busiest first, read with `ps` (at most every
       5 s, only while the load is high) less the running leases' processes and their descendants. A lower load, a
       sub-core unleased CPU total, or a failed `ps` keeps the chart.
+    - On macOS, MACHINE adds a read-only fourth `ws` row for `WindowServer`'s Mach port count against XNU's
+      305,834 (`0x4aaaa`) limit, sampled asynchronously on its own background thread every 180 s (10 s timeout,
+      retaining the last good value for up to 3 consecutive misses so slow `top` calls never stall refreshes or drop
+      warnings). Counts ≥ 100k warn (`⚠️`) and counts ≥ 200k escalate (`🔥`, relogin recommended in the bottom border);
+      non-macOS hosts and fixtures without `windowserver_ports` keep the three-row layout unchanged.
 13. SLOTS keeps a clean bottom border (no tool summary strip). When Lanefather or Spawnfather is present, the
     footer's key hints lead with `1 2 3 pages` (only the keys of present tools), with the active page's digit
     underlined; pressing or clicking a digit switches directly to that page.
@@ -321,7 +326,7 @@ Every module under `src/godfather/`, as built (`tests/test_spec.py` holds this t
 | `views.common` | Marks, holder colours, bars and cells several panels draw alike. |
 | `views.details` | DETAILS: the selected row's facts, links and marks. |
 | `views.events` | EVENTS: one tool's log at a time, its rows and its switch. |
-| `views.machine` | MACHINE: load, memory and swap, the chart of held slots, or the top unleased processes. |
+| `views.machine` | MACHINE: load, memory, swap, optional macOS WindowServer Mach ports, the chart of held slots, or the top unleased processes. |
 | `views.overlays` | Help and what's new drawn. |
 | `views.overview` | The overview screen, composed from the panels. |
 | `views.pages` | The Lanes and Spawns pages and the border summaries that open them. |

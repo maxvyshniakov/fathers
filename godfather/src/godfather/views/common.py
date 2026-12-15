@@ -23,8 +23,8 @@ MARKS = {"asked": ("❓", "?"), "idle": ("💤", "z"), "hot": ("🔥", "!"), "le
 OLD_FALLBACK = "👴"  # for a terminal that draws 👨‍🦳 as two glyphs (theme.ask() measures it)
 # A request's priority (owner, 2026-11-11): its own column after the state; normal has none, so the column is blank
 PRIORITY_MARKS = {"interactive": ("⚡", "!"), "batch": ("🐌", "~")}
-# A MACHINE resource's health (owner, 2026-11-12): ok, or critical by the rules that turn its bar red
-HEALTH_MARKS = {"ok": ("🆗", "+"), "hot": ("🔥", "!")}
+# A MACHINE resource's health (owner, 2026-11-12): ok, warn, or critical by the rules that turn its bar yellow/red
+HEALTH_MARKS = {"ok": ("🆗", "+"), "warn": ("⚠️", "!"), "hot": ("🔥", "!")}
 # A finished run in EVENTS (fathers#108): an outlier above its run type's p90, or one of a run type turning slower
 RUN_MARKS = {"outlier": ("▲", "^"), "slower": ("↗", "/"), "faster": ("↘", "\\")}
 # A lane's status on the Lanes page (fathers#85) and an owned entry's state on the Processes page (fathers#86)
