@@ -1523,6 +1523,32 @@ class StaleLandedAndSurfacingGcTests(GcCase):
         self.assertIsNone(healed["worktree"])
         self.assertIsInstance(healed.get("worktree_reaped"), dict)
 
+        # 4. An unlaunchable after_remove hook records an error without aborting later lanes.
+        self.configure('after_remove = ["/no/such/lanefather-hook", "{worktree}"]\n')
+        wt_err1, _ = self._make_landed_lane("old-hookerr1", days_ago=10, publish=True)
+        wt_err2, _ = self._make_landed_lane("old-hookerr2", days_ago=10, publish=True)
+        rep_err = self.collect()
+        self.assertFalse(wt_err1.exists())
+        self.assertFalse(wt_err2.exists())
+        self.assertEqual(len([r for r in rep_err["removed"] if r["kind"] == "landed_worktree"]), 2, rep_err)
+        self.assertEqual(len([e for e in rep_err["errors"] if "after_remove" in e]), 2, rep_err)
+        cfg.write_text(cfg.read_text().split("\n[gc]", 1)[0])
+
+        # 5. A linked base-* checkout inside scratch is preserved on dry-run and cleaned + re-registered on live gc.
+        wt_base, _ = self._make_landed_lane("old-base", days_ago=10, publish=True)
+        scratch_base = self.state / "old-base.scratch"
+        scratch_base.mkdir(exist_ok=True)
+        base_wt = scratch_base / "base-abc"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(base_wt), "HEAD")
+        rep_base_dry = self.collect("--dry-run")
+        self.assertEqual(rep_base_dry["errors"], [], rep_base_dry)
+        self.assertTrue(base_wt.is_dir(), "dry-run must not delete base-* checkouts")
+        rep_base_live = self.collect()
+        self.assertEqual(rep_base_live["errors"], [], rep_base_live)
+        self.assertFalse(wt_base.exists())
+        self.assertFalse(base_wt.exists())
+        self.assertFalse(scratch_base.exists(), "scratch should be re-registered and reaped after base-* cleanup")
+
     def test_gc_kept_items_include_code_age_bytes_and_prints_stale_summary(self) -> None:
         wt_dirty = self.repo / ".claude" / "worktrees" / "agent-stale-dirty"
         self.git(self.repo, "worktree", "add", "-q", "-b", "worktree-agent-stale-dirty", str(wt_dirty), "integrate/q")

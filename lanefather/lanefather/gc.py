@@ -243,7 +243,11 @@ class Project:
             s.replace("{worktree}", path).replace("{name}", os.path.basename(path)).replace("{project}", project)
             for s in hook
         ]
-        run = subprocess.run(argv, cwd=self._root, capture_output=True, text=True)
+        try:
+            run = subprocess.run(argv, cwd=self._root, capture_output=True, text=True)
+        except OSError as error:
+            result.errors.append(f"after_remove {path}: {error}")
+            return
         if run.returncode:
             result.errors.append(f"after_remove {path}: exit {run.returncode}: {run.stderr.strip()}")
         elif self._settings.gc_after_remove_report:
@@ -433,6 +437,11 @@ class Project:
                 reaped_paths.add(wt_real)
                 continue
             done.clean_stale_base_checkouts(scratch_dirs, common)
+            if known_bases:
+                unowned_after = lifetimes.register(self._spawnfather, record, store=self._store)
+                if unowned_after:
+                    refused_reasons[wt_real] = f"Spawnfather keeps it: {'; '.join(unowned_after)}"
+                    continue
             reaped_err: Exception | None = None
             reaped: lifetimes.Reaped | None = None
             try:
