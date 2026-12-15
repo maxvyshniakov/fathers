@@ -162,7 +162,19 @@ class StatusTests(LaneCase):
         wt_red = _mark("old-red", old_at, post_status="red")
         wt_fresh = _mark("fresh-landed", fresh_at, post_status="green")
         wt_reaped = _mark("old-reaped", old_at, post_status="green", reaped=True)
-        self.assertTrue(wt_old.is_dir() and wt_red.is_dir() and wt_fresh.is_dir() and wt_reaped.is_dir())
+        wt_naive = _mark("old-naive", "2026-11-01T00:00:00", post_status="green")
+        wt_open = _mark("old-open", old_at, post_status="green")
+        (self.state / "old-open.review.json").write_text(json.dumps({
+            "version": 1,
+            "label": "old-open",
+            "status": "finished",
+            "reviewer": "sol",
+            "findings": [{"n": 1, "severity": "P1", "title": "bug", "mark": None}],
+        }))
+        self.assertTrue(
+            wt_old.is_dir() and wt_red.is_dir() and wt_fresh.is_dir()
+            and wt_reaped.is_dir() and wt_naive.is_dir() and wt_open.is_dir()
+        )
 
         snap = self.status()
         lanes_by_id = {lane["id"]: lane for lane in snap["projects"][0]["lanes"]}
@@ -170,8 +182,11 @@ class StatusTests(LaneCase):
         self.assertIn("review old-unrev", lanes_by_id["old-unrev"]["stale_landed"]["next"])
         self.assertIn("stale_landed", lanes_by_id["old-red"])
         self.assertIn("smoke old-red --accept", lanes_by_id["old-red"]["stale_landed"]["next"])
+        self.assertIn("stale_landed", lanes_by_id["old-open"])
+        self.assertIn("review old-open --mark", lanes_by_id["old-open"]["stale_landed"]["next"])
         self.assertNotIn("stale_landed", lanes_by_id["fresh-landed"])
         self.assertNotIn("stale_landed", lanes_by_id["old-reaped"])
+        self.assertNotIn("stale_landed", lanes_by_id["old-naive"])
 
         text = self.lane("status", cwd=self.tmp)
         self.assertIn("stale (10d, worktree):", text)

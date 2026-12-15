@@ -36,6 +36,20 @@ def parse_time(text: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
+def age_seconds(raw: Any, now: datetime.datetime) -> float | None:
+    """Seconds between timezone-aware ISO timestamp `raw` and aware `now`; None for non-string, malformed, or naive
+    timestamps so external/edited records never crash with TypeError (fathers#311)."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = parse_time(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return (now - parsed).total_seconds()
+
+
 def project_name(project: config.Config | None = None) -> str:
     """The project as events and status name it: its `project` key, else its repository's directory name (the
     main checkout's, for a project without a configuration file)."""

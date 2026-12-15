@@ -207,6 +207,11 @@ def evaluate_completion(
     )
 
 
+def effective_review_verdict(store: state.Store, record: Record) -> review_record.ReviewVerdict:
+    """Resolve a lane's review verdict, including batch coverage, exemptions, and `double` 2-reviewer enforcement."""
+    return _effective_review_verdict(store, record)
+
+
 def _effective_review_verdict(store: state.Store, record: Record) -> review_record.ReviewVerdict:
     """Resolve a lane's review verdict, including batch coverage, exemptions, and `double` 2-reviewer enforcement."""
     lane_id = str(record["id"])

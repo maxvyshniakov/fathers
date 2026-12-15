@@ -106,28 +106,35 @@ def _stale_landed_info(
     if not isinstance(raw_landed, dict):
         return None
     landed_info = cast(dict[str, Any], raw_landed)
-    landed_at_raw: Any = landed_info.get("at")
-    if not isinstance(landed_at_raw, str) or not landed_at_raw:
-        return None
-    try:
-        age_seconds = (now - journal.parse_time(landed_at_raw)).total_seconds()
-    except ValueError:
-        return None
-    if age_seconds <= STALE_LANDED_SECONDS:
+    age_sec = journal.age_seconds(landed_info.get("at"), now)
+    if age_sec is None or age_sec <= STALE_LANDED_SECONDS:
         return None
     lane_id = str(record["id"])
     raw_review: Any = entry.get("review")
     review_dict = cast(dict[str, Any], raw_review) if isinstance(raw_review, dict) else {}
     review_status = str(review_dict.get("status") or "")
-    if done.kept(record):
+    open_findings = review_dict.get("open")
+    has_open = isinstance(open_findings, int) and not isinstance(open_findings, bool) and open_findings > 0
+    post_status = entry.get("post_merge")
+    is_kept = done.kept(record)
+    if post_status == "running":
+        next_cmd = f"wait for running smoke on {lane_id}"
+    elif review_status == "running":
+        next_cmd = f"wait for running review on {lane_id} ({prog} review {lane_id} --show)"
+    elif has_open:
+        next_cmd = f"{prog} review {lane_id} --mark <N> fixed:<merge>|rejected:<reason>"
+    elif post_status == "red":
+        prefix = f"{prog} keep {lane_id} --off && " if is_kept else ""
+        next_cmd = f"{prefix}{prog} smoke {lane_id} --accept <reason> && {prog} done {lane_id}"
+    elif post_status in ("killed", "unrun"):
+        next_cmd = f"{prog} smoke {lane_id} --rerun"
+    elif is_kept:
         next_cmd = f"{prog} keep {lane_id} --off && {prog} done {lane_id}"
-    elif entry.get("post_merge") == "red":
-        next_cmd = f"{prog} smoke {lane_id} --accept <reason> && {prog} done {lane_id}"
     elif review_status in ("not started", "failed", "stale"):
         next_cmd = f"{prog} review {lane_id} (or {prog} done {lane_id})"
     else:
         next_cmd = f"{prog} done {lane_id}"
-    return {"age_days": int(age_seconds // 86400), "next": next_cmd}
+    return {"age_days": int(age_sec // 86400), "next": next_cmd}
 
 
 def lane_entry(record: state.Record, directory: Path, repo: str | None, trees: dict[str, str],

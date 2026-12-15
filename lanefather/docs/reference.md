@@ -565,13 +565,19 @@ worktree under `<state>/worktrees/release-<sha10>` recorded as `worktree` in `pr
 survives restarts, is recreated cleanly on resume if missing, is removed on completion (kept on failure for resume), and
 `lanefather gc` sweeps finished or orphaned `release-*` worktrees while sparing unfinished ones. It also reaps worktrees
 (and their owned scratch and build directories via `spawnfather reap --owner lane:... --keep-branch`, requiring
-Spawnfather's `keep-branch` capability and never passing `--override`) of unkept `landed` lanes older than 7 days whose
-recorded merge, branch tip, and worktree `HEAD` are all ancestors of `origin/<promoted>` with no running smoke or
-review and no other unfinished lane sharing the worktree (fathers#311). Those lanes remain `landed` with their branch
-ref intact and record `worktree_reaped: {"at", "bytes"}` plus a `lane.worktree_reaped` ledger event; `review`,
-`smoke --rerun`, and `done` continue to work without the worktree, while `review --fix-lane` points to
-`start --fix-of <id>`. `gc --json` `kept` items carry additive `code`, `age_seconds`, and `bytes` fields (`v: 1`),
-and `gc` text ends with a one-line summary whenever worktrees have been kept longer than 14 days.
+Spawnfather's `keep-branch` capability and never passing `--override`; `--dry-run` still registers owned paths with
+Spawnfather just like the scratch sweep, without changing files or lane records) of unkept `landed` lanes older than
+7 days whose worktree has been idle at least 2 hours and whose recorded merge, branch tip, and worktree `HEAD` are all
+ancestors of `origin/<promoted>` with no running smoke or review and no other unfinished lane sharing the worktree
+(fathers#311). Multi-repo T3 worktrees additionally require `t3-thread-guard` and clean, merged, idle siblings. After a
+live reap removes the worktree, `[gc] after_remove` runs for project cache cleanup, the lane remains `landed` with its
+branch ref intact, and it records `worktree_reaped: {"at", "bytes"}` plus a `lane.worktree_reaped` ledger event;
+`review`, `smoke --rerun`, and `done` continue to work without the worktree, while `review --fix-lane` points to
+`start --fix-of <id>`. Kept worktree entries in `gc --json` carry additive `code` (`landed-unreviewed`,
+`landed-red-smoke`, `landed-kept`, `landed-other`, `lane-active`, `lane-kept`, `dirty`, `unmerged`, `young`,
+`no-own-work`, `ignored-files`, `locked`, `keep-file`, `nested`, `integrate`, `uncollected`, `t3-sibling`,
+`spawnfather`, `symlink`, `other`), `age_seconds`, and `bytes` fields (`v: 1`), and `gc` text ends with a one-line
+summary whenever worktrees have been kept longer than 14 days.
 
 ### Execution leases after promotion
 
@@ -980,7 +986,8 @@ absolute path as `dashboard.events.path`. One `journal.ledger` call writes both,
   red post-merge smoke, recheck, gate or perf run and a failed promote step.
 
 Kinds: `lane.started`, `lane.adopted`, `claims.added`, `lane.checked`, `landing.reviewed`, `lane.conflict`,
-`lane.landed`, `lane.post_merge`, `lane.released`, `lane.done_refused`, `lane.unregistered`, `lane.done`, `lane.dropped`,
+`lane.landed`, `lane.post_merge`, `lane.released`, `lane.done_refused`, `lane.unregistered`, `lane.done`,
+`lane.worktree_reaped`, `lane.dropped`,
 `lane.parked`, `lane.abandoned`, `lane.rechecked`, `lane.kept`, `lane.scope_changed`, `process.stopped`,
 `review.started`, `review.kept`, `review.exempted`, `review.finished`, `finding.marked`, `review.marked`,
 `review.handed_over`, `review.ticket_filed`, `gate.finished`, `perf.finished`, `promote.step`, `promote.finished`,
