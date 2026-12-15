@@ -1211,6 +1211,8 @@ class T3WorktreeGcTests(GcCase):
         sib_repo = self.tmp / "sib-repo"
         self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sib_origin))
         self.git(self.tmp, "init", "-q", "-b", "main", str(sib_repo))
+        self.git(sib_repo, "config", "user.email", "test@example.com")
+        self.git(sib_repo, "config", "user.name", "Test")
         (sib_repo / "README.md").write_text("sib\n")
         self.git(sib_repo, "add", ".")
         self.git(sib_repo, "commit", "-q", "-m", "init")
