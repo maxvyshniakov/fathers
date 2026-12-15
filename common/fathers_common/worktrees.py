@@ -367,6 +367,13 @@ def t3_multi_repo_thread_dir(
         if os.path.islink(lex_thread) or not os.path.isdir(gp_real):
             return lex_thread
         return os.path.join(gp_real, thread_name)
+    # Reverse symlink match: `<project>` symlink existed before `git worktree add`, so git recorded the resolved target.
+    if os.path.isdir(root_real):
+        with contextlib.suppress(OSError), os.scandir(root_real) as entries:
+            for entry in entries:
+                with contextlib.suppress(OSError):
+                    if entry.is_symlink() and os.path.realpath(entry.path) == gp_real:
+                        return os.path.join(gp_real, thread_name)
     return None
 
 

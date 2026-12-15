@@ -1128,6 +1128,19 @@ class SweepTests(WorktreeCase):
         self.make_idle(wt_ext.resolve())
         self.make_idle(wt_ext_sib.resolve())
 
+        # F1c: pre-existing <project> symlink BEFORE `git worktree add` (git records the resolved target path).
+        pre_ext_proj = self.tmp / "pre-ext-proj-dir"
+        pre_ext_proj.mkdir()
+        pre_sym_proj = t3_home / "worktrees" / "proj-pre-sym"
+        pre_sym_proj.symlink_to(pre_ext_proj)
+        wt_pre = pre_sym_proj / "t3-pre" / "repo"
+        wt_pre_sib = pre_sym_proj / "t3-pre" / "sib"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/pre-sym-proj", str(wt_pre), "origin/main")
+        self.git(sib_repo, "worktree", "add", "-q", "-b", "feat/pre-sym-proj", str(wt_pre_sib), "origin/main")
+        (wt_pre_sib / "dirty.txt").write_text("wip\n")
+        self.make_idle(wt_pre.resolve())
+        self.make_idle(wt_pre_sib.resolve())
+
         with mock.patch.dict(os.environ, {"T3_HOME": str(t3_home)}, clear=False):
             why_link = self.refusal(wt_link.resolve(), idle=DAY)
             self.assertIsNotNone(why_link)
@@ -1138,6 +1151,36 @@ class SweepTests(WorktreeCase):
             self.assertIsNotNone(why_ext)
             assert why_ext is not None
             self.assertIn("uncommitted or untracked changes", why_ext)
+
+            why_pre = self.refusal(wt_pre.resolve(), idle=DAY)
+            self.assertIsNotNone(why_pre)
+            assert why_pre is not None
+            self.assertIn("uncommitted or untracked changes", why_pre)
+
+            # Thread process guard fails closed (integrity) when a later users() lookup returns None.
+            (wt_pre_sib / "dirty.txt").unlink()
+            self.make_idle(wt_pre_sib.resolve())
+            items = worktrees.listing(str(self.repo)) or []
+            pre_item = next(i for i in items if i["path"] == str(wt_pre.resolve()))
+            real_users = worktrees.users
+            calls = 0
+
+            def fail_second_users(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    return None
+                return real_users(*args, **kwargs)
+
+            from spawnfather import procs
+            with mock.patch.object(worktrees, "users", side_effect=fail_second_users):
+                why_unknown = worktrees.refusal(
+                    pre_item, str(self.repo), procs.Table({}), {}, items, idle=DAY,
+                    evidence=worktrees.Evidence(override="force"),
+                )
+            self.assertIsNotNone(why_unknown)
+            assert why_unknown is not None
+            self.assertIn("cannot be told", why_unknown)
 
         # F2: sweep.plist() preserves expanded T3_HOME when set and omits it when unset.
         with mock.patch.dict(os.environ, {"T3_HOME": "~/.custom-t3-home"}, clear=False):

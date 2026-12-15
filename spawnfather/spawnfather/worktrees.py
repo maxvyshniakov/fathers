@@ -526,27 +526,32 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         if split is None:
             return "whether a process works inside it cannot be told"
         found["users"] = split
-        return f"in use by {'; '.join(split[1][:3])}" if split[1] else None
+        if split[1]:
+            return f"in use by {'; '.join(split[1][:3])}"
+        if t3_thread is not None:
+            scopes = [t3_thread.thread_dir]
+            listed_parent = os.path.dirname(listed.rstrip("/"))
+            if listed_parent and listed_parent not in scopes:
+                scopes.append(listed_parent)
+            hits: list[str] = []
+            for scope in scopes:
+                t3_split = users(scope, table, cwds, exclude)
+                if t3_split is None:
+                    return "whether a process works inside the multi-repo T3 thread cannot be told"
+                if t3_split[1]:
+                    return f"in use by {'; '.join(t3_split[1][:3])}"
+                for proc_desc in t3_split[0]:
+                    if proc_desc not in hits:
+                        hits.append(proc_desc)
+            found["t3_hits"] = (hits, [])
+        return None
 
     def in_use() -> str | None:
         split = found.get("users", ([], []))
         return f"in use by {'; '.join(split[0][:3])}" if split[0] else None
 
     def t3_thread_in_use() -> str | None:
-        if t3_thread is None:
-            return None
-        scopes = [t3_thread.thread_dir]
-        listed_parent = os.path.dirname(listed.rstrip("/"))
-        if listed_parent and listed_parent not in scopes:
-            scopes.append(listed_parent)
-        hits: list[str] = []
-        for scope in scopes:
-            split = users(scope, table, cwds, exclude)
-            if split is None:
-                return None
-            for proc_desc in split[0]:
-                if proc_desc not in hits:
-                    hits.append(proc_desc)
+        hits = found.get("t3_hits", ([], []))[0]
         return f"multi-repo T3 thread has process {'; '.join(hits[:3])}" if hits else None
 
     here = os.path.realpath(os.getcwd())
