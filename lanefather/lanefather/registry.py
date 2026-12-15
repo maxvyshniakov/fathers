@@ -69,13 +69,63 @@ def age(entry: dict[str, Any], now: datetime.datetime) -> float:
         return float("inf")
 
 
-def forgotten(entry: dict[str, Any], now: datetime.datetime) -> bool:
-    """A project whose configuration file (or, without one, whose repository) is gone and that no command has seen
-    for 7 days."""
+def _is_temp_entry(entry: dict[str, Any]) -> bool:
+    return any(
+        events.temporary(Path(raw))
+        for raw in (entry.get("state_dir"), entry.get("config"), entry.get("common_dir"))
+        if isinstance(raw, str) and raw
+    )
+
+
+def _overridden_state_dir(entry: dict[str, Any], configured_cache: dict[str, Path | None] | None = None) -> bool:
+    """True when `entry` names a readable config file whose own `state_dir` differs from `entry["state_dir"]`
+    (e.g. a one-off `LANEFATHER_STATE` test override that leaked into the registry)."""
+    configured = entry.get("config")
+    raw_state = entry.get("state_dir")
+    if not isinstance(configured, str) or not isinstance(raw_state, str):
+        return False
+    cfg_path = Path(configured)
+    if not cfg_path.is_file():
+        return False
+    expected: Path | None
+    if configured_cache is not None and configured in configured_cache:
+        expected = configured_cache[configured]
+    else:
+        try:
+            loaded = config.load(cfg_path)
+            expected = Path(os.path.expanduser(loaded.state_dir)).absolute()
+        except Exception:
+            expected = None
+        if configured_cache is not None:
+            configured_cache[configured] = expected
+    if expected is None:
+        return False
+    return Path(raw_state).expanduser().absolute() != expected
+
+
+def forgotten(
+    entry: dict[str, Any],
+    now: datetime.datetime,
+    *,
+    configured_cache: dict[str, Path | None] | None = None,
+) -> bool:
+    """True when a registry entry should be dropped:
+    - immediately if its state dir, config, or repo is in a temporary directory and its target or state dir is gone;
+    - immediately if its state dir is gone and does not match the project's readable config `state_dir`
+      (a leaked `LANEFATHER_STATE` override or migrated temp directory);
+    - after 7 days (`FORGET`) if its config (or repo when unconfigured) or state dir is missing (fathers#313)."""
     configured, common = entry.get("config"), entry.get("common_dir")
-    missing = (not Path(configured).is_file() if isinstance(configured, str)
-               else isinstance(common, str) and not Path(common).is_dir())
-    return missing and age(entry, now) > FORGET
+    raw_state = entry.get("state_dir")
+    missing_target = (not Path(configured).is_file() if isinstance(configured, str)
+                      else isinstance(common, str) and not Path(common).is_dir())
+    missing_state = isinstance(raw_state, str) and not Path(raw_state).is_dir()
+    if not (missing_target or missing_state):
+        return False
+    if _is_temp_entry(entry) and not os.environ.get("LANEFATHER_REGISTRY"):
+        return True
+    if missing_state and _overridden_state_dir(entry, configured_cache):
+        return True
+    return age(entry, now) > FORGET
 
 
 def checkout(project: config.Config) -> tuple[str | None, Path | None]:
@@ -96,17 +146,28 @@ def checkout(project: config.Config) -> tuple[str | None, Path | None]:
     return common, project.path
 
 
+def _state_overridden(project: config.Config, directory: Path) -> bool:
+    """True when the environment overrides `state_dir` to a directory different from `project.state_dir`."""
+    if not project.env("STATE"):
+        return False
+    configured_dir = Path(os.path.expanduser(project.state_dir)).absolute()
+    return directory != configured_dir
+
+
 def note(project: config.Config) -> None:
     """Record or refresh `project` as a command loads it. Never fails or stalls the command: a command outside a
-    Git repository registers nothing, and a registry lock held for more than a second skips the refresh."""
+    Git repository registers nothing, temporary projects and ad-hoc `LANEFATHER_STATE` overrides stay out of the
+    default user registry, and a registry lock held for more than a second skips the refresh (fathers#313)."""
     with contextlib.suppress(Exception):
         directory = state.Store(project).directory.expanduser().absolute()
         registry = path()
-        if events.temporary(directory) and not os.environ.get("LANEFATHER_REGISTRY"):
+        explicit_registry = bool(os.environ.get("LANEFATHER_REGISTRY"))
+        if not explicit_registry and (events.temporary(directory) or _state_overridden(project, directory)):
             return
         now = datetime.datetime.now(datetime.UTC)
         known = read(registry)
-        stale = any(forgotten(entry, now) for entry in known)
+        cfg_cache: dict[str, Path | None] = {}
+        stale = any(forgotten(entry, now, configured_cache=cfg_cache) for entry in known)
         # The common case without a git call: a fresh entry for this state directory and configuration file.
         if project.path is not None and not stale and any(
                 entry["state_dir"] == str(directory) and entry.get("config") == str(project.path)
@@ -114,6 +175,11 @@ def note(project: config.Config) -> None:
             return
         common, configured_path = checkout(project)
         if common is None:
+            return
+        if not explicit_registry and (
+            events.temporary(Path(common))
+            or (configured_path is not None and events.temporary(configured_path))
+        ):
             return
         configured = str(configured_path) if configured_path is not None else None
         key = (str(directory), common)
@@ -126,7 +192,11 @@ def note(project: config.Config) -> None:
         with open(registry.with_name("projects.lock"), "a") as lock:
             if not events.hold(lock, events.LOCK_WAIT):
                 return
-            entries = [entry for entry in read(registry) if identity(entry) != key and not forgotten(entry, now)]
+            lock_cache: dict[str, Path | None] = {}
+            entries = [
+                entry for entry in read(registry)
+                if identity(entry) != key and not forgotten(entry, now, configured_cache=lock_cache)
+            ]
             entries.append({"state_dir": key[0], "common_dir": common, "config": configured, "project": name,
                             "repository": repository(Path(main_checkout(common))),
                             "seen": now.strftime(journal.LEDGER_TIME)})
@@ -159,8 +229,9 @@ def projects(registry: Path | None = None) -> list[tuple[dict[str, Any], Project
     cannot be read). status and done --finished read the registry through this one resolution."""
     now = datetime.datetime.now(datetime.UTC)
     found: list[tuple[dict[str, Any], Project | None, str | None]] = []
+    cfg_cache: dict[str, Path | None] = {}
     for entry in read(registry):
-        if forgotten(entry, now):
+        if forgotten(entry, now, configured_cache=cfg_cache):
             continue
         directory = Path(entry["state_dir"])
         configured = entry.get("config") if isinstance(entry.get("config"), str) else None
