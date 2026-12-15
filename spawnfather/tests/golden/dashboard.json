@@ -77,7 +77,8 @@
       "stop-inside",
       "keep-branch",
       "identity",
-      "t3-thread-guard"
+      "t3-thread-guard",
+      "allow-integration"
      ],
      "v": 1
     },

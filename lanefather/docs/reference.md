@@ -577,7 +577,10 @@ branch ref intact, and it records `worktree_reaped: {"at", "bytes"}` plus a `lan
 `landed-red-smoke`, `landed-kept`, `landed-other`, `lane-active`, `lane-kept`, `dirty`, `unmerged`, `young`,
 `no-own-work`, `ignored-files`, `locked`, `keep-file`, `nested`, `integrate`, `uncollected`, `t3-sibling`,
 `spawnfather`, `symlink`, `other`), `age_seconds`, and `bytes` fields (`v: 1`), and `gc` text ends with a one-line
-summary whenever worktrees have been kept longer than 14 days.
+summary whenever worktrees have been kept longer than 14 days. Long-idle (≥ 7 days), clean, unlocked, upstream-merged
+`integrate/*` worktrees with own work in their `HEAD` reflog are also collected by `lanefather gc` (never `promote`)
+when no planned/active lane or unpushed landed lane references them, the landing lock is free (taken non-blocking), and
+Spawnfather advertises `allow-integration` and `keep-branch`; the `integrate/*` branch ref is always kept (fathers#312).
 
 ### Execution leases after promotion
 

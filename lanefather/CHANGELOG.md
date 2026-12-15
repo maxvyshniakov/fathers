@@ -8,6 +8,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `lanefather gc` now collects long-idle (≥ 7 days) merged `integrate/*` worktrees via
+  `spawnfather reap --worktree --keep-branch --allow-integration` while keeping the `integrate/*` branch ref intact
+  (fathers#312). Eligible only when `HEAD` is in `origin/<promoted>`, clean, unlocked, free of `.keep`, `_own_work` is
+  true, no planned/active lane or unpushed landed lane references it, the landing lock is free (acquired non-blocking),
+  and Spawnfather advertises `allow-integration` and `keep-branch`.
 - `lanefather gc` now reaps worktrees (along with their owned scratch and build directories via
   `spawnfather reap --owner ... --keep-branch`, never `--override`) of unkept `landed` lanes older than 7 days whose
   merge commit, branch tip, and worktree `HEAD` are all in `origin/<promoted>` and that have no running smoke/review or

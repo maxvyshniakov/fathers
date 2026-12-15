@@ -52,6 +52,7 @@ from . import (
     config,
     done,
     journal,
+    landing,
     lifecycle,
     lifetimes,
     postmerge,
@@ -74,6 +75,7 @@ _SECONDS_PER_DAY = 86400
 _BYTES_PER_MIB = 1024 * 1024
 RELEASE_WORKTREE_MAX_AGE_SECONDS = 7 * _SECONDS_PER_DAY
 LANDED_REAP_AGE_SECONDS = 7 * _SECONDS_PER_DAY
+INTEGRATE_IDLE_SECONDS = 7 * _SECONDS_PER_DAY
 STALE_KEPT_AGE_SECONDS = 14 * _SECONDS_PER_DAY
 
 
@@ -194,23 +196,44 @@ class Project:
                     if reason:
                         result.kept.append(self._kept_entry(entry, reason, records))
                         continue
-                    # Read again immediately before removal: don't act on an earlier state snapshot if Git changed.
-                    current = next((w for w in worktree_list(self._root) if w["path"] == path), None)
-                    reason = (
-                        self._keep(current, targets, records, ignore_paths=pruned)
-                        if current
-                        else "worktree disappeared"
-                    )
-                    if reason:
-                        result.kept.append(self._kept_entry(current or entry, reason, records))
-                        continue
-                    assert current is not None
+                    is_integ = (entry.get("branch") or "").startswith("integrate/")
+                    lock_ctx: contextlib.AbstractContextManager[Any]
+                    if is_integ:
+                        common = common_dir(self._root)
+                        if dry_run:
+                            cur_lock = landing.read_landing(Path(common) / "landing.lock")
+                            if cur_lock is not None and not landing.landing_stale(cur_lock):
+                                result.kept.append(self._kept_entry(entry, "landing lock is held", records))
+                                continue
+                            lock_ctx = contextlib.nullcontext()
+                        else:
+                            lock_ctx = landing.landing(common, "lanefather gc", wait=0, store=self._store)
+                    else:
+                        lock_ctx = contextlib.nullcontext()
                     try:
-                        self._remove(current, targets, dry_run, result)
+                        with lock_ctx:
+                            # Read again immediately before removal: don't act on an earlier snapshot if Git changed.
+                            current = next((w for w in worktree_list(self._root) if w["path"] == path), None)
+                            reason = (
+                                self._keep(current, targets, records, ignore_paths=pruned)
+                                if current
+                                else "worktree disappeared"
+                            )
+                            if reason:
+                                result.kept.append(self._kept_entry(current or entry, reason, records))
+                                continue
+                            assert current is not None
+                            self._remove(current, targets, dry_run, result)
                     except Kept as kept:
-                        result.kept.append(self._kept_entry(current, f"Spawnfather keeps it: {kept}", records))
+                        result.kept.append(self._kept_entry(entry, f"Spawnfather keeps it: {kept}", records))
                         continue
-                    except (LaneError, OSError) as error:
+                    except LaneError as error:
+                        if is_integ and "landing lock" in str(error):
+                            result.kept.append(self._kept_entry(entry, "landing lock is held", records))
+                            continue
+                        result.errors.append(f"{path}: {error}")
+                        continue
+                    except OSError as error:
                         result.errors.append(f"{path}: {error}")
                         continue
                     removed.add(path)
@@ -954,6 +977,38 @@ class Project:
             for r in records
         )
 
+    def _integration_blocker(
+        self,
+        path: str,
+        branch: str,
+        records: list[state.Record],
+        upstream_targets: list[str],
+    ) -> str | None:
+        """Return why an `integrate/*` worktree is still needed by a non-done lane, or None (fathers#312)."""
+        for r in records:
+            r_id = str(r.get("id") or "?")
+            r_base = r.get("base")
+            r_integ = r.get("integration")
+            raw_landed: Any = r.get("landed")
+            landed_info = cast(dict[str, Any], raw_landed) if isinstance(raw_landed, dict) else {}
+            landed_integ = landed_info.get("integration")
+            matches = (
+                r_base == branch
+                or (isinstance(r_integ, str) and bool(r_integ) and os.path.realpath(r_integ) == path)
+                or (isinstance(landed_integ, str) and bool(landed_integ) and os.path.realpath(landed_integ) == path)
+            )
+            if not matches:
+                continue
+            if lifecycle.occupying(r):
+                return f"lane {r_id} uses it"
+            if lifecycle.awaiting_done(r):
+                merge = landed_info.get("merge")
+                if not isinstance(merge, str) or not merge or not any(
+                    git_ok(self._root, "merge-base", "--is-ancestor", merge, t) for t in upstream_targets
+                ):
+                    return f"lane {r_id} is not yet upstream"
+        return None
+
     def _keep(
         self,
         entry: dict[str, str],
@@ -967,8 +1022,13 @@ class Project:
             return "the collector is running inside this worktree"
         if not (self._dir_collected(path) or self._branch_collected(branch)):
             return "not a collected worktree: neither [gc] dirs nor [gc] branches names it"
-        if branch in self._settings.promoted or branch.startswith("integrate/"):
+        if branch in self._settings.promoted:
             return f"it has {branch} checked out"
+        is_integration = branch.startswith("integrate/")
+        if is_integration:
+            blocker = self._integration_blocker(path, branch, records, upstream(targets))
+            if blocker:
+                return f"it has {branch} checked out ({blocker})"
         ignored = ignore_paths or set()
         inside = next(
             (w["path"] for w in worktree_list(self._root)
@@ -990,11 +1050,15 @@ class Project:
             return "missing or symbolic-link worktree"
         if Path(path, ".keep").exists():
             return ".keep: " + Path(path, ".keep").read_text(errors="replace").strip()[:120]
+        min_idle = INTEGRATE_IDLE_SECONDS if is_integration else IDLE_SECONDS
         activity = _last_activity(path)
-        if time.time() - activity < IDLE_SECONDS:
-            return f"active {(time.time() - activity) / 3600:.1f} h ago (under 2 h)"
-        session = not (any(fnmatch.fnmatchcase(os.path.basename(path), p) for p in AGENT_DIRS)
-                       or any(fnmatch.fnmatchcase(branch, p) for p in AGENT_BRANCHES))
+        if time.time() - activity < min_idle:
+            window = f"{min_idle // _SECONDS_PER_DAY} d" if is_integration else f"{min_idle // 3600} h"
+            return f"active {(time.time() - activity) / 3600:.1f} h ago (under {window})"
+        session = is_integration or not (
+            any(fnmatch.fnmatchcase(os.path.basename(path), p) for p in AGENT_DIRS)
+            or any(fnmatch.fnmatchcase(branch, p) for p in AGENT_BRANCHES)
+        )
         if session:
             if not any(git_ok(path, "merge-base", "--is-ancestor", "HEAD", t) for t in upstream(targets)):
                 return f"HEAD is not merged into {' or '.join(f'origin/{b}' for b in self._settings.promoted)}"
@@ -1002,7 +1066,7 @@ class Project:
             return "HEAD is not merged"
         if git(path, "--no-optional-locks", "status", "--porcelain"):
             return "uncommitted or untracked changes"
-        if session and not self._settings.gc_collect_uncommitted_sessions and not _own_work(path):
+        if session and (is_integration or not self._settings.gc_collect_uncommitted_sessions) and not _own_work(path):
             return ("no commit of its own: the session may still be open "
                     "([gc] collect_uncommitted_sessions = true collects it)")
         if session:
@@ -1025,6 +1089,8 @@ class Project:
                 return sib_reason
         if self._spawnfather is None:
             return f"{lifetimes.INSTALL_HINT}; worktree use is unknown"
+        if is_integration and not self._spawnfather.supports_reap("allow-integration"):
+            return f"{lifetimes.INSTALL_HINT}; older Spawnfather refuses integrate/* worktrees"
         if t3_thread is not None and not self._spawnfather.supports_reap("t3-thread-guard"):
             return f"{lifetimes.INSTALL_HINT}; older Spawnfather lacks the multi-repo T3 thread process guard"
         if branch and not self._branch_collected(branch) and not self._spawnfather.supports_reap("keep-branch"):
@@ -1069,19 +1135,27 @@ class Project:
     def _remove(self, entry: dict[str, str], targets: list[str], dry_run: bool, result: Result) -> None:
         """Spawnfather's guarded removal (or its dry run) of one candidate _keep let through; what it keeps is kept,
         with its reason."""
-        del targets
         path = entry["path"]
         assert self._spawnfather is not None and self._proof is not None
         size = worktrees.size(path)
         branch = entry.get("branch")
+        proof = self._proof
+        if branch and branch.startswith("integrate/"):
+            proof = lifetimes.Evidence(
+                bases=tuple(upstream(targets)),
+                disposable=self._settings.gc_disposable,
+                stop_inside=lifetimes.stop_inside(self._settings),
+                keep_branch=True,
+                allow_integration=True,
+            )
         watch_branch = bool(
             branch
             and not dry_run
-            and not self._proof.keep_branch
+            and not proof.keep_branch
             and self._branch_collected(branch)
             and git_ok(self._root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
         )
-        reaped = self._spawnfather.remove_worktree(path, self._proof, dry_run=dry_run, reason="lanefather gc")
+        reaped = self._spawnfather.remove_worktree(path, proof, dry_run=dry_run, reason="lanefather gc")
         if reaped.kept:
             raise Kept("; ".join(k.removeprefix(f"{path}: ").removeprefix("kept: ") for k in reaped.kept))
         left = reaped.stopped

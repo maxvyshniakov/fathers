@@ -1192,6 +1192,31 @@ class SweepTests(WorktreeCase):
             parsed_unset = plistlib.loads(sweep.plist(["spawnfather", "sweep"], 3600, self.tmp).encode())
             self.assertNotIn("T3_HOME", parsed_unset["EnvironmentVariables"])
 
+    def test_allow_integration_flag_works_only_for_reap_worktree_and_sweep_spares_integrate(self) -> None:
+        integ = self.worktree("integrate-old", "integrate/old-wave")
+        self.make_idle(integ)
+
+        # 1. Sweep NEVER removes an integrate/* worktree, even when clean, merged, and idle.
+        report = self.run_sweep(dry_run=False)
+        self.assertEqual([], [r for r in report["worktrees"]["removed"] if r["id"] == str(integ)])
+        self.assertTrue(integ.is_dir())
+
+        # 2. reap --worktree without --allow-integration refuses (even with --override).
+        refused = self.cli("reap", "--worktree", str(integ), "--override", "try", "--json")
+        self.assertNotEqual(0, refused.returncode)
+        self.assertTrue(integ.is_dir())
+
+        # 3. --allow-integration with --owner is refused with exit 2 (Usage).
+        bad_usage = self.cli("reap", "--owner", "lane:x/a", "--allow-integration", "--json")
+        self.assertEqual(2, bad_usage.returncode)
+        self.assertIn("--worktree only", bad_usage.stderr)
+
+        # 4. reap --worktree --allow-integration removes the integrate/* worktree while keeping its branch ref!
+        ok = self.cli("reap", "--worktree", str(integ), "--allow-integration", "--json")
+        self.assertEqual(0, ok.returncode, ok.stderr + ok.stdout)
+        self.assertFalse(integ.exists())
+        self.assertIn("integrate/old-wave", self.branches(), "integrate/* branch ref must never be deleted")
+
 
 if __name__ == "__main__":
     unittest.main()

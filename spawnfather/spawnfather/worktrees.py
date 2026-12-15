@@ -11,7 +11,8 @@ command). The guards come in two tiers. Integrity guards are never lifted:
   repository replaced at the same path owns nothing of the old one);
 - not the main worktree, not bare, not missing or a symbolic link (as git lists it);
 - spawnfather itself is not running inside it;
-- not dev, main, master or an integrate/* branch checked out;
+- not dev, main, master or (unless `--allow-integration` is passed to `reap --worktree`) an integrate/* branch
+  checked out;
 - no other worktree and no Git repository inside it, and no submodule in its index (`git worktree remove` refuses
   those without --force, which would lose their work);
 - the process table and the working directories can be read, and no process of this user's has a working directory
@@ -92,11 +93,12 @@ class Evidence:
     event."""
 
     def __init__(self, bases: Sequence[str] = (), disposable: Sequence[str] = (), override: str | None = None,
-                 keep_branch: bool = False):
+                 keep_branch: bool = False, allow_integration: bool = False):
         self.bases = tuple(str(b) for b in bases if b)
         self.disposable = tuple(str(d) for d in disposable if d)
         self.override = override or None
         self.keep_branch = bool(keep_branch)
+        self.allow_integration = bool(allow_integration)
         self.lifted: list[str] = []
 
     @classmethod
@@ -106,11 +108,12 @@ class Evidence:
         data = as_dict(given)
         return cls([str(b) for b in as_list(data.get("bases"))], [str(d) for d in as_list(data.get("disposable"))],
                    str(data["override"]) if data.get("override") else None,
-                   data.get("keep_branch") is True)
+                   data.get("keep_branch") is True,
+                   data.get("allow_integration") is True)
 
     def as_dict(self) -> dict[str, Any]:
         return {"bases": list(self.bases), "disposable": list(self.disposable), "override": self.override,
-                "keep_branch": self.keep_branch}
+                "keep_branch": self.keep_branch, "allow_integration": self.allow_integration}
 
 
 NONE = Evidence()
@@ -561,7 +564,8 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
          or os.path.islink(path) or not os.path.isdir(path) else None),
         (False, lock),
         (True, lambda: "spawnfather runs inside it" if here == path or here.startswith(path + "/") else None),
-        (True, lambda: f"it has {branch} checked out" if branch in PROTECTED or branch.startswith("integrate/")
+        (True, lambda: f"it has {branch} checked out"
+         if branch in PROTECTED or (branch.startswith("integrate/") and not evidence.allow_integration)
          else None),
         (False, lambda: keep_file(path)),
         (False, lambda: lanes.holds(path) if lanes is not None else None),

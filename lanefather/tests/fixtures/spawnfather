@@ -180,6 +180,8 @@ def main(args):
                 reap_caps.insert(-1, "keep-branch")
             if not os.environ.get("FAKE_SPAWNFATHER_NO_T3_THREAD_GUARD"):
                 reap_caps.append("t3-thread-guard")
+            if not os.environ.get("FAKE_SPAWNFATHER_NO_ALLOW_INTEGRATION"):
+                reap_caps.append("allow-integration")
             found["lifetimes"] = {"v": 1, "owners": ["lane"], "kinds": ["worktree", "dir"], "reap": reap_caps}
         print(json.dumps(found))
         return 0
@@ -233,6 +235,13 @@ def main(args):
         keep_branch = "--keep-branch" in args
         if keep_branch and os.environ.get("FAKE_SPAWNFATHER_NO_KEEP_BRANCH"):
             print("spawnfather: reap: unrecognized arguments: --keep-branch", file=sys.stderr)
+            return 2
+        allow_integration = "--allow-integration" in args
+        if allow_integration and os.environ.get("FAKE_SPAWNFATHER_NO_ALLOW_INTEGRATION"):
+            print("spawnfather: reap: unrecognized arguments: --allow-integration", file=sys.stderr)
+            return 2
+        if allow_integration and not option(args, "--worktree"):
+            print("spawnfather: reap: --allow-integration goes with --worktree only", file=sys.stderr)
             return 2
         bases = option(args, "--base", many=True)
         if option(args, "--worktree"):

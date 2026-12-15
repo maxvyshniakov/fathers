@@ -72,6 +72,7 @@ class Evidence:
     override: str | None = None
     stop_inside: bool = False
     keep_branch: bool = False
+    allow_integration: bool = False
 
     def words(self) -> list[str]:
         found = [word for base in self.bases if base for word in ("--base", base)]
@@ -82,6 +83,8 @@ class Evidence:
             found.append("--stop-inside")
         if self.keep_branch:
             found.append("--keep-branch")
+        if self.allow_integration:
+            found.append("--allow-integration")
         return found
 
 

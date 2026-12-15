@@ -1579,3 +1579,98 @@ class StaleLandedAndSurfacingGcTests(GcCase):
         self.assertIn("2 worktrees kept over 14 days", text)
         self.assertIn("1 dirty", text)
         self.assertIn("1 landed-unreviewed", text)
+
+    def test_gc_collects_long_idle_merged_integrate_worktree_and_smoke_rerun_works_after(self) -> None:
+        from lanefather import landing
+
+        def _make_integ(name: str, branch: str, *, own_commit: bool = True, publish: bool = True, days: int = 10) -> Path:
+            wt = self.repo / ".claude" / "worktrees" / name
+            self.git(self.repo, "worktree", "add", "-q", "-b", branch, str(wt), "integrate/q")
+            if own_commit:
+                self.commit(wt, {f"lib/{name}.txt": f"{name}\n"}, f"work {name}")
+            if publish:
+                self.publish(wt)
+            ts = time.time() - days * 86400
+            gitdir = Path(self.git(wt, "rev-parse", "--absolute-git-dir"))
+            for p in (wt, gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"):
+                if p.exists():
+                    os.utime(p, (ts, ts))
+            return wt
+
+        wt_ready = _make_integ("integrate-ready", "integrate/ready", own_commit=True, publish=True, days=10)
+        wt_young = _make_integ("integrate-young", "integrate/young", own_commit=True, publish=True, days=2)
+        wt_fresh = _make_integ("integrate-no-work", "integrate/no-work", own_commit=False, publish=True, days=10)
+        wt_local = _make_integ("integrate-local", "integrate/local", own_commit=True, publish=False, days=10)
+        wt_active_blk = _make_integ("integrate-active-blk", "integrate/active-blk", own_commit=True, publish=True, days=10)
+        wt_unpushed_blk = _make_integ("integrate-unpushed-blk", "integrate/unpushed-blk", own_commit=True, publish=True, days=10)
+
+        # Active lane referencing integrate/active-blk blocks it.
+        self.lane("start", "blk-act", "--ticket", "404", "--base", "integrate/active-blk", "--claims", "docs/a.txt")
+
+        # Landed lane whose merge is NOT yet upstream blocks integrate/unpushed-blk.
+        wt_u = Path(self.created("blk-unp", "docs/u.txt"))
+        u_tip = self.commit(wt_u, {"docs/u.txt": "u\n"}, "u")
+        u_prev = self.git(wt_unpushed_blk, "rev-parse", "HEAD")
+        self.git(wt_unpushed_blk, "merge", "-q", "--no-ff", "-m", "Merge u", "lane/blk-unp")
+        u_merge = self.git(wt_unpushed_blk, "rev-parse", "HEAD")
+        ts_old = time.time() - 10 * 86400
+        u_gd = Path(self.git(wt_unpushed_blk, "rev-parse", "--absolute-git-dir"))
+        for p in (wt_unpushed_blk, u_gd / "HEAD", u_gd / "index", u_gd / "logs" / "HEAD"):
+            if p.exists():
+                os.utime(p, (ts_old, ts_old))
+        rec_u = json.loads((self.state / "blk-unp.json").read_text())
+        rec_u["status"] = "landed"
+        rec_u["landed"] = {
+            "at": "2026-11-01T00:00:00Z", "tip": u_tip, "previous": u_prev,
+            "merge": u_merge, "integration": str(wt_unpushed_blk.resolve()),
+        }
+        (self.state / "blk-unp.json").write_text(json.dumps(rec_u, indent=2) + "\n")
+
+        # Landed lane whose merge IS already upstream on integrate/ready does NOT block wt_ready!
+        wt_ok_land = Path(self.created("ok-land", "docs/ok.txt"))
+        ok_tip = self.commit(wt_ok_land, {"docs/ok.txt": "ok\n"}, "ok")
+        ok_prev = self.git(wt_ready, "rev-parse", "HEAD")
+        self.git(wt_ready, "merge", "-q", "--no-ff", "-m", "Merge ok", "lane/ok-land")
+        ok_merge = self.git(wt_ready, "rev-parse", "HEAD")
+        self.publish(wt_ready)
+        r_gd = Path(self.git(wt_ready, "rev-parse", "--absolute-git-dir"))
+        for p in (wt_ready, r_gd / "HEAD", r_gd / "index", r_gd / "logs" / "HEAD"):
+            if p.exists():
+                os.utime(p, (ts_old, ts_old))
+        rec_ok = json.loads((self.state / "ok-land.json").read_text())
+        rec_ok["status"] = "landed"
+        rec_ok["landed"] = {
+            "at": "2026-12-13T00:00:00Z", "tip": ok_tip, "previous": ok_prev,
+            "merge": ok_merge, "integration": str(wt_ready.resolve()),
+        }
+        rec_ok["post_merge"] = {"status": "red", "merge": ok_merge}
+        (self.state / "ok-land.json").write_text(json.dumps(rec_ok, indent=2) + "\n")
+
+        # 1. Without allow-integration capability, wt_ready is kept.
+        self.env["FAKE_SPAWNFATHER_NO_ALLOW_INTEGRATION"] = "1"
+        try:
+            rep_no_cap = self.collect("--dry-run")
+        finally:
+            self.env.pop("FAKE_SPAWNFATHER_NO_ALLOW_INTEGRATION", None)
+        self.assertNotIn(str(wt_ready.resolve()), {r["path"] for r in rep_no_cap["removed"]})
+
+        # 2. While landing lock is held, wt_ready is skipped cleanly (no error).
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        with landing.landing(common, "test-holder", wait=0):
+            rep_locked = self.collect()
+        self.assertEqual(rep_locked["errors"], [], rep_locked)
+        self.assertTrue(wt_ready.is_dir())
+        kept_locked = next(k for k in rep_locked["kept"] if k["path"] == str(wt_ready.resolve()))
+        self.assertIn("landing lock is held", kept_locked["reason"])
+
+        # 3. With lock free, live gc removes ONLY wt_ready, preserves branch integrate/ready, and spares all others.
+        report = self.collect()
+        self.assertEqual(report["errors"], [], report)
+        self.assertIn(str(wt_ready.resolve()), {r["path"] for r in report["removed"] if r["kind"] == "worktree"})
+        self.assertFalse(wt_ready.exists())
+        self.assertIn("integrate/ready", self.branches(), "integrate/* branch ref must be preserved")
+        for spared in (wt_young, wt_fresh, wt_local, wt_active_blk, wt_unpushed_blk):
+            self.assertTrue(spared.is_dir(), f"{spared} should have been spared")
+
+        # 4. Smoke rerun on ok-land still succeeds after its old integration worktree was collected!
+        self.lane("smoke", "ok-land", "--rerun")

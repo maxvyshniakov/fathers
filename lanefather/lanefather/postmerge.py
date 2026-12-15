@@ -18,10 +18,10 @@ from typing import Any, Literal, cast
 
 from fathers_common import proc
 
-from . import events, journal, lifecycle, receipts, review_record, state
+from . import config, events, journal, lifecycle, receipts, review_record, state
 from . import results as result_store
 from .errors import LaneError
-from .gitops import git, git_ok
+from .gitops import git, git_ok, main_checkout
 from .state import Record
 
 Receipt = dict[str, Any]
@@ -575,6 +575,33 @@ def gate_platform(gate: Receipt, path: Any, *, store: state.Store) -> str | None
         return None
     found = [e for e in _tree_entries(store, tree) if e.get("full") and e.get("receipt") == str(path)]
     return str(found[-1]["platform"]) if found and found[-1].get("platform") else None
+
+
+def fallback_integration_checkout(
+    record: Record,
+    project: config.Config,
+    merge: str,
+) -> tuple[str, str, str] | None:
+    """When a landed lane's integration worktree was collected (fathers#312), resolve `(checkout_dir, tip_sha, onto)`
+    from the main checkout using the lane's base branch or a promoted ref that holds `merge`."""
+    common = record.get("common_dir")
+    if not isinstance(common, str) or not common or not os.path.isdir(common):
+        return None
+    main = main_checkout(common)
+    if not os.path.isdir(main):
+        return None
+    candidates: list[tuple[str, str]] = []
+    base = record.get("base")
+    if isinstance(base, str) and base:
+        candidates.append((f"refs/heads/{base}", base))
+    for branch in project.promoted:
+        candidates.append((f"refs/remotes/origin/{branch}", f"origin/{branch}"))
+        candidates.append((f"refs/heads/{branch}", branch))
+    for ref, label in candidates:
+        sha = git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+        if sha and git_ok(main, "merge-base", "--is-ancestor", merge, sha):
+            return main, sha, label
+    return None
 
 
 def _crashed_green_recheck(
@@ -1134,13 +1161,17 @@ class PostMergeRecord:
         selected, suites = ran(red)
         if not suites:
             raise LaneError(f"recheck refused: the red smoke {post_path} names no suites")
+        merge = str(red["merge"])
         integration = integration_of(record)
         if integration is None:
-            raise LaneError(f"recheck refused: lane {lane_id}'s integration worktree is gone")
-        merge = str(red["merge"])
-        tip = git(integration, "rev-parse", "HEAD")
-        if not git_ok(integration, "merge-base", "--is-ancestor", merge, tip):
-            raise LaneError(f"recheck refused: the integration tip {tip[:10]} does not hold the merge {merge[:10]}")
+            fallback = fallback_integration_checkout(record, store.project, merge)
+            if fallback is None:
+                raise LaneError(f"recheck refused: lane {lane_id}'s integration worktree is gone")
+            integration, tip, _ = fallback
+        else:
+            tip = git(integration, "rev-parse", "HEAD")
+            if not git_ok(integration, "merge-base", "--is-ancestor", merge, tip):
+                raise LaneError(f"recheck refused: the integration tip {tip[:10]} does not hold the merge {merge[:10]}")
         crashed = _crashed_green_recheck(record, store, integration, red, head=tip)
         recovered = (
             RecoveredRecheck(path=crashed[0], sha=str(crashed[1].get("sha") or tip), cleared_by=crashed[2])

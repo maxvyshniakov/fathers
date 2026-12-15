@@ -820,8 +820,14 @@ def _rerun_unrecorded_smoke(store: state.Store, record: state.Record, slots: int
     if not merge_sha:
         raise LaneError(f"smoke --rerun refused: lane {lane_id} has no recorded merge commit")
     integration = postmerge.integration_of(record)
+    onto = ""
     if integration is None:
-        raise LaneError(f"smoke --rerun refused: lane {lane_id}'s integration worktree is gone")
+        fallback = postmerge.fallback_integration_checkout(record, store.project, merge_sha)
+        if fallback is None:
+            raise LaneError(f"smoke --rerun refused: lane {lane_id}'s integration worktree is gone")
+        integration, _, onto = fallback
+    else:
+        onto = current_branch(integration)
     raw_prev = landed_info.get("previous")
     previous = raw_prev if isinstance(raw_prev, str) and raw_prev else git(
         integration, "rev-parse", "--verify", "--quiet", f"{merge_sha}^1", check=False,
@@ -833,7 +839,7 @@ def _rerun_unrecorded_smoke(store: state.Store, record: state.Record, slots: int
         merge=merge_sha,
         previous=previous,
         integration=integration,
-        onto=current_branch(integration),
+        onto=onto,
         keep=lifecycle.kept(record),
         receipt=receipts.read(store, lane_id, record=record),
     )

@@ -6,6 +6,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `spawnfather reap --worktree` now accepts `--allow-integration` (advertised as `"allow-integration"` under
+  `lifetimes.reap` in `capabilities --json`), lifting only the checked-out `integrate/*` integrity guard for an
+  explicit `--worktree` reap while keeping the `integrate/*` branch ref intact (fathers#312). `spawnfather sweep`
+  never uses `--allow-integration`, and `--allow-integration` is refused with any selector other than `--worktree`.
 - `list --json` and `status --json` rows now include `started` (leader UTC epoch seconds, or `null` for `starting` /
   `resource` entries), `group` (whether the entry owns its process group), and `daemons` (`[{"pid", "started"}]` for
   verified detached `agent-browser` daemons, including `.pid`-backed daemons discovered in memory via cached session

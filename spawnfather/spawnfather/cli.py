@@ -217,6 +217,8 @@ def parser() -> Parser:
                         "an agent session's or anything below a live one)")
     p.add_argument("--keep-branch", action="store_true",
                    help="worktrees: remove the worktree without deleting its branch")
+    p.add_argument("--allow-integration", action="store_true",
+                   help="with --worktree: allow removing a merged integrate/* worktree (keeps the branch ref)")
     p.add_argument("--pid", type=int, help="the entry holding this pid; with --force an unowned pid sweep listed; "
                                            "with --started and --cmd an unowned pid by its identity")
     p.add_argument("--started", type=float, metavar="EPOCH",
@@ -485,14 +487,20 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
     if args.agent and not args.owner:
         raise Usage("--agent goes with --owner SESSION")
     lane_owner = _owner.is_lane_owner(args.owner)
-    folders = bool(args.base or args.disposable or args.override or args.stop_inside or args.keep_branch)
+    if args.allow_integration and not args.worktree:
+        raise Usage("--allow-integration goes with --worktree only")
+    folders = bool(
+        args.base or args.disposable or args.override or args.stop_inside or args.keep_branch
+        or args.allow_integration
+    )
     if folders and not (args.id or lane_owner or args.worktree):
         raise Usage("--base, --disposable, --override, --stop-inside and --keep-branch go with --id, "
                     "--owner lane:... or --worktree")
     if args.override is not None and not args.override.strip():
         raise Usage("--override needs a reason")
     evidence = {"bases": args.base, "disposable": args.disposable, "override": args.override,
-                "keep_branch": bool(args.keep_branch)} if folders else None
+                "keep_branch": bool(args.keep_branch),
+                "allow_integration": bool(args.allow_integration)} if folders else None
     if args.worktree:
         if args.expired or args.force or args.lifecycle is not None or args.if_owner_dead:
             raise Usage("--worktree takes no --expired, --force or --lifecycle")
