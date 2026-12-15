@@ -1601,10 +1601,35 @@ class StaleLandedAndSurfacingGcTests(GcCase):
         wt_young = _make_integ("integrate-young", "integrate/young", own_commit=True, publish=True, days=2)
         wt_fresh = _make_integ("integrate-no-work", "integrate/no-work", own_commit=False, publish=True, days=10)
         wt_local = _make_integ("integrate-local", "integrate/local", own_commit=True, publish=False, days=10)
+        wt_dirty = _make_integ("integrate-dirty", "integrate/dirty", own_commit=True, publish=True, days=10)
+        (wt_dirty / "wip.txt").write_text("dirty\n")
+        wt_locked = _make_integ("integrate-locked", "integrate/locked", own_commit=True, publish=True, days=10)
+        self.git(self.repo, "worktree", "lock", str(wt_locked))
+        wt_keep = _make_integ("integrate-keep", "integrate/keep", own_commit=True, publish=True, days=10)
+        (wt_keep / ".keep").write_text("hold\n")
+        ts_old = time.time() - 10 * 86400
+        for wt_mut in (wt_dirty, wt_locked, wt_keep):
+            gd_m = Path(self.git(wt_mut, "rev-parse", "--absolute-git-dir"))
+            for p in (wt_mut, wt_mut / "wip.txt", wt_mut / ".keep", gd_m / "HEAD", gd_m / "index", gd_m / "logs" / "HEAD"):
+                if p.exists():
+                    os.utime(p, (ts_old, ts_old))
+        wt_planned_blk = _make_integ("integrate-planned-blk", "integrate/planned-blk", own_commit=True, publish=True, days=10)
         wt_active_blk = _make_integ("integrate-active-blk", "integrate/active-blk", own_commit=True, publish=True, days=10)
         wt_unpushed_blk = _make_integ("integrate-unpushed-blk", "integrate/unpushed-blk", own_commit=True, publish=True, days=10)
 
-        # Active lane referencing integrate/active-blk blocks it.
+        # Even with collect_uncommitted_sessions = true, integrate/* still requires own work.
+        # Also verify after_remove runs AFTER landing.lock is released (Finding 6).
+        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        lock_file = Path(common) / "landing.lock"
+        hook_check = self.tmp / "hook-lock-state.txt"
+        self.configure(
+            "collect_uncommitted_sessions = true\n"
+            f'after_remove = ["python3", "-c", "import pathlib; '
+            f'pathlib.Path({str(hook_check)!r}).write_text(str(pathlib.Path({str(lock_file)!r}).exists()))"]\n'
+        )
+
+        # Planned and active lanes referencing integrate/* block them with code="integrate".
+        self.lane("start", "blk-plan", "--no-worktree", "--ticket", "403", "--base", "integrate/planned-blk", "--claims", "docs/p.txt")
         self.lane("start", "blk-act", "--ticket", "404", "--base", "integrate/active-blk", "--claims", "docs/a.txt")
 
         # Landed lane whose merge is NOT yet upstream blocks integrate/unpushed-blk.
@@ -1638,6 +1663,7 @@ class StaleLandedAndSurfacingGcTests(GcCase):
             if p.exists():
                 os.utime(p, (ts_old, ts_old))
         rec_ok = json.loads((self.state / "ok-land.json").read_text())
+        rec_ok["base"] = "integrate/ready"
         rec_ok["status"] = "landed"
         rec_ok["landed"] = {
             "at": "2026-12-13T00:00:00Z", "tip": ok_tip, "previous": ok_prev,
@@ -1654,23 +1680,163 @@ class StaleLandedAndSurfacingGcTests(GcCase):
             self.env.pop("FAKE_SPAWNFATHER_NO_ALLOW_INTEGRATION", None)
         self.assertNotIn(str(wt_ready.resolve()), {r["path"] for r in rep_no_cap["removed"]})
 
-        # 2. While landing lock is held, wt_ready is skipped cleanly (no error).
-        common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        # 2. While landing lock is held, both --dry-run and live gc skip wt_ready cleanly (no error).
         with landing.landing(common, "test-holder", wait=0):
+            rep_locked_dry = self.collect("--dry-run")
             rep_locked = self.collect()
-        self.assertEqual(rep_locked["errors"], [], rep_locked)
+        for rep_l in (rep_locked_dry, rep_locked):
+            self.assertEqual(rep_l["errors"], [], rep_l)
+            kept_l = next(k for k in rep_l["kept"] if k["path"] == str(wt_ready.resolve()))
+            self.assertIn("landing lock is held", kept_l["reason"])
         self.assertTrue(wt_ready.is_dir())
-        kept_locked = next(k for k in rep_locked["kept"] if k["path"] == str(wt_ready.resolve()))
-        self.assertIn("landing lock is held", kept_locked["reason"])
 
-        # 3. With lock free, live gc removes ONLY wt_ready, preserves branch integrate/ready, and spares all others.
+        # 3. With lock free, live gc removes ONLY wt_ready, releases landing.lock before after_remove,
+        # preserves branch integrate/ready, and spares all others with documented codes.
         report = self.collect()
         self.assertEqual(report["errors"], [], report)
         self.assertIn(str(wt_ready.resolve()), {r["path"] for r in report["removed"] if r["kind"] == "worktree"})
         self.assertFalse(wt_ready.exists())
+        self.assertEqual(hook_check.read_text(), "False", "after_remove hook must run after landing.lock is released")
         self.assertIn("integrate/ready", self.branches(), "integrate/* branch ref must be preserved")
-        for spared in (wt_young, wt_fresh, wt_local, wt_active_blk, wt_unpushed_blk):
+        kept_by_path = {k["path"]: k for k in report["kept"]}
+        self.assertEqual(kept_by_path[str(wt_dirty.resolve())]["code"], "dirty")
+        self.assertEqual(kept_by_path[str(wt_locked.resolve())]["code"], "locked")
+        self.assertEqual(kept_by_path[str(wt_keep.resolve())]["code"], "keep-file")
+        self.assertEqual(kept_by_path[str(wt_fresh.resolve())]["code"], "no-own-work")
+        for blk_wt in (wt_planned_blk, wt_active_blk, wt_unpushed_blk):
+            self.assertEqual(kept_by_path[str(blk_wt.resolve())]["code"], "integrate", kept_by_path[str(blk_wt.resolve())])
+        for spared in (
+            wt_young, wt_fresh, wt_local, wt_dirty, wt_locked, wt_keep,
+            wt_planned_blk, wt_active_blk, wt_unpushed_blk,
+        ):
             self.assertTrue(spared.is_dir(), f"{spared} should have been spared")
 
-        # 4. Smoke rerun on ok-land still succeeds after its old integration worktree was collected!
-        self.lane("smoke", "ok-land", "--rerun")
+        # 4. Smoke rerun on ok-land still succeeds and reports integrate/ready (not main)!
+        rerun_out = self.lane("smoke", "ok-land", "--rerun")
+        self.assertIn("on integrate/ready", rerun_out)
+        self.assertNotIn("on main", rerun_out)
+
+    def test_gc_collected_integrate_worktree_preserves_clearing_recheck_red_smoke_and_done(self) -> None:
+        from lanefather import results as result_store
+
+        # Prepare an integrate/post worktree with two landed lanes (first red, second later on same integration).
+        wt_int = self.repo / ".claude" / "worktrees" / "integrate-post"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "integrate/post", str(wt_int), "integrate/q")
+        self.commit(wt_int, {"lib/init-post.txt": "init\n"}, "init post")
+
+        wt_a = Path(self.created("post-a", "lib/a.txt"))
+        a_tip = self.commit(wt_a, {"lib/a.txt": "a\n"}, "a")
+        a_prev = self.git(wt_int, "rev-parse", "HEAD")
+        self.git(wt_int, "merge", "-q", "--no-ff", "-m", "Merge a", "lane/post-a")
+        a_merge = self.git(wt_int, "rev-parse", "HEAD")
+        a_tree = self.git(wt_int, "rev-parse", "HEAD^{tree}")
+
+        wt_b = Path(self.created("post-b", "lib/b.txt"))
+        b_tip = self.commit(wt_b, {"lib/b.txt": "b\n"}, "b")
+        b_prev = self.git(wt_int, "rev-parse", "HEAD")
+        self.git(wt_int, "merge", "-q", "--no-ff", "-m", "Merge b", "lane/post-b")
+        b_merge = self.git(wt_int, "rev-parse", "HEAD")
+        b_tree = self.git(wt_int, "rev-parse", "HEAD^{tree}")
+
+        # Push integrate/post to origin/main, but leave local main behind to also test _commit_holding_bases!
+        old_main = self.git(self.repo, "rev-parse", "main")
+        self.publish(wt_int)
+        self.git(self.repo, "reset", "--hard", "-q", old_main)
+        int_real = str(wt_int.resolve())
+        ts_old = time.time() - 10 * 86400
+        gd = Path(self.git(wt_int, "rev-parse", "--absolute-git-dir"))
+        for p in (wt_int, gd / "HEAD", gd / "index", gd / "logs" / "HEAD"):
+            if p.exists():
+                os.utime(p, (ts_old, ts_old))
+
+        host_plat = result_store.host_platform()
+        for lid, tip, prev, msha in (("post-a", a_tip, a_prev, a_merge), ("post-b", b_tip, b_prev, b_merge)):
+            rec = json.loads((self.state / f"{lid}.json").read_text())
+            rec["base"] = "integrate/post"
+            rec["status"] = "landed"
+            rec["landed"] = {
+                "at": "2026-12-13T00:00:00Z", "tip": tip, "previous": prev,
+                "merge": msha, "integration": int_real,
+            }
+            (self.state / f"{lid}.json").write_text(json.dumps(rec, indent=2) + "\n")
+
+        # Mark post-a red with a real post-merge receipt naming suite "lib".
+        rec_a = json.loads((self.state / "post-a.json").read_text())
+        rec_b = json.loads((self.state / "post-b.json").read_text())
+        red_receipt = {
+            "version": 1, "lane": "post-a", "lane_created": rec_a["created"],
+            "merge": a_merge, "base": a_prev, "tree": a_tree,
+            "platform": host_plat, "suites": ["lib"], "checks": None, "status": "red",
+            "results": [{"suite": "lib", "status": "failed", "failed_checks": ["lib-check"]}],
+            "finished": "2026-12-13T00:05:00Z",
+        }
+        (self.state / "post-a.post-merge.json").write_text(json.dumps(red_receipt, indent=2) + "\n")
+        rec_a["post_merge"] = {"status": "red", "merge": a_merge, "receipt": str(self.state / "post-a.post-merge.json")}
+        (self.state / "post-a.json").write_text(json.dumps(rec_a, indent=2) + "\n")
+
+        # Collect wt_int via gc.
+        rep = self.collect()
+        self.assertEqual(rep["errors"], [], rep)
+        self.assertFalse(wt_int.exists())
+
+        # 1. Clearing by a later green batch gate works after wt_int is gone.
+        gate_path = self.state / "later.gate.json"
+        gate_path.write_text(json.dumps({
+            "version": 1, "kind": "gate", "full": True, "sha": b_merge, "tree": b_tree,
+            "platform": host_plat, "status": "green", "finished": "2026-12-13T00:10:00Z",
+        }))
+        smoke_gate = json.loads(self.lane("smoke", "post-a", "--json"))
+        self.assertEqual(smoke_gate["phase"], "cleared", smoke_gate)
+        self.assertEqual(smoke_gate["cleared_by"]["kind"], "gate", smoke_gate)
+        gate_path.unlink()
+
+        # 2. Clearing by a later green post-merge smoke of post-b on the same collected integration works too.
+        b_pm_path = self.state / "post-b.post-merge.json"
+        b_pm_path.write_text(json.dumps({
+            "version": 1, "lane": "post-b", "lane_created": rec_b["created"],
+            "merge": b_merge, "base": b_prev, "tree": b_tree,
+            "platform": host_plat, "suites": ["lib"], "checks": None, "status": "green",
+            "results": [{"suite": "lib", "status": "passed"}],
+            "finished": "2026-12-13T00:12:00Z",
+        }))
+        smoke_later = json.loads(self.lane("smoke", "post-a", "--json"))
+        self.assertEqual(smoke_later["phase"], "cleared", smoke_later)
+        self.assertEqual(smoke_later["cleared_by"]["kind"], "post-merge", smoke_later)
+        self.assertEqual(smoke_later["cleared_by"]["lane"], "post-b", smoke_later)
+        b_pm_path.unlink()
+
+        # 3. Red smoke --rerun on post-a (with no red receipt so it takes _rerun_unrecorded_smoke) prints
+        # integrate/post moved-on tip AND attributes the failure to post-a (not "no recorded lane")!
+        (self.state / "post-a.receipt.json").write_text(json.dumps({
+            "version": 1, "lane": "post-a", "lane_created": rec_a["created"],
+            "tip": a_tip, "tree": a_tree,
+            "suites": ["lib"], "results": [{"suite": "lib", "status": "passed"}],
+            "status": "green", "finished": "2026-12-13T00:01:00Z",
+        }))
+        (self.state / "post-a.post-merge.json").unlink()
+        rec_a["post_merge"] = {"status": "killed", "merge": a_merge}
+        (self.state / "post-a.json").write_text(json.dumps(rec_a, indent=2) + "\n")
+        flake_flag = self.tmp / "flake-lib.flag"
+        flake_flag.write_text("1\n")
+        self.env["FIXTURE_FLAKE_ONCE"] = f"lib-check:{flake_flag}"
+        try:
+            red_out = self.lane("smoke", "post-a", "--rerun", ok=False)
+        finally:
+            self.env.pop("FIXTURE_FLAKE_ONCE", None)
+        self.assertIn("on integrate/post", red_out)
+        self.assertIn(f"integrate/post has moved on to {b_merge[:10]}", red_out)
+        self.assertNotIn("no recorded lane", red_out)
+        self.assertIn("post-a", red_out)
+
+        # 4. Recheck on post-a (now holding a real red post-merge receipt from step 3) runs on b_merge,
+        # succeeds, and finishes/keeps post-a without naming main as the integration branch!
+        recheck_out = self.lane("recheck", "post-a")
+        self.assertIn(f"post-merge green on {b_merge[:10]}", recheck_out)
+        self.assertNotIn("on main", recheck_out)
+
+        # 5. `done post-b` succeeds even though wt_int is gone and local main is behind origin/main!
+        rec_b = json.loads((self.state / "post-b.json").read_text())
+        rec_b["post_merge"] = {"status": "green", "merge": b_merge}
+        (self.state / "post-b.json").write_text(json.dumps(rec_b, indent=2) + "\n")
+        self.lane("done", "post-b")
+        self.assertEqual(json.loads((self.state / "post-b.json").read_text())["status"], "done")

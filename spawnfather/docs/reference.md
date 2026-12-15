@@ -202,7 +202,8 @@ A worktree's stop is `worktrees.plan`, the one guarded removal (fathers#171: Lan
 it too); it reads everything again right before (the git listing, the repository's common git dir, the process
 table, the working directories) and runs only when every guard passes (`spawnfather/worktrees.py`). Integrity
 guards, which nothing lifts: listed by the recorded repository, not the main worktree, not a symbolic link as git
-lists it, spawnfather not running inside it, not dev, main, master or integrate/* checked out, no Git repository or
+lists it, spawnfather not running inside it, not dev, main or master checked out (nor integrate/* unless
+`reap --worktree --allow-integration` is passed, fathers#312), no Git repository or
 other worktree inside, no submodule in its index (`git worktree remove` refuses one, and forcing it would lose its
 checkout), and every process's working directory readable (none of this user's still running whose working directory
 cannot be read). Work guards, where the requester's evidence counts: not locked (a `claude agent ... (pid N)` lock
@@ -239,7 +240,10 @@ removes the worktree while leaving its branch ref in place (advertised as `keep-
 processes working inside that no active entry holds, that are this user's and no terminal's or agent session's (nor
 above one), and that run below no live agent session (pid, start time and command checked before each signal;
 `unowned.reaped` with `working inside PATH`); a dry run lists them as `stops`. `reap --worktree PATH` is a
-requester's one-shot removal of a worktree no entry owns (one an entry owns is refused, 3), through the same guards.
+requester's one-shot removal of a worktree no entry owns (one an entry owns is refused, 3), through the same guards;
+`--allow-integration` (advertised as `allow-integration` in `lifetimes.reap`, accepted only with `--worktree`, exit 2
+on other selectors, never used by `sweep`) lifts only the checked-out `integrate/*` guard while always preserving the
+`integrate/*` branch ref.
 `hand --owner lane:... [--kind KIND] --to lane:...` moves a lane's entries to another lane (a fix lane taking its
 parent's worktree). `capabilities --json` names the contract: `lifetimes: {v: 1, owners: ["lane"], kinds:
 ["worktree", "dir"], reap: [...], hand: [...]}`; `reap` lists `identity` where `reap --pid --started --cmd`

@@ -57,11 +57,25 @@ def failed_items(failed: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return list(dict.fromkeys(items)) or [(result["suite"], result["suite"]) for result in failed]
 
 
-def touched_lines(failed: list[tuple[str, str]], integration: str, merge: str,
-                  *, store: state.Store) -> list[str]:
+def _same_recorded_integration(record: state.Record, target: str) -> bool:
+    raw = record.get("landed", {}).get("integration")
+    if not isinstance(raw, str) or not raw:
+        return False
+    return raw == target or os.path.realpath(raw) == os.path.realpath(target)
+
+
+def touched_lines(
+    failed: list[tuple[str, str]],
+    integration: str,
+    merge: str,
+    *,
+    store: state.Store,
+    recorded_integration: str | None = None,
+) -> list[str]:
     """The lanes in the merge, newest first, whose checks ran each failed (check, suite) item."""
+    match_int = recorded_integration or integration
     landed = [r for r in sorted(store.lanes(), key=lambda r: r.get("landed", {}).get("at", ""), reverse=True)
-              if r.get("landed", {}).get("integration") == integration
+              if _same_recorded_integration(r, match_int)
               and git_ok(integration, "merge-base", "--is-ancestor", r["landed"]["merge"], merge)]
     ran = {r["id"]: receipts.lane_ran(store, r["id"], record=r) for r in landed}
 
@@ -150,6 +164,8 @@ class Landed:
     keep: bool
     receipt: dict[str, Any] | None
     pre_land_overridden: bool = False
+    tip: str | None = None
+    recorded_integration: str | None = None
 
 
 @dataclass(frozen=True)
@@ -250,7 +266,7 @@ def recheck(args: Any, store: state.Store) -> int:
         record,
         merge_sha,
         integration,
-        current_branch(integration) or integration,
+        rplan.onto,
         receipts.read(store, args.id, record=record),
         status,
         f"recheck on {tip[:10]}: {what}",
@@ -699,7 +715,7 @@ def post_merge(store: state.Store, landed: Landed, slots: int | None) -> Smoke:
         what += f"; whole, since {narrowing['reason']}"
     if skips and kind != "skip":
         what += f"; {len(skips)} not run again ({', '.join(f'{c}: {why}' for c, why in skips.items())})"
-    onto_label = current_branch(landed.integration) or landed.integration
+    onto_label = landed.onto or current_branch(landed.integration) or landed.integration
     print(f"Landed {record['branch']} as {merge_sha[:10]} on {onto_label}; "
           f"post-merge {status} ({prefix}{what})")
     return Smoke(record=record, status=status, summary=prefix + what, results=results, triaged=triaged)
@@ -724,12 +740,20 @@ def after_land(store: state.Store, landed: Landed, smoke: Smoke) -> int:
     if smoke.status == "green":
         return 0
     failed = _print_smoke_failures(smoke.results, smoke.triaged)
-    head = git(landed.integration, "rev-parse", "HEAD")
+    head = landed.tip or git(landed.integration, "rev-parse", "HEAD")
     if head != landed.merge:
-        print(f"{landed.integration} has moved on to {head[:10]} since; this smoke checked the merge "
+        moved_label = (
+            (landed.onto or landed.recorded_integration or landed.integration)
+            if landed.tip
+            else landed.integration
+        )
+        print(f"{moved_label} has moved on to {head[:10]} since; this smoke checked the merge "
               f"{landed.merge[:10]}.")
     print(f"The merge {landed.merge[:10]} stays in place, marked red. Lanes in it whose checks ran the failed checks:")
-    print("\n".join(touched_lines(failed_items(failed), landed.integration, landed.merge, store=store)))
+    print("\n".join(touched_lines(
+        failed_items(failed), landed.integration, landed.merge,
+        store=store, recorded_integration=landed.recorded_integration,
+    )))
     return 1
 
 

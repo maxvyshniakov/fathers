@@ -18,6 +18,12 @@ Project build caches stay outside this module: [gc] after_remove runs only after
 In the lane state directory (fathers#259), `gc` also sweeps orphaned or finished-lane `*.scratch` directories
 (sparing any non-done lane's scratch and never following symlinks or deleting outside the state directory) and
 prunes `logs/` by `[gc]` `log_max_age_days` and `log_max_mb` (oldest first, sparing live lanes' logs).
+
+Stale `landed` lanes older than 7 days whose merge, branch tip and worktree HEAD have all reached `origin/<promoted>`
+have their worktree reaped while staying `landed` with their branch ref intact (fathers#311). Integration worktrees
+(`integrate/*`) idle for at least 7 days whose HEAD reached `origin/<promoted>` with own work and no blocking planned,
+active or unpushed landed lane are collected under a non-blocking landing lock with `--allow-integration --keep-branch`,
+always leaving the `integrate/*` branch ref in place (fathers#312).
 """
 from __future__ import annotations
 
@@ -61,7 +67,7 @@ from . import (
     state,
     worktrees,
 )
-from .errors import LaneError
+from .errors import LandingLockHeld, LaneError
 from .gitops import common_dir, git, git_ok, main_checkout, worktree_list
 
 IDLE_SECONDS = 2 * 3600
@@ -227,16 +233,18 @@ class Project:
                     except Kept as kept:
                         result.kept.append(self._kept_entry(entry, f"Spawnfather keeps it: {kept}", records))
                         continue
+                    except LandingLockHeld:
+                        result.kept.append(self._kept_entry(entry, "landing lock is held", records))
+                        continue
                     except LaneError as error:
-                        if is_integ and "landing lock" in str(error):
-                            result.kept.append(self._kept_entry(entry, "landing lock is held", records))
-                            continue
                         result.errors.append(f"{path}: {error}")
                         continue
                     except OSError as error:
                         result.errors.append(f"{path}: {error}")
                         continue
                     removed.add(path)
+                    if not dry_run:
+                        self._run_after_remove_hook(path, result)
                 gone_paths = removed | pruned
                 in_use = {e.get("branch") for e in entries if e["path"] not in gone_paths}
                 in_use.update(f"worktree-{os.path.basename(e['path'])}" for e in entries if e["path"] not in gone_paths)
@@ -543,7 +551,7 @@ class Project:
             return "keep-file"
         if reason.startswith("it holds "):
             return "nested"
-        if reason.startswith("it has ") and reason.endswith(" checked out"):
+        if reason.startswith("it has ") and (reason.endswith(" checked out") or " checked out (" in reason):
             return "integrate"
         if reason.startswith("not a collected worktree"):
             return "uncollected"
@@ -1166,8 +1174,6 @@ class Project:
             self._root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"
         ):
             result.removed.append({"kind": "branch", "path": branch})
-        if not dry_run:
-            self._run_after_remove_hook(path, result)
 
 
 def _unlocked_prunable(entry: dict[str, str]) -> bool:

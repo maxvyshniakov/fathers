@@ -651,7 +651,8 @@ def print_removed(removed: list[str]) -> None:
 def _commit_holding_bases(
     main: str, integration: str | None, project: config.Config
 ) -> list[tuple[str, str]]:
-    """Commit-holding refs for `done`: live integration worktree HEAD, then promoted local branch tips (fathers#262)."""
+    """Commit-holding refs for `done`: live integration worktree HEAD, then promoted local and `origin/` branch tips
+    (fathers#262, fathers#312)."""
     bases: list[tuple[str, str]] = []
     seen_shas: set[str] = set()
     if integration and os.path.isdir(integration):
@@ -660,10 +661,14 @@ def _commit_holding_bases(
             bases.append((integration, int_head))
             seen_shas.add(int_head)
     for branch in project.promoted:
-        ref_sha = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", check=False)
-        if ref_sha and ref_sha not in seen_shas:
-            bases.append((branch, ref_sha))
-            seen_shas.add(ref_sha)
+        for ref, label in (
+            (f"refs/heads/{branch}", branch),
+            (f"refs/remotes/origin/{branch}", f"origin/{branch}"),
+        ):
+            ref_sha = git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+            if ref_sha and ref_sha not in seen_shas:
+                bases.append((label, ref_sha))
+                seen_shas.add(ref_sha)
     return bases
 
 

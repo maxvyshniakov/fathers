@@ -22,7 +22,7 @@ import time
 from fathers_common.atomic import atomic_write
 
 from . import config, journal, state
-from .errors import LaneError
+from .errors import LandingLockHeld
 from .gitops import normalize_tmpdir
 
 LANDING_TTL = 2 * 3600
@@ -85,8 +85,8 @@ def landing(common: str, holder: str, wait: float, *, store: state.Store | None 
                                    store=store, directory=directory, project=project)
                 break
         if time.monotonic() >= deadline:
-            raise LaneError(f"the landing lock ({path}) is held by {landing_holder(current)}; it expires "
-                            f"{LANDING_TTL // 3600} h after it was taken. Wait for that landing to finish")
+            raise LandingLockHeld(f"the landing lock ({path}) is held by {landing_holder(current)}; it expires "
+                                  f"{LANDING_TTL // 3600} h after it was taken. Wait for that landing to finish")
         time.sleep(0.5)
     try:
         yield normalize_tmpdir(dict(os.environ, LANDING_TOKEN=token))

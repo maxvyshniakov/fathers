@@ -21,7 +21,7 @@ from fathers_common import proc
 from . import config, events, journal, lifecycle, receipts, review_record, state
 from . import results as result_store
 from .errors import LaneError
-from .gitops import git, git_ok, main_checkout
+from .gitops import current_branch, git, git_ok, main_checkout
 from .state import Record
 
 Receipt = dict[str, Any]
@@ -513,6 +513,12 @@ def red_receipt(record: Record, store: state.Store) -> Receipt | None:
     return receipt
 
 
+def recorded_integration_of(record: Record) -> str | None:
+    """The recorded integration worktree path of `record`, even if that worktree was later collected."""
+    path = landed(record).get("integration") or record.get("integration")
+    return os.path.realpath(path) if isinstance(path, str) and path else None
+
+
 def integration_of(record: Record) -> str | None:
     """The integration worktree the lane landed into, when it still exists."""
     path = landed(record).get("integration") or record.get("integration")
@@ -653,10 +659,18 @@ def _crashed_green_recheck(
     return recheck_path, recheck_rec, cleared
 
 
-def candidates(record: Record, store: state.Store, integration: str, red: Receipt) -> list[dict[str, Any]]:
+def candidates(
+    record: Record,
+    store: state.Store,
+    integration: str,
+    red: Receipt,
+    *,
+    head: str | None = None,
+    recorded_integration: str | None = None,
+) -> list[dict[str, Any]]:
     """Every receipt that clears the red smoke (crashed green recheck, batch gate, or later smoke), oldest first."""
     merge = str(red["merge"])
-    head = git(integration, "rev-parse", "HEAD")
+    resolved_head = head or git(integration, "rev-parse", "HEAD")
     # The evidence must stand for the platform the red smoke ran on, and not come before it: a run that passed
     # before the smoke failed says nothing about that failure. The stamps have one-second resolution, so a run that
     # finished within the red smoke's second is not earlier (a fast runner lands the next lane in that second).
@@ -672,11 +686,11 @@ def candidates(record: Record, store: state.Store, integration: str, red: Receip
             bool(sha)
             and git(integration, "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}", check=False) == tree
             and git_ok(integration, "merge-base", "--is-ancestor", merge, sha)
-            and git_ok(integration, "merge-base", "--is-ancestor", sha, head)
+            and git_ok(integration, "merge-base", "--is-ancestor", sha, resolved_head)
         )
 
     found: list[dict[str, Any]] = []
-    recovered = _crashed_green_recheck(record, store, integration, red, head=head)
+    recovered = _crashed_green_recheck(record, store, integration, red, head=resolved_head)
     if recovered is not None:
         found.append(recovered[2])
     for path, gate in receipts.gates(store):
@@ -697,7 +711,12 @@ def candidates(record: Record, store: state.Store, integration: str, red: Receip
                 "red_receipt": red_path,
             })
     for other in store.lanes():
-        if other["id"] == record["id"] or integration_of(other) != integration:
+        if other["id"] == record["id"]:
+            continue
+        if recorded_integration is not None:
+            if not recorded_integration or recorded_integration_of(other) != recorded_integration:
+                continue
+        elif integration_of(other) != integration:
             continue
         path = receipts.path(store, other["id"], "post-merge")
         smoke: Receipt = receipts.read(store, other["id"], "post-merge", record=other) or {}
@@ -726,12 +745,21 @@ def candidates(record: Record, store: state.Store, integration: str, red: Receip
 def clearing(record: Record, store: state.Store, integration: str | None = None) -> dict[str, Any] | None:
     """What clears the lane's red post-merge smoke, the oldest such receipt; None when nothing does."""
     red = red_receipt(record, store)
+    if red is None:
+        return None
     resolved_int = (
         os.path.realpath(integration) if integration and os.path.isdir(integration) else integration_of(record)
     )
-    if red is None or resolved_int is None:
-        return None
-    found = candidates(record, store, resolved_int, red)
+    head: str | None = None
+    recorded_int: str | None = None
+    if resolved_int is None:
+        merge = str(red.get("merge") or "")
+        fallback = fallback_integration_checkout(record, store.project, merge) if merge else None
+        if fallback is None:
+            return None
+        resolved_int, head, _ = fallback
+        recorded_int = recorded_integration_of(record) or ""
+    found = candidates(record, store, resolved_int, red, head=head, recorded_integration=recorded_int)
     return found[0] if found else None
 
 
@@ -768,6 +796,7 @@ class RecheckPlan:
     merge: str
     integration: str
     tip: str
+    onto: str
     red_receipt: Receipt
     red_path: Path
     suites: list[str]
@@ -1167,9 +1196,10 @@ class PostMergeRecord:
             fallback = fallback_integration_checkout(record, store.project, merge)
             if fallback is None:
                 raise LaneError(f"recheck refused: lane {lane_id}'s integration worktree is gone")
-            integration, tip, _ = fallback
+            integration, tip, onto = fallback
         else:
             tip = git(integration, "rev-parse", "HEAD")
+            onto = current_branch(integration) or integration
             if not git_ok(integration, "merge-base", "--is-ancestor", merge, tip):
                 raise LaneError(f"recheck refused: the integration tip {tip[:10]} does not hold the merge {merge[:10]}")
         crashed = _crashed_green_recheck(record, store, integration, red, head=tip)
@@ -1183,6 +1213,7 @@ class PostMergeRecord:
             merge=merge,
             integration=integration,
             tip=tip,
+            onto=onto,
             red_receipt=red,
             red_path=post_path,
             suites=suites,

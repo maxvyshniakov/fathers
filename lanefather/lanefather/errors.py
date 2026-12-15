@@ -20,3 +20,8 @@ class LaneUsageError(LaneError):
 class LaneNotFound(LaneError):
     """The named lane or resource does not exist (exit 6, docs/cli.md)."""
     code = 6
+
+
+class LandingLockHeld(LaneError):
+    """The repository's landing lock is currently held by another process."""
+    code = 1
