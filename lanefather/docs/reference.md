@@ -1010,8 +1010,10 @@ Every command that loads a project configuration, except the read-only `capabili
 `show`, records the project in a registry beside the default state directory: `~/.local/state/lanefather/projects.json`
 (`LANEFATHER_REGISTRY` names another), one entry per state directory with its config path, GitHub repository,
 project name and when a command last saw it. The entry is refreshed at most every ten minutes, under an `flock` on
-`projects.lock` with an atomic rename. A project whose state directory is in a temporary directory is not registered
-unless `LANEFATHER_REGISTRY` is set.
+`projects.lock` with an atomic rename. A project whose state directory, repository, or configuration file is in a
+temporary directory — or an ad-hoc `LANEFATHER_STATE` override differing from `state_dir` — is not registered unless
+`LANEFATHER_REGISTRY` is set (put a lasting state override in `.lanefather.toml`'s `state_dir`, or set
+`LANEFATHER_REGISTRY`).
 
 `lanefather status --json` reports every registered project from any directory, for Godfather's Lanes page:
 
@@ -1044,8 +1046,11 @@ either is unknown; `review.status` is the review receipt's, `stopped` for a runn
 batch gate; `outcome` is null on the live lanes `status --json` lists, and `"landed"`, `"parked"`, or `"abandoned"` on done lanes in `list --all --json`. `checkout` is the project's main
 checkout (its real path), the project a lane owner names in Spawnfather (`lane:<checkout>/<id>`, fathers#171). `cap` is the project's lifetime admission answer,
 or its derived cap with the reason when admission is unavailable. A project that cannot be read gives
-`{"project", "state_dir", "error"}`, never a failed snapshot; one whose configuration file is missing and that no
-command has seen for 7 days is left out, and the next registration drops it. The command takes no locks, writes
+`{"project", "state_dir", "error"}`, never a failed snapshot; one whose configuration file (or repository, when
+unconfigured) is missing and that no command has seen for 7 days is left out and dropped on the next registration. On
+the default registry, dead temporary entries and vanished ad-hoc `LANEFATHER_STATE` overrides (unless on an unmounted
+`/Volumes`, `/mnt`, or `/media` volume, which keep the 7-day window) are dropped immediately, while a missing
+`state_dir` that still matches its existing configuration is spared (fathers#313). The command takes no locks, writes
 nothing, runs no project hook and makes no network call. `capabilities --json` advertises it as
 `dashboard.snapshot`: `{"argv": ["status", "--json"], "versions": [1], "poll": 5}`.
 

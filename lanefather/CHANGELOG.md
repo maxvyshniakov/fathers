@@ -637,9 +637,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 ### Fixed
 
 - `lanefather`'s project registry (`projects.json`) no longer records repositories or config files inside temporary
-  directories, nor ad-hoc `LANEFATHER_STATE` overrides when `LANEFATHER_REGISTRY` is unset, and `registry.forgotten()`
-  now drops dead temporary entries and vanished overridden `state_dir` entries immediately while forgetting any other
-  missing `state_dir` after 7 days (fathers#313).
+  directories, nor ad-hoc `LANEFATHER_STATE` overrides when `LANEFATHER_REGISTRY` is unset (put a lasting override in
+  `state_dir`, or set `LANEFATHER_REGISTRY`). On the default registry, `registry.forgotten()` now drops dead temporary
+  entries and vanished overridden `state_dir` entries immediately (keeping the 7-day window for unmounted `/Volumes`,
+  `/mnt`, or `/media` mounts), while sparing legitimate offline/unmounted projects whose config exists and still names
+  that `state_dir` (fathers#313).
 - `lanefather gc` now treats multi-repo T3 Code thread worktrees (`<T3 root>/<project>/t3-<id>/<repo>`, respecting
   `$T3_HOME`) as a single unit and recognizes them structurally under default `[gc] dirs` (fathers#310). A sibling
   worktree is kept whenever any other Git repository in the same `t3-<id>/` directory is dirty, unmerged into its own

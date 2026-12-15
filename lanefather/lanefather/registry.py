@@ -9,8 +9,13 @@ projects that keep the default state_dir share the directory, and lane ids repea
 lane's worktree registers the main checkout's configuration. A command refreshes its project's entry at most every
 ten minutes, under an `flock` on `projects.lock`, with an atomic rename; the read-only commands (capabilities, status,
 settings, show) never write it.
-An entry whose configuration file is missing and that no command has seen for 7 days is dropped. A project whose state
-directory is in a temporary directory (a test's) is not registered unless `LANEFATHER_REGISTRY` names the file.
+An entry whose configuration file (or repository, when unconfigured) is missing and that no command has seen for 7
+days is dropped; on the default registry, dead temporary entries and vanished ad-hoc `LANEFATHER_STATE` overrides
+(whose config names another absolute `state_dir`, unless on an unmounted `/Volumes`, `/mnt`, or `/media` volume) are
+dropped immediately, while a missing `state_dir` that still matches its existing config is spared. A project whose
+state directory, repository, or config is in a temporary directory — or an ad-hoc `LANEFATHER_STATE` override — is
+not registered unless `LANEFATHER_REGISTRY` names the file (put a lasting override in `state_dir` or set
+`LANEFATHER_REGISTRY`).
 """
 from __future__ import annotations
 
@@ -77,9 +82,25 @@ def _is_temp_entry(entry: dict[str, Any]) -> bool:
     )
 
 
+def _on_unmounted_volume(path: Path) -> bool:
+    """True when `path` sits under a removable/external mount root (`/Volumes/<name>`, `/mnt/<name>`,
+    `/media/<name>`) whose mount point directory does not currently exist."""
+    parts = path.parts
+    if len(parts) >= 3 and parts[0] == os.sep and parts[1] in ("Volumes", "mnt", "media"):
+        return not Path(os.sep, parts[1], parts[2]).is_dir()
+    return False
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return left.expanduser().resolve() == right.expanduser().resolve()
+    except OSError:
+        return left.expanduser().absolute() == right.expanduser().absolute()
+
+
 def _overridden_state_dir(entry: dict[str, Any], configured_cache: dict[str, Path | None] | None = None) -> bool:
-    """True when `entry` names a readable config file whose own `state_dir` differs from `entry["state_dir"]`
-    (e.g. a one-off `LANEFATHER_STATE` test override that leaked into the registry)."""
+    """True when `entry` names a readable config file whose own absolute `state_dir` differs from
+    `entry["state_dir"]` (e.g. a one-off `LANEFATHER_STATE` test override that leaked into the registry)."""
     configured = entry.get("config")
     raw_state = entry.get("state_dir")
     if not isinstance(configured, str) or not isinstance(raw_state, str):
@@ -93,14 +114,15 @@ def _overridden_state_dir(entry: dict[str, Any], configured_cache: dict[str, Pat
     else:
         try:
             loaded = config.load(cfg_path)
-            expected = Path(os.path.expanduser(loaded.state_dir)).absolute()
+            expanded = Path(os.path.expanduser(loaded.state_dir))
+            expected = expanded if expanded.is_absolute() else None
         except Exception:
             expected = None
         if configured_cache is not None:
             configured_cache[configured] = expected
     if expected is None:
         return False
-    return Path(raw_state).expanduser().absolute() != expected
+    return not _same_path(Path(raw_state), expected)
 
 
 def forgotten(
@@ -109,23 +131,30 @@ def forgotten(
     *,
     configured_cache: dict[str, Path | None] | None = None,
 ) -> bool:
-    """True when a registry entry should be dropped:
-    - immediately if its state dir, config, or repo is in a temporary directory and its target or state dir is gone;
-    - immediately if its state dir is gone and does not match the project's readable config `state_dir`
-      (a leaked `LANEFATHER_STATE` override or migrated temp directory);
-    - after 7 days (`FORGET`) if its config (or repo when unconfigured) or state dir is missing (fathers#313)."""
+    """True when a registry entry should be dropped (fathers#313):
+    - missing config (or repo when unconfigured): immediately on the default registry if temporary, else after 7 days;
+    - missing `state_dir` with an existing target: on the default registry, immediately if temporary or if its
+      `state_dir` differs from the project's readable absolute config `state_dir` (7 days when on an unmounted
+      `/Volumes`, `/mnt`, or `/media` mount); spared when `state_dir` still matches the project's config."""
     configured, common = entry.get("config"), entry.get("common_dir")
     raw_state = entry.get("state_dir")
     missing_target = (not Path(configured).is_file() if isinstance(configured, str)
                       else isinstance(common, str) and not Path(common).is_dir())
-    missing_state = isinstance(raw_state, str) and not Path(raw_state).is_dir()
-    if not (missing_target or missing_state):
-        return False
-    if _is_temp_entry(entry) and not os.environ.get("LANEFATHER_REGISTRY"):
-        return True
-    if missing_state and _overridden_state_dir(entry, configured_cache):
-        return True
-    return age(entry, now) > FORGET
+    state_path = Path(raw_state) if isinstance(raw_state, str) and raw_state else None
+    missing_state = state_path is not None and not state_path.is_dir()
+    default_registry = not os.environ.get("LANEFATHER_REGISTRY")
+    if missing_target:
+        if default_registry and _is_temp_entry(entry):
+            return True
+        return age(entry, now) > FORGET
+    if missing_state and state_path is not None:
+        if default_registry and _is_temp_entry(entry):
+            return True
+        if default_registry and _overridden_state_dir(entry, configured_cache):
+            if _on_unmounted_volume(state_path):
+                return age(entry, now) > FORGET
+            return True
+    return False
 
 
 def checkout(project: config.Config) -> tuple[str | None, Path | None]:
@@ -150,8 +179,8 @@ def _state_overridden(project: config.Config, directory: Path) -> bool:
     """True when the environment overrides `state_dir` to a directory different from `project.state_dir`."""
     if not project.env("STATE"):
         return False
-    configured_dir = Path(os.path.expanduser(project.state_dir)).absolute()
-    return directory != configured_dir
+    configured_dir = Path(os.path.expanduser(project.state_dir))
+    return not _same_path(directory, configured_dir)
 
 
 def note(project: config.Config) -> None:

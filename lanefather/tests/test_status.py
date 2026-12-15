@@ -192,33 +192,35 @@ class StatusTests(LaneCase):
         self.assertIn("stale (10d, worktree):", text)
         self.assertIn("smoke old-red --accept", text)
 
-    def test_temp_repo_and_overridden_state_do_not_pollute_default_registry_and_dead_entries_prune(self) -> None:
+    def test_note_skips_temp_repos_and_adhoc_overrides_on_default_registry_with_positive_control(self) -> None:
         from unittest import mock
 
         from lanefather import config, events, registry
 
-        # 1. note() with unset LANEFATHER_REGISTRY skips temp repos even if state_dir is non-temp,
-        # and skips ad-hoc LANEFATHER_STATE overrides that differ from the project's configured state_dir.
         fake_machine = self.tmp / "machine-state"
         fake_machine.mkdir()
         real_state = fake_machine / "lanes"
         real_state.mkdir()
+        symlink_state = fake_machine / "lanes-link"
+        symlink_state.symlink_to(real_state)
         cfg = config.Config(project="TempRepo", state_dir=str(real_state), path=self.repo / ".lanefather.toml")
+
+        def _state_is_not_temp(p: pathlib.Path) -> bool:
+            return p != real_state
+
         with (
             mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(events, "machine_dir", return_value=fake_machine),
         ):
             os.environ.pop("LANEFATHER_REGISTRY", None)
             os.environ.pop("LANEFATHER_STATE", None)
-            # Even when state_dir is treated as non-temp, self.repo (common_dir/config) is in temp -> skipped.
-            def _is_temp(p: pathlib.Path) -> bool:
-                return p != real_state
 
-            with mock.patch.object(events, "temporary", side_effect=_is_temp):
+            # 1. Temp repo/config skipped even when state_dir is non-temp.
+            with mock.patch.object(events, "temporary", side_effect=_state_is_not_temp):
                 registry.note(cfg)
             self.assertFalse((fake_machine / "projects.json").exists())
 
-            # Ad-hoc LANEFATHER_STATE override differing from project.state_dir -> skipped without LANEFATHER_REGISTRY.
+            # 2. Ad-hoc LANEFATHER_STATE override differing from project.state_dir skipped on default registry.
             override_state = fake_machine / "override-lanes"
             override_state.mkdir()
             os.environ["LANEFATHER_STATE"] = str(override_state)
@@ -226,57 +228,160 @@ class StatusTests(LaneCase):
                 registry.note(cfg)
             self.assertFalse((fake_machine / "projects.json").exists())
 
-        # 2. forgotten() drops dead temp entries immediately and dead overridden state_dir entries immediately,
-        # while sparing a missing non-temp state_dir whose config still names it (e.g. unmounted volume) until 7d.
+            # 3. Symlink alias pointing to the same configured state_dir is NOT treated as an override (positive control).
+            os.environ["LANEFATHER_STATE"] = str(symlink_state)
+            with mock.patch.object(events, "temporary", return_value=False):
+                registry.note(cfg)
+            self.assertTrue((fake_machine / "projects.json").is_file())
+            written = registry.read(fake_machine / "projects.json")
+            self.assertEqual([e["project"] for e in written], ["TempRepo"])
+
+    def test_note_with_explicit_registry_records_override_and_prunes_dead_entries_on_default(self) -> None:
+        from unittest import mock
+
+        from lanefather import config, events, registry
+
+        # 1. Explicit LANEFATHER_REGISTRY records a missing LANEFATHER_STATE override and projects() reports it.
+        explicit_reg = self.tmp / "explicit-projects.json"
+        missing_override = self.tmp / "not-created-yet"
+        cfg = config.Config(project="Explicit", state_dir=str(self.state), path=self.repo / ".lanefather.toml")
+        with mock.patch.dict(
+            os.environ,
+            {"LANEFATHER_REGISTRY": str(explicit_reg), "LANEFATHER_STATE": str(missing_override)},
+            clear=False,
+        ):
+            registry.note(cfg)
+            self.assertEqual([e["state_dir"] for e in registry.read(explicit_reg)], [str(missing_override)])
+            rows = registry.projects(explicit_reg)
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0][1])
+            self.assertIn("not found", rows[0][2] or "")
+
+        # 2. On the default registry, note() actively prunes dead temp and dead overridden entries from projects.json.
+        fake_machine = self.tmp / "prune-machine"
+        fake_machine.mkdir()
+        real_state = fake_machine / "lanes"
+        real_state.mkdir()
+        live_cfg_dir = self.tmp / "live-prune-proj"
+        live_cfg_dir.mkdir()
+        live_cfg = live_cfg_dir / ".lanefather.toml"
+        live_cfg.write_text(f'project = "Live"\nstate_dir = "{real_state}"\n')
+        now_str = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        reg_file = fake_machine / "projects.json"
+        reg_file.write_text(json.dumps({
+            "v": 1,
+            "projects": [
+                {
+                    "state_dir": "/nonexistent-build-root/tmp/janitor-1/state/lanes",
+                    "common_dir": str(live_cfg_dir / ".git"),
+                    "config": str(live_cfg),
+                    "project": "DeadOverride",
+                    "seen": now_str,
+                },
+                {
+                    "state_dir": str(self.tmp / "gone-temp-state"),
+                    "common_dir": str(self.tmp / "gone-temp-repo" / ".git"),
+                    "config": str(self.tmp / "gone-temp-repo" / ".lanefather.toml"),
+                    "project": "DeadTemp",
+                    "seen": now_str,
+                },
+            ],
+        }))
+        real_cfg = config.Config(project="Live", state_dir=str(real_state), path=self.repo / ".lanefather.toml")
+
+        def _only_tmp_gone(p: pathlib.Path) -> bool:
+            return "gone-temp-" in str(p)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(events, "machine_dir", return_value=fake_machine),
+            mock.patch.object(events, "temporary", side_effect=_only_tmp_gone),
+        ):
+            os.environ.pop("LANEFATHER_REGISTRY", None)
+            os.environ.pop("LANEFATHER_STATE", None)
+            registry.note(real_cfg)
+        remaining = [e["project"] for e in registry.read(reg_file)]
+        self.assertEqual(remaining, ["Live"])
+
+    def test_forgotten_edge_cases_relative_broken_unmounted_and_legitimate_offline(self) -> None:
+        from unittest import mock
+
+        from lanefather import events, registry
+
         now = datetime.datetime.now(datetime.UTC)
         fresh_seen = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         old_seen = (now - datetime.timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        live_cfg_dir = self.tmp / "live-proj"
-        live_cfg_dir.mkdir()
-        live_cfg = live_cfg_dir / ".lanefather.toml"
-        configured_state = live_cfg_dir / "configured-lanes"
-        live_cfg.write_text(f'project = "Live"\nstate_dir = "{configured_state}"\n')
+        proj_dir = self.tmp / "edge-proj"
+        proj_dir.mkdir()
+        abs_state = proj_dir / "configured-lanes"
+        abs_cfg = proj_dir / ".lanefather.toml"
+        abs_cfg.write_text(f'project = "Edge"\nstate_dir = "{abs_state}"\n')
 
-        # 2a. Dead temp entry (temp state_dir gone, fresh seen) -> forgotten immediately on the default registry,
-        # while an explicit LANEFATHER_REGISTRY (as in tests) keeps the 7-day window.
-        dead_temp = {
-            "state_dir": str(self.tmp / "gone-temp-state"),
-            "common_dir": str(live_cfg_dir / ".git"),
-            "config": str(live_cfg),
-            "project": "Live",
-            "seen": fresh_seen,
-        }
-        with mock.patch.dict(os.environ, {}, clear=False):
+        rel_cfg = proj_dir / "rel.toml"
+        rel_cfg.write_text('project = "Rel"\nstate_dir = "lanes"\n')
+
+        broken_cfg = proj_dir / "broken.toml"
+        broken_cfg.write_text("not = valid [ toml\n")
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(events, "temporary", return_value=False),
+        ):
             os.environ.pop("LANEFATHER_REGISTRY", None)
-            self.assertTrue(registry.forgotten(dead_temp, now))
-        with mock.patch.dict(os.environ, {"LANEFATHER_REGISTRY": str(self.tmp / "custom.json")}, clear=False):
-            # Config still exists and points elsewhere -> overridden dead state_dir still drops immediately.
-            self.assertTrue(registry.forgotten(dead_temp, now))
-            dead_temp_no_cfg = {**dead_temp, "config": str(self.tmp / "missing.toml")}
-            self.assertFalse(registry.forgotten(dead_temp_no_cfg, now))
-            self.assertTrue(registry.forgotten({**dead_temp_no_cfg, "seen": old_seen}, now))
 
-        # 2b. Dead non-temp overridden state_dir (config exists, points elsewhere) -> forgotten immediately.
-        dead_override = {
-            "state_dir": "/nonexistent-build-root/tmp/janitor-123/state/lanes",
-            "common_dir": str(live_cfg_dir / ".git"),
-            "config": str(live_cfg),
-            "project": "Live",
-            "seen": fresh_seen,
-        }
-        with mock.patch.object(events, "temporary", return_value=False):
-            self.assertTrue(registry.forgotten(dead_override, now))
+            # 1. Legitimate offline/unmounted project whose config exists and matches state_dir: spared even after 7d.
+            legit_offline = {
+                "state_dir": str(abs_state),
+                "common_dir": str(proj_dir / ".git"),
+                "config": str(abs_cfg),
+                "project": "Edge",
+                "seen": old_seen,
+            }
+            self.assertFalse(registry.forgotten(legit_offline, now))
 
-            # 2c. Missing non-temp state_dir that MATCHES config (e.g. unmounted volume): spared when fresh,
-            # dropped after 7 days.
-            unmounted = {
-                "state_dir": str(configured_state),
-                "common_dir": str(live_cfg_dir / ".git"),
-                "config": str(live_cfg),
-                "project": "Live",
+            # 2. Relative state_dir in config is never misclassified as overridden from another cwd.
+            rel_entry = {
+                "state_dir": str(proj_dir / "lanes"),
+                "common_dir": str(proj_dir / ".git"),
+                "config": str(rel_cfg),
+                "project": "Rel",
                 "seen": fresh_seen,
             }
-            self.assertFalse(registry.forgotten(unmounted, now))
-            self.assertTrue(registry.forgotten({**unmounted, "seen": old_seen}, now))
+            self.assertFalse(registry.forgotten(rel_entry, now))
+
+            # 3. Broken TOML with missing state_dir is spared (not misclassified as overridden).
+            broken_entry = {
+                "state_dir": str(proj_dir / "missing-lanes"),
+                "common_dir": str(proj_dir / ".git"),
+                "config": str(broken_cfg),
+                "project": "Broken",
+                "seen": fresh_seen,
+            }
+            self.assertFalse(registry.forgotten(broken_entry, now))
+
+            # 4. Vanished ad-hoc override under non-volume path drops immediately.
+            dead_override = {
+                "state_dir": "/nonexistent-build-root/tmp/janitor-123/state/lanes",
+                "common_dir": str(proj_dir / ".git"),
+                "config": str(abs_cfg),
+                "project": "Edge",
+                "seen": fresh_seen,
+            }
+            self.assertTrue(registry.forgotten(dead_override, now))
+
+            # 5. Vanished override on an unmounted /Volumes/<name> keeps the 7-day window.
+            unmounted_vol = {
+                "state_dir": "/Volumes/definitely-unmounted-lanefather-test/lanes",
+                "common_dir": str(proj_dir / ".git"),
+                "config": str(abs_cfg),
+                "project": "Edge",
+                "seen": fresh_seen,
+            }
+            self.assertFalse(registry.forgotten(unmounted_vol, now))
+            self.assertTrue(registry.forgotten({**unmounted_vol, "seen": old_seen}, now))
+
+            # 6. Under explicit LANEFATHER_REGISTRY, dead overridden state_dir is NOT dropped immediately.
+            with mock.patch.dict(os.environ, {"LANEFATHER_REGISTRY": str(self.tmp / "custom.json")}, clear=False):
+                self.assertFalse(registry.forgotten(dead_override, now))
 
