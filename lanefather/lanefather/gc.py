@@ -38,7 +38,14 @@ import time
 from typing import Any, cast
 
 from fathers_common.reviews import AUDIT_LABEL_PREFIX, DELTA_LABEL_SUFFIX
-from fathers_common.worktrees import nested_repository, prune_worktree_admin_for_paths, worktree_activity
+from fathers_common.worktrees import (
+    inspect_t3_multi_repo_thread,
+    nested_repository,
+    prune_worktree_admin_for_paths,
+    t3_multi_repo_thread_dir,
+    t3_thread_sibling_refusal,
+    worktree_activity,
+)
 
 from . import admission, config, done, lifecycle, lifetimes, review_record, state, worktrees
 from .errors import LaneError
@@ -674,6 +681,11 @@ class Project:
         nested = _nested_repository(path)
         if nested:
             return f"it holds a Git repository at {nested}"
+        t3_thread = inspect_t3_multi_repo_thread(path)
+        if t3_thread is not None:
+            sib_reason = t3_thread_sibling_refusal(t3_thread, idle_seconds=IDLE_SECONDS)
+            if sib_reason:
+                return sib_reason
         if self._spawnfather is None:
             return f"{lifetimes.INSTALL_HINT}; worktree use is unknown"
         if branch and not self._branch_collected(branch) and not self._spawnfather.supports_reap("keep-branch"):
@@ -695,6 +707,8 @@ class Project:
         relative = os.path.relpath(path, main_real)
         patterns = self._settings.gc_dirs
         default_cfg = config.Config()
+        if self._settings.gc_dirs == default_cfg.gc_dirs and t3_multi_repo_thread_dir(path) is not None:
+            return True
         if self._settings.worktrees_root != default_cfg.worktrees_root and patterns == default_cfg.gc_dirs:
             patterns = (*patterns, f"{self._settings.worktrees_root.rstrip('/')}/*")
         for pattern in patterns:

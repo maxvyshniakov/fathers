@@ -145,6 +145,11 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- Multi-repo T3 Code thread worktrees (`<T3 root>/<project>/t3-<id>/<repo>`) are now guarded as a single unit in
+  `spawnfather sweep` and `spawnfather reap --worktree` (fathers#310). A clean, merged sibling worktree is kept
+  whenever any sibling Git repository in the same `t3-<id>/` folder is dirty, unmerged into its own upstream bases,
+  active within the idle window, locked, marked `.keep`, or unreadable, or when any process works anywhere under
+  `t3-<id>/`.
 - `spawnfather sweep` now removes stale `.git/worktrees/*` admin entries individually for unowned, unlocked, missing
   worktrees under the repository's managed `.claude/worktrees/` and `.codex/worktrees/` directories instead of calling
   repo-wide `git worktree prune`, leaving broken-symlink worktrees and external unlocked missing worktrees intact

@@ -25,6 +25,7 @@ from fathers_common.reviews import (
     review_checkout_name,
 )
 from fathers_common.worktrees import prune_worktree_admin_for_paths
+from fathers_common.worktrees import t3_worktrees_root as _t3_worktrees_root
 
 from . import config, review_record, state
 from .errors import LaneError
@@ -48,9 +49,7 @@ def worktrees_root(common: str, project: config.Config | None = None) -> Path:
 
 def t3_worktrees_root() -> Path:
     """T3 Code's managed worktrees root (`$T3_HOME/worktrees` or `~/.t3/worktrees`, fathers#278)."""
-    raw = os.environ.get("T3_HOME")
-    base = Path(raw).expanduser() if raw else Path.home() / ".t3"
-    return base / "worktrees"
+    return _t3_worktrees_root()
 
 
 def _root_unsafe_reason(resolved: str, main_real: str, state_real: str | None) -> str | None:

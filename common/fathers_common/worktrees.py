@@ -6,7 +6,7 @@ and FIFO guards, and isolation invariants behave identically across tools.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 from dataclasses import dataclass
 import errno
@@ -18,6 +18,13 @@ import subprocess
 import time
 
 PORCELAIN_Z_ARGS: tuple[str, ...] = ("-c", "core.quotePath=false", "worktree", "list", "--porcelain", "-z")
+_T3_ORIGIN_BASES: tuple[str, ...] = (
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master",
+    "refs/remotes/origin/dev",
+)
+_T3_LOCAL_BASES: tuple[str, ...] = ("refs/heads/main", "refs/heads/master", "refs/heads/dev")
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,3 +310,198 @@ def worktree_activity(
         with contextlib.suppress(OSError):
             times.append(os.stat(candidate).st_mtime)
     return max(times, default=time.time())
+
+
+def t3_worktrees_root() -> Path:
+    """T3 Code's managed worktrees root (`$T3_HOME/worktrees` or `~/.t3/worktrees`, fathers#278)."""
+    raw = os.environ.get("T3_HOME")
+    base = Path(raw).expanduser() if raw else Path.home() / ".t3"
+    return base / "worktrees"
+
+
+@dataclass(frozen=True, slots=True)
+class T3MultiRepoThread:
+    """One multi-repo T3 Code thread directory (`<T3 root>/<project>/t3-<id>/<repo>`) and its sibling repos."""
+
+    thread_dir: str
+    repo_dir: str
+    siblings: tuple[str, ...] = ()
+    unreadable: tuple[str, ...] = ()
+
+
+def t3_multi_repo_thread_dir(
+    path: str | os.PathLike[str],
+    *,
+    t3_root: str | os.PathLike[str] | None = None,
+) -> str | None:
+    """Return the anchored `<T3 root>/<project>/t3-<id>` directory when `path` has the exact multi-repo T3
+    worktree shape `<T3 root>/<project>/t3-<id>/<repo>`, else `None` (fathers#310).
+
+    Pure path-structure check (safe for missing/prunable worktrees and avoids `fnmatch` globs across `/`).
+    Respects `$T3_HOME` when `t3_root` is omitted.
+    """
+    raw = os.fsdecode(path).rstrip("/")
+    if not raw:
+        return None
+    parent_dir, repo_name = os.path.split(raw)
+    if not parent_dir or repo_name in ("", ".", ".."):
+        return None
+    gp_dir, thread_name = os.path.split(parent_dir.rstrip("/"))
+    if not gp_dir or not thread_name.startswith("t3-") or thread_name == "t3-":
+        return None
+    root_path = Path(os.fsdecode(t3_root)) if t3_root is not None else t3_worktrees_root()
+    root_real = os.path.realpath(os.fsdecode(root_path))
+    gp_real = os.path.realpath(gp_dir)
+    try:
+        rel = Path(gp_real).relative_to(root_real)
+    except ValueError:
+        return None
+    if len(rel.parts) != 1 or rel.parts[0] in ("", ".", ".."):
+        return None
+    return os.path.join(gp_real, thread_name)
+
+
+def inspect_t3_multi_repo_thread(
+    path: str | os.PathLike[str],
+    *,
+    t3_root: str | os.PathLike[str] | None = None,
+) -> T3MultiRepoThread | None:
+    """Inspect a multi-repo T3 Code thread worktree and enumerate sibling Git repo/worktree directories inside
+    the same `t3-<id>/` folder (fathers#310).
+
+    Fails closed via `unreadable` when `thread_dir` is a symlink/unreadable, when any sibling entry is a symlink,
+    or when probing a sibling directory's `.git` raises an unexpected `OSError`. Regular files directly in
+    `thread_dir` (such as `.DS_Store`) and non-Git subdirectories are skipped.
+    """
+    thread_dir = t3_multi_repo_thread_dir(path, t3_root=t3_root)
+    if thread_dir is None:
+        return None
+    raw = os.fsdecode(path).rstrip("/")
+    repo_name = os.path.basename(raw)
+    repo_candidate = os.path.join(thread_dir, repo_name)
+    repo_dir = os.path.realpath(repo_candidate) if os.path.exists(repo_candidate) else repo_candidate
+    if os.path.islink(thread_dir) or not os.path.isdir(thread_dir):
+        return T3MultiRepoThread(thread_dir=thread_dir, repo_dir=repo_dir, unreadable=(thread_dir,))
+    try:
+        with os.scandir(thread_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return T3MultiRepoThread(thread_dir=thread_dir, repo_dir=repo_dir, unreadable=(thread_dir,))
+
+    siblings: list[str] = []
+    unreadable: list[str] = []
+    for entry in entries:
+        if entry.name == repo_name:
+            continue
+        try:
+            is_link = entry.is_symlink()
+            is_dir = False if is_link else entry.is_dir(follow_symlinks=False)
+        except OSError:
+            unreadable.append(entry.path)
+            continue
+        if is_link:
+            unreadable.append(entry.path)
+            continue
+        if not is_dir:
+            continue
+        git_marker = os.path.join(entry.path, ".git")
+        try:
+            os.lstat(git_marker)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                continue
+            unreadable.append(entry.path)
+            continue
+        siblings.append(os.path.realpath(entry.path))
+    return T3MultiRepoThread(
+        thread_dir=thread_dir,
+        repo_dir=repo_dir,
+        siblings=tuple(siblings),
+        unreadable=tuple(unreadable),
+    )
+
+
+def _run_git_readonly(repo: str, *args: str, timeout: float = 10.0) -> tuple[int | None, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", repo, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+
+
+def _sibling_default_bases(repo: str) -> list[str] | None:
+    code, out = _run_git_readonly(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/", "refs/heads/")
+    if code != 0:
+        return None
+    refs = set(out.split())
+    if not any(ref.startswith("refs/remotes/origin/") for ref in refs):
+        return [ref for ref in _T3_LOCAL_BASES if ref in refs]
+    found: list[str] = []
+    for name in _T3_ORIGIN_BASES:
+        target = name
+        if name.endswith("/HEAD"):
+            sym_code, sym_out = _run_git_readonly(repo, "symbolic-ref", "-q", name)
+            target = sym_out.strip() if sym_code == 0 else ""
+        if target in refs and target not in found:
+            found.append(target)
+    return found
+
+
+def _default_is_merged(repo: str, commit: str, targets: Sequence[str]) -> bool:
+    for target in targets:
+        code, _ = _run_git_readonly(repo, "merge-base", "--is-ancestor", commit, target)
+        if code == 0:
+            return True
+    return False
+
+
+def t3_thread_sibling_refusal(
+    thread: T3MultiRepoThread,
+    *,
+    idle_seconds: float | None = None,
+    now: float | None = None,
+    is_merged: Callable[[str, str, Sequence[str]], bool] | None = None,
+) -> str | None:
+    """Return a refusal reason if any sibling repo in `thread` is unreadable, locked, marked `.keep`, dirty,
+    unmerged into its own repo's bases, or active within `idle_seconds`; else `None` (fathers#310)."""
+    if thread.unreadable:
+        bad = os.path.basename(thread.unreadable[0]) or thread.unreadable[0]
+        return f"multi-repo T3 thread has unreadable sibling {bad}"
+    now_ts = time.time() if now is None else now
+    merged_fn = is_merged or _default_is_merged
+    for sib in thread.siblings:
+        name = os.path.basename(sib) or sib
+        if os.path.lexists(os.path.join(sib, ".keep")):
+            return f"multi-repo T3 sibling {name} has .keep"
+        code, out = _run_git_readonly(sib, "rev-parse", "--absolute-git-dir")
+        gitdir = out.strip() if code == 0 else ""
+        if not gitdir:
+            return f"multi-repo T3 sibling {name} is unreadable"
+        if os.path.lexists(os.path.join(gitdir, "locked")):
+            return f"multi-repo T3 sibling {name} is locked"
+        if idle_seconds is not None:
+            since = max(0.0, now_ts - worktree_activity(sib, gitdir=gitdir))
+            if since < idle_seconds:
+                return (
+                    f"multi-repo T3 sibling {name} active {since / 3600:.1f} h ago "
+                    f"(under {idle_seconds / 3600:.0f} h)"
+                )
+        st_code, st_out = _run_git_readonly(sib, "status", "--porcelain")
+        if st_code != 0:
+            return f"multi-repo T3 sibling {name} git status failed"
+        if st_out.strip():
+            return f"multi-repo T3 sibling {name} has uncommitted or untracked changes"
+        sib_bases = _sibling_default_bases(sib)
+        if sib_bases is None:
+            return f"multi-repo T3 sibling {name} is unreadable"
+        if not sib_bases:
+            return f"multi-repo T3 sibling {name} has no base to compare with"
+        head_code, _ = _run_git_readonly(sib, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+        if head_code != 0 or not merged_fn(sib, "HEAD", sib_bases):
+            return f"multi-repo T3 sibling {name} has unmerged commits"
+    return None

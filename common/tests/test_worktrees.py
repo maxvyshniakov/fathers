@@ -5,8 +5,10 @@ import errno
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -18,11 +20,16 @@ from fathers_common.worktrees import (  # noqa: E402
     PORCELAIN_Z_ARGS,
     PorcelainWorktree,
     PrunedWorktreeAdmin,
+    T3MultiRepoThread,
     WorktreeAdminPruneResult,
+    inspect_t3_multi_repo_thread,
     nested_repository,
     parse_worktree_porcelain_z,
     prune_worktree_admin_entries,
     prune_worktree_admin_for_paths,
+    t3_multi_repo_thread_dir,
+    t3_thread_sibling_refusal,
+    t3_worktrees_root,
     worktree_activity,
     worktree_target_predicate,
 )
@@ -449,6 +456,180 @@ class WorktreeTreeHelperTests(unittest.TestCase):
         # Missing worktree + empty gitdir fails safe to time.time() without raising.
         with mock.patch("fathers_common.worktrees.time.time", return_value=1_700_009_999.0):
             self.assertEqual(worktree_activity(self.tmp / "missing", gitdir=""), 1_700_009_999.0)
+
+
+@unittest.skipUnless(shutil.which("git"), "no git here")
+class T3MultiRepoThreadTests(unittest.TestCase):
+    GIT_ENV = {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="fathers-common-t3-multi-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.t3_home = self.tmp / "t3home"
+        self.t3_root = self.t3_home / "worktrees"
+        self.t3_root.mkdir(parents=True)
+
+    def _git(self, where: pathlib.Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(where), *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, **self.GIT_ENV},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def _make_repo_with_origin(self, name: str) -> pathlib.Path:
+        origin = self.tmp / f"{name}-origin.git"
+        repo = self.tmp / name
+        self._git(self.tmp, "init", "-q", "--bare", "-b", "main", str(origin))
+        self._git(self.tmp, "init", "-q", "-b", "main", str(repo))
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-q", "-m", "init")
+        self._git(repo, "remote", "add", "origin", str(origin))
+        self._git(repo, "push", "-q", "origin", "main")
+        self._git(repo, "fetch", "-q", "origin")
+        return repo
+
+    def _age_worktree(self, wt: pathlib.Path, seconds_ago: float) -> None:
+        old = time.time() - seconds_ago
+        gitdir = self._git(wt, "rev-parse", "--absolute-git-dir")
+        for candidate in [str(wt), *(os.path.join(gitdir, n) for n in ("HEAD", "index", "logs/HEAD"))]:
+            if os.path.exists(candidate):
+                os.utime(candidate, (old, old))
+
+    def test_t3_multi_repo_thread_dir_structure_and_env(self) -> None:
+        thread = self.t3_root / "proj" / "t3-abc123"
+        repo_a = thread / "repo-a"
+        repo_a.mkdir(parents=True)
+
+        with mock.patch.dict(os.environ, {"T3_HOME": str(self.t3_home)}):
+            self.assertEqual(t3_worktrees_root(), self.t3_root)
+            self.assertEqual(t3_multi_repo_thread_dir(repo_a), str(thread.resolve()))
+            # Missing repo under existing thread still matches structurally (for prunable entries).
+            self.assertEqual(t3_multi_repo_thread_dir(thread / "gone-repo"), str(thread.resolve()))
+            # Single-repo T3 worktree (<root>/<repo>/t3-<id>) does NOT match multi-repo shape.
+            self.assertIsNone(t3_multi_repo_thread_dir(self.t3_root / "repo-a" / "t3-single"))
+            # Deeper child path does NOT match.
+            self.assertIsNone(t3_multi_repo_thread_dir(repo_a / "subdir"))
+            # Empty id after t3- does NOT match.
+            self.assertIsNone(t3_multi_repo_thread_dir(self.t3_root / "proj" / "t3-" / "repo-a"))
+            # Outside T3 root does NOT match.
+            self.assertIsNone(t3_multi_repo_thread_dir(self.tmp / "other" / "proj" / "t3-abc123" / "repo-a"))
+
+    def test_inspect_t3_multi_repo_thread_enumerates_siblings_and_fails_closed(self) -> None:
+        repo_a = self._make_repo_with_origin("repo-a")
+        repo_b = self._make_repo_with_origin("repo-b")
+        thread = self.t3_root / "proj" / "t3-xyz"
+        wt_a = thread / "repo-a"
+        wt_b = thread / "repo-b"
+        self._git(repo_a, "worktree", "add", "-q", "-b", "feat/x", str(wt_a), "origin/main")
+        self._git(repo_b, "worktree", "add", "-q", "-b", "feat/x", str(wt_b), "origin/main")
+        # Regular metadata file and non-Git subdir are ignored.
+        (thread / ".DS_Store").write_bytes(b"meta")
+        (thread / "notes").mkdir()
+
+        info = inspect_t3_multi_repo_thread(wt_a, t3_root=self.t3_root)
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.thread_dir, str(thread.resolve()))
+        self.assertEqual(info.siblings, (str(wt_b.resolve()),))
+        self.assertEqual(info.unreadable, ())
+
+        # Symlinked sibling fails closed via unreadable.
+        sym = thread / "repo-sym"
+        sym.symlink_to(self.tmp / "outside")
+        info_sym = inspect_t3_multi_repo_thread(wt_a, t3_root=self.t3_root)
+        assert info_sym is not None
+        self.assertEqual(info_sym.unreadable, (str(sym),))
+        self.assertIn("unreadable sibling repo-sym", t3_thread_sibling_refusal(info_sym) or "")
+        sym.unlink()
+
+        # EACCES probing sibling/.git fails closed.
+        real_lstat = os.lstat
+
+        def deny_sib_git(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> os.stat_result:
+            if os.fsdecode(path) == str(wt_b / ".git"):
+                raise PermissionError(errno.EACCES, "denied", os.fsdecode(path))
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch("os.lstat", side_effect=deny_sib_git):
+            info_eacces = inspect_t3_multi_repo_thread(wt_a, t3_root=self.t3_root)
+        assert info_eacces is not None
+        self.assertEqual(info_eacces.unreadable, (str(wt_b),))
+
+        # Symlinked thread directory fails closed.
+        real_thread = self.tmp / "real-thread"
+        real_thread.mkdir()
+        link_thread = self.t3_root / "proj" / "t3-link"
+        link_thread.symlink_to(real_thread)
+        info_link = inspect_t3_multi_repo_thread(link_thread / "repo-a", t3_root=self.t3_root)
+        assert info_link is not None
+        self.assertEqual(info_link.unreadable, (str(link_thread),))
+
+    def test_t3_thread_sibling_refusal_checks_clean_merged_idle_lock_and_keep(self) -> None:
+        repo_a = self._make_repo_with_origin("repo-a")
+        repo_b = self._make_repo_with_origin("repo-b")
+        thread = self.t3_root / "proj" / "t3-unit"
+        wt_a = thread / "repo-a"
+        wt_b = thread / "repo-b"
+        self._git(repo_a, "worktree", "add", "-q", "-b", "feat/u", str(wt_a), "origin/main")
+        self._git(repo_b, "worktree", "add", "-q", "-b", "feat/u", str(wt_b), "origin/main")
+
+        info = inspect_t3_multi_repo_thread(wt_a, t3_root=self.t3_root)
+        assert info is not None
+        self.assertIsInstance(info, T3MultiRepoThread)
+
+        # Fresh sibling is active (< 7200s).
+        why_active = t3_thread_sibling_refusal(info, idle_seconds=7200)
+        self.assertIsNotNone(why_active)
+        assert why_active is not None
+        self.assertIn("active", why_active)
+
+        self._age_worktree(wt_b, 3 * 3600)
+        self.assertIsNone(t3_thread_sibling_refusal(info, idle_seconds=7200))
+
+        # Dirty sibling refuses even when idle.
+        (wt_b / "untracked.txt").write_text("wip\n", encoding="utf-8")
+        self._age_worktree(wt_b, 3 * 3600)
+        self.assertIn("uncommitted or untracked", t3_thread_sibling_refusal(info, idle_seconds=7200) or "")
+        (wt_b / "untracked.txt").unlink()
+        self._age_worktree(wt_b, 3 * 3600)
+
+        # .keep on sibling refuses even when idle.
+        (wt_b / ".keep").write_text("hold\n", encoding="utf-8")
+        self._age_worktree(wt_b, 3 * 3600)
+        self.assertIn(".keep", t3_thread_sibling_refusal(info, idle_seconds=7200) or "")
+        (wt_b / ".keep").unlink()
+        self._age_worktree(wt_b, 3 * 3600)
+
+        # Locked sibling refuses.
+        sib_gitdir = pathlib.Path(self._git(wt_b, "rev-parse", "--absolute-git-dir"))
+        (sib_gitdir / "locked").write_text("busy\n", encoding="utf-8")
+        self.assertIn("locked", t3_thread_sibling_refusal(info, idle_seconds=7200) or "")
+        (sib_gitdir / "locked").unlink()
+
+        # Unmerged commit on sibling refuses.
+        (wt_b / "work.txt").write_text("wip\n", encoding="utf-8")
+        self._git(wt_b, "add", "work.txt")
+        self._git(wt_b, "commit", "-q", "-m", "unmerged")
+        self._age_worktree(wt_b, 3 * 3600)
+        self.assertIn("unmerged commits", t3_thread_sibling_refusal(info, idle_seconds=7200) or "")
+
+        # Once pushed to origin/main, sibling passes again.
+        self._git(wt_b, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self._git(wt_b, "fetch", "-q", "origin")
+        self._age_worktree(wt_b, 3 * 3600)
+        self.assertIsNone(t3_thread_sibling_refusal(info, idle_seconds=7200))
 
 
 if __name__ == "__main__":

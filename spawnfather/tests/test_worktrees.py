@@ -995,6 +995,83 @@ class SweepTests(WorktreeCase):
         self.assertTrue(non_utf8_admin.is_dir())
         self.assertTrue(loop_admin.is_dir())
 
+    def test_multi_repo_t3_thread_guard_protects_clean_sibling_and_sweeps_when_all_ready(self) -> None:
+        from spawnfather import procs
+
+        t3_home = self.tmp / "t3-home"
+        sib_origin = self.tmp / "sib-origin.git"
+        sib_repo = self.tmp / "sib-repo"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sib_origin))
+        self.git(self.tmp, "init", "-q", "-b", "main", str(sib_repo))
+        (sib_repo / "README").write_text("sib\n")
+        self.git(sib_repo, "add", ".")
+        self.git(sib_repo, "commit", "-q", "-m", "init")
+        self.git(sib_repo, "remote", "add", "origin", str(sib_origin))
+        self.git(sib_repo, "push", "-q", "origin", "main")
+        self.git(sib_repo, "fetch", "-q", "origin")
+
+        thread_dir = t3_home / "worktrees" / "proj" / "t3-shared-1"
+        wt_main = thread_dir / "repo"
+        wt_sib = thread_dir / "sib-repo"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/t3", str(wt_main), "origin/main")
+        self.git(sib_repo, "worktree", "add", "-q", "-b", "feat/t3", str(wt_sib), "origin/main")
+        wt_main = wt_main.resolve()
+        wt_sib = wt_sib.resolve()
+        self.make_idle(wt_main)
+
+        os.environ["T3_HOME"] = str(t3_home)
+        self.addCleanup(os.environ.pop, "T3_HOME", None)
+
+        # 1. Sibling is fresh (<24h) -> clean, merged, idle wt_main is kept.
+        why = self.refusal(wt_main, idle=DAY)
+        self.assertIsNotNone(why)
+        assert why is not None
+        self.assertIn("multi-repo T3 sibling sib-repo active", why)
+
+        # 2. Sibling has unmerged commit even when idle -> wt_main is kept.
+        self.commit(wt_sib, "wip.txt")
+        self.make_idle(wt_sib)
+        why = self.refusal(wt_main, idle=DAY)
+        self.assertIsNotNone(why)
+        assert why is not None
+        self.assertIn("multi-repo T3 sibling sib-repo has unmerged commits", why)
+
+        # 3. Push sibling commit to origin/main, then dirty sibling -> wt_main is kept.
+        self.git(wt_sib, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.git(wt_sib, "fetch", "-q", "origin")
+        (wt_sib / "dirty.txt").write_text("x\n")
+        self.make_idle(wt_sib)
+        why = self.refusal(wt_main, idle=DAY)
+        self.assertIsNotNone(why)
+        assert why is not None
+        self.assertIn("uncommitted or untracked changes", why)
+        (wt_sib / "dirty.txt").unlink()
+        self.make_idle(wt_sib)
+
+        # 4. Process working in sibling or thread root keeps wt_main even when all siblings are clean/merged/idle.
+        items = worktrees.listing(str(self.repo)) or []
+        item = next(i for i in items if i["path"] == str(wt_main))
+        fake_proc = procs.Proc(pid=999999, ppid=1, pgid=999999, uid=os.getuid(), tty="", start="now",
+                               cmd="python3 agent.py")
+        fake_table = procs.Table({fake_proc.pid: fake_proc})
+        why_proc_sib = worktrees.refusal(item, str(self.repo), fake_table, {fake_proc.pid: str(wt_sib)}, items,
+                                         idle=DAY)
+        self.assertIsNotNone(why_proc_sib)
+        assert why_proc_sib is not None
+        self.assertIn("in use by pid 999999", why_proc_sib)
+        why_proc_root = worktrees.refusal(item, str(self.repo), fake_table, {fake_proc.pid: str(thread_dir.resolve())},
+                                          items, idle=DAY)
+        self.assertIsNotNone(why_proc_root)
+        assert why_proc_root is not None
+        self.assertIn("in use by pid 999999", why_proc_root)
+
+        # 5. Once all siblings are clean, merged, idle, and unused, refusal clears and sweep removes wt_main.
+        self.assertIsNone(self.refusal(wt_main, idle=DAY))
+        report = self.run_sweep(dry_run=False)
+        removed_ids = {r["id"] for r in report["worktrees"]["removed"]}
+        self.assertIn(str(wt_main), removed_ids, report)
+        self.assertFalse(wt_main.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

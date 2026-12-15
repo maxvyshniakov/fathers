@@ -620,6 +620,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather gc` now treats multi-repo T3 Code thread worktrees (`<T3 root>/<project>/t3-<id>/<repo>`, respecting
+  `$T3_HOME`) as a single unit and recognizes them structurally under default `[gc] dirs` (fathers#310). A sibling
+  worktree is kept whenever any other Git repository in the same `t3-<id>/` directory is dirty, unmerged into its own
+  upstream bases, recently active, locked, marked `.keep`, or unreadable, or when any process works under `t3-<id>/`;
+  `_own_work` and all existing session guards remain enforced.
 - Antigravity reviews no longer come back empty (fathers#307): headless `agy` ends its turn with an empty answer, and
   status `SUCCESS`, at the first tool call that would need a permission prompt, which was any shell command, `git log`
   and `git diff` included. Lanefather now starts it with read-only permissions for that session: `git diff`, `git log`

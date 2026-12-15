@@ -59,8 +59,10 @@ from typing import Any, NamedTuple
 
 from fathers_common.worktrees import (
     PORCELAIN_Z_ARGS,
+    inspect_t3_multi_repo_thread,
     nested_repository,
     parse_worktree_porcelain_z,
+    t3_thread_sibling_refusal,
     worktree_activity,
 )
 
@@ -500,8 +502,20 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
                     "refuses them, and forcing it would lose their checkouts; remove it by hand")
         return None
 
+    t3_thread = inspect_t3_multi_repo_thread(path)
+    proc_path = (
+        t3_thread.thread_dir
+        if t3_thread is not None and path.startswith(t3_thread.thread_dir.rstrip("/") + "/")
+        else path
+    )
+
+    def t3_siblings() -> str | None:
+        if t3_thread is None:
+            return None
+        return t3_thread_sibling_refusal(t3_thread, idle_seconds=idle, now=now, is_merged=merged)
+
     def processes() -> str | None:
-        split = users(path, table, cwds, exclude)
+        split = users(proc_path, table, cwds, exclude)
         if split is None:
             return "whether a process works inside it cannot be told"
         found["users"] = split
@@ -517,7 +531,8 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         (True, lambda: "missing or a symbolic link" if os.path.islink(str(item.get("listed") or path))
          or os.path.islink(path) or not os.path.isdir(path) else None),
         (False, lock),
-        (True, lambda: "spawnfather runs inside it" if here == path or here.startswith(path + "/") else None),
+        (True, lambda: "spawnfather runs inside it"
+         if here == proc_path or here.startswith(proc_path + "/") else None),
         (True, lambda: f"it has {branch} checked out" if branch in PROTECTED or branch.startswith("integrate/")
          else None),
         (False, lambda: keep_file(path)),
@@ -527,6 +542,7 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         (False, git_status),
         (False, ignored_files),
         (False, merged_into_base),
+        (False, t3_siblings),
         (True, submodule),
         (True, repository),
         (True, processes),

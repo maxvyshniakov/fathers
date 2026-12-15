@@ -1204,3 +1204,86 @@ class T3WorktreeGcTests(GcCase):
             report_err = gc.Project(str(self.repo), config.DEFAULT).run().as_dict()
         self.assertTrue(wt_keep.is_dir(), "unreadable promote_dir must fail closed and spare release worktrees")
         self.assertTrue(any("unreadable promote dir" in err for err in report_err["errors"]))
+
+    def test_multi_repo_t3_worktree_matches_default_dirs_and_respects_sibling_group_guard(self):
+        # Set up a sibling repository with its own origin.
+        sib_origin = self.tmp / "sib-origin.git"
+        sib_repo = self.tmp / "sib-repo"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sib_origin))
+        self.git(self.tmp, "init", "-q", "-b", "main", str(sib_repo))
+        (sib_repo / "README.md").write_text("sib\n")
+        self.git(sib_repo, "add", ".")
+        self.git(sib_repo, "commit", "-q", "-m", "init")
+        self.git(sib_repo, "remote", "add", "origin", str(sib_origin))
+        self.git(sib_repo, "push", "-q", "origin", "main")
+        self.git(sib_repo, "fetch", "-q", "origin")
+
+        thread_dir = self.fake_home / ".t3" / "worktrees" / "workspace" / "t3-multi-1"
+        thread_dir.mkdir(parents=True, exist_ok=True)
+        wt_a = thread_dir / self.repo.name
+        wt_b = thread_dir / "sib-repo"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/multi-a", str(wt_a), "integrate/q")
+        self.publish(wt_a)
+        self.git(sib_repo, "worktree", "add", "-q", "-b", "feat/multi-b", str(wt_b), "origin/main")
+
+        def age_wt(path: Path) -> None:
+            old = time.time() - 3 * 3600
+            gitdir = Path(self.git(path, "rev-parse", "--absolute-git-dir"))
+            for p in [path, gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"]:
+                if p.exists():
+                    os.utime(p, (old, old))
+
+        # 1. Without its own commit, _own_work keeps it (matched structurally, not "not a collected worktree").
+        age_wt(wt_a)
+        age_wt(wt_b)
+        rep_no_work = self.collect("--dry-run")
+        kept_a = next((k for k in rep_no_work["kept"] if k["path"] == str(wt_a.resolve())), None)
+        self.assertIsNotNone(kept_a, rep_no_work)
+        assert kept_a is not None
+        self.assertIn("no commit of its own", kept_a["reason"])
+
+        # Give wt_a a commit of its own and merge it into origin/main.
+        self.commit(wt_a, {"lib/multi-a.txt": "ok\n"}, "multi a work")
+        self.publish(wt_a)
+        age_wt(wt_a)
+
+        # 2. Unmerged sibling keeps wt_a.
+        self.commit(wt_b, {"wip.txt": "wip\n"}, "sib unmerged")
+        age_wt(wt_b)
+        rep_unmerged = self.collect("--dry-run")
+        kept_unmerged = next((k for k in rep_unmerged["kept"] if k["path"] == str(wt_a.resolve())), None)
+        self.assertIsNotNone(kept_unmerged, rep_unmerged)
+        assert kept_unmerged is not None
+        self.assertIn("multi-repo T3 sibling sib-repo has unmerged commits", kept_unmerged["reason"])
+
+        # Push sibling to origin/main, then test dirty sibling.
+        self.git(wt_b, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.git(sib_repo, "fetch", "-q", "origin")
+        (wt_b / "dirty.txt").write_text("dirty\n")
+        age_wt(wt_b)
+        rep_dirty = self.collect("--dry-run")
+        kept_dirty = next((k for k in rep_dirty["kept"] if k["path"] == str(wt_a.resolve())), None)
+        self.assertIsNotNone(kept_dirty, rep_dirty)
+        assert kept_dirty is not None
+        self.assertIn("uncommitted or untracked changes", kept_dirty["reason"])
+        (wt_b / "dirty.txt").unlink()
+        age_wt(wt_b)
+
+        # 3. Custom [gc] dirs override disables implicit multi-repo T3 matching.
+        self.configure('dirs = ["agent-*"]\n')
+        rep_custom = self.collect("--dry-run")
+        kept_custom = next((k for k in rep_custom["kept"] if k["path"] == str(wt_a.resolve())), None)
+        self.assertIsNotNone(kept_custom, rep_custom)
+        assert kept_custom is not None
+        self.assertIn("not a collected worktree", kept_custom["reason"])
+
+        # 4. Restore default [gc] dirs -> with clean, merged, idle sibling, wt_a collects cleanly!
+        cfg = self.integration / ".lanefather.toml"
+        cfg.write_text(cfg.read_text().split("\n[gc]", 1)[0])
+        rep_live = self.collect()
+        self.assertEqual(rep_live["errors"], [], rep_live)
+        removed_paths = {r["path"] for r in rep_live["removed"] if r["kind"] == "worktree"}
+        self.assertIn(str(wt_a.resolve()), removed_paths)
+        self.assertFalse(wt_a.exists())
+        self.assertTrue(wt_b.exists(), "collecting repo A must not remove sibling repo B directly")
+        self.assertIn("feat/multi-a", self.branches(), "branch outside [gc] branches must outlive worktree")
