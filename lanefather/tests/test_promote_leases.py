@@ -90,6 +90,15 @@ if args[:1] != ["--changed"]:
         self.git(self.repo, "remote", "add", "origin", str(self.remote))
         self.git(self.repo, "push", "-q", "origin", "main", "dev")
         self.sha = self.tip()
+        self._record_overall_review(self.sha)
+
+    def _record_overall_review(self, sha: str) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        base = self.git(self.repo, "rev-parse", "dev")
+        (self.state / f"ship-{sha[:12]}.review.json").write_text(json.dumps({
+            "kind": "overall", "base": base, "sha": sha, "tip": sha,
+            "status": "finished", "finished": "2026-12-20T15:00:00Z", "findings": [],
+        }), encoding="utf-8")
 
     def rows(self):
         return [json.loads(line) for line in self.observations.read_text().splitlines()]
@@ -168,5 +177,6 @@ if args[:1] != ["--changed"]:
         text = "\n".join(line for line in path.read_text().splitlines() if not line.startswith("lease ="))
         self.commit(self.integration, {".lanefather.toml": text + "\n"}, "unconfigured steps")
         self.sha = self.tip()
+        self._record_overall_review(self.sha)
         self.lane("promote", self.sha, "--jobs", "2", "--install", "--deploy", "host", "--wait", "0")
         self.assertEqual([row["status"]["held"] for row in self.rows()], [2, 0, 0, 0, 0])
