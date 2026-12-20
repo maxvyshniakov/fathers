@@ -1038,9 +1038,14 @@ def _review_stats(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     backfilled_set = backfilled or set()
     reviewed_lanes = 0
+    overall_reviews = 0
+    overall_findings = 0
     unreadable_answers = 0
     unanchored_batch_covered: set[str] = set()
     totals: dict[str, int] = dict.fromkeys(review_record.mark_counts(()), 0)
+    by_category: dict[str, int] = {}
+    by_missed_by: dict[str, int] = {}
+    by_fix_layer: dict[str, int] = {}
     for rev in review_record.ReviewRecord.all(store):
         raw = _as_dict(rev.raw)
         if raw is None or not rev.has_finished_receipt:
@@ -1063,7 +1068,19 @@ def _review_stats(
         unreadable_answers += _count_unreadable_findings(rev.findings)
         if rev.delta_raw is not None and rev.delta_raw.get("status") == "finished":
             unreadable_answers += _count_unreadable_findings(review_record.extract_findings(rev.delta_raw))
+        for finding in rev.findings:
+            cat = _as_str(finding.get("category"))
+            if cat:
+                by_category[cat] = by_category.get(cat, 0) + 1
+            missed = _as_str(finding.get("missed_by"))
+            if missed:
+                by_missed_by[missed] = by_missed_by.get(missed, 0) + 1
+            layer = _as_str(finding.get("fix_layer"))
+            if layer:
+                by_fix_layer[layer] = by_fix_layer.get(layer, 0) + 1
         if is_overall:
+            overall_reviews += 1
+            overall_findings += len(rev.findings)
             continue
         reviewed_lanes += 1
         for key, count in review_record.mark_counts(rev.findings).items():
@@ -1131,6 +1148,11 @@ def _review_stats(
         "promoted_without_finished_review": bypassed_promoted,
         "promoted_without_finished_review_share": bypass_share,
         "unreadable_answers": unreadable_answers,
+        "overall_reviews": overall_reviews,
+        "overall_findings": overall_findings,
+        "by_category": dict(sorted(by_category.items())),
+        "by_missed_by": dict(sorted(by_missed_by.items())),
+        "by_fix_layer": dict(sorted(by_fix_layer.items())),
         "gate": {
             "held": gate_held,
             "overridden": gate_overridden,
@@ -1448,6 +1470,11 @@ def command(args: Any, store: state.Store) -> int:
         )
     else:
         print(f"  no finished lane reviews; gate: {gate['held']} held, {gate['overridden']} overridden")
+    for label, key in (("missed_by", "by_missed_by"), ("fix_layer", "by_fix_layer"), ("category", "by_category")):
+        counts_map = rev.get(key) or {}
+        if counts_map:
+            ranked = ", ".join(f"{k} {v}" for k, v in sorted(counts_map.items(), key=lambda kv: (-kv[1], kv[0])))
+            print(f"  {label}: {ranked}")
 
     if report["reviewers"]:
         print("Reviewers:")

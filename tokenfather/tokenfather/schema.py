@@ -98,6 +98,7 @@ _TITLE_ROLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "critique",
     ),
     (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?scout\s*[:(]|^\s*scout\b(?!-)", re.IGNORECASE), "scout"),
+    (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?research(?:er)?\s*[:(]", re.IGNORECASE), "research"),
     (re.compile(r"^\s*(?:[a-z0-9_-]+\s+)?audit(?:or)?\s*[:(]|^\s*audit\b(?!-)", re.IGNORECASE), "audit"),
 )
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")

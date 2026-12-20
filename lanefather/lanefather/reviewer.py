@@ -47,6 +47,8 @@ SEVERITIES = ("P0", "P1", "P2", "P3")
 # package-misuse: a use of a dependency package against its documented API; the friction journal counts these.
 # design: a change bolted on beside the structure it lands in, or a copy of behaviour the repository already has.
 CATEGORIES = ("bug", "standards", "docs", "package-misuse", "design")
+MISSED_BY = ("lint", "types", "test", "browser", "api-design", "docs-spec", "process", "none")
+FIX_LAYERS = ("app", "owned-pkg", "third-party")
 # `agy --print-timeout`: the turn ends with a result a minute before Lanefather stops the run (fathers#201).
 AGY_PRINT_TIMEOUT = REVIEW_TIMEOUT - 60
 
@@ -1181,7 +1183,9 @@ def _review_prompt(
         "```json",
         '{"findings": [{"severity": "P1", "category": "bug", "file": "path/in/repo", "line": 123,',
         '               "title": "one line", "detail": "the failure scenario and the fix",',
-        '               "package": "only for package-misuse: the npm name",',
+        '               "missed_by": "lint | types | test | browser | api-design | docs-spec | process | none",',
+        '               "fix_layer": "app | owned-pkg | third-party",',
+        '               "package": "npm name for package-misuse or owned-pkg/third-party",',
         '               "component": "optional for package-misuse: exported symbol"}]}',
         "```",
         "",
@@ -1288,7 +1292,22 @@ def _parse_findings(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
             severity = raw_sev.strip().upper() if isinstance(raw_sev, str) else ""
             raw_cat = entry.get("category")
             category = raw_cat.strip().lower() if isinstance(raw_cat, str) else ""
-            package = entry.get("package") if category == "package-misuse" else None
+            raw_missed_by = entry.get("missed_by")
+            missed_by = raw_missed_by.strip().lower() if isinstance(raw_missed_by, str) else ""
+            raw_fix_layer = entry.get("fix_layer")
+            fix_layer = raw_fix_layer.strip().lower() if isinstance(raw_fix_layer, str) else ""
+            valid_fix_layer = fix_layer if fix_layer in FIX_LAYERS else None
+            keep_package = category == "package-misuse" or valid_fix_layer in ("owned-pkg", "third-party")
+            raw_pkg = entry.get("package") if keep_package else None
+            pkg_clean = raw_pkg.strip()[:214] if isinstance(raw_pkg, str) else ""
+            if (
+                not pkg_clean
+                or " " in pkg_clean
+                or "<" in pkg_clean
+                or ">" in pkg_clean
+                or pkg_clean.lower() in ("none", "n/a", "null")
+            ):
+                pkg_clean = ""
             raw_component = entry.get("component") if category == "package-misuse" else None
             line = entry.get("line")
             raw_title = entry.get("title")
@@ -1302,7 +1321,7 @@ def _parse_findings(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
                 "severity": severity if severity in SEVERITIES else "P2",
                 "category": category if category in CATEGORIES else None,
                 # An npm name is at most 214 characters.
-                "package": (package.strip()[:214] if isinstance(package, str) and package.strip() else None),
+                "package": pkg_clean or None,
                 "file": entry.get("file") if isinstance(entry.get("file"), str) else None,
                 "line": line if isinstance(line, int) and not isinstance(line, bool) else None,
                 "title": raw_title.strip()[:300] if isinstance(raw_title, str) else "",
@@ -1315,6 +1334,10 @@ def _parse_findings(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
                 finding["id"] = raw_id.strip()[:120]
             if isinstance(raw_falsifier, str) and raw_falsifier.strip():
                 finding["falsifier"] = raw_falsifier.strip()[:1000]
+            if missed_by in MISSED_BY:
+                finding["missed_by"] = missed_by
+            if valid_fix_layer is not None:
+                finding["fix_layer"] = valid_fix_layer
             found.append(finding)
         return found
     if not strict and re.search(r"\bno findings\b", text, re.I) and len(text) < 400:

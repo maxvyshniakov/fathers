@@ -1968,8 +1968,11 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
             "Code review dashboard UI",
             "Fix flaky auditor test",
             "Critique-driven refactor",
+            "Research where parse is called",
         ):
             self.assertEqual("", extract_task_role_from_title(non_role_title), non_role_title)
+        self.assertEqual("research", extract_task_role_from_title("Research: root cause analysis"))
+        self.assertEqual("research", extract_task_role_from_title("researcher (primary): check API"))
 
         # 2. Cache-miss precedence: TTL expiry and explicit prefix_mutated beat unmarked compaction & effort_change.
         goog = policy_for_provider("antigravity")

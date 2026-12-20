@@ -212,6 +212,71 @@ def _collect_audit_alerts(store: state.Store, common: str) -> list[dict[str, Any
     return alerts
 
 
+# Tiny non-lane housekeeping edits (outside steering/oracle/double surfaces) pass without an overall review;
+# larger non-lane changes (e.g. `iterate` checkpoints) require `lanefather review --overall --record`.
+DIRECT_EXEMPT_MAX_LINES = 30
+DIRECT_EXEMPT_MAX_FILES = 3
+
+
+def _overall_covers_non_lane(
+    cwd: str, base: str, sha: str, rev: review_record.ReviewRecord, raw_base: str, raw_tip: str
+) -> bool:
+    """Whether an `--overall` review of `raw_base..raw_tip` covers non-lane commits `base..sha`.
+
+    Covers `base..sha` when `raw_base` is at or before `base`, `raw_tip` is an ancestor of `sha`, and either
+    `raw_tip` matches `sha` (commit or tree) or every commit after `raw_tip` up to `sha` is accounted for by
+    `fixed:<commit>` marks on that review.
+    """
+    if not raw_tip or not raw_base:
+        return False
+    if not git_ok(cwd, "merge-base", "--is-ancestor", raw_base, base):
+        return False
+    if not git_ok(cwd, "merge-base", "--is-ancestor", raw_tip, sha):
+        return False
+    if raw_tip == sha:
+        return True
+    if git(cwd, "rev-parse", f"{raw_tip}^{{tree}}", check=False) == git(cwd, "rev-parse", f"{sha}^{{tree}}", check=False):
+        return True
+    fix_commits: set[str] = set()
+    for finding in rev.findings:
+        raw_mark = finding.get("mark")
+        if not isinstance(raw_mark, dict) or raw_mark.get("kind") != "fixed":
+            continue
+        raw_merge = raw_mark.get("merge")
+        if isinstance(raw_merge, str) and raw_merge:
+            resolved = git(cwd, "rev-parse", "--verify", "--quiet", f"{raw_merge}^{{commit}}", check=False)
+            if resolved:
+                fix_commits.add(resolved)
+    if not fix_commits:
+        return False
+    trailing = git(cwd, "rev-list", f"{raw_tip}..{sha}", check=False).split()
+    return bool(trailing) and all(
+        any(git_ok(cwd, "merge-base", "--is-ancestor", commit, fix_sha) for fix_sha in fix_commits)
+        for commit in trailing
+    )
+
+
+def _find_covering_overall(
+    store: state.Store, cwd: str, base: str, sha: str
+) -> tuple[review_record.ReviewRecord, str] | None:
+    """Best `--overall` review covering non-lane commits `base..sha`, if any."""
+    candidates: list[tuple[review_record.ReviewRecord, str]] = []
+    for rev in review_record.ReviewRecord.all(store):
+        raw = rev.raw
+        if not raw or raw.get("kind") != "overall" or rev.is_recovered:
+            continue
+        raw_tip = raw.get("tip") if isinstance(raw.get("tip"), str) else raw.get("sha")
+        raw_base = raw.get("base")
+        if not isinstance(raw_tip, str) or not isinstance(raw_base, str):
+            continue
+        if _overall_covers_non_lane(cwd, base, sha, rev, raw_base, raw_tip):
+            candidates.append((rev, raw_tip))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (_batch_verdict_rank(item[0].verdict), _batch_timestamp(item[0])), reverse=True)
+    return candidates[0]
+
+
 def gate_report(store: state.Store, cwd: str, common: str, sha: str,
                 since: str | None = None) -> dict[str, Any]:
     """The reviews of the lanes landed in the SHA and not in `since` (local dev by default), as the batch gate,
@@ -378,6 +443,75 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
         merges = git(cwd, "rev-list", "--merges", f"{base}..{sha}" if base else sha, check=False).split()
         report["unknown"] = [{"merge": m, "text": f"merge {m[:10]}: no lane state here knows it; run where the lanes' "
                                                   "state lives"} for m in merges[:20]]
+        if not merges and base and base != sha and not git_ok(cwd, "merge-base", "--is-ancestor", sha, base) and not (
+            shipped and git_ok(cwd, "merge-base", "--is-ancestor", sha, shipped)
+        ):
+            covering = _find_covering_overall(store, cwd, base, sha)
+            if covering is not None:
+                o_rev, o_tip = covering
+                o_verdict = o_rev.verdict
+                _, o_words = o_rev.summary(prog=store.prog)
+                if isinstance(
+                    o_verdict,
+                    (review_record.Absent, review_record.Running, review_record.Died, review_record.Failed,
+                     review_record.PartialPanel, review_record.PartialEvidence),
+                ):
+                    report["unfinished"].append({
+                        "lane": None, "ticket": None, "batch": o_rev.label,
+                        "text": f"overall review {o_rev.label}: {o_words}",
+                    })
+                else:
+                    for finding in o_rev.findings:
+                        raw_mark = finding.get("mark")
+                        mark = cast(dict[str, Any], raw_mark) if isinstance(raw_mark, dict) else {}
+                        sev = finding.get("severity") if isinstance(finding.get("severity"), str) else "P2"
+                        title = finding.get("title") if isinstance(finding.get("title"), str) else ""
+                        entry = {
+                            "lane": None, "ticket": None, "batch": o_rev.label,
+                            "n": finding.get("n"), "severity": sev,
+                            "title": title, "file": finding.get("file"),
+                            "line": finding.get("line"),
+                            "text": _batch_finding_line(o_rev.label, o_tip, finding, prog=store.prog),
+                        }
+                        held = review_class.blocks_gate(sev, blocks)
+                        raw_fix_merge = mark.get("merge")
+                        fix_merge = raw_fix_merge if isinstance(raw_fix_merge, str) else ""
+                        if not mark:
+                            report["blocking" if held else "reported"].append(entry)
+                        elif mark.get("kind") == "fixed" and (
+                            not fix_merge or not git_ok(cwd, "merge-base", "--is-ancestor", fix_merge, sha)
+                        ):
+                            report["blocking" if held else "reported"].append(dict(entry, text=(
+                                f"overall review {o_rev.label}: finding #{finding.get('n')} "
+                                f"is marked fixed by {fix_merge[:10]}, which is not in {sha[:10]}"
+                            )))
+            else:
+                stats = review_class.diff_stats(cwd, base, sha)
+                req = review_class.required_class(
+                    stats.paths,
+                    lines=stats.lines,
+                    files=stats.files,
+                    binary_files=stats.binary_files,
+                    project=store.project,
+                    root=cwd,
+                )
+                tiny_housekeeping = (
+                    stats.files <= DIRECT_EXEMPT_MAX_FILES
+                    and stats.lines <= DIRECT_EXEMPT_MAX_LINES
+                    and not req.steering_touched
+                    and not req.oracle_touched
+                    and req.min_class != "double"
+                )
+                if req.min_class != "none" and not tiny_housekeeping:
+                    report["unfinished"].append({
+                        "lane": None, "ticket": None,
+                        "text": (
+                            f"unreviewed non-lane change {base[:10]}..{sha[:10]} "
+                            f"({stats.files} file(s), {stats.lines} line(s); {req.reason}): "
+                            f"record a review with `{store.prog} review --overall {sha[:10]} --since {base[:10]} "
+                            "--record <file> --reviewer <alias>`"
+                        ),
+                    })
     return report
 
 
