@@ -170,6 +170,85 @@ class StandaloneAttributionTests(unittest.TestCase):
         self.assertEqual(("fathers", "lane-99"), (matched_lane.lane_project, matched_lane.lane_id))
         self.assertEqual(("fathers", "t3-new1"), (t3_rec.lane_project, t3_rec.lane_id))
 
+    def test_f7_standalone_statuses_survive_rollup_store_collect_read_report(self) -> None:
+        from tokenfather.store import RollupStore
+
+        state_dir = self.tmp / "rollup-state"
+        store = RollupStore(state_dir, events_log=self.tmp / "events.jsonl")
+        idx_collect = LaneIndex([])
+        rec_t3 = _rec("r-t3", "/Users/alice/.t3/worktrees/data-grid/t3-abc999")
+        rec_wt = _rec("r-wt", "/Users/alice/fathers/.claude/worktrees/fix-auth")
+        idx_collect.attribute([rec_t3, rec_wt])
+        store.daily_dir.mkdir(parents=True, exist_ok=True)
+        (store.daily_dir / "2026-12-20.jsonl").write_text(
+            "\n".join(json.dumps(r.to_dict()) for r in (rec_t3, rec_wt)) + "\n",
+            encoding="utf-8",
+        )
+
+        # Fresh LaneIndex([]) simulating `tokenfather report` in a separate process.
+        fresh_idx = LaneIndex([])
+        loaded = store.read_records(lane_index=fresh_idx)
+        rep = build_report(loaded, load_pricing(self.tmp / "missing.toml"), lane_index=fresh_idx)
+        by_lane = {(row["project"], row["lane_id"]): row["status"] for row in rep["by_lane"].values()}
+        self.assertEqual("t3-thread", by_lane[("data-grid", "t3-abc999")])
+        self.assertEqual("worktree", by_lane[("fathers", "fix-auth")])
+
+    @unittest.skipUnless(shutil.which("git"), "no git here")
+    def test_f8_single_repo_t3_worktree_subdir_attributes_to_project_not_subdir(self) -> None:
+        # On-disk single-repo T3 worktree with a `src` subdir.
+        repo = self.tmp / "data-grid"
+        self._git(self.tmp, "init", "-q", "-b", "main", str(repo))
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-q", "-m", "init")
+        t3_root = self.tmp / ".t3" / "worktrees"
+        single_wt = t3_root / "data-grid" / "t3-abc999"
+        single_wt.parent.mkdir(parents=True, exist_ok=True)
+        self._git(repo, "worktree", "add", "-q", "-b", "t3/abc", str(single_wt), "main")
+        subdir = single_wt / "src"
+        subdir.mkdir()
+
+        idx = LaneIndex([])
+        on_disk_rec = _rec("r-disk", str(subdir))
+        deleted_rec = _rec("r-del", "/Users/alice/.t3/worktrees/data-grid/t3-abc999/src")
+        idx.attribute([on_disk_rec, deleted_rec])
+        self.assertEqual(("data-grid", "t3-abc999"), (on_disk_rec.lane_project, on_disk_rec.lane_id))
+        self.assertEqual(("data-grid", "t3-abc999"), (deleted_rec.lane_project, deleted_rec.lane_id))
+
+    @unittest.skipUnless(shutil.which("git"), "no git here")
+    def test_f9_lanefather_known_project_root_preserves_late_binding(self) -> None:
+        repo = self.tmp / "known-proj"
+        self._git(self.tmp, "init", "-q", "-b", "main", str(repo))
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-q", "-m", "init")
+
+        lanes_dir = self.tmp / "lf-f9"
+        lanes_dir.mkdir()
+        (lanes_dir / "lane-1.json").write_text(
+            json.dumps({
+                "id": "lane-1",
+                "project": "known-proj",
+                "status": "active",
+                "common_dir": str(repo / ".git"),
+                "worktree": str(repo / ".claude" / "worktrees" / "lane-1"),
+                "agents": [],
+            }),
+            encoding="utf-8",
+        )
+        idx = LaneIndex(load_lanes([lanes_dir]))
+        # Main repo turn on a known Lanefather project with no matching lane/coordinator yet must stay unattributed
+        # so late binding (e.g. coordinator or lane arrival) still works.
+        rec = _rec("r-late", str(repo), session_id="unknown-sess")
+        idx.attribute([rec])
+        self.assertEqual("", rec.lane_id)
+
+    def test_f10_main_role_in_lane_worktree_attributes_when_lanefather_absent(self) -> None:
+        idx = LaneIndex([])
+        rec = _rec("r-f10", "/Users/alice/fathers/.claude/worktrees/lane-42/spawnfather", agent_role="main")
+        idx.attribute([rec])
+        self.assertEqual(("fathers", "lane-42"), (rec.lane_project, rec.lane_id))
+
 
 if __name__ == "__main__":
     unittest.main()

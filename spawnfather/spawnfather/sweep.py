@@ -258,7 +258,8 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
 
 
 def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str], lanes: _worktrees.Lanes,
-                           dry_run: bool, extra_roots: Sequence[Path] = ()) -> tuple[list[str], list[str]]:
+                           dry_run: bool, extra_roots: Sequence[Path] = (),
+                           include_repo_worktrees: bool = True) -> tuple[list[str], list[str]]:
     """Remove stale `.git/worktrees/<name>` admin entries only for unowned, unlocked, missing worktrees under
     `main`'s managed agent worktree roots (`.claude/worktrees/`, `.codex/worktrees/`, and any `extra_roots` such as
     the T3 worktrees root), never running repo-wide `git worktree prune` so broken symlinks and external unlocked
@@ -278,10 +279,11 @@ def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str],
         return resolved
 
     managed_roots: list[tuple[str, bool]] = []
-    for rel, is_claude in (((".claude", "worktrees"), True), ((".codex", "worktrees"), False)):
-        resolved = _safe_resolved_root(os.path.join(real_main, *rel))
-        if resolved is not None:
-            managed_roots.append((resolved, is_claude))
+    if include_repo_worktrees:
+        for rel, is_claude in (((".claude", "worktrees"), True), ((".codex", "worktrees"), False)):
+            resolved = _safe_resolved_root(os.path.join(real_main, *rel))
+            if resolved is not None:
+                managed_roots.append((resolved, is_claude))
     for extra in extra_roots:
         resolved = _safe_resolved_root(os.fsdecode(extra))
         if resolved is not None and all(r != resolved for r, _ in managed_roots):
@@ -440,60 +442,60 @@ def gc_worktrees(store: Store, *, dry_run: bool = False, repos: Sequence[str] | 
     )
     t3_pairs = _worktrees.discover_t3_worktrees(resolved_t3_root)
     t3_root_real = os.path.realpath(os.fsdecode(resolved_t3_root)) if resolved_t3_root is not None else None
+    t3_prefix = (t3_root_real.rstrip("/") + "/") if t3_root_real else ""
 
-    targets_by_repo: dict[str, set[str]] = {}
+    # Deduplicate by resolved `main` repo and track which mains are explicitly enabled for `.claude/worktrees` GC
+    # separately from repos discovered only via `t3_root`.
     repo_order: list[str] = []
+    repo_listings: dict[str, tuple[str | None, list[dict[str, Any]]]] = {}
+    claude_enabled_mains: set[str] = set()
+    targets_by_main: dict[str, set[str]] = {}
 
-    def _add_repo(repo_path: str) -> None:
-        if repo_path not in targets_by_repo:
-            targets_by_repo[repo_path] = set()
-            repo_order.append(repo_path)
-
-    for repo_path in explicit_repos:
-        _add_repo(repo_path)
-    for t3_main, t3_wt in t3_pairs:
-        _add_repo(t3_main)
-        targets_by_repo[t3_main].add(t3_wt)
-
-    actor = _events.tool("gc")
-    extra_prune_roots = (resolved_t3_root,) if resolved_t3_root is not None else ()
-    removed_thread_dirs: set[str] = set()
-
-    for repo_path in repo_order:
+    def _register_repo(repo_path: str, *, enable_claude: bool) -> str | None:
         items = _worktrees.listing(repo_path)
         if items is None:
             report["notes"].append(f"{repo_path}: git cannot list its worktrees")
-            continue
+            return None
         main = str(items[0]["path"])
-        common = _worktrees.common_dir(main)
-        if main not in report["repos"]:
-            report["repos"].append(main)
-        claude_root = os.path.join(main, ".claude", "worktrees")
-        claude_prefix = claude_root.rstrip("/") + "/"
-        t3_prefix = (t3_root_real.rstrip("/") + "/") if t3_root_real else ""
-        wanted_paths = targets_by_repo.get(repo_path, set()) | targets_by_repo.get(main, set())
+        if main not in repo_listings:
+            repo_listings[main] = (_worktrees.common_dir(main), items)
+            repo_order.append(main)
+            targets_by_main[main] = set()
+        if enable_claude:
+            claude_enabled_mains.add(main)
+        return main
+
+    for repo_path in explicit_repos:
+        _register_repo(repo_path, enable_claude=True)
+    for t3_main, t3_wt in t3_pairs:
+        main = _register_repo(t3_main, enable_claude=False)
+        if main is not None:
+            targets_by_main[main].add(t3_wt)
+
+    report["repos"] = list(repo_order)
+
+    # Phase 1: Plan every candidate worktree across all repos before removing anything, so multi-repo `t3-<id>/`
+    # threads are evaluated atomically (if ANY sibling is kept for any reason, EVERY sibling in that thread is kept).
+    planned: list[dict[str, Any]] = []
+    seen_candidates: set[str] = set()
+    for main in repo_order:
+        common, items = repo_listings[main]
+        allow_claude = main in claude_enabled_mains
+        claude_prefix = os.path.join(main, ".claude", "worktrees").rstrip("/") + "/"
+        wanted_paths = targets_by_main.get(main, set())
 
         for item in items[1:]:
             path = str(item["path"])
+            if path in seen_candidates:
+                continue
             listed = str(item.get("listed") or path)
-            in_claude = path.startswith(claude_prefix) or listed.startswith(claude_prefix)
+            in_claude = allow_claude and (path.startswith(claude_prefix) or listed.startswith(claude_prefix))
             in_t3 = bool(t3_prefix) and (path.startswith(t3_prefix) or listed.startswith(t3_prefix))
             if not (in_claude or in_t3 or path in wanted_paths):
                 continue
             if item.get("prunable") or not os.path.isdir(path):
                 continue
-            if f"worktree:{path}" in owned:
-                report["kept"].append({
-                    "kind": "worktree", "id": path, "repo": main, "branch": item.get("branch"),
-                    "why": "owned by an active spawnfather entry",
-                })
-                continue
-            if path in lanes.paths:
-                report["kept"].append({
-                    "kind": "worktree", "id": path, "repo": main, "branch": item.get("branch"),
-                    "why": "a Lanefather lane that is not done names it",
-                })
-                continue
+            seen_candidates.add(path)
             branch = item.get("branch")
             resource: dict[str, Any] = {
                 "kind": "worktree", "id": path, "repo": main, "common": common, "branch": branch,
@@ -503,51 +505,95 @@ def gc_worktrees(store: Store, *, dry_run: bool = False, repos: Sequence[str] | 
                 inspect_t3_multi_repo_thread(listed, t3_root=resolved_t3_root)
                 or (inspect_t3_multi_repo_thread(path, t3_root=resolved_t3_root) if listed != path else None)
             )
-            why = _worktrees.refusal(
-                item, main, table, cwds, items, idle=idle, now=now, lanes=lanes, t3_root_dir=resolved_t3_root,
-            )
+            thread_dir = t3_thread.thread_dir if t3_thread is not None else None
+            why: str | None = None
             steps: list[list[str]] = []
-            if why is None:
-                try:
-                    steps = _worktrees.plan(
-                        resource, idle=idle, now=now, lanes=lanes, t3_root_dir=resolved_t3_root,
-                    )
-                except _resources.Refused as refused:
-                    why = str(refused).removeprefix("kept: ")
-            if why is not None:
+            if f"worktree:{path}" in owned:
+                why = "owned by an active spawnfather entry"
+            elif path in lanes.paths:
+                why = "a Lanefather lane that is not done names it"
+            else:
+                why = _worktrees.refusal(
+                    item, main, table, cwds, items, idle=idle, now=now, lanes=lanes, t3_root_dir=resolved_t3_root,
+                )
+                if why is None:
+                    try:
+                        steps = _worktrees.plan(
+                            resource, idle=idle, now=now, lanes=lanes, t3_root_dir=resolved_t3_root,
+                        )
+                    except _resources.Refused as refused:
+                        why = str(refused).removeprefix("kept: ")
+            planned.append({
+                "resource": resource,
+                "key": key,
+                "branch": branch,
+                "steps": steps,
+                "why": why,
+                "thread_dir": thread_dir,
+            })
+
+    # Propagate any kept/refused sibling across its entire multi-repo `t3-<id>/` thread before executing removals.
+    kept_threads: dict[str, tuple[str, str]] = {}
+    for cand in planned:
+        td = cand["thread_dir"]
+        if td is not None and cand["why"] is not None and td not in kept_threads:
+            kept_threads[td] = (str(cand["resource"]["id"]), str(cand["why"]))
+    for cand in planned:
+        td = cand["thread_dir"]
+        if td is not None and cand["why"] is None and td in kept_threads:
+            sib_id, sib_why = kept_threads[td]
+            cand["why"] = f"multi-repo T3 thread sibling {os.path.basename(sib_id)} kept: {sib_why}"
+            cand["steps"] = []
+
+    # Phase 2: Execute removals for candidates that passed every guard (and whose T3 thread had zero kept siblings).
+    actor = _events.tool("gc")
+    extra_prune_roots = (resolved_t3_root,) if resolved_t3_root is not None else ()
+    removed_thread_dirs: set[str] = set()
+
+    for cand in planned:
+        resource = cand["resource"]
+        path = str(resource["id"])
+        branch = cand["branch"]
+        key = cand["key"]
+        why = cand["why"]
+        steps = cand["steps"]
+        if why is not None:
+            report["kept"].append({
+                **resource, "name": branch, "age": max(0.0, now - _worktrees.activity(path)),
+                "key": key, "why": why,
+            })
+            continue
+        removed: dict[str, Any] = {
+            **resource, "size": _worktrees.size(path),
+            "delete_branch": branch if len(steps) > 1 else None,
+            "result": "would-remove" if dry_run else "removed",
+        }
+        if not dry_run:
+            outcome = _resources.stop(resource, grace, _resources.Snapshot(None).bound(resource), commands=steps)
+            done = outcome["result"] in _reap.STOPPED
+            subject = {
+                "type": "resource", "id": key, "kind": "worktree",
+                **({"label": str(branch)} if branch else {}),
+            }
+            _resources.stopped_event(store, subject, actor, "stale, clean, merged and idle", resource, outcome, done)
+            if not done:
                 report["kept"].append({
-                    **resource, "name": branch, "age": max(0.0, now - _worktrees.activity(path)),
-                    "key": key, "why": why,
+                    **resource, "name": branch, "key": key,
+                    "why": str(outcome.get("error") or "remove failed"),
                 })
                 continue
-            removed: dict[str, Any] = {
-                **resource, "size": _worktrees.size(path),
-                "delete_branch": branch if len(steps) > 1 else None,
-                "result": "would-remove" if dry_run else "removed",
-            }
-            if not dry_run:
-                outcome = _resources.stop(resource, grace, _resources.Snapshot(None).bound(resource), commands=steps)
-                done = outcome["result"] in _reap.STOPPED
-                subject = {
-                    "type": "resource", "id": key, "kind": "worktree",
-                    **({"label": str(branch)} if branch else {}),
-                }
-                _resources.stopped_event(store, subject, actor, "stale, clean, merged and idle", resource, outcome,
-                                         done)
-                if not done:
-                    report["kept"].append({
-                        **resource, "name": branch, "key": key,
-                        "why": str(outcome.get("error") or "remove failed"),
-                    })
-                    continue
-                if outcome.get("warning"):
-                    removed["warning"] = outcome["warning"]
-                if t3_thread is not None:
-                    removed_thread_dirs.add(t3_thread.thread_dir)
-            report["removed"].append(removed)
+            if outcome.get("warning"):
+                removed["warning"] = outcome["warning"]
+            if cand["thread_dir"] is not None:
+                removed_thread_dirs.add(cand["thread_dir"])
+        report["removed"].append(removed)
 
+    for main in repo_order:
+        common, _items = repo_listings[main]
         pruned, prune_notes = _prune_stale_worktrees(
-            main, common, owned, lanes, dry_run, extra_roots=extra_prune_roots,
+            main, common, owned, lanes, dry_run,
+            extra_roots=extra_prune_roots,
+            include_repo_worktrees=(main in claude_enabled_mains),
         )
         report["pruned"] += pruned
         report["notes"] += prune_notes

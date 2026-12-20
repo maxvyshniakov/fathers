@@ -33,13 +33,35 @@ T3 = re.compile(
 )
 _APP_BUNDLE = re.compile(r"(/(?:[^ ]| (?![-/]))*?\.app/Contents/\S*)")
 _INTERPRETER = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|Python|node|bun|deno)$")
+_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_INLINE_CODE_FLAGS = frozenset({"-c", "-m", "-e", "--eval", "-p", "--print"})
+_INTERPRETER_VALUE_FLAGS = frozenset({"-W", "-X", "-r", "--require", "--import", "--loader", "--conditions", "-C"})
 
 
 AGENT_LOCK = re.compile(r"^claude agent\b.*\(pid (\d+)\)")
 
 
+def _script_arg(rest: list[str]) -> str | None:
+    """First non-option script argument passed to an interpreter, or None for inline code / no script."""
+    index = 0
+    while index < len(rest):
+        word = rest[index]
+        if word == "--":
+            return rest[index + 1] if index + 1 < len(rest) else None
+        if word in _INLINE_CODE_FLAGS:
+            return None
+        if word in _INTERPRETER_VALUE_FLAGS:
+            index += 2
+            continue
+        if word.startswith("-"):
+            index += 1
+            continue
+        return word
+    return None
+
+
 def _cmd_targets(cmd: str) -> tuple[str, ...]:
-    """Executable (and script arg when run via an interpreter) of `cmd`."""
+    """Executable (and script arg when run via an interpreter, mirroring `fathers_common.agents._targets`)."""
     stripped = cmd.strip()
     if not stripped:
         return ()
@@ -56,7 +78,7 @@ def _cmd_targets(cmd: str) -> tuple[str, ...]:
             if word == "--":
                 idx += 1
                 break
-            if word in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+            if word in _ENV_VALUE_FLAGS:
                 idx += 2
                 continue
             if word.startswith("-") or ("=" in word and not word.startswith("=")):
@@ -67,12 +89,9 @@ def _cmd_targets(cmd: str) -> tuple[str, ...]:
             return _cmd_targets(" ".join(rest[idx:]))
         return (exe,)
     if _INTERPRETER.match(os.path.basename(exe)):
-        for word in rest:
-            if word == "--":
-                continue
-            if word.startswith("-"):
-                continue
-            return (exe, word)
+        script = _script_arg(rest)
+        if script:
+            return (exe, script)
     return (exe,)
 
 
@@ -102,9 +121,21 @@ def t3(cmd: str) -> bool:
     return any(T3.search(target) for target in _cmd_targets(cmd))
 
 
+def agent_kind(cmd: str) -> str | None:
+    """The agent kind ('claude', 'codex', 'antigravity', or 't3') for `cmd`, else None."""
+    common = _agents.agent_kind(cmd)
+    if common is not None:
+        return common
+    if antigravity(cmd):
+        return "antigravity"
+    if t3(cmd):
+        return "t3"
+    return None
+
+
 def agent(proc: _procs.Proc) -> bool:
     """An agent session's process (Claude Code, Codex, Antigravity or T3 Code)."""
-    return _agents.is_agent(proc.cmd) or antigravity(proc.cmd) or t3(proc.cmd)
+    return agent_kind(proc.cmd) is not None
 
 
 def protected(table: _procs.Table) -> set[int]:

@@ -61,20 +61,54 @@ class AntigravityT3OwnerTests(Case):
                 self.assertEqual(("t3", "thread-xyz", 800, FAKE_START),
                                  (found["kind"], found["session"], found["pid"], found["pid_start"]))
 
-        # When no ancestor matches an explicit binary name, pick nearest non-shell launcher ancestor.
-        generic_table = table(
-            proc(850, cmd="node /usr/local/lib/custom-launcher.js", start=FAKE_START),
-            proc(860, ppid=850, cmd="/bin/zsh -c cmd", start=FAKE_START),
+        # F1: Reject pid <= 1 and unrelated/recycled PID env vars; do not pin transient wrappers or system daemons.
+        bad_env_table = table(
+            proc(1, ppid=0, cmd="launchd", start=FAKE_START),
+            proc(600, ppid=1, cmd="unrelated-daemon", start=FAKE_START),
+            proc(850, ppid=1, cmd="tmux new-session", start=FAKE_START),
+            proc(855, ppid=850, cmd="npm run dev", start=FAKE_START),
+            proc(860, ppid=855, cmd="/bin/zsh -c cmd", start=FAKE_START),
             proc(870, ppid=860, cmd="python3 -m spawnfather own", start=FAKE_START),
         )
-        found_generic = owner.detect(
-            {"T3_THREAD_ID": "thread-generic", "SPAWNFATHER_LANE_RECORDS": "/nonexistent"},
-            generic_table,
-            "/",
-            me=870,
+        for label, extra_env in (
+            ("pid 1 in env", {"T3_PID": "1"}),
+            ("unrelated pid in env", {"T3_PID": "600"}),
+            ("wrapper + tmux only", {}),
+        ):
+            with self.subTest(label=label):
+                found_none = owner.detect(
+                    {"T3_THREAD_ID": "thread-safe", "SPAWNFATHER_LANE_RECORDS": "/nonexistent", **extra_env},
+                    bad_env_table,
+                    "/",
+                    me=870,
+                )
+                self.assertEqual(("t3", "thread-safe", None),
+                                 (found_none["kind"], found_none["session"], found_none["pid"]))
+
+    def test_f2_safety_cmd_targets_interpreter_flags_and_inline_code(self) -> None:
+        self.assertTrue(safety.t3("node -r ./preload.js /usr/local/bin/t3-code"))
+        self.assertFalse(safety.antigravity("python3 -m antigravity"))
+        self.assertFalse(safety.t3("node -e t3code"))
+        self.assertEqual("antigravity", safety.agent_kind("/opt/antigravity/antigravity-acp"))
+        self.assertEqual("t3", safety.agent_kind("node -r ./preload.js /usr/local/bin/t3-code"))
+
+    def test_f3_and_f4_events_actor_and_cpu_session_label_for_antigravity_and_t3(self) -> None:
+        from spawnfather import cpu, events
+
+        agy_actor = events.actor_of({"kind": "antigravity", "session": "conv-1", "pid": 700})
+        t3_actor = events.actor_of({"kind": "t3", "session": "thread-1", "pid": 800})
+        self.assertEqual("agent", agy_actor["type"])
+        self.assertEqual("conv-1", agy_actor["session"])
+        self.assertEqual("agent", t3_actor["type"])
+        self.assertEqual("thread-1", t3_actor["session"])
+
+        t = table(
+            proc(700, cmd="/opt/antigravity/antigravity-acp", start=FAKE_START),
+            proc(800, cmd="/Applications/T3 Code.app/Contents/MacOS/T3 Code", start=FAKE_START),
         )
-        self.assertEqual(("t3", "thread-generic", 850),
-                         (found_generic["kind"], found_generic["session"], found_generic["pid"]))
+        rule = cpu.session_rule(t, sessions=[])
+        self.assertEqual("antigravity", rule.claims[700]["label"])
+        self.assertEqual("t3", rule.claims[800]["label"])
 
     def test_both_antigravity_and_t3_prefer_most_specific_session_id(self) -> None:
         t = table(
@@ -320,6 +354,88 @@ class StandaloneGCTests(Case):
         self.assertFalse(wt.exists())
         expected_root = Path(os.environ["T3_WORKTREES_DIR"]) if os.environ.get("T3_WORKTREES_DIR") else None
         self.assertEqual(worktrees.t3_root(None), expected_root)
+
+
+    def test_f5_gc_does_not_leak_claude_worktrees_from_t3_only_repo_and_deduplicates_repos(self) -> None:
+        repo_a = self.make_repo("explicit-repo")
+        repo_b = self.make_repo("t3-only-repo")
+        t3_root = (self.tmp / "t3-scope").resolve()
+
+        # repo_b has BOTH a T3 worktree AND a stale .claude/worktrees/wt-b.
+        # Only repo_a is passed via --repo (twice, to test dedup); repo_b is discovered ONLY via t3_root.
+        wt_b_t3 = t3_root / "t3-only-repo" / "t3-single"
+        wt_b_t3.parent.mkdir(parents=True, exist_ok=True)
+        self.git(repo_b, "worktree", "add", "-q", "-b", "t3/only", str(wt_b_t3), "main")
+        self.make_idle(wt_b_t3)
+
+        wt_b_claude = repo_b / ".claude" / "worktrees" / "should-stay"
+        wt_b_claude.parent.mkdir(parents=True, exist_ok=True)
+        self.git(repo_b, "worktree", "add", "-q", "-b", "claude/stay", str(wt_b_claude), "main")
+        self.make_idle(wt_b_claude)
+
+        wt_a_claude = repo_a / ".claude" / "worktrees" / "dedup-wt"
+        wt_a_claude.parent.mkdir(parents=True, exist_ok=True)
+        self.git(repo_a, "worktree", "add", "-q", "-b", "claude/dedup", str(wt_a_claude), "main")
+        self.make_idle(wt_a_claude)
+
+        # Pass repo_a twice (main + linked worktree) to verify deduplication.
+        res = self.cli(
+            "gc", "--json", "--t3-root", str(t3_root),
+            "--repo", str(repo_a), "--repo", str(wt_a_claude),
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        data = json.loads(res.stdout)
+        removed_ids = [item["id"] for item in data["removed"]]
+        self.assertEqual(len(removed_ids), len(set(removed_ids)), "duplicate worktree entries in gc output")
+        self.assertIn(str(wt_b_t3.resolve()), removed_ids)
+        self.assertIn(str(wt_a_claude.resolve()), removed_ids)
+        self.assertTrue(wt_b_claude.exists(), "T3-only repo's .claude/worktrees must not be GC'd")
+
+    def test_f6_gc_multi_repo_t3_thread_atomic_keep_when_sibling_owned_or_has_ignored_file(self) -> None:
+        repo_a = self.make_repo("unit-a")
+        repo_b = self.make_repo("unit-b")
+        (repo_b / ".gitignore").write_text(".secret\n")
+        self.git(repo_b, "add", ".gitignore")
+        self.git(repo_b, "commit", "-q", "-m", "add gitignore")
+        self.git(repo_b, "push", "-q", "origin", "main")
+        t3_root = (self.tmp / "t3-atomic").resolve()
+
+        # Thread 1: repo_a is clean/merged/idle, repo_b has a non-disposable ignored file (.secret).
+        # Neither repo_a nor repo_b may be removed!
+        thread_ignored = t3_root / "ws" / "t3-ignored"
+        wt_a1 = thread_ignored / "unit-a"
+        wt_b1 = thread_ignored / "unit-b"
+        thread_ignored.mkdir(parents=True, exist_ok=True)
+        self.git(repo_a, "worktree", "add", "-q", "-b", "t3/a-ign", str(wt_a1), "main")
+        self.git(repo_b, "worktree", "add", "-q", "-b", "t3/b-ign", str(wt_b1), "main")
+        (wt_b1 / ".secret").write_text("top-secret\n")
+        self.make_idle(wt_a1)
+        self.make_idle(wt_b1)
+
+        # Thread 2: repo_a is clean/merged/idle, repo_b is owned by an active spawnfather entry.
+        # Neither repo_a nor repo_b may be removed!
+        thread_owned = t3_root / "ws" / "t3-owned"
+        wt_a2 = thread_owned / "unit-a"
+        wt_b2 = thread_owned / "unit-b"
+        thread_owned.mkdir(parents=True, exist_ok=True)
+        self.git(repo_a, "worktree", "add", "-q", "-b", "t3/a-own", str(wt_a2), "main")
+        self.git(repo_b, "worktree", "add", "-q", "-b", "t3/b-own", str(wt_b2), "main")
+        self.make_idle(wt_a2)
+        self.make_idle(wt_b2)
+        own_res = self.cli("own-resource", "--kind", "worktree", "--id", str(wt_b2), "--ttl", "1h")
+        self.assertEqual(0, own_res.returncode, own_res.stderr)
+
+        res = self.cli("gc", "--json", "--t3-root", str(t3_root))
+        self.assertEqual(0, res.returncode, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual([], data["removed"])
+        self.assertTrue(
+            wt_a1.exists(),
+            "clean sibling must not be deleted when sibling has non-disposable ignored file",
+        )
+        self.assertTrue(wt_b1.exists())
+        self.assertTrue(wt_a2.exists(), "clean sibling must not be deleted when sibling is owned by spawnfather")
+        self.assertTrue(wt_b2.exists())
 
 
 if __name__ == "__main__":

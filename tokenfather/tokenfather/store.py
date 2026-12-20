@@ -395,10 +395,12 @@ class RollupStore:
                             rec.lane_project = lane.project
                         if inferred_role and not rec.task_role:
                             rec.task_role = inferred_role
-                    elif not rec.task_role:
-                        inferred_role = lane_index.infer_role(rec)
-                        if inferred_role:
-                            rec.task_role = inferred_role
+                    elif rec.lane_id:
+                        lane_index.hydrate_fallback(rec)
+                        if not rec.task_role:
+                            inferred_role = lane_index.infer_role(rec)
+                            if inferred_role:
+                                rec.task_role = inferred_role
                 if rec.cache_miss and rec.cache_miss_reason in ("", "unknown") and rec.gap_seconds is not None:
                     rec.cache_miss_reason = classify_unknown_cache_miss(
                         rec,

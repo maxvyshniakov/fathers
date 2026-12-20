@@ -71,8 +71,8 @@ def session_rule(table: _procs.Table, sessions: Sequence[Mapping[str, Any]] | No
     by_pid = {r.get("pid"): r.get("sessionId") for r in sessions or [] if r.get("sessionId")}
     claims: dict[int, Owner] = {}
     for proc in table.procs.values():
-        if _safety.agent(proc):
-            kind = "claude" if _safety.claude(proc.cmd) else "codex"
+        kind = _safety.agent_kind(proc.cmd)
+        if kind is not None:
             claims[proc.pid] = {"kind": "session", "id": str(by_pid.get(proc.pid) or f"pid {proc.pid}"),
                                 "label": kind}
     return Rule("session", claims)

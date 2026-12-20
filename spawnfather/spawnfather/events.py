@@ -58,7 +58,7 @@ def subject(entry: Mapping[str, Any]) -> dict[str, Any]:
 def actor_of(owner: Mapping[str, Any] | None, via: str | None = None) -> dict[str, Any]:
     """An owner record as the actor: an agent (session, subagent, lane) or a process."""
     owner = owner or {}
-    if owner.get("kind") in ("claude", "codex") and owner.get("session"):
+    if owner.get("kind") in _owner.AGENT_KINDS and owner.get("session"):
         found: dict[str, Any] = {"type": "agent", "session": str(owner["session"])}
         if owner.get("agent"):
             found["agent"] = str(owner["agent"])

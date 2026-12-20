@@ -43,6 +43,7 @@ Owner = dict[str, Any]
 
 
 TOOL_NAMES = ("spawnfather", "junkfather")
+AGENT_KINDS: tuple[str, ...] = ("claude", "codex", "antigravity", "t3")
 
 # Antigravity / T3 Code session environment variables, ranked most-specific first so an explicit
 # conversation/thread/session id wins over a generic marker when both Antigravity and T3 vars are set.
@@ -56,7 +57,6 @@ EXTERNAL_AGENT_VARS: tuple[tuple[str, str], ...] = (
     ("ANTIGRAVITY_AGENT", "antigravity"),
     ("T3_ACP_MCP_ENDPOINT", "t3"),
 )
-_SHELL_BASENAMES = frozenset({"sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "ash"})
 
 
 def _external_agent(env: Mapping[str, str]) -> tuple[str, str] | None:
@@ -68,39 +68,31 @@ def _external_agent(env: Mapping[str, str]) -> tuple[str, str] | None:
     return None
 
 
-def _is_shell_cmd(cmd: str) -> bool:
-    words = cmd.strip().split()
-    if not words:
-        return False
-    base = os.path.basename(words[0]).lstrip("-")
-    return base in _SHELL_BASENAMES
-
-
 def _nearest_external_ancestor(table: _procs.Table | None, me: int, kind: str,
                                env: Mapping[str, str]) -> _procs.Proc | None:
-    """Nearest live agent/launcher ancestor for an Antigravity or T3 Code session."""
+    """Nearest live Antigravity or T3 Code agent ancestor for a session, or None (TTL-only, like codex).
+
+    Explicit PID env vars (`ANTIGRAVITY_PID`, `T3_PID`, `T3CODE_PID`) are accepted only when `pid > 1` and the
+    process is either in `table.ancestors(me)` or matches the agent predicate, so recycled/unrelated PIDs or PID 1
+    are never recorded. When no matching agent ancestor exists, returns None rather than pinning transient wrappers
+    (`env`, `npm`, `make`, ...) or terminal/system daemons (`tmux`, `sshd`, `Terminal`, PID 1).
+    """
     if table is None:
         return None
+    primary = _safety.antigravity if kind == "antigravity" else _safety.t3
+    secondary = _safety.t3 if kind == "antigravity" else _safety.antigravity
+    ancestors = set(table.ancestors(me))
     pid_vars = ("ANTIGRAVITY_PID",) if kind == "antigravity" else ("T3_PID", "T3CODE_PID")
     for var in pid_vars:
         raw = (env.get(var) or "").strip()
         if raw.isdigit():
-            proc = table.get(int(raw))
-            if proc is not None:
+            pid = int(raw)
+            if pid <= 1:
+                continue
+            proc = table.get(pid)
+            if proc is not None and (pid in ancestors or primary(proc.cmd) or secondary(proc.cmd)):
                 return proc
-    primary = _safety.antigravity if kind == "antigravity" else _safety.t3
-    secondary = _safety.t3 if kind == "antigravity" else _safety.antigravity
-    proc = nearest(table, me, primary) or nearest(table, me, secondary)
-    if proc is not None:
-        return proc
-    ancestors = table.ancestors(me)
-    for anc_pid in ancestors:
-        if anc_pid <= 1:
-            continue
-        anc = table.get(anc_pid)
-        if anc is not None and not _is_shell_cmd(anc.cmd):
-            return anc
-    return next((table.procs[p] for p in ancestors if p in table.procs and table.procs[p].tty), None)
+    return nearest(table, me, primary) or nearest(table, me, secondary)
 
 
 LANE_PREFIX = "lane:"
