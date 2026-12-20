@@ -48,9 +48,8 @@ def verified_why(store: state.Store, cwd: str, sha: str) -> str:
     return f"tree {tree[:10]} is stamped"
 
 
-def gate_worktree(common: str, sha: str, project: config.Config = config.DEFAULT) -> Path:
+def gate_worktree(store: state.Store, common: str, sha: str) -> Path:
     """Create or reset a clean detached worktree for `sha` under `<state>/worktrees/gate`."""
-    store = state.Store(project)
     wt = store.release_worktrees_dir / "gate"
     wt.parent.mkdir(parents=True, exist_ok=True)
     main = Path(common).parent if Path(common).name == ".git" else Path(common)
@@ -66,6 +65,22 @@ def gate_worktree(common: str, sha: str, project: config.Config = config.DEFAULT
     )
     if added.returncode != 0:
         raise LaneError(f"gate worktree failed for {sha[:10]}: {added.stderr.strip()}")
+    return wt
+
+
+def temp_worktree(common: str, sha: str, *, prefix: str = "lanefather-step-") -> Path:
+    """Create a unique temporary detached worktree for `sha` without touching `<state>/worktrees/gate`."""
+    wt = Path(tempfile.mkdtemp(prefix=prefix))
+    main = Path(common).parent if Path(common).name == ".git" else Path(common)
+    added = subprocess.run(
+        ["git", "worktree", "add", "--quiet", "--detach", str(wt), sha],
+        cwd=main,
+        capture_output=True,
+        text=True,
+    )
+    if added.returncode != 0:
+        shutil.rmtree(wt, ignore_errors=True)
+        raise LaneError(f"worktree failed for {sha[:10]}: {added.stderr.strip()}")
     return wt
 
 
@@ -99,11 +114,17 @@ def bisect_list(
 
 
 def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
-    wt = gate_worktree(common, sha, store.project)
+    wt = gate_worktree(store, common, sha)
     label = f"promote-{sha[:10]}"
     job_count = jobs or store.project.check_slots or 2
     slots.warn_outer_lease("promote", job_count, prog=store.prog)
     try:
+        tree_cfg = verify.checkout_config(wt, store.project)
+        if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit and not (wt / tree_cfg.verify).is_file():
+            tree = git(cwd, "rev-parse", sha + "^{tree}")
+            stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
+            print(f"lane: no verifier configured in {sha[:10]}; stamped tree {tree[:10]}")
+            return
         outcome = verify.run_verify(
             wt,
             label=label,

@@ -4,8 +4,9 @@ Appends one JSONL line per executed check to `<state>/verify-history.jsonl`:
   {"v": 1, "ts": "...", "tree": "...", "check": "...", "status": "passed|failed|...",
    "seconds": 1.23, "failed_tests": [...], "flake": false}
 
-When a check passes on a `tree` that previously recorded a failure for the same `(tree, check)`, `"flake": true`
-is set on the new green record so audits can spot slow or flaky checks without heavy history machinery.
+When a check passes on a clean `tree` whose *most recent* prior executed status for the same `(tree, check)` was a
+failure, `"flake": true` is set on the new green record. Dirty trees record `tree="dirty"` and never trigger
+false-positive same-tree flake flags.
 """
 from __future__ import annotations
 
@@ -22,12 +23,15 @@ import sys
 import time
 from typing import Any, cast
 
-from . import builtin_verify, config, gitops, slots, state
+from . import builtin_verify, config, gitops, slots, stamp, state
+from .errors import LaneError
 
 HISTORY_VERSION = 1
+DIRTY_TREE = "dirty"
 REPORT_LINE = re.compile(r"^\s*Verification report:\s*(.+?)\s*$", re.MULTILINE)
 STAMPED = re.compile(r"Verified tree ([0-9a-f]{40,64}) stamped\.")
 NOT_STAMPED = re.compile(r"Verified tree not stamped:\s*(.+)")
+checkout_config = builtin_verify.checkout_config
 
 
 def report_of(output: str) -> tuple[list[Path], dict[str, Any] | None]:
@@ -87,10 +91,17 @@ def record_verify_history(
     checks: Sequence[dict[str, Any]],
     *,
     ts: str | None = None,
+    clean: bool = True,
 ) -> list[dict[str, Any]]:
-    """Append check outcomes to `<state>/verify-history.jsonl`, flagging same-tree red->green flakes."""
+    """Append check outcomes to `<state>/verify-history.jsonl`, flagging same-tree red->green flakes.
+
+    Flake detection only runs when `clean=True` and `tree` is a real tree hash (not `"dirty"`), and only when the
+    *most recent* prior executed status for `(tree, check)` was a failure.
+    """
     if not tree or not checks:
         return []
+    recorded_tree = tree if clean else DIRTY_TREE
+    detect_flakes = clean and bool(stamp.TREE_RE.fullmatch(tree))
     moment = ts or _utc_now()
     history_path = store.verify_history_path
     history_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,13 +109,19 @@ def record_verify_history(
     written: list[dict[str, Any]] = []
     with open(lock_path, "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        prior_failed: set[tuple[str, str]] = set()
-        for existing in read_verify_history(store):
-            if existing.get("status") == "failed":
+        last_status: dict[tuple[str, str], str] = {}
+        if detect_flakes:
+            for existing in read_verify_history(store):
                 ex_tree = existing.get("tree")
                 ex_check = existing.get("check")
-                if isinstance(ex_tree, str) and isinstance(ex_check, str):
-                    prior_failed.add((ex_tree, ex_check))
+                ex_status = existing.get("status")
+                if (
+                    isinstance(ex_tree, str)
+                    and isinstance(ex_check, str)
+                    and isinstance(ex_status, str)
+                    and ex_status not in ("skipped", "blocked")
+                ):
+                    last_status[(ex_tree, ex_check)] = ex_status
         lines: list[str] = []
         for row in checks:
             check_id = row.get("id")
@@ -116,11 +133,15 @@ def record_verify_history(
             seconds = round(float(raw_sec), 3) if is_num else 0.0
             raw_failed = row.get("failed_tests")
             failed_tests = [str(item) for item in cast(list[Any], raw_failed)] if isinstance(raw_failed, list) else []
-            flake = status == "passed" and (tree, check_id) in prior_failed
+            prev = last_status.get((recorded_tree, check_id)) if detect_flakes else None
+            failed_statuses = ("failed", "cancelled", "canceled", "error", "timed_out")
+            flake = detect_flakes and status == "passed" and prev in failed_statuses
+            if detect_flakes and status not in ("skipped", "blocked"):
+                last_status[(recorded_tree, check_id)] = status
             entry: dict[str, Any] = {
                 "v": HISTORY_VERSION,
                 "ts": moment,
-                "tree": tree,
+                "tree": recorded_tree,
                 "check": check_id,
                 "status": status,
                 "seconds": seconds,
@@ -158,7 +179,8 @@ def run_verify(
     meta: dict[str, Any] | None = None,
     banner: str | None = None,
 ) -> Outcome:
-    """Run verification (built-in or configured script) in `cwd`, capturing logs and recording verify-history."""
+    """Run verification (built-in or configured script) in `cwd`, capturing logs, stamping clean full runs, and
+    recording verify-history."""
     root = Path(cwd)
     project = builtin_verify.checkout_config(root, store.project)
     log_path = store.log_path(label)
@@ -180,7 +202,10 @@ def run_verify(
         argv.append("verify")
         env = builtin_verify.python_module_env(env)
     else:
-        argv = [str(root / project.verify)]
+        verify_script = root / project.verify
+        if not verify_script.is_file():
+            raise LaneError(f"verify command not found: {verify_script}")
+        argv = [str(verify_script)]
 
     if suites:
         argv.extend(["--suites", ",".join(suites)])
@@ -188,9 +213,14 @@ def run_verify(
     if jobs is not None and jobs > 0:
         argv.extend(["--jobs", str(jobs)])
 
+    start_tree, start_state = stamp.snapshot(str(root))
+    start_snap = f"{start_tree} {start_state}"
     started = _utc_now()
     t0 = time.monotonic()
-    proc = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True)
+    except OSError as error:
+        raise LaneError(f"failed to run verify command {argv[0]}: {error}") from None
     seconds = time.monotonic() - t0
     combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
     log_path.write_text(combined, encoding="utf-8")
@@ -214,10 +244,34 @@ def run_verify(
             elif is_executed_failure(row):
                 failed_checks.append(row_id)
 
-    tree = gitops.git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", check=False)
-    if tree and checks_rows and not project.uses_builtin_verify:
-        # Built-in verify records verify-history itself; avoid double-recording.
-        record_verify_history(store, tree, checks_rows)
+    end_tree, end_state = stamp.snapshot(str(root))
+    is_clean_unchanged = (
+        start_state == "clean"
+        and end_state == "clean"
+        and start_tree == end_tree
+        and bool(stamp.TREE_RE.fullmatch(start_tree))
+    )
+
+    is_full = not suites
+    if (
+        is_full
+        and not project.uses_builtin_verify
+        and project.stamp_tool in ("", stamp.BUILTIN)
+        and proc.returncode == 0
+        and not failed_checks
+        and not blocked_checks
+        and not stamp_info["stamped"]
+    ):
+        common = gitops.common_dir(root)
+        ok, reason, entry = stamp.finish(str(root), common, start_snap, stamp_file=project.stamp_file)
+        if ok and entry is not None:
+            stamp_info = {"stamped": True, "tree": entry.tree, "reason": None}
+        else:
+            stamp_info = {"stamped": False, "tree": None, "reason": reason}
+
+    if checks_rows and not project.uses_builtin_verify:
+        recorded = start_tree if is_clean_unchanged else DIRTY_TREE
+        record_verify_history(store, recorded, checks_rows, clean=is_clean_unchanged)
 
     return Outcome(
         exit=proc.returncode,

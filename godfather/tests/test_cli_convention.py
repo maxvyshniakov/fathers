@@ -66,6 +66,10 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
                            GODFATHER_FIXTURES=str(fixtures), NO_COLOR="1", PATH=str(root))
         return dataclasses.replace(tool, env=environment, cwd=str(root))
 
+    def test_help_lists_only_supported_pages(self) -> None:
+        self.assertIn("overview, spawns", godfather_app.USAGE)
+        self.assertNotIn("lanes", godfather_app.USAGE)
+
 
 if __name__ == "__main__":
     unittest.main()

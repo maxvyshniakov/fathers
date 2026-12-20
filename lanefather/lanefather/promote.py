@@ -22,11 +22,11 @@ from . import config, github, journal, slots, stamp, state
 from .errors import LaneError, LaneUsageError
 from .gate import (
     batch_gate,
-    gate_worktree,
     main_base,
     perf_suite,
     remove_gate_worktree,
     stamped_trees,
+    temp_worktree,
     verified,
     verified_why,
 )
@@ -81,7 +81,7 @@ def _run_config_step(
     *,
     host: str = "",
 ) -> None:
-    wt = gate_worktree(common, sha, store.project)
+    wt = temp_worktree(common, sha, prefix=f"lanefather-{step.name}-")
     values = {"sha": sha, "short": sha[:10], "host": host, "package": store.project.project}
     argv = [substitute(part, values) for part in step.argv]
     env = normalize_tmpdir(dict(os.environ))
@@ -218,7 +218,7 @@ def sync(args: Any, store: state.Store) -> int:
         f"sync {args.remote}: {', '.join(moved) or 'none'}" + (f" errors={len(errors)}" if errors else ""),
         kind="sync.finished",
         level="warn" if errors else "info",
-        details={"remote": args.remote, "moved": moved, "backups": backups, "errors": errors},
+        details={"remote": args.remote, "moved": moved, "backups": backups, "errors": errors, "failed": errors},
         store=store,
     )
     if backups:
@@ -334,6 +334,13 @@ def _publish_refs(run: PromoteRun) -> None:
     cfg = run.store.project
     refspecs = [f"{run.sha}:refs/heads/{branch}" for branch in run.branches]
     with landing(run.common, f"promote {run.sha[:10]}", run.wait, store=run.store) as env:
+        for branch in run.branches:
+            local, _ = tracking(run.cwd, run.remote, branch)
+            if local and local != run.sha and not git_ok(run.cwd, "merge-base", "--is-ancestor", local, run.sha):
+                raise LaneError(
+                    f"promote refused: local {branch} ({local[:10]}) has commits not in {run.sha[:10]}; "
+                    f"merge, rebase, or run `{cfg.command} sync --drop-local` before promoting"
+                )
         push_argv = ["git", "push", "--atomic", "--no-verify", run.remote, *refspecs]
         pushed = subprocess.run(push_argv, cwd=run.cwd, env=env, capture_output=True, text=True)
         if pushed.returncode != 0:
@@ -433,10 +440,16 @@ def promote_sha(run: PromoteRun) -> int:
             "pushed": run.pushed,
             "moved_local": run.moved_local,
             "local_errors": run.local_errors,
+            "failed": run.local_errors,
             "steps_run": run.steps_run,
         },
         store=run.store,
     )
+    if run.local_errors:
+        raise LaneError(
+            "promote pushed to remote, but could not fast-forward local branch(es):\n  "
+            + "\n  ".join(run.local_errors)
+        )
     return 0
 
 

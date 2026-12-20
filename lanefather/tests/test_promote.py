@@ -183,6 +183,88 @@ class PromoteAndSyncTests(unittest.TestCase):
         backup_branch = backups.strip().lstrip("* ")
         self.assertEqual(_git(self.repo, "rev-parse", backup_branch), local_ahead)
 
+    def test_promote_custom_verify_script_stamps_tree_and_missing_script_is_clean_error(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        ok_script = self.repo / "ok.sh"
+        ok_script.write_text("#!/bin/sh\necho 'all checks green'\nexit 0\n", encoding="utf-8")
+        ok_script.chmod(0o755)
+        cfg_text = 'project = "custom"\n[checks]\nverify = "ok.sh"\n'
+        sha = self._commit({".lanefather.toml": cfg_text, "ok.sh": ok_script.read_text()}, "custom verify")
+        # Ensure executable bit is recorded in Git too.
+        _git(self.repo, "update-index", "--chmod=+x", "ok.sh")
+        _git(self.repo, "commit", "--amend", "--no-edit")
+        sha = _git(self.repo, "rev-parse", "HEAD")
+
+        res = self.run_cli("promote", sha, "--no-push", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        checked = self.run_cli("stamp", "check", sha, "--json")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertTrue(json.loads(checked.stdout)["verified"])
+
+        # Missing custom verify script produces a clean LaneError, never an internal error.
+        bad_sha = self._commit({".lanefather.toml": 'project = "custom"\n[checks]\nverify = "missing.sh"\n'}, "missing")
+        bad = self.run_cli("promote", bad_sha, "--no-push")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertNotIn("internal error", bad.stderr)
+
+    def test_promote_refuses_diverged_local_dev_before_push_and_fails_on_dirty_checked_out_dev(self) -> None:
+        # 1. Non-checked-out local `dev` diverges from the promoted commit on a feature branch.
+        _git(self.repo, "checkout", "dev")
+        _ = self._commit({"unpushed.txt": "local-only\n"}, "unpushed on dev")
+        _git(self.repo, "checkout", "-b", "feat", "origin/dev")
+        cfg_text = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        feat_sha = self._commit({".lanefather.toml": cfg_text, "feat.py": "1\n"}, "feat commit")
+        origin_dev_before = _git(self.bare, "rev-parse", "refs/heads/dev")
+
+        refused = self.run_cli("promote", feat_sha)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(_git(self.bare, "rev-parse", "refs/heads/dev"), origin_dev_before)
+
+        # 2. Dirty checked-out local `dev` fails local FF and exits non-zero.
+        _git(self.repo, "checkout", "dev")
+        _git(self.repo, "reset", "--hard", "origin/dev")
+        # Create a worktree on a new commit so `dev` stays checked out in self.repo and dirty.
+        wt = self.tmp / "wt-feat"
+        _git(self.repo, "worktree", "add", "-b", "feat2", str(wt), "origin/dev")
+        (wt / ".lanefather.toml").write_text(cfg_text, encoding="utf-8")
+        (wt / "README.md").write_text("conflicting change\n", encoding="utf-8")
+        _git(wt, "add", ".lanefather.toml", "README.md")
+        _git(wt, "commit", "-m", "feat2")
+        feat2_sha = _git(wt, "rev-parse", "HEAD")
+        # Dirty README.md in self.repo where `dev` is checked out.
+        (self.repo / "README.md").write_text("uncommitted dirty edit\n", encoding="utf-8")
+
+        dirty_res = self.run_cli("promote", feat2_sha, cwd=wt)
+        self.assertNotEqual(dirty_res.returncode, 0, "failed local FF must not exit 0")
+
+    def test_promote_install_step_does_not_remove_existing_gate_worktree(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg_text = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+            '[[promote.install]]\n'
+            'name = "noop"\n'
+            'argv = ["python3", "-c", "print(1)"]\n'
+        )
+        sha = self._commit({".lanefather.toml": cfg_text, "app.py": "1\n"}, "install test")
+        # Pre-stamp so batch gate is skipped and create a sentinel in <state>/worktrees/gate.
+        self.assertEqual(self.run_cli("stamp", "record", sha).returncode, 0)
+        gate_dir = self.state / "worktrees" / "gate"
+        gate_dir.mkdir(parents=True, exist_ok=True)
+        sentinel = gate_dir / "active-gate.sentinel"
+        sentinel.write_text("in use\n", encoding="utf-8")
+
+        res = self.run_cli("promote", sha, "--install")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(sentinel.exists(), "_run_config_step must not wipe <state>/worktrees/gate")
+
 
 if __name__ == "__main__":
     unittest.main()

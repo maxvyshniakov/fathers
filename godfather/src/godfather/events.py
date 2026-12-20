@@ -578,11 +578,13 @@ def lanefather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
     if kind == "promote.finished":
         branches = details.get("branches")
         moved = "+".join(str(branch) for branch in cast(list[Any], branches)) if isinstance(branches, list) else ""
-        return Shown("promoted", ((_words(moved, f"{listed('failed')} failed" if listed("failed") else ""),
-                                   "warn" if listed("failed") else "dim"),))
+        failed = listed("failed") or listed("local_errors")
+        return Shown("promoted", ((_words(moved, f"{failed} failed" if failed else ""),
+                                   "warn" if failed else "dim"),))
     if kind == "sync.finished":
-        return Shown("synced", ((_words(f"{listed('moved')} moved", f"{listed('failed')} failed"
-                                        if listed("failed") else ""), "warn" if listed("failed") else "dim"),))
+        failed = listed("failed") or listed("errors")
+        return Shown("synced", ((_words(f"{listed('moved')} moved", f"{failed} failed"
+                                        if failed else ""), "warn" if failed else "dim"),))
     if kind == "load.waited":
         return Shown("load wait", ((_words(_minutes(details.get("seconds")), "gave up" if details.get("gave_up")
                                            else ""), "warn" if details.get("gave_up") else "dim"),))

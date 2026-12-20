@@ -65,6 +65,60 @@ class VerifyHistoryTests(unittest.TestCase):
         self.assertEqual(all_entries[2]["v"], 1)
         self.assertTrue(all_entries[2]["flake"])
 
+    def test_red_green_green_flags_only_the_first_recovery_green_as_flake(self) -> None:
+        tree = "c" * 40
+        r1 = verify.record_verify_history(
+            self.store, tree, [{"id": "unit", "status": "failed", "seconds": 1.0}], ts="2026-12-20T10:00:00Z"
+        )
+        r2 = verify.record_verify_history(
+            self.store, tree, [{"id": "unit", "status": "passed", "seconds": 1.0}], ts="2026-12-20T10:01:00Z"
+        )
+        r3 = verify.record_verify_history(
+            self.store, tree, [{"id": "unit", "status": "passed", "seconds": 1.0}], ts="2026-12-20T10:02:00Z"
+        )
+        self.assertFalse(r1[0]["flake"])
+        self.assertTrue(r2[0]["flake"])
+        self.assertFalse(r3[0]["flake"], "second consecutive green must not be flagged as a flake")
+
+    def test_dirty_working_tree_fix_is_not_flagged_as_same_tree_flake(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True, capture_output=True)
+        (repo / "flag.txt").write_text("bad\n", encoding="utf-8")
+        (repo / ".lanefather.toml").write_text(
+            'project = "dirty-test"\n'
+            '[[checks.steps]]\n'
+            'name = "unit"\n'
+            'command = ["python3", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path(\'flag.txt\').read_text().strip() == \'good\' else 1)"]\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LANEFATHER_", "SLOTFATHER_"))}
+        env["PYTHONPATH"] = str(PACKAGE)
+        env["LANEFATHER_STATE"] = str(self.store.directory)
+        env["LANEFATHER_REGISTRY"] = str(self.tmp / "projects.json")
+        env["LANEFATHER_EVENTS"] = str(self.tmp / "events.jsonl")
+
+        # 1. Clean tree fails.
+        res1 = subprocess.run([sys.executable, "-m", "lanefather", "verify"], cwd=repo, env=env, capture_output=True, text=True)
+        self.assertNotEqual(res1.returncode, 0)
+        # 2. Fix the bug in the working tree WITHOUT committing (`HEAD^{tree}` is unchanged, working tree is dirty).
+        (repo / "flag.txt").write_text("good\n", encoding="utf-8")
+        res2 = subprocess.run([sys.executable, "-m", "lanefather", "verify"], cwd=repo, env=env, capture_output=True, text=True)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+
+        entries = verify.read_verify_history(self.store)
+        self.assertEqual(len(entries), 2)
+        self.assertFalse(entries[1]["flake"], "dirty working-tree fix must not be recorded as a same-tree flake")
+
     def test_report_of_and_is_executed_failure(self) -> None:
         report_file = self.tmp / "report.json"
         report_file.write_text('{"v": 1, "checks": [{"id": "a", "status": "failed"}]}\n', encoding="utf-8")

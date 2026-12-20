@@ -1,7 +1,7 @@
 """godfather: one terminal dashboard for the tools that share a development machine.
 
   godfather [--interval S]                                         live view: ? lists the keys, q quits
-  godfather --once [--page overview|lanes|spawns] [--width N] [--height N] [--color]   one frame as text
+  godfather --once [--page overview|spawns] [--width N] [--height N] [--color]   one frame as text
   godfather events [--source NAME]... [--follow] [--json]          the tools' events, newest last
   godfather --version
 
@@ -70,7 +70,7 @@ USAGE = format_top_help(
     (
         ("--interval SECONDS", "refresh interval for the live view"),
         ("--once", "render one snapshot and exit"),
-        ("--page NAME", "initial page for --once: overview, lanes, spawns"),
+        ("--page NAME", "initial page for --once: overview, spawns"),
         ("--width N", "viewport width in columns for --once"),
         ("--height N", "viewport height in rows for --once"),
         ("--color", "emit ANSI color sequences in --once"),

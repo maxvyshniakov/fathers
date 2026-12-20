@@ -70,8 +70,10 @@ def path() -> Path:
 def _raw() -> bytes:
     try:
         return path().read_bytes()
-    except OSError:
+    except FileNotFoundError:
         return b""
+    except OSError as error:
+        raise SettingError(f"{path()}: {error}", READ_ONLY) from None
 
 
 def revision(raw: bytes) -> str:
@@ -86,18 +88,37 @@ def parse(knob: Knob, raw_value: str) -> Any:
     return cleaned
 
 
+def stored(raw: bytes) -> dict[str, Any]:
+    """Strictly parse the settings file's `settings` map (preserving unknown keys); refuse corrupt JSON or v != 1."""
+    if not raw.strip():
+        return {}
+    try:
+        data: Any = json.loads(raw)
+    except ValueError as error:
+        raise SettingError(f"{path()}: corrupt settings JSON ({error}); refusing to overwrite", READ_ONLY) from None
+    if not isinstance(data, dict):
+        raise SettingError(f"{path()}: settings file must be a JSON object; refusing to overwrite", READ_ONLY)
+    doc = cast(dict[str, Any], data)
+    ver = doc.get("v")
+    if type(ver) is not int or ver != VERSION:
+        raise SettingError(f"{path()}: unsupported settings version {ver!r}; refusing to overwrite", READ_ONLY)
+    values = doc.get("settings")
+    if not isinstance(values, dict):
+        raise SettingError(f"{path()}: settings field must be an object; refusing to overwrite", READ_ONLY)
+    return dict(cast(dict[str, Any], values))
+
+
 def saved(raw: bytes | None = None) -> dict[str, Any]:
     try:
-        data = json.loads(raw if raw is not None else _raw() or b"{}")
-    except ValueError:
+        content = path().read_bytes() if raw is None else raw
+    except OSError:
         return {}
-    if not isinstance(data, dict) or cast(dict[str, Any], data).get("v") != VERSION:
-        return {}
-    values = cast(dict[str, Any], data).get("settings")
-    if not isinstance(values, dict):
+    try:
+        values = stored(content)
+    except SettingError:
         return {}
     found: dict[str, Any] = {}
-    for key, val in cast(dict[str, Any], values).items():
+    for key, val in values.items():
         knob = BY_KEY.get(key)
         with contextlib.suppress(SettingError):
             if knob is not None:
@@ -162,18 +183,21 @@ def _mutate(
     change: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> tuple[int, dict[str, Any]]:
     target = path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_name("settings.lock")
-    with open(lock_path, "a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        raw = _raw()
-        if expected_revision is not None and revision(raw) != expected_revision:
-            return CONFLICT, snapshot(project, raw=raw)
-        current = saved(raw)
-        updated = change(current)
-        payload = json.dumps({"v": VERSION, "settings": updated}, indent=2, sort_keys=True) + "\n"
-        state.atomic_write(target, payload)
-        return 0, snapshot(project, raw=payload.encode("utf-8"))
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = target.with_name("settings.lock")
+        with open(lock_path, "a", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            raw = _raw()
+            if expected_revision is not None and revision(raw) != expected_revision:
+                return CONFLICT, snapshot(project, raw=raw)
+            current = stored(raw)
+            updated = change(current)
+            payload = json.dumps({"v": VERSION, "settings": updated}, indent=2, sort_keys=True) + "\n"
+            state.atomic_write(target, payload, mode=0o600)
+            return 0, snapshot(project, raw=payload.encode("utf-8"))
+    except OSError as error:
+        raise SettingError(f"{target}: {error}", READ_ONLY) from None
 
 
 def command(args: Any, project: config.Config = config.DEFAULT) -> int:
@@ -184,16 +208,16 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     expected_rev: str | None = getattr(args, "revision", None)
     as_json: bool = bool(getattr(args, "json", False))
 
-    if action is None:
-        report = snapshot(project)
-        if as_json:
-            print(json.dumps(report, sort_keys=True))
-        else:
-            for row in report["settings"]:
-                print(f"{row['key']} = {row['value']} ({row['source']})")
-        return 0
-
     try:
+        if action is None:
+            report = snapshot(project)
+            if as_json:
+                print(json.dumps(report, sort_keys=True))
+            else:
+                for row in report["settings"]:
+                    print(f"{row['key']} = {row['value']} ({row['source']})")
+            return 0
+
         if action in ("check", "set"):
             if not key or raw_value is None:
                 raise SettingError(f"settings {action} requires KEY and VALUE")
@@ -201,7 +225,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
             if knob is None:
                 raise SettingError(f"unknown setting {key!r}")
             env_hit = _env_override(knob, project)
-            if action == "set" and env_hit is not None:
+            if env_hit is not None:
                 raise SettingError(f"{key} is set by {env_hit[0]} in the environment", READ_ONLY)
             parsed = parse(knob, raw_value)
             if action == "check":
@@ -218,11 +242,20 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
             return code
 
         if action == "reset":
+            if reset_all and key is not None:
+                raise SettingError("settings reset takes either KEY or --all, not both")
             if reset_all:
-                code, report = _mutate(project, expected_rev, lambda _cur: {})
+                code, report = _mutate(
+                    project,
+                    expected_rev,
+                    lambda cur: {k: v for k, v in cur.items() if k not in BY_KEY},
+                )
             else:
                 if not key or key not in BY_KEY:
                     raise SettingError(f"unknown setting {key!r}")
+                env_hit = _env_override(BY_KEY[key], project)
+                if env_hit is not None:
+                    raise SettingError(f"{key} is set by {env_hit[0]} in the environment", READ_ONLY)
                 code, report = _mutate(project, expected_rev, lambda cur: {k: v for k, v in cur.items() if k != key})
             if as_json:
                 print(json.dumps(report, sort_keys=True))
@@ -237,5 +270,11 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         else:
             print(f"lanefather: {error}", file=sys.stderr)
         return error.code
+    except OSError as error:
+        if as_json:
+            print(json.dumps({"v": VERSION, "ok": False, "error": str(error), "code": READ_ONLY}, sort_keys=True))
+        else:
+            print(f"lanefather: {error}", file=sys.stderr)
+        return READ_ONLY
 
     raise SettingError(f"unknown settings action {action!r}")

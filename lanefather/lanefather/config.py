@@ -249,7 +249,7 @@ TABLE_KEYS = {
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "tickets": ("integrated_label", "land_comment", "fixes_trailer", "release_comment", "preview", "repo", "umbrella"),
     "slots": ("priority",),
-    "review": ("required",),
+    "review": ("required", "blocks", "panel", "panel_required", "classes", "start"),
 }
 
 

@@ -319,6 +319,28 @@ class OverCoresFormattingTests(unittest.TestCase):
         self.assertEqual("lease.released", standalone[0]["ended"])
         self.assertEqual(("peak 7.2 > 3", "warn"), standalone[1]["slot_detail"])
 
+    def test_lanefather_promote_and_sync_finished_surface_local_branch_failures(self) -> None:
+        p_shown = events.lanefather_shown(
+            "promote.finished",
+            {"branches": ["dev"], "local_errors": ["local dev: dirty"], "failed": ["local dev: dirty"]},
+        )
+        assert p_shown is not None
+        self.assertEqual(("promoted", (("dev · 1 failed", "warn"),)), (p_shown.event, p_shown.detail))
+
+        p_legacy = events.lanefather_shown(
+            "promote.finished",
+            {"branches": ["dev"], "local_errors": ["local dev: dirty"]},
+        )
+        assert p_legacy is not None
+        self.assertEqual(("promoted", (("dev · 1 failed", "warn"),)), (p_legacy.event, p_legacy.detail))
+
+        s_shown = events.lanefather_shown(
+            "sync.finished",
+            {"moved": ["dev -> abc"], "errors": ["local main: dirty"]},
+        )
+        assert s_shown is not None
+        self.assertEqual(("synced", (("1 moved · 1 failed", "warn"),)), (s_shown.event, s_shown.detail))
+
 
 if __name__ == "__main__":
     unittest.main()

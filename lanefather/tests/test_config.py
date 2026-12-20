@@ -78,6 +78,45 @@ class ConfigTests(unittest.TestCase):
         })
         self.assertEqual(cfg.project, "legacy")
 
+    def test_legacy_review_keys_are_ignored_and_status_succeeds(self) -> None:
+        import json
+        import subprocess
+        import sys
+
+        tmp = Path(tempfile.mkdtemp(prefix="lanefather-legacy-review-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        toml_path = tmp / ".lanefather.toml"
+        toml_path.write_text(
+            'project = "legacy-repo"\n'
+            "[review]\n"
+            'blocks = ["P1", "P2"]\n'
+            'panel = ["carbon", "fable"]\n'
+            "panel_required = true\n"
+            'start = "manual"\n'
+            "[review.classes]\n"
+            'none = ["docs/**"]\n'
+            "max_lines = 50\n",
+            encoding="utf-8",
+        )
+        cfg = config.load(toml_path)
+        self.assertEqual(cfg.project, "legacy-repo")
+        self.assertFalse(cfg.review_required)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LANEFATHER_", "STRAYLIGHT_"))}
+        env["PYTHONPATH"] = str(PACKAGE)
+        env["HOME"] = str(tmp)
+        env["LANEFATHER_REGISTRY"] = str(tmp / "projects.json")
+        env["LANEFATHER_EVENTS"] = str(tmp / "events.jsonl")
+        res = subprocess.run(
+            [sys.executable, "-m", "lanefather", "--config", str(toml_path), "status", "--json"],
+            cwd=tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["v"], 1)
+
     def test_promote_install_deploy_and_tickets(self) -> None:
         cfg = config.parse({
             "promote": {
