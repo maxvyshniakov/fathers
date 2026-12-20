@@ -25,13 +25,20 @@ PACKAGE = Path(__file__).resolve().parents[1]
 # Run outside any repository, with the machine files in a temporary directory: only commands that print state
 # without a project are asked for --json.
 TOOL = cliconvention.Tool("lanefather", (sys.executable, "-m", "lanefather"), (
-    Command("capabilities", json=()), Command("changelog", json=(), option=("--since", "0.0.1")),
-    Command("project-hook"), Command("start"), Command("next"), Command("adopt"), Command("check"), Command("land"),
-    Command("promote"), Command("sync"), Command("perf"), Command("shipped"), Command("review"), Command("findings"),
-    Command("done"), Command("gc"), Command("show"), Command("status", json=()), Command("settings"),
-    Command("results"), Command("stamp"), Command("verify"), Command("hooks"), Command("stats"), Command("list"), Command("wait"), Command("drop"), Command("park"),
-    Command("unpark"), Command("abandon"), Command("recheck"), Command("smoke"), Command("keep"), Command("scope"),
-    Command("help"), Command("version", json=()),
+    Command("verify"),
+    Command("stamp"),
+    Command("hooks"),
+    Command("promote"),
+    Command("sync"),
+    Command("perf"),
+    Command("shipped"),
+    Command("gc"),
+    Command("settings", json=()),
+    Command("status", json=()),
+    Command("capabilities", json=()),
+    Command("changelog", json=(), option=("--since", "0.0.1")),
+    Command("help"),
+    Command("version", json=()),
 ), main=lanefather_cli.main)
 # fathers#175 gave the usage errors the convention's two lines; nothing is expected to fail.
 EXPECTED: dict[str, str] = {}

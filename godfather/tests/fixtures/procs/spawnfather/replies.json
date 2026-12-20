@@ -93,6 +93,21 @@
        "max": 604800,
        "step": 300,
        "unit": "s"
+      },
+      {
+       "key": "own.browser_ttl",
+       "label": "Browser daemon idle TTL",
+       "type": "duration",
+       "value": 1800,
+       "default": 1800,
+       "source": "default",
+       "writable": true,
+       "revision": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+       "description": "How long an agent's foreground agent-browser daemon stays alive without another command naming its session.",
+       "min": 60,
+       "max": 604800,
+       "step": 300,
+       "unit": "s"
       }
      ]
     },

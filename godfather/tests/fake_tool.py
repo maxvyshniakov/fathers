@@ -45,22 +45,10 @@ SPAWN_ROWS: list[tuple[str, str, str, str, str, Any, dict[str, Any], str, str]] 
 # (section id, title, key, label, type, default, extra, the variable that makes it read-only, description)
 ROWS: dict[str, list[tuple[str, str, str, str, str, Any, dict[str, Any], str, str]]] = {
     "lanefather": [
-        ("review", "Review", "review.start", "Review start", "choice", "manual",
-         {"choices": [{"value": "auto", "label": "Automatic"}, {"value": "manual", "label": "Manual"}]},
-         "LANEFATHER_REVIEW_START",
-         "Whether land starts the lane's review in the background; manual waits for lanefather review ID."),
-        ("review", "Review", "rerun.wait", "Rerun waits", "duration", 3300,
-         {"min": 1, "max": 86400, "step": 300, "unit": "s"}, "LANEFATHER_RERUN_WAIT",
-         "How long a red check's rerun waits for its slot lease before its checks stay unclassified."),
         *(("slots", "Slot priorities", f"slots.priority.{phase}", f"{phase} priority", "choice", "project",
             {"choices": PRIORITY}, f"LANEFATHER_PRIORITY_{phase.upper().replace('-', '_')}",
             f"The Slotfather priority of this machine's {phase} runs; project follows the project's "
-            "[slots.priority] and the built-in.") for phase in ("check", "post-merge", "gate", "rerun", "perf")),
-        # fathers#163: 0 is auto, the derived floor; `effective` is the floor start applies (a 3-lane cap here).
-        ("host", "Host", "host.min_disk_gb", "Free disk floor", "number", 0,
-         {"min": 0, "max": 100000, "step": 5, "unit": "GB", "zero": "auto", "effective": 49}, "LANEFATHER_MIN_DISK_GB",
-         "The free disk, in decimal GB, under which start refuses a lane; auto is the derived floor, a reserve plus "
-         "the lane cap times the largest recent lane. auto: 49 GB (10^9) = 40 reserve + 3 x 3.0 GB lane peak."),
+            "[slots.priority] and the built-in.") for phase in ("check", "gate", "perf")),
     ],
     "spawnfather": SPAWN_ROWS,
     "junkfather": SPAWN_ROWS,

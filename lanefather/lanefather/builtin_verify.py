@@ -937,7 +937,7 @@ def command(args: Any, store: state.Store) -> int:
         granted_jobs = requested_slots
 
     active_store = state.Store(project) if project is not store.project else store
-    exit_code, _report_path, _report = run_steps(
+    exit_code, _report_path, report = run_steps(
         root,
         project,
         active_store,
@@ -946,4 +946,9 @@ def command(args: Any, store: state.Store) -> int:
         keep_going=bool(args.keep_going),
         is_full=is_full,
     )
+    tree = gitops.git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", check=False)
+    checks_rows = report.get("checks")
+    if tree and isinstance(checks_rows, list) and checks_rows:
+        from . import verify as _verify
+        _verify.record_verify_history(active_store, tree, cast(list[dict[str, Any]], checks_rows))
     return exit_code

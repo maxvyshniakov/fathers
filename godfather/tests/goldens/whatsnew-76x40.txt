@@ -2,39 +2,39 @@
 │╭─ WHAT'S NEW ────────────── All · Godfather · Slotfather · Spawnfather ─╮│
 ││                                                                        ││
 ││  Godfather · unreleased · installed 9f600e1                           ┃││
-╰│                                                                       ┃│╯
-┏│  ADDED                                                                 │┓
+╰│                                                                       ╹│╯
+┏│  BREAKING                                                              │┓
 ┃│                                                                        │┃
-▌│  • Settings contract tests and fake tool updated for Lanefather's      │▐
-┃│    move from exit 4 to exit 5 on read-only settings (fathers#130);     │┃
-┃│    SettingsClient continues to accept both 4 and 5 for compatibility   │┃
-┃│    with older Lanefather releases.                                     │┃
+▌│  • Retired the LANES page so Godfather has 2 pages (1                  │▐
+┃│    Overview/Slots/Machine, 2 Spawns) and zero dependencies on          │┃
+┃│    removed Lanefather lane commands/fields, while keeping Machine,     │┃
+┃│    Slots, Queue, Events, Details, Spawns, and Tokenfather intact.      │┃
 ┃│                                                                        │┃
-┃│  • EVENTS formats Spawnfather's entry.gone event (gone, with log       │┃
-┃│    line count when present; fathers#245).                              │┃
-┗│                                                                        │┛
-╭│  • LANE DETAILS lists everything a lane owns through Spawnfather       │╮
-││    (fathers#171): its worktree, scratch and build folders, wherever    ││
-││    they are, first, then what its agents started inside its            ││
-││    worktree. On SPAWNS their lane column names the lane and SPAWN      ││
-││    DETAILS links it. A lane is matched by its project and its id, so   ││
-││    a lane of the same id in another project never takes another's      ││
-││    spawns.                                                             ││
+┃│  ADDED                                                                 │┃
+┃│                                                                        │┃
+┗│  • MACHINE shows a read-only macOS WindowServer Mach port gauge (ws,   │┛
+╭│    against XNU's 305,834 / 0x4aaaa OS_REASON_PORT_SPACE limit),        │╮
+││    sampled asynchronously on its own background thread every 180 s     ││
+││    via pgrep and top (10 s timeout, keeping the last good reading      ││
+││    across up to 3 consecutive misses): normal below 100k, warning in   ││
+││    yellow from 100k (WindowServer ports high), and critical in red     ││
+││    from 200k (WindowServer ports critical · relogin recommended).      ││
+││    Omitted on non-macOS hosts or when unavailable.                     ││
 ││                                                                        ││
-││  • MACHINE says in red when sustained CPU load or the expected-peak    ││
-││    memory budget closes admission (fathers#206): CPU load high and     ││
-││    memory budget full in its border, beside memory short, from         ││
-││    Slotfather's load_block and memory_budget_block, and a waiting      ││
-││    request's details list the reason under blocked. An older           ││
-││    Slotfather sends neither and MACHINE reads as before.               ││
+││  • EVENTS formats Slotfather's lease.over_cores event (over cores in   ││
+││    warn style, with peak X.Y > Z in SLOTS LOG and peak, mean and       ││
+││    over-budget duration in FULL LOG / EVENT DETAILS), keeping the      ││
+││    accompanying lease.released run row intact.  fathers#282            ││
 ││                                                                        ││
-││  • MACHINE names what drives a high load outside leases                ││
-╰│    (fathers#203): while Slotfather's unleased load is at least half    │╯
-╭│    the cores, the chart's place lists the top unleased processes,      │╮
-││    top unleased with each one's name, pid, cpu (yellow over one        ││
-││    core) and memory, the busiest first. Running leases' processes      ││
-││    and their descendants are left out; a waiting request's are not,    ││
+││  • Tokenfather integration (fathers#269): Godfather discovers          ││
+││    tokenfather (tokn) on the 10 s snapshot cadence, surfaces a         ││
+││    matched lane's tokens row (<N> reqs · <W>u, plus cache misses       ││
+╰│    when non-zero) in Overview DETAILS and Page 2 LANE DETAILS via      │╯
+╭│    strict (project, lane_id) joins, adds TOKENS LOG (with today's      │╮
+││    compact rollup in its top border) and tokn rows in FULL LOG and     ││
+││    godfather events --source tokenfather (formatting usage.collected   ││
+││    and usage.daily from structured details), shows Tokenfather's ok    ││
 ││                                                                        ││
-││                    ←→ tool   ↑↓ scroll   esc close                  6% ││
+││                    ←→ tool   ↑↓ scroll   esc close                  5% ││
 ╰╰────────────────────────────────────────────────────────────────────────╯╯
  Godfather what's new?     ↑↓ select   ? help   q quit     11:59:39  ● live

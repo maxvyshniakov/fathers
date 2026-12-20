@@ -6,7 +6,6 @@ decodes from `slotfather status --json --full` (docs/contracts/slotfather.md) on
 (fathers#138): the moment comes from the state, the theme and marks with the canvas, and nothing is written back."""
 from __future__ import annotations
 
-from collections.abc import Mapping
 import datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -42,7 +41,7 @@ def footer_hints(focus: str, pages: str = "", actions: bool = False) -> list[Par
     found: list[Part] = []
     if pages:
         found.append((pages, "pages"))
-    found.append(("↑↓", "select" if focus in ("requests", "events", "lanes", "spawns") else "scroll"))
+    found.append(("↑↓", "select" if focus in ("requests", "events", "spawns") else "scroll"))
     if focus == "events":
         found.append(("←→", "log"))
     if focus == "spawns" and actions:
@@ -65,11 +64,9 @@ def proc_actions(page: str, page_row: int | None, tools: dict[str, Any] | None) 
 
 
 def page_keys(tools: dict[str, Any] | None) -> str:
-    """`1 2 3`: the overview's key and those of the pages whose tool is present; empty with none."""
-    keys = [key for page, key in _pages.PAGE_KEYS.items()
-            if (tools or {}).get("lanefather" if page == "lanes" else "spawnfather") is not None
-            and (tools or {})["lanefather" if page == "lanes" else "spawnfather"].present]
-    return " ".join(["1", *keys]) if keys else ""
+    """`1 2`: the overview's key and the Spawns page's key when Spawnfather is present; empty without it."""
+    spawn = (tools or {}).get("spawnfather")
+    return "1 2" if spawn is not None and spawn.present else ""
 
 
 WHATS_NEW = "what's new?"
@@ -188,16 +185,8 @@ def readable(tools: dict[str, Any] | None, name: str) -> dict[str, Any] | None:
 
 def draw_page(canvas: Canvas, page: str, tools: dict[str, Any], row: int | None, model: Model,
               moment: datetime.datetime | None) -> None:
-    """A page instead of the overview's panels (fathers#85)."""
-    spawns = readable(tools, "spawnfather")
-    if page == "lanes" and "lanefather" in tools:
-        elapsed = _spawnfather.elapsed(spawns, moment)
-
-        def extra(lane: Mapping[str, Any]) -> list[Any]:  # its spawns (fathers#86, fathers#170)
-            return _pages.process_links(_spawnfather.of_lane(lane, spawns), elapsed) if spawns is not None else []
-
-        _pages.draw_lanes(canvas, tools["lanefather"], row, model, moment, extra, readable(tools, "tokenfather"))
-    elif page == "spawns" and "spawnfather" in tools:
+    """A page instead of the overview's panels."""
+    if page == "spawns" and "spawnfather" in tools:
         _pages.draw_spawns(canvas, tools["spawnfather"], row, model, readable(tools, "lanefather"), moment)
 
 

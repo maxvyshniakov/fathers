@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, cast
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -27,7 +27,6 @@ from godfather.tui import Canvas
 from godfather.views import details as _details
 from godfather.views import events as _events_view
 from godfather.views import overlays as _overlays
-from godfather.views import pages as _pages
 
 NOW = dt.datetime(2026, 12, 4, 10, 0, 0, tzinfo=dt.UTC)
 HOST = "mbp"
@@ -335,11 +334,6 @@ class ViewsAndEventsTests(unittest.TestCase):
         ov_tokens = [parts for name, parts in ov_facts if name == "tokens"]
         self.assertEqual([[("14 reqs · 36u · 2 cache misses", "text")]], ov_tokens)
 
-        # Page 2 LANE DETAILS
-        page_facts = _pages.lane_facts(cast(Any, lane), None, [], tokens)
-        page_tokens = [parts for name, parts, _ in page_facts if name == "tokens"]
-        self.assertEqual([[("14 reqs · 36u · 2 cache misses", "text")]], page_tokens)
-
         # Zero requests hides the row
         zero_snap = sample_snapshot()
         zero_snap["lanes"][0]["requests"] = 0
@@ -347,11 +341,6 @@ class ViewsAndEventsTests(unittest.TestCase):
         self.assertEqual(
             [],
             [parts for name, parts in _details.lane_facts({"lane": "gf-tokenfather"}, summary, 50, zero_tokens)
-             if name == "tokens"],
-        )
-        self.assertEqual(
-            [],
-            [parts for name, parts, _ in _pages.lane_facts(cast(Any, lane), None, [], zero_tokens)
              if name == "tokens"],
         )
 
@@ -529,14 +518,6 @@ class EndToEndFixtureTests(unittest.TestCase):
             self.assertIn(("tokenfather", "tokn"), model.get("sources") or [])
             self.assertIn("tokenfather", events.views(model))
             self.assertTrue(any(row["source"] == "tokenfather" for row in model.get("events") or []))
-
-        # godfather --once --page lanes shows the `tokens` row in LANE DETAILS
-        lanes_out = subprocess.run(
-            [sys.executable, "-m", "godfather", "--once", "--page", "lanes", "--width", "156", "--height", "43"],
-            capture_output=True, text=True, env=env, timeout=30,
-        )
-        self.assertEqual(0, lanes_out.returncode, lanes_out.stderr)
-        self.assertIn("21 reqs · 64.5u · 1 cache miss", lanes_out.stdout)
 
         # godfather --once (overview) succeeds cleanly with tokenfather present
         ov_out = subprocess.run(

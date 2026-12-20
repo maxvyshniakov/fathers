@@ -578,7 +578,6 @@ NEAR_COPY_THRESHOLD = 0.85
 PACKAGE_NAME_RE = re.compile(r"(?i)\b(?:" + "|".join(checks.PACKAGES) + r")\b")
 # Shrink-only ratchet for embedded shell sleeps (0.2s <= s < 30s) in executed test scripts (fathers#219, #289).
 EMBEDDED_SHELL_SLEEP_BASELINE: dict[str, int] = {
-    "lanefather/tests/test_checks.py": 1,
     "slotfather/tests/test_session.py": 1,
     "slotfather/tests/test_usage.py": 1,
 }

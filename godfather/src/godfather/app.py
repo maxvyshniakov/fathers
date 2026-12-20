@@ -370,7 +370,6 @@ class Screen:
             "overview": "slotfather",
             "spawns": "spawnfather",
             "processes": "spawnfather",
-            "lanes": "lanefather",
         }.get(page)
         if name is None:
             return None

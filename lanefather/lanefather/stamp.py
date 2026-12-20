@@ -1,9 +1,7 @@
-"""Verified-tree stamp ledger and `.md`-only equivalence checks (fathers#48).
+"""Verified-tree and reviewed-tree stamp ledgers with `.md`-only equivalence.
 
-A full verification run stamps the committed Git tree hash in `<git common dir>/<stamp_file>` (default
-`verified-trees`), so every worktree of the clone shares the ledger and commit-message edits, amends or rebases
-with an identical tree stay verified. A tree that differs from a stamped tree only in `.md` files also counts as
-verified, unless one of them is Markdown the project names as source (`[gate] md_source`, fathers#308).
+- Verified trees: `<git common dir>/<stamp_file>` (default `verified-trees`)
+- Reviewed trees: `<git common dir>/<review_stamp_file>` (default `reviewed-trees`)
 
 Row format (at most 50 entries retained, oldest evicted first):
   <tree> <commit> <timestamp>[ <token>]
@@ -27,13 +25,14 @@ from typing import Any
 
 from fathers_common.atomic import atomic_write
 
-from . import claims, config, review_class
+from . import config
 from .errors import LaneError, LaneUsageError
 from .gitops import common_dir, git, resolve
 
 VERSION = 1
 BUILTIN = "builtin"
 DEFAULT_STAMP_FILE = "verified-trees"
+REVIEW_STAMP_FILE = "reviewed-trees"
 MAX_ENTRIES = 50
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TREE_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -45,7 +44,7 @@ class StampStateError(ValueError):
 
 @dataclass(frozen=True)
 class Entry:
-    """One row of the verified-tree stamp ledger."""
+    """One row of a tree stamp ledger."""
 
     tree: str
     commit: str = "-"
@@ -67,7 +66,7 @@ class Entry:
 
 @dataclass(frozen=True)
 class CheckResult:
-    """Whether a target tree is verified by the ledger (exact or `.md`-only equivalent)."""
+    """Whether a target tree is stamped in the ledger (exact or `.md`-only equivalent)."""
 
     verified: bool
     tree: str
@@ -82,17 +81,14 @@ def utc_now() -> str:
 
 
 def stamp_line(tree: str) -> str:
-    """The standard line `verify.STAMPED` parses when a full run stamps a tree."""
     return f"Verified tree {tree} stamped."
 
 
 def not_stamped_line(reason: str) -> str:
-    """The standard line `verify.NOT_STAMPED` parses when a full run does not stamp."""
     return f"Verified tree not stamped: {reason}."
 
 
 def validate_stamp_file(name: str) -> str:
-    """Validate that `name` is a plain filename within the Git common directory (no path traversal or dotfiles)."""
     if not name or "/" in name or "\\" in name or ".." in name or name.startswith("."):
         raise ValueError(
             f"invalid stamp file {name!r}: must be a plain filename without path separators, '..' or leading '.'"
@@ -123,7 +119,6 @@ def _validate_token(token: str | None) -> None:
 
 
 def read_entries(common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE) -> list[Entry]:
-    """Read stamped entries from `<common>/<stamp_file>`, oldest first."""
     path = ledger_path(common, stamp_file)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -143,7 +138,6 @@ def read_entries(common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE) ->
 
 
 def stamped_trees(common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE) -> set[str]:
-    """The set of tree hashes recorded in `<common>/<stamp_file>`."""
     return {entry.tree for entry in read_entries(common, stamp_file=stamp_file)}
 
 
@@ -154,7 +148,6 @@ def mutate(
     *,
     stamp_file: str = DEFAULT_STAMP_FILE,
 ) -> None:
-    """Serialize stamp publication and rollback of one verification run's stamp under an exclusive lock."""
     ledger = ledger_path(directory, stamp_file)
     token: str | None = (
         arguments[3]
@@ -177,8 +170,6 @@ def mutate(
             if journal and token is not None:
                 if journal.exists() or any(_owned(row, token) for row in rows):
                     raise StampStateError("verification stamp token already used")
-                # Record evictions BEFORE publication, so interruption after rename
-                # can remove only this run without losing its earlier stamps.
                 atomic_write(journal, json.dumps({"before": rows, "pruned": rows[:-keep]}) + "\n")
             atomic_write(ledger, "\n".join(rows[-keep:] + [record]) + "\n")
         elif operation == "abort":
@@ -190,11 +181,7 @@ def mutate(
                 transaction = json.loads(journal.read_text(encoding="utf-8"))
                 before: list[str] = list(transaction["before"])
                 pruned: list[str] = list(transaction["pruned"])
-                # Place evictions before the first surviving original successor.
-                # This also preserves order if interleaved writers both abort.
                 index = next((kept.index(row) for row in before[len(pruned):] if row in kept), 0)
-                # Preserve duplicates: each row evicted by this publication is
-                # restored once. Atomic token removal makes retry idempotent.
                 kept[index:index] = pruned
             if kept != rows:
                 atomic_write(ledger, "\n".join(kept) + ("\n" if kept else ""))
@@ -218,7 +205,6 @@ def add(
     token: str | None = None,
     stamp_file: str = DEFAULT_STAMP_FILE,
 ) -> Entry:
-    """Atomically append a verified tree entry to `<directory>/<stamp_file>`."""
     ts = timestamp if timestamp is not None else utc_now()
     args = [tree, commit, ts] if token is None else [tree, commit, ts, token]
     mutate(Path(directory), "add", args, stamp_file=stamp_file)
@@ -226,17 +212,14 @@ def add(
 
 
 def abort(directory: Path | str, token: str, *, stamp_file: str = DEFAULT_STAMP_FILE) -> None:
-    """Roll back the stamped row owned by `token` and restore any rows it evicted."""
     mutate(Path(directory), "abort", [token], stamp_file=stamp_file)
 
 
 def complete(directory: Path | str, token: str, *, stamp_file: str = DEFAULT_STAMP_FILE) -> None:
-    """Clean up the transaction journal for `token` once verification publication completes."""
     mutate(Path(directory), "complete", [token], stamp_file=stamp_file)
 
 
 def snapshot(cwd: str) -> tuple[str, str]:
-    """Return `(tree, 'clean'|'dirty')` for `HEAD` in `cwd`; untracked files do not count."""
     tree = git(cwd, "rev-parse", "-q", "--verify", "HEAD^{tree}", check=False) or "none"
     changes = git(cwd, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", check=False)
     return tree, ("clean" if not changes else "dirty")
@@ -250,7 +233,6 @@ def finish(
     token: str | None = None,
     stamp_file: str = DEFAULT_STAMP_FILE,
 ) -> tuple[bool, str, Entry | None]:
-    """Stamp `HEAD`'s tree if it stayed clean and unchanged from `start_state_text`, else `(False, reason, None)`."""
     parts = start_state_text.split()
     start_tree = parts[0] if parts else ""
     start_state = parts[1] if len(parts) > 1 else ""
@@ -271,26 +253,56 @@ def finish(
     return True, "", entry
 
 
-def is_md_path(path: str, md_source: Sequence[str] = ()) -> bool:
-    """Whether `path` is a Markdown documentation file for `.md`-only stamp equivalence (case-sensitive): not one the
-    globs of `[gate] md_source` name as source."""
-    return path.endswith(".md") and not any(_names_source(glob, path) for glob in md_source)
+def _expand_braces(pattern: str) -> list[str]:
+    match = re.search(r"\{([^{}]+)\}", pattern)
+    if not match:
+        return [pattern]
+    prefix, suffix = pattern[:match.start()], pattern[match.end():]
+    out: list[str] = []
+    for option in match.group(1).split(","):
+        out.extend(_expand_braces(prefix + option + suffix))
+    return out
+
+
+def _glob_matches(pattern: str, path: str) -> bool:
+    norm_path = path.lstrip("/")
+    norm_pat = pattern.lstrip("/")
+    if norm_pat.endswith("/**"):
+        prefix_re = (
+            re.escape(norm_pat[:-3].rstrip("/"))
+            .replace(r"\*\*/", "(?:.+/)?")
+            .replace(r"\*\*", ".*")
+            .replace(r"\*", "[^/]*")
+            .replace(r"\?", "[^/]")
+        )
+        return bool(re.match(f"^{prefix_re}(?:/.*)?$", norm_path))
+    regex = (
+        "^"
+        + re.escape(norm_pat)
+        .replace(r"\*\*/", "(?:.+/)?")
+        .replace(r"\*\*", ".*")
+        .replace(r"\*", "[^/]*")
+        .replace(r"\?", "[^/]")
+        + "$"
+    )
+    return bool(re.match(regex, norm_path))
 
 
 def _names_source(glob: str, path: str) -> bool:
-    """Match `path` by the glob rules of the other path keys. A name without wildcards is that file or everything below
-    it, decided without asking HEAD, so every checkout of the clone gives one answer."""
     return any(
-        review_class.path_matches_glob(
+        _glob_matches(
             pattern if any(c in pattern for c in "*?[") and not pattern.endswith("/") else pattern.rstrip("/") + "/**",
             path,
         )
-        for pattern in claims.expand_braces(glob)
+        for pattern in _expand_braces(glob)
     )
 
 
+def is_md_path(path: str, md_source: Sequence[str] = ()) -> bool:
+    return path.endswith(".md") and not any(_names_source(glob, path) for glob in md_source)
+
+
 def _diff_paths(cwd: str, tree_a: str, tree_b: str) -> list[str] | None:
-    """Changed paths between two Git trees, or None if either tree is absent from the object store."""
     if not TREE_RE.fullmatch(tree_a) or not TREE_RE.fullmatch(tree_b):
         return None
     result = subprocess.run(
@@ -312,8 +324,6 @@ def check_tree(
     stamp_file: str = DEFAULT_STAMP_FILE,
     md_source: Sequence[str] = (),
 ) -> CheckResult:
-    """Check whether `rev`'s tree is stamped or differs from a stamped tree only in `.md` files that `md_source` does
-    not name as source."""
     tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
     if not tree:
         raise LaneUsageError(f"stamp: {rev} names no tree here")
@@ -340,6 +350,33 @@ def check_tree(
     return CheckResult(verified=False, tree=tree, match=None, matched_tree=None, ledger=ledger)
 
 
+def record_review(
+    cwd: str,
+    common: Path | str,
+    rev: str = "HEAD",
+    *,
+    stamp_file: str = REVIEW_STAMP_FILE,
+) -> Entry:
+    """Record `rev`'s tree in `<common>/<stamp_file>` (default `reviewed-trees`)."""
+    tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
+    if not tree:
+        raise LaneUsageError(f"stamp: {rev} names no tree here")
+    commit = resolve(cwd, rev) or "-"
+    return add(common, tree, commit, stamp_file=stamp_file)
+
+
+def check_review(
+    cwd: str,
+    common: Path | str,
+    rev: str = "HEAD",
+    *,
+    stamp_file: str = REVIEW_STAMP_FILE,
+    md_source: Sequence[str] = (),
+) -> CheckResult:
+    """Check whether `rev`'s tree is recorded in `reviewed-trees` (or `.md`-only equivalent)."""
+    return check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=md_source)
+
+
 def _require_common_dir(cwd: str) -> Path:
     try:
         return Path(common_dir(cwd))
@@ -353,14 +390,20 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     target: str | None = args.target
     token: str | None = args.token
     as_json: bool = bool(args.json)
-    raw_file: str = args.file if args.file is not None else (project.stamp_file or DEFAULT_STAMP_FILE)
+    is_review: bool = bool(getattr(args, "review", False)) or action == "review"
+    if args.file is not None:
+        raw_file = args.file
+    elif is_review:
+        raw_file = project.review_stamp_file or REVIEW_STAMP_FILE
+    else:
+        raw_file = project.stamp_file or DEFAULT_STAMP_FILE
     try:
         stamp_file = validate_stamp_file(raw_file)
     except ValueError as error:
         raise LaneUsageError(str(error)) from None
     cwd = os.getcwd()
 
-    if action in ("check", "list", "start") and token is not None:
+    if action in ("check", "list", "start", "review") and token is not None:
         raise LaneUsageError(f"--token does not go with {action}")
     if action in ("list", "start") and target is not None:
         raise LaneUsageError(f"{action} takes no positional argument")
@@ -375,7 +418,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
 
     common = _require_common_dir(cwd)
 
-    if action == "record":
+    if action in ("record", "review"):
         rev = target or "HEAD"
         tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
         if not tree:
@@ -387,11 +430,12 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
             raise LaneError(str(error)) from None
         except ValueError as error:
             raise LaneUsageError(str(error)) from None
-        line = stamp_line(entry.tree)
+        line = f"Reviewed tree {entry.tree} stamped." if action == "review" else stamp_line(entry.tree)
         if as_json:
             print(json.dumps({
                 "v": VERSION,
                 "stamped": True,
+                "kind": "review" if action == "review" else "verify",
                 "tree": entry.tree,
                 "commit": entry.commit,
                 "timestamp": entry.timestamp,
@@ -431,10 +475,13 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     if action == "check":
         rev = target or "HEAD"
         result = check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=project.md_source)
+        label = "Reviewed" if is_review else "Verified"
         if as_json:
             print(json.dumps({
                 "v": VERSION,
                 "verified": result.verified,
+                "reviewed": result.verified if is_review else None,
+                "kind": "review" if is_review else "verify",
                 "rev": rev,
                 "tree": result.tree,
                 "match": result.match,
@@ -445,11 +492,11 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         elif result.verified:
             if result.match == "md-only" and result.matched_tree is not None:
                 shown = ", ".join(result.md_paths[:5]) + (", ..." if len(result.md_paths) > 5 else "")
-                print(f"Verified tree {result.tree} matches stamped tree {result.matched_tree} (.md-only: {shown}).")
+                print(f"{label} tree {result.tree} matches stamped tree {result.matched_tree} (.md-only: {shown}).")
             else:
-                print(f"Verified tree {result.tree} is stamped.")
+                print(f"{label} tree {result.tree} is stamped.")
         else:
-            print(f"Tree {result.tree} is not stamped.")
+            print(f"Tree {result.tree} is not {'reviewed' if is_review else 'stamped'}.")
         return 0 if result.verified else 1
 
     if action == "list":
@@ -457,6 +504,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         if as_json:
             print(json.dumps({
                 "v": VERSION,
+                "kind": "review" if is_review else "verify",
                 "ledger": str(ledger_path(common, stamp_file)),
                 "entries": [entry.to_dict() for entry in entries],
             }))

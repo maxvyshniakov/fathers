@@ -16,19 +16,10 @@ slot_env = "FATHERS_SLOT"
 provider = "slotfather"
 
 [tickets]
-# A landed lane's ticket gets the `integrated` label and a comment; the landing merge ends with `Fixes #N`, so GitHub
-# closes the ticket when the merge reaches main (docs/agents/issue-tracker.md).
+# Release comments on shipped commits if enabled.
 integrated_label = true
 land_comment = true
 fixes_trailer = true
-
-[review]
-# Carbon and Fable review every lane at once with one prompt, across the two active model families (fathers#272).
-panel = ["carbon", "fable"]
-
-[lane]
-# Every non-fix lane declares its pre-lane Specifier note or explicit waiver at start.
-specifier = "required"
 
 [[promote.install]]
 name = "install"

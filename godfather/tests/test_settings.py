@@ -980,7 +980,7 @@ class SectionTests(PanelCase):
         self.assert_snapshot("sections", text)
         order = [text.index(title) for title in ("GODFATHER", "SLOTFATHER", "LANEFATHER", "SPAWNFATHER")]
         self.assertEqual(sorted(order), order)
-        self.assertRegex(text, r"Rerun waits +55m")
+        self.assertRegex(text, r"gate priority +Project")
         self.assertRegex(text, r"Default TTL +2h")
         self.assertRegex(text, r"check priority +Batch +env LANEFATHER_PRIORITY_CHECK")
         self.assertRegex(text, r"State directory +/fake/state/spawnfather +read-only")
@@ -992,20 +992,20 @@ class SectionTests(PanelCase):
 
     def test_a_lanefather_setting_changes_and_reads_back(self) -> None:
         settings = self.open()
-        settings.select(("lanefather", "rerun.wait"))
+        settings.select(("lanefather", "slots.priority.gate"))
         settings.key("right")
         text = settings.text(idle(), height=60)
-        self.assertRegex(text, r"Rerun waits +1h +pending")
-        self.assertIn("rerun.wait would be 3600", text, "the tool's preview under the row")
+        self.assertRegex(text, r"gate priority +‹ Interactive › +pending")
+        self.assertIn("slots.priority.gate would be interactive", text, "the tool's preview under the row")
         self.assertIn("load-model", self.settle(settings))
-        self.assertEqual({"rerun.wait": 3600}, self.lane.read()["values"])
+        self.assertEqual({"slots.priority.gate": "interactive"}, self.lane.read()["values"])
         revision = self.writes(self.lane)[0][self.writes(self.lane)[0].index("--revision") + 1]
-        self.assertEqual(["settings", "set", "rerun.wait", "3600", "--revision", revision, "--json"],
+        self.assertEqual(["settings", "set", "slots.priority.gate", "interactive", "--revision", revision, "--json"],
                          self.writes(self.lane)[0])
-        self.assertIn("Saved · Rerun waits 1h", settings.text(idle(), height=60))
-        settings.select(("lanefather", "review.start"))
+        self.assertIn("Saved · gate priority Interactive", settings.text(idle(), height=60))
+        settings.select(("lanefather", "slots.priority.perf"))
         settings.key("\r", "\r")  # a choice: the next value, then Enter saves it
-        self.assertEqual("auto", self.lane.read()["values"]["review.start"])
+        self.assertEqual("interactive", self.lane.read()["values"]["slots.priority.perf"])
         self.assertEqual([], self.writes(), "Slotfather is not asked")
 
     def test_a_conflict_shows_the_current_value_and_saves_nothing(self) -> None:
@@ -1054,12 +1054,12 @@ class SectionTests(PanelCase):
         self.assertEqual([], self.writes(self.lane) + self.writes())
 
     def test_d_resets_one_row_with_its_revision(self) -> None:
-        self.lane.update(values={"rerun.wait": 600})
+        self.lane.update(values={"slots.priority.gate": "batch"})
         settings = self.open()
-        settings.select(("lanefather", "rerun.wait"))
+        settings.select(("lanefather", "slots.priority.gate"))
         self.assertIn("load-model", settings.key("d"))
         self.assertEqual({}, self.lane.read()["values"])
-        self.assertEqual(["settings", "reset", "rerun.wait", "--revision"], self.writes(self.lane)[0][:4])
+        self.assertEqual(["settings", "reset", "slots.priority.gate", "--revision"], self.writes(self.lane)[0][:4])
 
     def test_the_others_are_read_every_two_seconds(self) -> None:
         settings = self.open()
@@ -1067,10 +1067,10 @@ class SectionTests(PanelCase):
         before = reads()
         settings.tick(1)
         self.assertEqual(before, reads())
-        self.lane.update(values={"review.start": "auto"})
+        self.lane.update(values={"slots.priority.gate": "batch"})
         settings.tick(1)
         self.assertEqual(before + 1, reads())
-        self.assertRegex(settings.text(idle(), height=60), r"Review start +Automatic")
+        self.assertRegex(settings.text(idle(), height=60), r"gate priority +Batch")
 
 
 class ModelTests(unittest.TestCase):
@@ -1428,7 +1428,7 @@ class CompatibilityTests(unittest.TestCase):
             for row in section["settings"]:
                 if row["key"].startswith("order."):
                     row["revision"] = "rev-older-order"
-        lane_doc = fake_tool.document({"tool": "lanefather", "values": {"rerun.wait": 1200},
+        lane_doc = fake_tool.document({"tool": "lanefather", "values": {"slots.priority.gate": "batch"},
                                        "environment": {}, "writable": True})
         lane_doc["sections"] = [section for section in lane_doc["sections"] if section["id"] != "host"]
         spawn_doc = fake_tool.document({"tool": "spawnfather", "values": {"own.default_ttl": 5400},
@@ -1463,7 +1463,7 @@ class CompatibilityTests(unittest.TestCase):
         self.assertRegex(text, r"Backfill margin +4\.5×")
         self.assertRegex(text, r"Warn after waiting +15m")
         self.assertRegex(text, r"Idle when below +0\.25 cores")
-        self.assertRegex(text, r"Rerun waits +20m")
+        self.assertRegex(text, r"gate priority +Batch")
         self.assertRegex(text, r"Default TTL +1h30m")
 
         # Moving down from warn_wait steps directly to idle_cpu and edits it using the provider's key and revision.

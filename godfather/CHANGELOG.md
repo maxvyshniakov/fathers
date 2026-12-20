@@ -4,6 +4,12 @@ Versions and release rules: [README.md](README.md#versions).
 
 ## Unreleased
 
+### Breaking
+
+- Retired the `LANES` page so Godfather has 2 pages (`1` Overview/Slots/Machine, `2` Spawns) and zero dependencies on
+  removed Lanefather lane commands/fields, while keeping Machine, Slots, Queue, Events, Details, Spawns, and Tokenfather
+  intact.
+
 ### Added
 
 - MACHINE shows a read-only macOS WindowServer Mach port gauge (`ws`, against XNU's `305,834` / `0x4aaaa`

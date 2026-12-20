@@ -626,7 +626,7 @@ def edit_type(panel: _settings.Panel, _: _settings.Context, key: str, __: float)
 
 # The 14-mode table (fathers#22, fathers#225)
 
-PAGE_KEYS: dict[str, Handler] = {"1": go_page("overview"), "2": go_page("lanes"), "3": go_page("spawns")}
+PAGE_KEYS: dict[str, Handler] = {"1": go_page("overview"), "2": go_page("spawns")}
 OVERVIEW_BASE: dict[str, Handler] = {
     "q": quit_, "Q": quit_, "f": cycle_source, "r": toggle_raw, "/": open_filter, "esc": clear_filter,
     "\t": focus_step(1), "back_tab": focus_step(-1),
@@ -886,7 +886,7 @@ def click(state: AppState, event: Mouse, now: float) -> Result:
         if code == LEFT and 0 <= row < min(int(view["visible"]), int(view["count"]) - int(view["offset"])):
             position = int(view["offset"]) + row
             row_items = cast(list[Any] | None, view.get("row_items"))
-            if name in ("lanes", "spawns") and row_items is not None and row_items[position] is not None:
+            if name == "spawns" and row_items is not None and row_items[position] is not None:
                 return page_select(state, state.ui.page, int(row_items[position])), []
             if row_items is not None and row_items[position] is not None:
                 return move(state, int(row_items[position])), []

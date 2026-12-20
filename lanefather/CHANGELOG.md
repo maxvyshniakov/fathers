@@ -6,8 +6,24 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ## Unreleased
 
+### Breaking
+
+- Shrunk `lanefather` to its harness-agnostic core (`verify`, `stamp`, `hooks`, `promote`, `sync`, `perf`, `shipped`,
+  `gc`, `settings`, `status`, `capabilities`, `changelog`, `version`, `help`), removing the lane/review/receipt/postmerge/specifier/scope
+  state machines and their CLI subcommands (`start`, `next`, `adopt`, `scope`, `check`, `wait`, `land`, `review`,
+  `done`, `drop`, `park`, `unpark`, `abandon`, `recheck`, `smoke`, `keep`, `list`, `show`, `findings`, `results`,
+  `stats`, `project-hook`).
+- `lanefather gc` now delegates directly to `spawnfather gc` rather than maintaining a separate worktree-collection
+  engine.
+
 ### Added
 
+- Dead-simple review tree stamping (`lanefather stamp review [REF]` / `lanefather stamp check --review [REF]`) stored
+  in `<git common dir>/reviewed-trees` with `.md`-only equivalence, enforced by `lanefather promote` when
+  `[review] required = true` (with `--skip-review <reason>` as an audited escape hatch).
+- Append-only verification and flake history log (`<state>/verify-history.jsonl`) recording
+  `{v: 1, ts, tree, check, status, seconds, failed_tests, flake}` for every `lanefather verify` / batch-gate run and
+  flagging same-tree red→green flakes.
 - Structured review finding telemetry (`missed_by`, `fix_layer`, and `package` for `owned-pkg`/`third-party` findings)
   is now parsed and preserved by `reviewer._parse_findings`, and `lanefather stats` aggregates `overall_reviews`,
   `overall_findings`, `by_category`, `by_missed_by`, and `by_fix_layer` across finished lane, delta, and `--overall`

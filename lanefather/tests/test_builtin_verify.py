@@ -15,7 +15,7 @@ from unittest import mock
 
 from support import run_in_process_streams
 
-from lanefather import builtin_verify, config, plan, promote, slots, stamp, state
+from lanefather import builtin_verify, config, slots, stamp, state
 
 
 def _hermetic_env(tmp: Path, state_dir: Path) -> dict[str, str]:
@@ -170,32 +170,6 @@ class PlanAndSelectionTests(BuiltinVerifyRepoCase):
         # 6. Smoke plan includes transitive needs closure.
         p_smoke = builtin_verify.build_plan(self.repo, cfg, smoke=True)
         self.assertEqual([c["id"] for c in p_smoke["checks"]], ["build", "test"])
-
-        # 7. Checkout.post_merge_selection, suite_order, and promote.has_batch_gate work without plan_module/verify.sh.
-        checkout = plan.Checkout(cfg, self.repo)
-        self.assertEqual(checkout.suite_order(), ("build", "test", "lint"))
-        merged_plan = checkout.plan_for(base)
-        kind, rows = checkout.post_merge_selection(merged_plan)
-        self.assertEqual(kind, "smoke")
-        assert rows is not None
-        self.assertEqual([r["id"] for r in rows], ["build", "test"])
-        self.assertTrue(promote.has_batch_gate(str(self.repo), _git(self.repo, self.env, "rev-parse", "HEAD"), cfg))
-
-    def test_legacy_verify_config_not_overridden_by_checkout_toml(self) -> None:
-        self.write_files(
-            {
-                ".lanefather.toml": """\
-                    [checks]
-                    verify = "other-verify.sh"
-                    """,
-            },
-            "init",
-        )
-        explicit_cfg_path = self.tmp / "explicit.toml"
-        explicit_cfg_path.write_text('[checks]\nverify = "custom-verify.sh"\n', encoding="utf-8")
-        explicit_cfg = config.load(explicit_cfg_path)
-        checkout = plan.Checkout(explicit_cfg, self.repo)
-        self.assertEqual(checkout.verify_argv(), [os.path.join(self.repo, "custom-verify.sh")])
 
 
 class SchedulerAndExecutionTests(BuiltinVerifyRepoCase):
@@ -453,9 +427,10 @@ class SchedulerAndExecutionTests(BuiltinVerifyRepoCase):
         self.assertEqual(code_j, 2)
         self.assertIn("--plan", err_j)
 
-        # 2. Direct full verify via CLI stamps the clean tree.
+        # 2. Direct full verify via CLI stamps the clean tree without leaking PYTHONPATH.
+        clean_env = {k: v for k, v in self.env.items() if k != "PYTHONPATH"}
         with mock.patch.object(slots, "command", return_value=None):
-            code, out, err = run_in_process_streams(["verify", "--keep-going"], self.repo, self.env)
+            code, out, err = run_in_process_streams(["verify", "--keep-going"], self.repo, clean_env)
         self.assertEqual(code, 0, err)
         self.assertIn("Verification report:", out)
         self.assertIn("Verified tree ", out)
@@ -463,25 +438,12 @@ class SchedulerAndExecutionTests(BuiltinVerifyRepoCase):
         common = _git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
         self.assertTrue(stamp.check_tree(str(self.repo), common, "HEAD").verified)
 
-        # 3. Full `lanefather start --create` + `lanefather check` works end-to-end with zero verify.sh
-        # and does not leak Lanefather's package root into step PYTHONPATH!
-        code_s, _out_s, err_s = run_in_process_streams(
-            ["start", "feat-1", "--ticket", "1", "--claims", "src/**", "--create"], self.repo, self.env
-        )
-        self.assertEqual(code_s, 0, err_s)
-        wt = self.repo / ".claude" / "worktrees" / "lane-feat-1"
-        (wt / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
-        _git(wt, self.env, "add", "-A")
-        _git(wt, self.env, "commit", "-q", "-m", "change app")
-        clean_env = {k: v for k, v in self.env.items() if k != "PYTHONPATH"}
-        with mock.patch.object(slots, "command", return_value=None):
-            code_c, out_c, err_c = run_in_process_streams(["check", "feat-1", "--json"], self.repo, clean_env)
-        self.assertEqual(code_c, 0, err_c)
-        summary = json.loads(out_c)
-        self.assertEqual(summary["status"], "green")
-        self.assertEqual(summary["suites"], ["lint", "unit"])
-        saved_receipt = json.loads(Path(summary["receipt"]).read_text(encoding="utf-8"))
-        self.assertEqual(sorted(saved_receipt["check_results"]), ["lint", "unit"])
+        # 3. Verify records check history in `<state>/verify-history.jsonl` and does not leak PYTHONPATH into steps.
+        history_path = Path(self.env["LANEFATHER_STATE"]) / "verify-history.jsonl"
+        self.assertTrue(history_path.is_file())
+        rows = [json.loads(line) for line in history_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(sorted(row["check"] for row in rows), ["lint", "unit"])
+        self.assertTrue(all(row["status"] == "passed" and row["v"] == 1 for row in rows))
         self.assertEqual(pp_file.read_text(encoding="utf-8"), "")
 
 

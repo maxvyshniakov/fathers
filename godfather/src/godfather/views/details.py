@@ -307,12 +307,10 @@ def draw_detail(canvas: Canvas, rect: Rect, model: Model, selected: int, cwd: st
             facts.append((name if index == 0 else "", [(line, "dim")]))
     if where:
         facts.append(("cwd", [(where, "dim")]))
-    lane_row = -1
     if context.get("lane"):
         found = lane_facts(context, lane, value_width, tokens)
-        if joined is not None:  # `710-speech-paste-phase · Straylight`, a link to the Lanes page
-            lane_row = len(facts) + 1
-            found[1] = ("lane", [(dashboard_text(f"{joined['id']} · {joined['project']}"), "accent")])
+        if joined is not None:
+            found[1] = ("lane", [(dashboard_text(f"{joined['id']} · {joined['project']}"), "dim")])
         facts.extend(found)
     links: dict[int, Any] = {}
     if procs is not None:  # its owned spawns (fathers#86, fathers#170): label, state and TTL left, each a link
@@ -341,9 +339,7 @@ def draw_detail(canvas: Canvas, rect: Rect, model: Model, selected: int, cwd: st
             document.hyperlink(row, values, str(parts[0][0]), ticket_url, value_width)
         else:
             end = document.segments(row, values, parts, value_width)
-            if row == lane_row and joined is not None:
-                document.target(row, values, end, ("lanes", joined["key"]))
-            elif row in links:
+            if row in links:
                 document.target(row, values, end, links[row])
     if tree:  # under the facts, a blank row, its header, a blank row, then a row per process
         processes = Table.fit(inner, PROCESS_COLUMNS)

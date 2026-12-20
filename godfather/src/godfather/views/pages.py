@@ -9,7 +9,7 @@ led by its page key: lanes on the left, spawns on the right; a click opens its p
 Nothing here runs a command: every value comes from the snapshots the sources polled (state.Tool)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 import datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -17,12 +17,10 @@ from typing import Any, TypeVar, cast
 from .. import actions as _actions
 from .. import entries as _entries
 from .. import layout as _layout
-from ..adapters import lanefather as _lanefather
 from ..adapters import spawnfather as _spawnfather
-from ..adapters import tokenfather as _tokenfather
 from ..events import Filter
 from ..layout import Rect
-from ..model import Entry, Lane, LaneRow, LaneTableRow, ProcessRow, ProcessTableRow
+from ..model import Entry, ProcessRow, ProcessTableRow
 from ..text import clip, dashboard_text, minutes, span, tilde
 from ..tui import Canvas, safe_link
 from ..widgets import Panel, Part, Spec, Table
@@ -33,13 +31,12 @@ from .common import Model
 
 Fact = tuple[str, list[Part]]
 Link = tuple[Any, ...] | None  # a document row's target, or none
-PAGE_KEYS = {"lanes": "2", "spawns": "3"}
-TITLES = {"lanes": "LANES", "spawns": "SPAWNS"}
-TOOL_NAMES = {"lanes": "Lanefather", "spawns": "Spawnfather"}
+PAGE_KEYS = {"spawns": "2"}
+TITLES = {"spawns": "SPAWNS"}
+TOOL_NAMES = {"spawns": "Spawnfather"}
 
-# A page table's row (model.py): LANES' lanes under their project headings, SPAWNS' entries, unowned processes
-# and resources around their separator
-Row = TypeVar("Row", LaneTableRow, ProcessTableRow)
+# A page table's row (model.py): SPAWNS' entries, unowned processes and resources around their separator
+Row = TypeVar("Row", bound=ProcessTableRow)
 
 
 # The page frame
@@ -62,7 +59,7 @@ def draw_notice(canvas: Canvas, page: str, lines: list[str]) -> None:
         panel.put(row, line, "text" if row == 0 else "dim")
 
 
-PAGE_TABLE = {"lanes": "lanes", "spawns": "spawns"}
+PAGE_TABLE = {"spawns": "spawns"}
 MARK = 4  # a row's state mark and the gap after it
 
 
@@ -127,128 +124,6 @@ def path_part(path: Any, width: int = 0) -> Part:
     text = tilde(dashboard_text(path))
     url = file_url(path)
     return (clip(text, width) if width else text, "url:" + url if url else "dim")
-
-
-# The Lanes page (fathers#85)
-
-LANE_COLUMNS: list[Spec] = [("state", "", 2, False, 0), ("lane", "lane", 0, False, 0), ("ticket", "ticket", 6, True, 3),
-                            ("stage", "stage", 12, False, 2), ("receipt", "receipt", 13, False, 4),
-                            ("review", "review", 14, False, 5), ("claims", "claims", 6, True, 6),
-                            ("age", "age", 6, True, 1)]
-
-
-def lane_values(row: LaneRow, marks: _common.Marks, moment: datetime.datetime | None) -> dict[str, Any]:
-    ticket = row["ticket"].get("number")
-    receipt = row["receipt"]["status"]
-    review = row["review"]
-    return {"state": (marks.rows.get(row["status"], "·"), "text"), "lane": (dashboard_text(row["id"]), "text"),
-            "ticket": (f"#{ticket}" if ticket else "", "dim"), "stage": (_lanefather.stage(row), "text"),
-            "receipt": (_lanefather.receipt_text(row),
-                        "bad" if receipt in ("red", "failed") else "ok" if receipt in ("green", "passed") else "dim"),
-            "review": (_lanefather.review_text(row), "warn" if review["open"] else "dim"),
-            "claims": (str(len(row["claims"])), "dim"), "age": (age(moment, row.get("created")), "dim")}
-
-
-def project_heading(row: LaneTableRow) -> Part:
-    if row["kind"] != "project":
-        return "", "dim"
-    if row["error"]:
-        return f"{row['project']} · {dashboard_text(row['error'])}", "dim"
-    of = f"{row['active']} of {row['cap']} lanes" if row["cap"] is not None else \
-        f"{row['count']} lane{'s' if row['count'] != 1 else ''}"
-    return f"{row['project']} · {of}", "bold"
-
-
-def lane_facts(lane: Lane, model: Model | None, extra: list[tuple[str, list[Part], Link]],
-               tokens: Mapping[str, Any] | None = None) -> list[tuple[str, list[Part], Link]]:
-    """LANE DETAILS: project, ticket, branch and base, worktree, claims, after, receipt, review, the latest log,
-    Tokenfather usage when matched, and the leases that run for it, each a link back to the overview."""
-    facts: list[tuple[str, list[Part], Link]] = [("lane", [(dashboard_text(lane["id"]), "bold")], None),
-                                                 ("project", [(dashboard_text(lane["project"]), "text")], None),
-                                                 ("stage", [(_lanefather.stage(lane), "text")], None)]
-    ticket = lane["ticket"]
-    if ticket.get("number"):
-        url = ticket.get("url") or ""
-        facts.append(("ticket", [(f"#{ticket['number']}", "url:" + url if url.startswith("https://") and
-                                  safe_link(url) else "text")], None))
-    for name in ("branch", "base"):
-        facts.append((name, [(dashboard_text(lane.get(name) or "—"), "text")], None))
-    if lane.get("worktree"):
-        facts.append(("worktree", [path_part(lane["worktree"])], None))
-    facts.append(("claims", [(", ".join(dashboard_text(claim) for claim in lane["claims"]) or "—", "dim")], None))
-    facts.append(("after", [(", ".join(dashboard_text(name) for name in lane["after"]) or "—", "dim")], None))
-    facts.append(("receipt", [(_lanefather.receipt_text(lane), "text")], None))
-    review = lane["review"]
-    facts.append(("review", [(review["status"] + (f" · {review['open']} open of {review['findings']}"
-                                                   if review["findings"] else ""),
-                              "warn" if review["open"] else "text")], None))
-    log = _lanefather.latest_log(lane)
-    if log is not None:
-        facts.append(("log", [(log[0] + " · ", "dim"), path_part(log[1])], None))
-    token_row = _tokenfather.for_lane(lane, tokens)
-    if token_row is not None and token_row["requests"] > 0:
-        facts.append(("tokens", [(dashboard_text(_tokenfather.lane_tokens_text(token_row)), "text")], None))
-    facts.append(("", [], None))
-    items = cast(list[dict[str, Any]], (model or {}).get("holders", []) + (model or {}).get("waiters", []))
-    ids = _entries.entry_ids(items)
-    leases = _lanefather.leases_of(lane, items)
-    if not leases:
-        facts.append(("leases", [("none", "dim")], None))
-    for number, index in enumerate(leases):
-        item = items[index]
-        state = "running" if item["kind"] != "waiting" else "waiting"
-        facts.append(("leases" if number == 0 else "",
-                      [(dashboard_text(item["label"] or item["pid"]), "accent"), (f" · {state}", "dim")],
-                      ("overview", ids[index])))
-    return facts + extra
-
-
-def draw_lanes(canvas: Canvas, tool: Any, selected: int | None, model: Model | None,
-               moment: datetime.datetime | None, extra: Callable[[Lane], list[Any]] = lambda _: [],
-               tokens: Mapping[str, Any] | None = None) -> None:
-    """The Lanes page: LANES grouped by project, LANE DETAILS for the selected lane, its Lanefather events."""
-    if tool.state == "unsupported":
-        draw_notice(canvas, "lanes", [str(tool.problem), "The Lanes page needs a Lanefather with `status --json`."])
-        return
-    if tool.snapshot is None:
-        draw_notice(canvas, "lanes", [f"Reading Lanefather… {tool.problem or ''}".strip()])
-        return
-    rows = _lanefather.page_rows(tool.snapshot)
-    screen = _layout.page(canvas.width, canvas.height, max(1, len(rows)), "lanes")
-    canvas.order = screen.order
-    marks = _common.marks_of(canvas)
-    found = rows[selected] if selected is not None and 0 <= selected < len(rows) else None
-    lane = found if found is not None and found["kind"] == "lane" else None
-    for name, rect in screen.panels.items():
-        if name == "lanes":
-            draw_table(canvas, rect, "lanes", "LANES", LANE_COLUMNS, rows, selected,
-                       lambda row: lane_values(row, marks, moment) if row["kind"] == "lane" else {}, project_heading,
-                       stale_note(tool))
-        elif name == "details":
-            if lane is None:
-                _details.draw_facts(canvas, rect, "LANE DETAILS", [("", [("No lanes", "dim")], None)])
-            else:
-                _details.draw_facts(canvas, rect, "LANE DETAILS", lane_facts(lane, model, extra(lane), tokens))
-        elif name == "events":
-            draw_strip(canvas, rect, model, "lanefather", "lane",
-                       lambda row: lane is not None and lane_event_of(row, lane), moment)
-    if screen.arrangement == "small":
-        canvas.put(0, 1, "Enlarge the terminal for the Lanes page", "dim", max(0, canvas.width - 2))
-    if tool.state == "stale":
-        for row in canvas.cells[:canvas.height - 1]:
-            for cell in row:
-                cell[1] = "dim"
-
-
-def lane_event_of(row: dict[str, Any], lane: Lane) -> bool:
-    """A Lanefather event is the lane's when its subject is the lane's id in the lane's project: by the state
-    directory it names, else by the project's name; never by the id alone where the event names another project."""
-    subject: dict[str, Any] = row.get("subject") or {}
-    if subject.get("type") != "lane" or subject.get("id") != lane["id"]:
-        return False
-    if subject.get("state_dir"):
-        return _lanefather.same_dir(subject["state_dir"], lane["state_dir"])
-    return subject.get("project") in (None, lane["project"])
 
 
 # The Spawns page (fathers#86, fathers#170)
@@ -390,8 +265,7 @@ def process_facts(row: ProcessRow, model: Model | None, lanes: dict[str, Any] | 
                       ("overview", _entries.entry_ids(items)[lease])))
     lane = _spawnfather.lane_of(row, lanes)
     if lane is not None:
-        facts.append(("lane", [(dashboard_text(f"{lane['id']} · {lane['project']}"), "accent")],
-                      ("lanes", lane["key"])))
+        facts.append(("lane", [(dashboard_text(f"{lane['id']} · {lane['project']}"), "dim")], None))
     elif row.get("lane"):
         facts.append(("lane", [(dashboard_text(row["lane"]), "dim")], None))
     facts.append(("actions", action_summary(row, available), None))

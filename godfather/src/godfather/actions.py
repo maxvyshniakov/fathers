@@ -23,7 +23,6 @@ import shlex
 import sys
 from typing import Any, cast
 
-from .adapters import lanefather as _lanefather
 from .adapters import spawnfather as _spawnfather
 from .model import ProcessTableRow
 
@@ -155,40 +154,11 @@ def for_process(row: ProcessTableRow, advertised: Any) -> list[Action]:
 
 for_spawn = for_process
 
-
-def for_lane(lane: Mapping[str, Any], advertised: Any) -> list[Action]:
-    """LANES: open its ticket, latest log or worktree (no owner command); park an active lane, with a reason
-    (confirmed), where Lanefather advertises park."""
-    found: list[Action] = []
-    identity = ("lanes", lane["key"])
-    target = (("lane", str(lane["id"])), ("project", str(lane["project"])))
-    url = lane["ticket"].get("url")
-    if isinstance(url, str) and url.startswith("https://"):
-        found.append(Action("", "Open the ticket", (opener(), url), kind="open", target=target, identity=identity))
-    log = _lanefather.latest_log(lane)
-    if log is not None and log[1].startswith("/"):
-        found.append(Action("", "Open the latest log", (log[1],), kind="pager", target=target, identity=identity))
-    if isinstance(lane.get("worktree"), str) and str(lane["worktree"]).startswith("/"):
-        found.append(Action("", "Open the worktree", (opener(), str(lane["worktree"])), kind="open", target=target,
-                            identity=identity))
-    if "park" in offered(advertised) and lane.get("status") == "active":
-        # the lane's own state directory, never the project Godfather runs in (a lane id is not unique)
-        found.append(Action("lanefather", "Park", ("park", str(lane["id"]), "--state-dir", str(lane["state_dir"])),
-                            confirm=True, reason=True, target=(*target, ("state", str(lane["state_dir"]))),
-                            identity=identity))
-    return found
-
-
-EVERY = frozenset({"reprioritize", "ask-yield", "reap", "extend", "park"})  # a re-check rebuilds any of them
+EVERY = frozenset({"reprioritize", "ask-yield", "reap", "extend"})  # a re-check rebuilds any of them
 
 
 def revalidate(action: Action, snapshot: Mapping[str, Any] | None, uid: int | None = None) -> Action | None:
-    """The action as the row offers it now, in a fresh snapshot of its source, or None (SPEC 23, step 3): the row is
-    found by its identity (a request by key, pid and start; an entry, unowned process or resource by key; a lane by
-    project and id), its actions are built again from the fresh row and one with the same name and arguments must be
-    among them, so a row that left the state the action needs (an expired entry extended, a lease no longer
-    yieldable, a lane no longer active) is not acted on. An unowned process is refused when an owned entry holds its
-    pid now, which Spawnfather's `reap --pid` would take first. The latest log is the fresh one."""
+    """The action as the row offers it now, in a fresh snapshot of its source, or None (SPEC 23, step 3)."""
     page = action.identity[0] if action.identity else ""
     fresh: list[Action] = []
     if page == "overview":
@@ -204,9 +174,6 @@ def revalidate(action: Action, snapshot: Mapping[str, Any] | None, uid: int | No
                 row["pid"] in (entry.get("pid"), entry.get("pgid")) for entry in _spawnfather.entries(snapshot)):
             return None
         fresh = for_process(row, EVERY) if row is not None else []
-    elif page == "lanes":
-        lane = _lanefather.find(snapshot, action.identity[1])
-        fresh = for_lane(lane, EVERY) if lane is not None else []
     for candidate in fresh:
         if candidate.name == action.name and (candidate.argv == action.argv or action.kind == "pager"):
             return candidate

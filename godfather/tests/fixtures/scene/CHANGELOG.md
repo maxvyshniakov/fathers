@@ -4,7 +4,35 @@ Versions and release rules: [README.md](README.md#versions).
 
 ## Unreleased
 
+### Breaking
+
+- Retired the `LANES` page so Godfather has 2 pages (`1` Overview/Slots/Machine, `2` Spawns) and zero dependencies on
+  removed Lanefather lane commands/fields, while keeping Machine, Slots, Queue, Events, Details, Spawns, and Tokenfather
+  intact.
+
 ### Added
+
+- MACHINE shows a read-only macOS WindowServer Mach port gauge (`ws`, against XNU's `305,834` / `0x4aaaa`
+  `OS_REASON_PORT_SPACE` limit), sampled asynchronously on its own background thread every 180 s via `pgrep` and `top`
+  (10 s timeout, keeping the last good reading across up to 3 consecutive misses): normal below `100k`, warning in
+  yellow from `100k` (`WindowServer ports high`), and critical in red from `200k`
+  (`WindowServer ports critical · relogin recommended`). Omitted on non-macOS hosts or when unavailable.
+
+- EVENTS formats Slotfather's `lease.over_cores` event (`over cores` in `warn` style, with `peak X.Y > Z` in
+  `SLOTS LOG` and peak, mean and over-budget duration in `FULL LOG` / `EVENT DETAILS`), keeping the accompanying
+  `lease.released` run row intact (fathers#282).
+
+- Tokenfather integration (fathers#269): Godfather discovers `tokenfather` (`tokn`) on the 10 s snapshot cadence,
+  surfaces a matched lane's `tokens` row (`<N> reqs · <W>u`, plus cache misses when non-zero) in Overview `DETAILS` and
+  Page `2` `LANE DETAILS` via strict `(project, lane_id)` joins, adds `TOKENS LOG` (with today's compact rollup in its
+  top border) and `tokn` rows in `FULL LOG` and `godfather events --source tokenfather` (formatting `usage.collected`
+  and `usage.daily` from structured `details`), shows Tokenfather's `ok` / `stale` / `unsupported` status under
+  Settings' `GODFATHER` section without adding an empty Settings section, and merges `tokenfather changelog --json`
+  into `What's new`.
+
+- Automatic seamless reload after reinstall: when `python3 install.py godfather` installs a newer release, a running
+  Godfather automatically `exec`s into the new version as soon as no modal or action is open (preserving the active
+  page), instead of requiring a manual restart. While a modal is open, `↻` stays in the footer until it closes.
 
 - Settings contract tests and fake tool updated for Lanefather's move from exit 4 to exit 5 on read-only settings
   (fathers#130); `SettingsClient` continues to accept both 4 and 5 for compatibility with older Lanefather releases.
@@ -119,6 +147,13 @@ Versions and release rules: [README.md](README.md#versions).
 
 ### Changed
 
+- `godfather --help` and `godfather events --help` now use the shared compact layout (≤ 80 columns) listing
+  commands and options instead of bare usage lines.
+
+- README screenshots and animations moved to root `assets/` and are now captured via external `screen-kit`
+  (`tools/screen-kit.config.mjs`), removing the in-repo `tools/raster.py`, `tools/compare_media.py`, bundled fonts
+  and `pillow` dev dependency.
+
 - Removed the tool summary strip from SLOTS' bottom border so the frame stays clean. Moved the `1 2 3 pages` hint
   to the front of the footer controls and underlined the active page's key (`1`, `2`, or `3`).
 
@@ -163,7 +198,9 @@ Versions and release rules: [README.md](README.md#versions).
 - A command line Godfather does not take prints one line with the reason and one pointing to the help (`Try
   'godfather events --help'.`), no longer the whole usage text, as the tools' CLI convention says (docs/cli.md,
   fathers#154); so does the live view without a terminal. Every option that takes a value takes `--opt=value` too
-  (`--interval=2`, `events --source=lanefather`), and a `--version` without its install record still names the tool.
+  (`--interval=2`, `events --source=lanefather`), flags refuse `=value`, `--` ends options, a `--version` without its
+  install record still names the tool, and an unexpected exception prints one `godfather: internal error: ...` line
+  (exit 1) with its traceback in `$XDG_STATE_HOME/godfather/godfather.log`.
 - MACHINE says why nothing is admitted instead of a red `no admission` (fathers#156): `full · 8 of 8 held`,
   `whole machine: <label>` when one request holds every slot, `queue ahead · 2 waiting`, `draining · 6 of 4 held`
   (yellow), `memory short` (red: the one machine problem among them, first when there is another reason too:
@@ -221,6 +258,9 @@ Versions and release rules: [README.md](README.md#versions).
 
 ### Fixed
 
+- `MACHINE` no longer replaces the slots-held histogram with `top unleased` when the listed unleased processes use less
+  than one core of CPU in total (`100%`), preventing Linux `loadavg` inflation from hiding the chart behind idle
+  processes (even against an older Slotfather).
 - In Settings, editing a typed number after pressing Enter or Tab while `settings check` is still running no longer
   saves the newly typed text automatically when the check answers, and pressing Tab while a typed value's check is in
   flight now advances to the next setting once it saves; resetting a setting (`d`) or a section (`D` twice) now waits

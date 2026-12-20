@@ -68,14 +68,10 @@ SCREENS = {  # name: (width, height, overlay); what's new's filter after a colon
     # fathers#84: EVENTS with every source, wide, at 100 and at 76 columns; filtered to Lanefather while "710" is typed
     "mixed-156x43": (156, 43, "mixed"), "mixed-100x40": (100, 40, "mixed"), "mixed-76x40": (76, 40, "mixed"),
     "mixed-filter-156x43": (156, 43, "mixed:lanefather:710"),
-    # fathers#85: Lanefather's lanes: the Lanes page wide and in one column, the overview with the lanes summary and
-    # DETAILS' lane link, wide and at 76 columns (the summary narrowed)
-    "lanes-156x43": (156, 43, "lanes:page"), "lanes-100x40": (100, 40, "lanes:page"),
-    "lanes-overview-156x43": (156, 43, "lanes:overview"), "lanes-overview-76x40": (76, 40, "lanes:overview"),
-    # fathers#86, fathers#170: Spawnfather's spawns: the Spawns page wide and in one column, the overview with both
-    # summaries and DETAILS' spawns, and the Lanes page with a lane's spawns
+    # fathers#86, fathers#170: Spawnfather's spawns: the Spawns page wide and in one column, and the overview with
+    # DETAILS' spawns
     "procs-156x43": (156, 43, "procs:spawns"), "procs-100x40": (100, 40, "procs:spawns"),
-    "procs-overview-156x43": (156, 43, "procs:overview"), "procs-lanes-156x43": (156, 43, "procs:lanes"),
+    "procs-overview-156x43": (156, 43, "procs:overview"),
     # fathers#152: each log the title switches to, wide and at 100 columns (76 draws no EVENTS)
     **{f"mixed-{name}-{width}x{height}": (width, height, f"mixed:{tool}")
        for name, tool in (("lanes", "lanefather"), ("procs", "spawnfather"), ("all", "all"))
@@ -579,7 +575,6 @@ COLOUR_SCENES: frozenset[str] = frozenset({
     "focus-events-156x43",
     "mixed-156x43",
     "mixed-filter-156x43",
-    "lanes-156x43",
     "procs-156x43",
     "slot-lock-log-120x7",
     "admission-memory-72x13",

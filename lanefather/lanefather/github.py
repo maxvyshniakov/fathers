@@ -1,41 +1,34 @@
-"""GitHub CLI (`gh`) adapter (fathers#74): one subprocess seam for issue view, comment, create and label, and for
-reading one issue comment (fathers#192)."""
+"""Minimal GitHub CLI (`gh`) adapter for `lanefather shipped` release comments."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-import json
+import os
 import re
 import subprocess
-from typing import Any, cast
+from typing import Any
 
-from . import config
-from .gitops import git, main_checkout
+from . import config, journal, state
+from .gitops import common_dir, git, main_checkout
+
+_FIXES_RE = re.compile(
+    r"(?im)\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+"
+    r"(?:([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100})?#([1-9]\d*))"
+)
 
 
 def gh_command(project: config.Config | None = None) -> str:
-    """The configured `gh` command (`LANEFATHER_GH`), defaulting to `gh`."""
     return (project or config.DEFAULT).env("GH") or "gh"
 
 
 def origin_repo(common: str) -> str | None:
-    """`owner/name` from the `origin` remote's GitHub URL, else None."""
     origin = git(main_checkout(common), "remote", "get-url", "origin", check=False)
     found = re.search(r"github\.com[:/]([^/]+/[^/.]+)", origin)
     return found.group(1) if found else None
 
 
-def repo_args(common: str) -> list[str]:
-    """`-R owner/name` for `gh`, from the origin remote; `[]` when origin is not on GitHub."""
-    repo = origin_repo(common)
-    return ["-R", repo] if repo else []
-
-
 def repository(common: str, rule: config.Tickets | None = None) -> str | None:
-    """`owner/name` for `gh`: the configured `[tickets] repo`, else `origin`'s GitHub repository."""
     active_rule = rule or config.DEFAULT.tickets
-    if active_rule.repo:
-        return active_rule.repo
-    return origin_repo(common)
+    return active_rule.repo or origin_repo(common)
 
 
 def run_gh(
@@ -43,20 +36,14 @@ def run_gh(
     *,
     project: config.Config | None = None,
     repo: str | None = None,
-    common: str | None = None,
     env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-    stdin_devnull: bool = False,
+    timeout: float | None = 30.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run `gh` with the given arguments, repository target, environment and timeout."""
     argv = [gh_command(project), *args]
     if repo:
         argv.extend(["--repo", repo])
-    elif common:
-        argv.extend(repo_args(common))
     return subprocess.run(
         argv,
-        stdin=subprocess.DEVNULL if stdin_devnull else None,
         capture_output=True,
         text=True,
         env=dict(env) if env is not None else None,
@@ -64,158 +51,91 @@ def run_gh(
     )
 
 
-def issue_view(
-    number: str,
-    *,
-    json_fields: str,
-    common: str | None = None,
-    repo: str | None = None,
-    project: config.Config | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-) -> tuple[dict[str, Any] | None, str]:
-    """View an issue's JSON fields via `gh issue view`; returns `(data, stderr)`."""
-    result = run_gh(
-        ["issue", "view", number, "--json", json_fields],
-        project=project,
-        repo=repo,
-        common=common,
-        env=env,
-        timeout=timeout,
+def fixed_issues(cwd: str, base: str, head: str, *, default_repo: str | None = None) -> list[tuple[str | None, str]]:
+    """Return unique `(repo_or_none, number)` pairs referenced by `Fixes/Closes/Resolves #N` in `base..head`."""
+    log = git(cwd, "log", "--format=%B", f"{base}..{head}", check=False)
+    seen: set[tuple[str | None, str]] = set()
+    found: list[tuple[str | None, str]] = []
+    for match in _FIXES_RE.finditer(log):
+        repo_part, number = match.group(1), match.group(2)
+        if repo_part and default_repo and repo_part.lower() == default_repo.lower():
+            repo_part = None
+        key = (repo_part.lower() if repo_part else None, number)
+        if key not in seen:
+            seen.add(key)
+            found.append((repo_part, number))
+    return found
+
+
+def _is_umbrella(repo_part: str | None, number: str, rule: config.Tickets, default_repo: str | None) -> bool:
+    for entry in rule.umbrella:
+        if "#" in entry:
+            u_repo, u_num = entry.split("#", 1)
+            target_repo = repo_part or default_repo or ""
+            if u_num == number and u_repo.lower() == target_repo.lower():
+                return True
+        elif repo_part is None and entry == number:
+            return True
+    return False
+
+
+def release_comments(
+    store: state.Store,
+    cwd: str,
+    common: str,
+    base: str,
+    head: str,
+    version: str | None = None,
+) -> int:
+    """Comment on each issue fixed in `base..head` when `[tickets] release_comment = true`."""
+    rule = store.project.tickets
+    if not rule.release_comment:
+        return 0
+    repo = repository(common, rule)
+    issues = [
+        (r, n) for r, n in fixed_issues(cwd, base, head, default_repo=repo)
+        if not _is_umbrella(r, n, rule, repo)
+    ]
+    if not issues:
+        return 0
+    what = f"release {version or head[:10]}"
+    if not repo:
+        print(f"lane: warning: {what}: no GitHub repository configured for release comments")
+        return 0
+    link = f"[`{head[:10]}`](https://github.com/{repo}/commit/{head})"
+    body = f"Released in `{version}` ({link})." if version else f"Shipped to the default branch as {link}."
+    commented = 0
+    problems: list[str] = []
+    refs: list[str] = []
+    for repo_part, number in issues:
+        target = repo_part or repo
+        ref = f"{repo_part}#{number}" if repo_part else f"#{number}"
+        refs.append(ref)
+        proc = run_gh(["issue", "comment", number, "--body", body], project=store.project, repo=target)
+        if proc.returncode != 0:
+            problems.append(f"{ref}: {(proc.stderr or proc.stdout).strip() or f'exit {proc.returncode}'}")
+        else:
+            commented += 1
+    journal.ledger(
+        f"tickets {what}: commented {commented} of {len(issues)} fixed issues ({', '.join(refs)}) in {repo}",
+        kind="ticket.release_commented",
+        subject={"type": "commit", "id": head},
+        details={"version": version, "issues": refs, "commented": commented, "repository": repo},
+        store=store,
     )
-    if result.returncode != 0:
-        return None, result.stderr.strip()
-    try:
-        parsed = json.loads(result.stdout)
-    except ValueError:
-        return None, result.stderr.strip()
-    return (cast(dict[str, Any], parsed), "") if isinstance(parsed, dict) else (None, result.stderr.strip())
+    print(f"lane: {what}: commented on {commented} of {len(issues)} issues it fixes ({', '.join(refs)})")
+    for problem in problems:
+        print(f"lane: warning: {problem}")
+    return commented
 
 
-def issue_comment_view(
-    repo: str,
-    comment_id: str,
-    *,
-    project: config.Config | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-) -> tuple[dict[str, Any] | None, str]:
-    """One issue comment by its id via `gh api repos/<owner>/<name>/issues/comments/<id>`; returns
-    `(data, stderr)`. It reads that one comment, never the issue's thread."""
-    result = run_gh(["api", f"repos/{repo}/issues/comments/{comment_id}"], project=project, env=env, timeout=timeout)
-    if result.returncode != 0:
-        return None, (result.stderr or result.stdout).strip() or f"gh exit {result.returncode}"
-    try:
-        parsed = json.loads(result.stdout)
-    except ValueError:
-        return None, "gh api answered no JSON"
-    return (cast(dict[str, Any], parsed), "") if isinstance(parsed, dict) else (None, "gh api answered no object")
-
-
-def issue_create(
-    title: str,
-    body: str,
-    *,
-    labels: Sequence[str] = (),
-    common: str | None = None,
-    repo: str | None = None,
-    project: config.Config | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-) -> tuple[str | None, str | None]:
-    """Create an issue via `gh issue create`; returns `(issue_url, error)`."""
-    cmd = ["issue", "create", "--title", title, "--body", body]
-    for label in labels:
-        if label:
-            cmd.extend(["--label", label])
-    result = run_gh(
-        cmd,
-        project=project,
-        repo=repo,
-        common=common,
-        env=env,
-        timeout=timeout,
-    )
-    if result.returncode == 0 and result.stdout.strip():
-        return result.stdout.strip().splitlines()[-1], None
-    return None, ((result.stderr or result.stdout).strip() or f"gh exit {result.returncode}")[:300]
-
-
-def _run_status(
-    args: Sequence[str],
-    *,
-    repo: str | None = None,
-    common: str | None = None,
-    project: config.Config | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-    stdin_devnull: bool = True,
-) -> str | None:
-    try:
-        result = run_gh(
-            args,
-            project=project,
-            repo=repo,
-            common=common,
-            env=env,
-            timeout=timeout,
-            stdin_devnull=stdin_devnull,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return f"gh {' '.join(args[:2])}: {error}"
-    if result.returncode:
-        return f"gh {' '.join(args[:2])} exited {result.returncode}: {(result.stderr or result.stdout).strip()}"
-    return None
-
-
-def issue_comment(
-    repo: str,
-    number: str,
-    body: str,
-    *,
-    project: config.Config | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-) -> str | None:
-    """Comment on an issue; None on success, else error string."""
-    return _run_status(
-        ["issue", "comment", number, "--body", body],
-        project=project,
-        repo=repo,
-        env=env,
-        timeout=timeout,
-    )
-
-
-def issue_edit(
-    repo: str,
-    number: str,
-    *args: str,
-    project: config.Config | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-) -> str | None:
-    """Edit an issue (e.g. `--add-label` / `--remove-label`); None on success, else error string."""
-    return _run_status(["issue", "edit", number, *args], project=project, repo=repo, env=env, timeout=timeout)
-
-
-def label_create(
-    repo: str | None,
-    name: str,
-    *,
-    color: str,
-    description: str,
-    common: str | None = None,
-    project: config.Config | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
-) -> str | None:
-    """Create a repository label; None on success, else error string."""
-    return _run_status(
-        ["label", "create", name, "--color", color, "--description", description],
-        project=project,
-        repo=repo,
-        common=common,
-        env=env,
-        timeout=timeout,
-    )
+def shipped(args: Any, store: state.Store) -> int:
+    """CLI handler for `lanefather shipped <version> --since REF [--head REF]`."""
+    cwd = os.getcwd()
+    if not store.project.tickets.release_comment:
+        print(f"lane: [tickets] release_comment is off in {config.CONFIG_NAME}; nothing to comment")
+        return 0
+    head = git(cwd, "rev-parse", "--verify", args.head + "^{commit}")
+    base = git(cwd, "rev-parse", "--verify", args.since + "^{commit}")
+    release_comments(store, cwd, common_dir(cwd), base, head, args.version)
+    return 0

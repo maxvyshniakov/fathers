@@ -29,20 +29,19 @@ SLOTFATHER = ROOT.parent / "slotfather" / "slotfather"  # the sibling checkout: 
 HOLD = 'echo "start $1 $$" >> "$LOG"; while [ ! -e "$RELEASE/$1" ]; do sleep 0.05; done'  # runs until released
 
 import eventcheck
+from page_case import request
 from test_expected import raw_item as expected_raw_item
 from test_expected import snapshot as expected_snapshot
-from test_lanes import STRAYLIGHT, request
-from test_lanes import decoded as lanes_decoded
 from test_procs import PROCS, PageTests
 from test_procs import decoded as procs_decoded
 from test_state import entry
 
 from godfather import actions, app, reducer, sources
 from godfather import state as state_module
-from godfather.adapters import lanefather, spawnfather
 from godfather.adapters import slotfather as slotfather_adapter
+from godfather.adapters import spawnfather
 from godfather.layout import Rect
-from godfather.model import Dashboard, Lane, Processes, ProcessTableRow
+from godfather.model import Dashboard, Processes, ProcessTableRow
 from godfather.tui import Canvas
 from godfather.views.queue import draw_requests
 
@@ -147,35 +146,13 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual([], actions.for_process(process, ["extend", "sweep"]), "not advertised")
 
 
-class LaneTests(unittest.TestCase):
-    def lane(self, ident: str = "710-speech-paste-phase") -> Lane:
-        found = lanefather.find(lanes_decoded(), (STRAYLIGHT, ident))
-        assert found is not None
-        return found
-
-    def test_open_the_ticket_the_log_and_the_worktree_and_park_only_where_advertised(self) -> None:
-        found = actions.for_lane(self.lane(), [])
-        self.assertEqual(["Open the ticket", "Open the latest log", "Open the worktree"], names(found))
-        self.assertEqual((actions.opener(), "https://github.com/maxvyshniakov/straylight/issues/710"),
-                         found[0].command())
-        with mock.patch.dict(os.environ, {"PAGER": "most -s"}):
-            self.assertEqual(("most", "-s", self.lane()["logs"]["check"]), found[1].command())
-        park = actions.for_lane(self.lane(), ["park", "land", "promote", "done", "sync"])
-        self.assertEqual("Park", park[-1].name)
-        self.assertTrue(park[-1].confirm and park[-1].reason)
-        self.assertEqual("lanefather park 710-speech-paste-phase --state-dir /fixture/straylight/lanes "
-                         "'--reason=no review today'", park[-1].shown("no review today"))
-        self.assertEqual("--reason=-f", park[-1].command("-f")[-1], "a reason that looks like an option stays one")
-        self.assertNotIn("Park", names(actions.for_lane(self.lane("555-host-rename-names"), ["park"])), "planned")
-
-
 class FlowTests(PageTests):
     def key(self, state: Any, key: str) -> tuple[Any, list[Any]]:
         state, effects = reducer.reduce(state, state_module.Key(key), 0.0)
         return self.draw(state), effects
 
     def to_orphan(self) -> Any:
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         return dataclasses.replace(state, picked={"spawns": ("entry", "j7a8b9c")})
 
     def test_enter_opens_the_menu_and_a_reap_asks_first(self) -> None:
@@ -199,7 +176,7 @@ class FlowTests(PageTests):
         self.assertIsNone(after.ui.overlay)
 
     def test_a_running_entry_extends_without_asking(self) -> None:
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         state = dataclasses.replace(state, picked={"spawns": ("entry", "j3f9a1c")})
         state, _ = self.key(state, "a")
         state, _ = self.key(state, "j")
@@ -208,32 +185,15 @@ class FlowTests(PageTests):
         self.assertEqual([("extend", "j3f9a1c", "--ttl", "4h")], [effect.item[0].argv for effect in effects])
 
     def test_a_row_with_none_opens_no_menu_and_says_so(self) -> None:
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         state = dataclasses.replace(state, picked={"spawns": ("resource", "simulator",
                                                               "9F8E7D6C-0000-4000-8000-0123456789AB")})
         state, _ = self.key(state, "\r")
         self.assertIsNone(state.ui.overlay)
         self.assertIn("no actions", self.text())
 
-    def test_park_asks_a_reason_and_an_empty_one_cancels(self) -> None:
-        self.tools["lanefather"] = dataclasses.replace(self.tools["lanefather"], actions=("park",))
-        state = self.keys(self.screen([entry(1)]), "2", "j")
-        state, _ = self.key(state, "\r")
-        state, _ = self.key(state, "G")
-        state, _ = self.key(state, "\r")
-        self.assertIsInstance(state.ui.overlay, state_module.Reason)
-        empty, effects = self.key(state, "\r")
-        self.assertEqual((None, []), (empty.ui.overlay, effects))
-        for char in "q later":  # typed, never a hotkey
-            state, _ = self.key(state, char)
-        state, _ = self.key(state, "\r")
-        self.assertIn("lanefather park 710-speech-paste-phase --state-dir", self.text())
-        self.assertIn("/fixture/straylight/lanes '--reason=q later'", self.text(), "the whole command, wrapped")
-        state, effects = self.key(state, "y")
-        self.assertEqual("q later", effects[0].item[1])
-
     def test_a_right_click_selects_the_row_and_opens_its_menu(self) -> None:
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         x, y = self.at("playwright s")
         state, _ = reducer.reduce(state, state_module.Mouse(2, x, y, True), 0.0)
         self.assertEqual(("entry", "j7a8b9c"), state.picked["spawns"])
@@ -348,21 +308,6 @@ class RecheckTests(unittest.TestCase):
         self.assertIsNone(actions.revalidate(ask, {"holders": [dict(lease, yields=actions.YIELDS_MAX)],
                                                    "waiters": [waiter]}), "yielded YIELDS_MAX times meanwhile")
         self.assertIsNone(actions.revalidate(ask, {"holders": [lease], "waiters": []}), "no waiter above it now")
-        lane = lanefather.find(lanes_decoded(), (STRAYLIGHT, "710-speech-paste-phase"))
-        assert lane is not None
-        park = actions.for_lane(lane, ["park"])[-1]
-        raw = json.loads((ROOT / "tests" / "fixtures" / "lanes" / "lanefather" / "replies.json").read_text())
-        raw = raw["status --json"]["json"]
-        self.assertEqual(park, actions.revalidate(park, lanefather.decode(raw)))
-        raw["projects"][0]["lanes"][1]["status"] = "landed"
-        self.assertIsNone(actions.revalidate(park, lanefather.decode(raw)))
-
-    def test_park_names_the_lanes_own_state_directory(self) -> None:
-        grid = lanefather.find(lanes_decoded(), ("/fixture/data-grid/lanes", "644-build-once"))
-        assert grid is not None
-        park = actions.for_lane(grid, ["park"])[-1]
-        self.assertEqual(("park", "644-build-once", "--state-dir", "/fixture/data-grid/lanes"), park.argv)
-        self.assertEqual(("lanes", ("/fixture/data-grid/lanes", "644-build-once")), park.identity)
 
     def test_another_users_request_offers_nothing(self) -> None:
         item = entry(0, pid=42, start=START, uid=501)
@@ -395,34 +340,13 @@ class ExecutorTests(FixtureCase):
     """fathers#88 review: the pager goes through the one executor; the worker has Sources of its own; an opener is
     not waited for; the same action in flight is not started twice."""
 
-    def lane_action(self, name: str) -> actions.Action:
-        lane = lanefather.find(lanes_decoded(), (STRAYLIGHT, "710-speech-paste-phase"))
-        assert lane is not None
-        return next(action for action in actions.for_lane(lane, []) if action.name == name)
-
-    def test_the_log_is_checked_then_handed_to_the_screen(self) -> None:
-        import types
-
-        log = "/fixture/straylight/lanes/logs/lane-710-speech-paste-phase-20261104T095020.log"
-        action = self.lane_action("Open the latest log")
-        done = cast(Any, app.Screen().act(action, ""))
-        self.assertIsInstance(done, state_module.HandOff)
-        for pager_env, expected in (({}, ["less", "-R", "+G", log]), ({"PAGER": "cat"}, ["cat", log])):
-            with self.subTest(pager=pager_env):
-                env = {key: value for key, value in os.environ.items() if key != "PAGER"}
-                env.update(pager_env)
-                with mock.patch.dict(os.environ, env, clear=True):
-                    paged = app.Live.page_file(cast(Any, types.SimpleNamespace()), done.action, done.key)
-                self.assertTrue(paged.ok, paged.line)
-                line = json.loads(self.record.read_text().splitlines()[-1])
-                self.assertEqual(expected, line["argv"])
-
     def test_a_malformed_pager_is_a_footer_line(self) -> None:
         import types
 
+        pager_action = actions.Action("", "Open the log", ("/tmp/example.log",), kind="pager",
+                                      identity=("spawns", ("entry", "j3f9a1c")))
         with mock.patch.dict(os.environ, {"PAGER": "less 'unclosed"}):
-            done = app.Live.page_file(cast(Any, types.SimpleNamespace()), self.lane_action("Open the latest log"),
-                                      ())
+            done = app.Live.page_file(cast(Any, types.SimpleNamespace()), pager_action, ())
         self.assertFalse(done.ok)
         self.assertIn("PAGER", done.line)
 
@@ -482,9 +406,9 @@ class LiveTests(unittest.TestCase):
         env = {key: value for key, value in os.environ.items() if not key.startswith(("GODFATHER_", "SLOTFATHER_"))}
         env.update(GODFATHER_FIXTURES=str(PROCS), GODFATHER_FIXTURES_RECORD=str(record), TZ="UTC")
         screen = terminal.Terminal(self, env, 43, 156, [sys.executable, str(terminal.ENTRY), "--interval", "0.5"])
-        screen.receive("1 2 3 pages", "storybook · running")
+        screen.receive("1 2 pages", "storybook · running")
         at = screen.mark()
-        screen.write("3")
+        screen.write("2")
         screen.receive("SPAWN DETAILS", since=at)
         screen.write("gjjj")  # vite dev, storybook, the iPhone, then the orphaned Playwright server
         at = screen.mark()
@@ -529,23 +453,17 @@ class EveryRowTests(unittest.TestCase):
     """Each row of the actions table in a PTY under fixtures (fathers#88 review 10): the keys to the row and through
     the menu (and the confirmation or the reason), and the argv recorded, never run."""
 
-    LOG = "/fixture/straylight/lanes/logs/lane-644-build-once-20261104T0950110.log"
     CASES: ClassVar[list[tuple[str, str, str, list[str]]]] = [  # name, keys to the row, keys in menu/after, argv
         ("reprioritize", "", "j\r",
          ["slotfather", "reprioritize", "10000", "interactive", "--start", "Tue Nov  4 08:40:00 2026"]),
         ("ask to yield", "j", "jjj\r",
          ["slotfather", "ask-yield", "10001", "--start", "Tue Nov  4 08:41:00 2026"]),
-        ("extend", "3g", "j\r", ["spawnfather", "extend", "j3f9a1c", "--ttl", "1h"]),
-        ("reap an orphan", "3gjjj", "j\ry", ["spawnfather", "reap", "--id", "j7a8b9c", "--reason=godfather: orphan"]),
-        ("reap an expired entry", "3gjjjj", "j\ry",
+        ("extend", "2g", "j\r", ["spawnfather", "extend", "j3f9a1c", "--ttl", "1h"]),
+        ("reap an orphan", "2gjjj", "j\ry", ["spawnfather", "reap", "--id", "j7a8b9c", "--reason=godfather: orphan"]),
+        ("reap an expired entry", "2gjjjj", "j\ry",
          ["spawnfather", "reap", "--id", "j2b3c4d", "--expired", "--reason=godfather: expired"]),
-        ("reap an unowned process", "3Gkk", "j\ry",
+        ("reap an unowned process", "2Gkk", "j\ry",
          ["spawnfather", "reap", "--pid", "88123", "--force", "--reason=godfather: unowned"]),
-        ("open the ticket", "2", "j\r", [actions.opener(), "https://github.com/maxvyshniakov/straylight/issues/644"]),
-        ("open the latest log", "2", "jj\r", ["less", "-R", "+G", LOG]),
-        ("open the worktree", "2", "jjj\r", [actions.opener(), "/fixture/straylight/worktrees/644-build-once"]),
-        ("park", "2", "G\rlater\ry",
-         ["lanefather", "park", "644-build-once", "--state-dir", "/fixture/straylight/lanes", "--reason=later"]),
     ]
 
     def test_each_row_and_its_action(self) -> None:
@@ -561,12 +479,12 @@ class EveryRowTests(unittest.TestCase):
                 env.update(GODFATHER_FIXTURES=str(PROCS), GODFATHER_FIXTURES_RECORD=str(record), TZ="UTC")
                 screen = terminal.Terminal(self, env, 43, 156,
                                            [sys.executable, str(terminal.ENTRY), "--interval", "0.5"])
-                screen.receive("1 2 3 pages", "LEASE DETAILS", "storybook · running")
+                screen.receive("1 2 pages", "LEASE DETAILS", "storybook · running")
                 for key in to_row:
                     at = screen.mark()
                     screen.write(key)
-                    if key in "23":
-                        screen.receive("LANE DETAILS" if key == "2" else "SPAWN DETAILS", since=at)
+                    if key == "2":
+                        screen.receive("SPAWN DETAILS", since=at)
                 at = screen.mark()
                 screen.write("\r")
                 screen.receive("ACTIONS", since=at)

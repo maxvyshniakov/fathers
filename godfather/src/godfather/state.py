@@ -38,10 +38,10 @@ NOTICE_SECONDS = 4.0  # how long a notice (a Settings panel that would not open)
 SCROLL_GLOW = 0.28  # seconds a scrolled panel's thumb stays in the foreground after its last scroll: a flash
 PANELS = ("requests", "details", "events")  # the overview's focusable panels
 # The pages (fathers#85, fathers#86): `1` the overview, `2` Lanes, `3` Spawns; each page's tool and its table
-PAGES = ("overview", "lanes", "spawns")
-PAGE_TOOLS = {"lanes": "lanefather", "spawns": "spawnfather"}
-PAGE_TABLES = {"overview": "requests", "lanes": "lanes", "spawns": "spawns"}
-PAGE_SCROLLS = ("details", "events", "lanes", "spawns")  # what a page shows: scrolled again from the top on a switch
+PAGES = ("overview", "spawns")
+PAGE_TOOLS = {"spawns": "spawnfather"}
+PAGE_TABLES = {"overview": "requests", "spawns": "spawns"}
+PAGE_SCROLLS = ("details", "events", "spawns")  # what a page shows: scrolled again from the top on a switch
 FILTER_MAX = 40  # characters EVENTS' text filter takes
 REASON_MAX = 120  # characters a park reason takes
 
@@ -844,8 +844,6 @@ def selected_cwd(state: AppState) -> str | None:
 def page_rows(state: AppState, page: str | None = None) -> Sequence[Mapping[str, Any]]:
     """A page's table rows, from its tool's last good snapshot; a row without a `key` is not selectable."""
     which = state.ui.page if page is None else page
-    if which == "lanes":
-        return _lanefather.page_rows(tool(state, "lanefather").snapshot)
     if which == "spawns":
         return _spawnfather.page_rows(tool(state, "spawnfather").snapshot)
     return []
@@ -864,15 +862,12 @@ def page_index(state: AppState, page: str | None = None,
 
 
 def linked(state: AppState, page: str) -> Any:
-    """The row of `page` the selected request links to: its lane (fathers#85), its first owned spawn
-    (fathers#86); None where it has none."""
+    """The row of `page` the selected request links to: its first owned spawn (fathers#86); None where it has none."""
     item = selected_item(state)
     if item is None:
         return None
-    lane = _lanefather.lane_of(item, tool(state, "lanefather").snapshot, selected_cwd(state))
-    if page == "lanes":
-        return lane["key"] if lane is not None else None
     if page == "spawns":  # its first owned entry (fathers#86)
+        lane = _lanefather.lane_of(item, tool(state, "lanefather").snapshot, selected_cwd(state))
         owned = _spawnfather.of_request(item, tool(state, "spawnfather").snapshot, lane)
         return owned[0]["key"] if owned else None
     return None
@@ -895,7 +890,7 @@ def applicable(state: AppState) -> list[_actions.Action]:
     if page == "spawns":
         return _actions.for_process(_spawnfather.page_rows(tool(state, "spawnfather").snapshot)[index],
                                     tool(state, "spawnfather").actions)
-    return _actions.for_lane(page_rows(state, page)[index], tool(state, "lanefather").actions)
+    return []
 
 
 def settings_context(state: AppState) -> _settings.Context:

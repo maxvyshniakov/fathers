@@ -13,7 +13,7 @@ import unittest
 
 from support import ROOT
 
-from lanefather import config, gate, promote, stamp, verify
+from lanefather import config, gate, stamp, verify
 from lanefather.errors import LaneError
 
 PACKAGE = ROOT
@@ -198,7 +198,7 @@ class StampUnitTests(unittest.TestCase):
         self.assertEqual(reason, "")
         assert entry is not None
         line = stamp.stamp_line(entry.tree)
-        self.assertEqual(verify.stamp_result(line + "\n", full=True), {"stamped": True, "tree": tree1})
+        self.assertEqual(verify.stamp_of(line + "\n"), {"stamped": True, "tree": tree1, "reason": None})
 
         # Dirtying a tracked file during the run prevents stamping.
         (self.repo / "app.py").write_text("dirty\n", encoding="utf-8")
@@ -208,8 +208,8 @@ class StampUnitTests(unittest.TestCase):
         self.assertIn("tracked files changed during the run", reason_dirty)
         not_line = stamp.not_stamped_line(reason_dirty)
         self.assertEqual(
-            verify.stamp_result(not_line + "\n", full=True),
-            {"stamped": False, "reason": "tracked files changed during the run"},
+            verify.stamp_of(not_line + "\n"),
+            {"stamped": False, "tree": None, "reason": "tracked files changed during the run"},
         )
 
     def test_malformed_and_option_like_ledger_rows_cannot_inject_or_bypass(self) -> None:
@@ -281,7 +281,6 @@ class StampUnitTests(unittest.TestCase):
     def test_gate_and_promote_support_builtin_stamp_tool(self) -> None:
         sha1, tree1 = _commit_files(self.repo, {"verify.sh": "#!/bin/sh\nexit 0\n", "app.py": "1\n"}, "base")
         cfg = config.parse({"gate": {"stamp_tool": "builtin"}})
-        self.assertTrue(promote.has_batch_gate(str(self.repo), sha1, cfg))
         self.assertFalse(gate.verified(str(self.repo), str(self.common), sha1, cfg))
 
         stamp.add(self.common, tree1, sha1)
@@ -328,10 +327,10 @@ class StampCLITests(unittest.TestCase):
         self.assertFalse(miss_data["verified"])
         self.assertEqual(miss_data["tree"], tree1)
 
-        # Record emits standard stamp line parseable by verify.stamp_result.
+        # Record emits standard stamp line parseable by verify.stamp_of.
         rec = self.run_cli("stamp", "record")
         self.assertEqual(rec.returncode, 0, rec.stderr)
-        self.assertEqual(verify.stamp_result(rec.stdout, full=True), {"stamped": True, "tree": tree1})
+        self.assertEqual(verify.stamp_of(rec.stdout), {"stamped": True, "tree": tree1, "reason": None})
 
         # Check exits 0 for exact match.
         hit = self.run_cli("stamp", "check", sha1, "--json")
@@ -378,7 +377,7 @@ class StampCLITests(unittest.TestCase):
 
         finished = self.run_cli("stamp", "finish", started.stdout.strip(), "--token", token)
         self.assertEqual(finished.returncode, 0, finished.stderr)
-        self.assertEqual(verify.stamp_result(finished.stdout, full=True), {"stamped": True, "tree": tree1})
+        self.assertEqual(verify.stamp_of(finished.stdout), {"stamped": True, "tree": tree1, "reason": None})
         self.assertEqual(self.run_cli("stamp", "check").returncode, 0)
 
         aborted = self.run_cli("stamp", "abort", token)
@@ -413,6 +412,43 @@ class StampCLITests(unittest.TestCase):
         out_res = self.run_cli("stamp", "check", cwd=outside)
         self.assertEqual(out_res.returncode, 1)
         self.assertIn("not in a Git repository", out_res.stderr)
+
+    def test_cli_review_stamp_and_check_review(self) -> None:
+        sha1, tree1 = _commit_files(self.repo, {"app.py": "x = 1\n"}, "feat")
+
+        miss = self.run_cli("stamp", "check", "--review", "--json")
+        self.assertEqual(miss.returncode, 1)
+        miss_data = json.loads(miss.stdout)
+        self.assertEqual(miss_data["kind"], "review")
+        self.assertFalse(miss_data["reviewed"])
+        self.assertFalse(miss_data["verified"])
+
+        rec = self.run_cli("stamp", "review", sha1, "--json")
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+        rec_data = json.loads(rec.stdout)
+        self.assertEqual(rec_data["kind"], "review")
+        self.assertEqual(rec_data["tree"], tree1)
+        self.assertTrue(rec_data["ledger"].endswith("reviewed-trees"))
+
+        # Verified-trees ledger is still empty (review and verify stamps stay separate).
+        self.assertEqual(self.run_cli("stamp", "check").returncode, 1)
+
+        # Review stamp matches exact tree and .md-only changes.
+        hit = self.run_cli("stamp", "check", "--review", "--json")
+        self.assertEqual(hit.returncode, 0, hit.stderr)
+        self.assertTrue(json.loads(hit.stdout)["reviewed"])
+
+        _commit_files(self.repo, {"NOTES.md": "doc update\n"}, "docs")
+        md_hit = self.run_cli("stamp", "check", "--review", "--json")
+        self.assertEqual(md_hit.returncode, 0, md_hit.stderr)
+        self.assertEqual(json.loads(md_hit.stdout)["match"], "md-only")
+
+        _commit_files(self.repo, {"app.py": "x = 2\n"}, "code change")
+        self.assertEqual(self.run_cli("stamp", "check", "--review").returncode, 1)
+
+        listed = self.run_cli("stamp", "list", "--review", "--json")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(len(json.loads(listed.stdout)["entries"]), 1)
 
 
 if __name__ == "__main__":

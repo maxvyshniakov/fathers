@@ -37,4 +37,4 @@
 │                                                                                                  │
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Godfather what's new?      1 2 3 pages   ↑↓ select   ? help   q quit      updated 11:59:39  ● live
+ Godfather what's new?       1 2 pages   ↑↓ select   ? help   q quit       updated 11:59:39  ● live

@@ -47,7 +47,7 @@ class SectionFlowTests(LiveCase):
         super().setUp()
         from helpers import FakeTool
 
-        self.lane = FakeTool("lanefather", self.fake.bin, values={"rerun.wait": 600})
+        self.lane = FakeTool("lanefather", self.fake.bin, values={"slots.priority.gate": "interactive"})
         self.spawn = FakeTool("spawnfather", self.fake.bin, values={"reap.grace": 30})
 
     @staticmethod
@@ -59,18 +59,18 @@ class SectionFlowTests(LiveCase):
         screen.receive(" QUEUE ")
         mark = screen.mark()
         screen.write(b"s")
-        screen.receive("LANEFATHER", "SPAWNFATHER", "Rerun waits", since=mark)
-        row, line = next((row, line) for row, line in screen.rows().items() if "Rerun waits" in line)
+        screen.receive("LANEFATHER", "SPAWNFATHER", "gate priority", since=mark)
+        row, line = next((row, line) for row, line in screen.rows().items() if "gate priority" in line)
         mark = screen.mark()
-        screen.click(line.index("Rerun waits") + 1, row)
-        screen.receive("▶ Rerun waits", since=mark)
+        screen.click(line.index("gate priority") + 1, row)
+        screen.receive("▶ gate priority", since=mark)
         mark = screen.mark()
-        screen.write(b"\x1b[C")  # Rerun waits 10m -> 15m, saved once the keys settle
-        screen.receive("Saved · Rerun waits 15m", since=mark)
-        self.assertEqual({"rerun.wait": 900}, self.lane.read()["values"])
+        screen.write(b"\x1b[C")  # gate priority Interactive -> Normal, saved once the keys settle
+        screen.receive("Saved · gate priority Normal", since=mark)
+        self.assertEqual({"slots.priority.gate": "normal"}, self.lane.read()["values"])
         mark = screen.mark()
         screen.write(b"d")  # reset the row
-        screen.receive("Saved · Rerun waits 55m", since=mark)
+        screen.receive("Saved · gate priority Project", since=mark)
         self.assertEqual({}, self.lane.read()["values"])
         mark = screen.mark()
         screen.write(b"G")  # Spawnfather's last row: Grace before SIGKILL
@@ -78,8 +78,8 @@ class SectionFlowTests(LiveCase):
         screen.receive("every Spawnfather setting at its default", since=mark)
         self.assertEqual({}, self.spawn.read()["values"])
         lane, spawn = self.tool_writes(self.lane), self.tool_writes(self.spawn)
-        self.assertEqual(["settings", "set", "rerun.wait", "900", "--revision"], lane[0][:5])
-        self.assertEqual(["settings", "reset", "rerun.wait", "--revision"], lane[1][:4])
+        self.assertEqual(["settings", "set", "slots.priority.gate", "normal", "--revision"], lane[0][:5])
+        self.assertEqual(["settings", "reset", "slots.priority.gate", "--revision"], lane[1][:4])
         self.assertTrue(all(argv[argv.index("--revision") + 1].startswith("sha256:") for argv in lane))
         self.assertEqual([["settings", "reset", "--all", "--json"]], spawn)
         self.assertEqual([], self.writes(), "Slotfather is not asked")

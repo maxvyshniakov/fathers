@@ -17,8 +17,8 @@ from typing import Any
 import unittest
 
 from helpers import ROOT
-from test_lanes import STRAYLIGHT, Case, request
-from test_lanes import decoded as lanes_decoded
+from page_case import STRAYLIGHT, Case, request
+from page_case import decoded as lanes_decoded
 from test_state import entry
 
 from godfather import events, sources
@@ -235,12 +235,12 @@ class PageTests(Case):
     def test_3_opens_on_the_linked_entry_and_footer_marks_active_page(self) -> None:
         state = self.screen([self.lease()])
         self.assertNotIn("3 spawns", self.text().splitlines()[4], "SLOTS keeps a clean bottom border")
-        self.assertIn("1 2 3 pages   ↑↓ select", self.text().splitlines()[-1])
-        state = self.keys(state, "3")
+        self.assertIn("1 2 pages   ↑↓ select", self.text().splitlines()[-1])
+        state = self.keys(state, "2")
         self.assertEqual(("entry", "j5e6f7a"), self.picked_proc(state))
         self.assertIn("SPAWN DETAILS", self.text())
-        col, row = self.at("1 2 3 pages")
-        self.assertEqual("key-active", self.canvas.cells[row][col + 4][1], "spawns key underlined")
+        col, row = self.at("1 2 pages")
+        self.assertEqual("key-active", self.canvas.cells[row][col + 2][1], "spawns key underlined")
         state = self.keys(state, "G")
         self.assertEqual(
             "resource",
@@ -248,8 +248,8 @@ class PageTests(Case):
         )
         state = self.keys(state, "1")
         self.assertEqual("overview", state.ui.page)
-        col, row = self.at("1 2 3 pages")
-        state = self.click(state, col + 4, row)
+        col, row = self.at("1 2 pages")
+        state = self.click(state, col + 2, row)
         self.assertEqual("spawns", state.ui.page)
 
     def test_dead_entries_are_dimmed_and_actions_availability_is_clear(self) -> None:
@@ -259,7 +259,7 @@ class PageTests(Case):
                                "age": 7200, "alive": False})
         self.tools["spawnfather"] = state_module.Tool("spawnfather", "ok", None, spawnfather.decode(raw),
                                                       actions=("reap", "extend"))
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         screen = self.text()
         self.assertIn("unowned processes · 1 · last sweep", screen)
         self.assertIn("gone since the sweep · 1", screen)
@@ -295,7 +295,7 @@ class PageTests(Case):
         self.assertIn("no actions", self.text().splitlines()[-1])
         # Entry when tool advertises no actions: shows `none` and `no actions`
         self.tools["spawnfather"] = state_module.Tool("spawnfather", "ok", None, spawnfather.decode(raw), actions=())
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         self.assertRegex(self.text(), r"actions\s+none\s")
         self.assertNotIn("a actions", self.text().splitlines()[-1])
         self.assertIn("no actions", self.text().splitlines()[-1])
@@ -306,7 +306,7 @@ class PageTests(Case):
         raw["unowned"] = [{"pid": 77001, "start": "t1", "cmd": "node dead", "why": "orphan", "age": 60, "alive": False}]
         self.tools["spawnfather"] = state_module.Tool("spawnfather", "ok", None, spawnfather.decode(raw),
                                                       actions=("reap", "extend"))
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         self.assertEqual(("pid", 77001, "t1"), self.picked_proc(state))
         self.assertIn("gone since the sweep · 1", self.text())
         self.assertIn("unowned resources · 2 · last sweep", self.text())
@@ -314,7 +314,7 @@ class PageTests(Case):
         self.assertEqual(("resource", "worktree", "/fixture/straylight/worktrees/old-spike"), self.picked_proc(state))
 
     def test_the_separator_is_skipped_and_unowned_rows_show_why(self) -> None:
-        state = self.keys(self.screen([entry(1)]), "3")
+        state = self.keys(self.screen([entry(1)]), "2")
         rows = state_module.page_rows(state, "spawns")
         keys = [row.get("key") for row in rows if row.get("key")]
         state = dataclasses.replace(state, picked={"spawns": keys[4]})
@@ -322,19 +322,6 @@ class PageTests(Case):
         self.assertEqual(("pid", 88123, "Tue Nov  4 08:29:00 2026"), self.picked_proc(state))
         self.assertIn("orphan", self.text())
         self.assertIn("merged, idle 9d", self.text())
-
-    def test_lane_details_list_its_spawns_and_an_entry_links_to_its_lane(self) -> None:
-        state = self.keys(self.screen([entry(1)]), "2", "j")
-        self.assertEqual((STRAYLIGHT, "710-speech-paste-phase"), self.picked(state))
-        self.assertIn("vite dev · running · ", self.text())
-        state = self.click(state, *self.at("vite dev · running"))
-        self.assertEqual(("spawns", ("entry", "j3f9a1c")), (state.ui.page, self.picked_proc(state)))
-        state = self.click(state, *self.at("710-speech-paste-phase · Straylight"))
-        self.assertEqual("lanes", state.ui.page)
-        state = self.keys(state, "esc")
-        self.assertEqual("spawns", state.ui.page, "Esc goes back where the link came from")
-        state = self.keys(state, "esc")
-        self.assertEqual("lanes", state.ui.page)
 
     def test_no_ttl_entry_renders_dash_in_spawns_table_details_and_links(self) -> None:
         sentinel = 100 * 365 * 86400.0
@@ -355,7 +342,7 @@ class PageTests(Case):
         self.assertIn("bg dev server · running · —", overview)
         self.assertNotIn("876000h", overview)
         self.assertNotIn("875999h", overview)
-        self.keys(state, "3")
+        self.keys(state, "2")
         screen = self.text()
         _, row_y = self.at("bg dev server")
         table = self.canvas.tables["spawns"]
@@ -370,13 +357,13 @@ class PageTests(Case):
 
     def test_absent_and_unsupported(self) -> None:
         self.tools = {name: tool for name, tool in self.tools.items() if name != "spawnfather"}
-        state = self.keys(self.screen([self.lease()]), "3")
+        state = self.keys(self.screen([self.lease()]), "2")
         self.assertEqual("overview", state.ui.page)
         self.assertNotRegex(self.text(), r"spawns\s+(none owned|storybook)")
         self.assertNotIn("3 spawns", self.text())
         self.tools["spawnfather"] = state_module.Tool("spawnfather", "unsupported", "spawnfather 0.1.0: no dashboard "
                                                                                     "contract; update spawnfather")
-        self.keys(self.screen([self.lease()]), "3")
+        self.keys(self.screen([self.lease()]), "2")
         self.assertIn("update spawnfather", self.text())
 
 
@@ -408,9 +395,9 @@ class LiveTests(unittest.TestCase):
         env = {key: value for key, value in os.environ.items() if not key.startswith(("GODFATHER_", "SLOTFATHER_"))}
         env.update(GODFATHER_FIXTURES=str(PROCS), TZ="UTC")
         screen = terminal.Terminal(self, env, 43, 156, [sys.executable, str(terminal.ENTRY), "--interval", "0.5"])
-        screen.receive("1 2 3 pages", "storybook · running")
+        screen.receive("1 2 pages", "storybook · running")
         at = screen.mark()
-        screen.write("3")
+        screen.write("2")
         screen.receive("SPAWN DETAILS", "booted, no owner", since=at)
         at = screen.mark()
         screen.write("\x1b")

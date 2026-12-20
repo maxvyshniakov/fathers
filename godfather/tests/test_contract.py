@@ -242,7 +242,12 @@ class ToolContractTests(unittest.TestCase):
     READ_ONLY: ClassVar[dict[str, int]] = {"lanefather": 5, "spawnfather": 5}  # read-only exit codes (#118, #130)
 
     def test_lanefather(self) -> None:
-        self.check_tool("lanefather", "rerun.wait", "600", ("LANEFATHER_RERUN_WAIT", "rerun.wait"))
+        self.check_tool(
+            "lanefather",
+            "slots.priority.gate",
+            "batch",
+            ("LANEFATHER_PRIORITY_GATE", "slots.priority.gate"),
+        )
 
     def test_spawnfather(self) -> None:
         self.check_tool("spawnfather", "reap.grace", "30", ("SPAWNFATHER_STATE", "env.SPAWNFATHER_STATE"))

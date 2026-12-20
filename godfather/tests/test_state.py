@@ -199,10 +199,10 @@ class ModeTableTests(Case):
             "Q": ({"read"}, ["save-read", "quit"], nothing),
         })
 
-        lanes = [row["key"] for row in self.tool.page_rows(self.start(Mode.PAGE), "lanes") if row.get("key")]
+        spawns = [row["key"] for row in self.tool.page_rows(self.start(Mode.PAGE), "spawns") if row.get("key")]
 
-        def lane(index: int) -> Check:
-            return lambda state: state.picked.get("lanes") == lanes[index]
+        def spawn_row(index: int) -> Check:
+            return lambda state: state.picked.get("spawns") == spawns[index]
 
         def page_shown(name: str) -> Check:
             return lambda state: state.ui.page == name
@@ -211,7 +211,7 @@ class ModeTableTests(Case):
             "q": quit_, "Q": quit_, "?": main["?"], "v": main["v"], "s": main["s"],
             "esc": ({"ui"}, [], page_shown("overview")),
             "1": ({"ui"}, [], page_shown("overview")),
-            "2": none, "3": none,
+            "2": none,
         }
         page_table: dict[str, Row] = {
             **pages,
@@ -220,9 +220,9 @@ class ModeTableTests(Case):
             "\r": ({"ui"}, [], overlay("actions")),
             "\n": ({"ui"}, [], overlay("actions")),
             "a": ({"ui"}, [], overlay("actions")),
-            **{key: ({"picked"}, [], lane(2)) for key in ("j", "down")},
-            **{key: ({"picked"}, [], lane(0)) for key in ("k", "up", "g", "home", "page_up")},
-            **{key: ({"picked"}, [], lane(len(lanes) - 1)) for key in ("G", "end", "page_down")},
+            **{key: ({"picked"}, [], spawn_row(2)) for key in ("j", "down")},
+            **{key: ({"picked"}, [], spawn_row(0)) for key in ("k", "up", "g", "home", "page_up")},
+            **{key: ({"picked"}, [], spawn_row(len(spawns) - 1)) for key in ("G", "end", "page_down")},
         }
         view = self.start(Mode.PAGE_PANEL).frame.tables["details"]
         step, bottom = view["visible"] - 1, view["count"] - view["visible"]
@@ -230,7 +230,7 @@ class ModeTableTests(Case):
             **pages,
             "esc": ({"ui", "scroll"}, [], page_shown("overview")),
             "1": ({"ui", "scroll"}, [], page_shown("overview")),
-            "\t": ({"ui"}, [], focus("lanes")),
+            "\t": ({"ui"}, [], focus("spawns")),
             "back_tab": ({"ui"}, [], focus("events")),
             **{key: ({"scroll", "glow"}, [], detail_scroll(offset)) for key, offset in (
                 ("j", min(bottom, 2)), ("down", min(bottom, 2)), ("k", 0), ("up", 0),
@@ -374,14 +374,18 @@ class ModeTableTests(Case):
         state = dataclasses.replace(state, news=news.News((), (news.Item("slotfather", "1.0.0", "2026-11-01", "Added",
                                                                          "a"),)))
         if mode in (Mode.PAGE, Mode.PAGE_PANEL):
-            from test_lanes import decoded
+            from test_procs import decoded as procs_decoded
 
-            state = dataclasses.replace(state, tools={"lanefather": tool.Tool("lanefather", "ok", None, decoded())})
+            state = dataclasses.replace(
+                state,
+                tools={"spawnfather": tool.Tool("spawnfather", "ok", None, procs_decoded(),
+                                                actions=("reap", "extend"))},
+            )
 
             def second(_position: int, _count: int) -> int:
                 return 1
 
-            state = tool.page_move(tool.open_page(self.draw(state, 156, 30), "lanes"), "lanes", second)
+            state = tool.page_move(tool.open_page(self.draw(state, 156, 30), "spawns"), "spawns", second)
             state = self.draw(state, 156, 30)
             if mode == Mode.PAGE_PANEL:
                 ui = dataclasses.replace(state.ui, screen=dataclasses.replace(state.ui.screen, focus="details"))
@@ -505,24 +509,21 @@ class UiStateInvariantTests(unittest.TestCase):
             state_module.OverviewScreen("events", "requests")
 
     def test_page_screen_invariants(self) -> None:
-        self.assertEqual(("lanes", "lanes"),
-                         (state_module.PageScreen("lanes").page, state_module.PageScreen("lanes").focus))
         self.assertEqual(("spawns", "spawns"),
                          (state_module.PageScreen("spawns").page, state_module.PageScreen("spawns").focus))
-        for bad_page in ("overview", "processes", "unknown", ""):
+        for bad_page in ("overview", "lanes", "processes", "unknown", ""):
             with self.subTest(page=bad_page), self.assertRaises(ValueError):
                 state_module.PageScreen(bad_page)
-        for page, bad_focus in (("lanes", "requests"), ("lanes", "spawns"), ("spawns", "requests"),
-                                ("spawns", "lanes")):
+        for page, bad_focus in (("spawns", "requests"), ("spawns", "lanes")):
             with self.subTest(page=page, focus=bad_focus), self.assertRaises(ValueError):
                 state_module.PageScreen(page, bad_focus)
         with self.assertRaises(ValueError):
-            state_module.PageScreen("lanes", came_from=("nowhere",))
+            state_module.PageScreen("spawns", came_from=("nowhere",))
 
     def test_modal_and_uistate_invariants(self) -> None:
         req_act = actions.Action("slotfather", "Reprioritize", ("reprioritize",), identity=("overview", ("k", 0)))
-        lane_park = actions.Action("lanefather", "Park", ("park", "l1"), confirm=True, reason=True,
-                                   identity=("lanes", ("/s", "l1")))
+        reason_act = actions.Action("spawnfather", "Reap", ("reap", "--id", "j1"), confirm=True, reason=True,
+                                    identity=("spawns", ("entry", "j1")))
         proc_reap = actions.Action("spawnfather", "Reap", ("reap", "--id", "j1"), confirm=True,
                                    identity=("spawns", ("entry", "j1")))
 
@@ -536,7 +537,7 @@ class UiStateInvariantTests(unittest.TestCase):
 
         # FilterEdit on a PageScreen
         with self.assertRaises(ValueError):
-            state_module.UiState(state_module.PageScreen("lanes"), state_module.FilterEdit())
+            state_module.UiState(state_module.PageScreen("spawns"), state_module.FilterEdit())
 
         # Action modals with empty actions, out-of-range cursor, wrong focus, or wrong page
         with self.assertRaises(ValueError):
@@ -548,15 +549,15 @@ class UiStateInvariantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             state_module.Confirm(req_act)
         with self.assertRaises(ValueError):
-            state_module.Confirm(lane_park, "")
+            state_module.Confirm(reason_act, "")
         with self.assertRaises(ValueError):
             state_module.Confirm(proc_reap, "unexpected reason")
         with self.assertRaises(ValueError):
             state_module.UiState(state_module.OverviewScreen("events"), state_module.ActionMenu((req_act,)))
         with self.assertRaises(ValueError):
-            state_module.UiState(state_module.OverviewScreen("requests"), state_module.ActionMenu((lane_park,)))
+            state_module.UiState(state_module.OverviewScreen("requests"), state_module.ActionMenu((proc_reap,)))
         with self.assertRaises(ValueError):
-            state_module.UiState(state_module.PageScreen("lanes"), state_module.Confirm(proc_reap))
+            state_module.UiState(state_module.PageScreen("spawns"), state_module.ActionMenu((req_act,)))
 
 
 class UiBugRegressionTests(Case):
@@ -574,14 +575,15 @@ class UiBugRegressionTests(Case):
         self.assertEqual(["quit"], effects)
 
     def test_clicking_main_footer_q_while_reason_is_open_cancels_reason_instead_of_typing_q(self) -> None:
-        from test_lanes import decoded
+        from test_procs import decoded as procs_decoded
 
+        reason_act = actions.Action("spawnfather", "Reap", ("reap", "--id", "j3f9a1c"), confirm=True, reason=True,
+                                    identity=("spawns", ("entry", "j3f9a1c")))
         state = dataclasses.replace(
             self.screen(),
-            tools={"lanefather": self.tool.Tool("lanefather", "ok", None, decoded(), actions=("park",))},
+            tools={"spawnfather": self.tool.Tool("spawnfather", "ok", None, procs_decoded(), actions=("reap",))},
+            ui=self.tool.UiState(self.tool.PageScreen("spawns"), self.tool.Reason(reason_act)),
         )
-        state = self.draw(self.tool.open_page(state, "lanes"))
-        state, _ = self.keys(state, "\r", "G", "\r")
         state = self.draw(state)
         self.assertEqual(self.tool.Mode.REASON, self.tool.mode_of(state))
         row, start, _, _ = next(hint for hint in state.frame.hints if hint[3] == "q")
@@ -606,47 +608,25 @@ class UiBugRegressionTests(Case):
         _, quit_effects = self.keys(small_state, "й")  # Russian q
         self.assertIn("quit", quit_effects)
 
-    def test_go_back_skips_an_absent_intermediate_page_in_came_from(self) -> None:
-        from test_lanes import decoded as lanes_decoded
-        from test_procs import decoded as procs_decoded
-
-        state = dataclasses.replace(
-            self.screen(),
-            tools={
-                "lanefather": self.tool.Tool("lanefather", "ok", None, lanes_decoded()),
-                "spawnfather": self.tool.Tool("spawnfather", "ok", None, procs_decoded()),
-            },
-        )
-        state = self.tool.follow_link(state, ("lanes", ("/fixture/straylight/lanes", "710-speech-paste-phase")))
-        state = self.tool.follow_link(state, ("spawns", ("entry", "j3f9a1c")))
-        self.assertEqual(("spawns", ("overview", "lanes")), (state.ui.page, state.ui.came_from))
-        # Lanefather disappears while the user is on Spawns
-        state, _ = self.send(state, self.tool.ToolLoaded(self.tool.Tool("lanefather", "absent")))
-        self.assertEqual("spawns", state.ui.page)
-        state, _ = self.keys(state, "esc")
-        self.assertEqual(("overview", ()), (state.ui.page, state.ui.came_from))
-
     def test_leave_absent_dismisses_an_open_action_modal_for_the_departed_page(self) -> None:
-        from test_lanes import decoded as lanes_decoded
         from test_procs import decoded as procs_decoded
 
         base = dataclasses.replace(
             self.screen(),
             tools={
-                "lanefather": self.tool.Tool("lanefather", "ok", None, lanes_decoded(), actions=("park",)),
-                "spawnfather": self.tool.Tool("spawnfather", "ok", None, procs_decoded(), actions=("reap",)),
+                "spawnfather": self.tool.Tool("spawnfather", "ok", None, procs_decoded(), actions=("reap", "extend")),
             },
         )
-        # ActionMenu and Reason on Lanes
-        lanes_state = self.tool.open_page(base, "lanes")
-        menu_state, _ = self.keys(lanes_state, "\r")
+        spawns_state = dataclasses.replace(
+            self.tool.open_page(base, "spawns"),
+            picked={"spawns": ("entry", "j7a8b9c")},
+        )
+        menu_state, _ = self.keys(spawns_state, "\r")
         self.assertIsInstance(menu_state.ui.modal, self.tool.ActionMenu)
-        reason_state, _ = self.keys(menu_state, "G", "\r")
-        self.assertIsInstance(reason_state.ui.modal, self.tool.Reason)
-        confirm_state, _ = self.keys(reason_state, "w", "h", "y", "\r")
+        confirm_state, _ = self.keys(menu_state, "j", "\r")
         self.assertIsInstance(confirm_state.ui.modal, self.tool.Confirm)
-        for active in (menu_state, reason_state, confirm_state):
-            after, _ = self.send(active, self.tool.ToolLoaded(self.tool.Tool("lanefather", "absent")))
+        for active in (menu_state, confirm_state):
+            after, _ = self.send(active, self.tool.ToolLoaded(self.tool.Tool("spawnfather", "absent")))
             self.assertEqual("overview", after.ui.page)
             self.assertIsNone(after.ui.modal)
 
