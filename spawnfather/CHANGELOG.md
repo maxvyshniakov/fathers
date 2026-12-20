@@ -6,6 +6,16 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- Antigravity and T3 Code session ownership: `spawnfather` now detects Antigravity (`ANTIGRAVITY_CONVERSATION_ID`,
+  `ANTIGRAVITY_SESSION_ID`, `ANTIGRAVITY_AGENT` -> `kind = "antigravity"`) and T3 Code (`T3CODE_THREAD_ID`,
+  `T3_THREAD_ID`, `T3_CODE_THREAD_ID`, `T3_SESSION_ID`, `T3_ACP_MCP_ENDPOINT` -> `kind = "t3"`) sessions, preferring
+  the most specific session ID when both are present, recording the nearest live agent/launcher ancestor PID and start
+  time (skipping transient tool-call shells), and reaping owned entries cleanly on `spawnfather sweep` once that
+  session ancestor exits.
+- `spawnfather gc [--dry-run] [--json] [--t3-root PATH] [--repo PATH]... [--idle DUR]` collects stale merged, clean,
+  idle worktrees under `~/.t3/worktrees` (overridable via `$T3_WORKTREES_DIR` or `--t3-root`) and `.claude/worktrees/`
+  inside given or discovered repositories completely standalone without Lanefather installed, preserving multi-repo
+  `t3-<id>/` sibling unit safety and respecting active Lanefather lanes whenever present.
 - `spawnfather reap --worktree` now accepts `--allow-integration` (advertised as `"allow-integration"` under
   `lifetimes.reap` in `capabilities --json`), lifting only the checked-out `integrate/*` integrity guard for an
   explicit `--worktree` reap while keeping the `integrate/*` branch ref intact (fathers#312). `spawnfather sweep`

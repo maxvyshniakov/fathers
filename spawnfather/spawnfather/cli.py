@@ -22,6 +22,7 @@ watchers, simulators, containers, worktrees) and ends them when their owner ends
   spawnfather hand (ID | --owner lane:PROJECT/ID [--kind KIND]) --to SESSION|self|lane:PROJECT/ID
   spawnfather extend ID --ttl 2h
   spawnfather sweep [--dry-run] [--json] [--quiet] | sweep --plist [--interval S]
+  spawnfather gc [--dry-run] [--json] [--t3-root PATH] [--repo PATH]... [--idle DUR]
   spawnfather settings [--json] | settings check KEY VALUE | settings set KEY VALUE [--revision R]
                        | settings reset (KEY | --all) [--revision R]     (own.default_ttl, sweep.interval, reap.grace)
   spawnfather hook            (Claude Code / Codex lifecycle hook: JSON on stdin)
@@ -83,6 +84,7 @@ HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("list", "what runs, whose it is, its age and TTL"),
         ("status", "dashboard snapshot: running entries, unowned procs, last sweep"),
         ("sweep", "reap expired/orphaned entries; report unowned agent processes"),
+        ("gc", "collect stale merged, clean, idle T3 and .claude worktrees"),
         ("settings", "show, check, set or reset settings (own.default_ttl, ...)"),
     )),
     ("meta & hooks", (
@@ -257,6 +259,16 @@ def parser() -> Parser:
     p.add_argument("--quiet", action="store_true", help="print only reaps and errors")
     p.add_argument("--plist", action="store_true", help="print the hourly launchd agent")
     p.add_argument("--interval", type=int, help="seconds (default: the sweep.interval setting)")
+
+    p = sub.add_parser("gc", help="collect stale merged, clean, idle T3 and .claude worktrees")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--t3-root", help="T3 Code worktrees root (default $T3_WORKTREES_DIR or ~/.t3/worktrees)")
+    p.add_argument("--repo", action="append", default=[],
+                   help="repository whose .claude/worktrees to inspect (repeatable; default $SPAWNFATHER_REPOS "
+                        "or ~/*)")
+    p.add_argument("--idle", type=seconds,
+                   help=f"minimum idle duration before removing (default {duration(defaults.WORKTREE_IDLE)})")
 
     p = sub.add_parser("settings", help="the settings a dashboard shows and changes (own.default_ttl, "
                                         "sweep.interval, reap.grace)")
@@ -685,6 +697,22 @@ def sweep_command(store: Store, args: argparse.Namespace) -> int:
     return 1 if failed or (result["errors"] and not result["unowned"] and not result["running"]) else 0
 
 
+def gc_command(store: Store, args: argparse.Namespace) -> int:
+    idle = defaults.WORKTREE_IDLE if args.idle is None else float(args.idle)
+    result = _sweep.gc_worktrees(
+        store,
+        dry_run=args.dry_run,
+        repos=args.repo or None,
+        t3_root_dir=args.t3_root,
+        idle=idle,
+    )
+    if args.json:
+        show(result)
+    else:
+        print(_sweep.gc_text(result))
+    return 0
+
+
 # settings
 
 def settings_command(store: Store, args: argparse.Namespace) -> int:
@@ -716,6 +744,7 @@ COMMANDS: dict[str, Callable[[Store, argparse.Namespace], int]] = {
     "own": own_command, "own-resource": own_resource_command, "adopt": adopt_command, "list": list_command,
     "status": status_command, "capabilities": capabilities_command, "changelog": changelog_command,
     "reap": reap_command, "hand": hand_command, "extend": extend_command, "sweep": sweep_command,
+    "gc": gc_command,
     "hook": lambda store, args: _hook.main(), "supervise": lambda store, args: _launch.supervise(store, args.id),
     "background": lambda store, args: _background.adopt(store, args.tool_use_id, os.environ),
     "browser-watch": browser_watch_command,

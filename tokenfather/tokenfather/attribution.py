@@ -24,6 +24,139 @@ _REF_SPLIT_RE = re.compile(r"[\s,]+")
 _WORKTREE_LANE_RE = re.compile(r"/\.claude/worktrees/lane-([^/]+)(?:/|$)")
 _INTEGRATE_WORKTREE_RE = re.compile(r"^(.+)/\.claude/worktrees/integrate[^/]*(?:/|$)")
 _WORKTREE_ROOT_SPLIT_RE = re.compile(r"^(.+?)/\.claude/worktrees(?:/.*)?$")
+_ANY_WORKTREE_RE = re.compile(r"^(.+?)/\.(?:claude|codex)/worktrees/([^/]+)(?:/|$)")
+_T3_MULTI_REPO_RE = re.compile(r"/\.t3/worktrees/([^/]+)/(t3-[^/]+)/([^/]+)(?:/|$)")
+_T3_SINGLE_REPO_RE = re.compile(r"/\.t3/worktrees/([^/]+)/([^/]+)(?:/|$)")
+_GENERIC_DIRS = frozenset({"", "/", "tmp", "private", "var", "Users", "home"})
+
+
+def _read_git_head_branch(head_file: Path) -> str:
+    """Read the checked-out branch name (or short SHA when detached) from a Git HEAD file."""
+    try:
+        text = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return "HEAD"
+    if text.startswith("ref:"):
+        ref = text[len("ref:") :].strip()
+        if ref.startswith("refs/heads/"):
+            return ref[len("refs/heads/") :]
+        return ref or "HEAD"
+    if len(text) >= 7 and all(c in "0123456789abcdefABCDEF" for c in text[:7]):
+        return text[:8]
+    return "HEAD"
+
+
+def _resolve_git_repo_and_branch(raw_path: str) -> tuple[str, str] | None:
+    """Walk up from `raw_path` to find a Git repo/worktree and return `(repo_name, branch)` without subprocesses."""
+    if not raw_path:
+        return None
+    try:
+        current = Path(raw_path)
+        if not current.exists():
+            return None
+        if current.is_file():
+            current = current.parent
+        current = current.resolve()
+    except OSError:
+        return None
+    for directory in (current, *current.parents):
+        dot_git = directory / ".git"
+        if dot_git.is_dir():
+            return directory.name, _read_git_head_branch(dot_git / "HEAD")
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return None
+            if not content.startswith("gitdir:"):
+                return None
+            raw_gitdir = content[len("gitdir:") :].strip()
+            gitdir = Path(raw_gitdir)
+            if not gitdir.is_absolute():
+                gitdir = (directory / gitdir).resolve()
+            branch = _read_git_head_branch(gitdir / "HEAD")
+            repo_name = directory.name
+            commondir_file = gitdir / "commondir"
+            if commondir_file.is_file():
+                try:
+                    raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    common = Path(raw_common)
+                    if not common.is_absolute():
+                        common = (gitdir / common).resolve()
+                    common_repo = _project_from_common_dir(str(common))
+                    if common_repo:
+                        repo_name = common_repo
+                except OSError:
+                    pass
+            return repo_name, branch
+    return None
+
+
+def _t3_worktree_roots() -> list[str]:
+    roots: list[str] = []
+    raw_dir = os.environ.get("T3_WORKTREES_DIR", "").strip()
+    if raw_dir:
+        p = str(Path(raw_dir).expanduser()).rstrip("/")
+        roots.append(p)
+        real = os.path.realpath(p).rstrip("/")
+        if real != p:
+            roots.append(real)
+    raw_home = os.environ.get("T3_HOME", "").strip()
+    if raw_home:
+        p = str(Path(raw_home).expanduser() / "worktrees").rstrip("/")
+        roots.append(p)
+        real = os.path.realpath(p).rstrip("/")
+        if real != p:
+            roots.append(real)
+    return list(dict.fromkeys(roots))
+
+
+def _match_t3_worktree_path(raw_path: str) -> LaneMeta | None:
+    """Attribute a T3 worktree path (`~/.t3/worktrees/<project>/t3-<id>/<repo>` or `<project>/<wt>`)."""
+    if not raw_path:
+        return None
+    norm = raw_path.rstrip("/")
+    for root in _t3_worktree_roots():
+        prefix = root + "/"
+        if norm.startswith(prefix):
+            parts = [p for p in norm[len(prefix) :].split("/") if p]
+            if len(parts) >= 3 and parts[1].startswith("t3-") and parts[1] != "t3-":
+                return LaneMeta(
+                    lane_id=parts[1],
+                    project=parts[2],
+                    status="t3-thread",
+                    worktree=f"{root}/{parts[0]}/{parts[1]}/{parts[2]}",
+                    agents=(),
+                )
+            if len(parts) >= 2:
+                wt_name = parts[1]
+                return LaneMeta(
+                    lane_id=wt_name,
+                    project=parts[0],
+                    status="t3-thread" if wt_name.startswith("t3-") else "worktree",
+                    worktree=f"{root}/{parts[0]}/{wt_name}",
+                    agents=(),
+                )
+    multi = _T3_MULTI_REPO_RE.search(norm)
+    if multi:
+        return LaneMeta(
+            lane_id=multi.group(2),
+            project=multi.group(3),
+            status="t3-thread",
+            worktree=norm[: multi.end()].rstrip("/"),
+            agents=(),
+        )
+    single = _T3_SINGLE_REPO_RE.search(norm)
+    if single:
+        wt_name = single.group(2)
+        return LaneMeta(
+            lane_id=wt_name,
+            project=single.group(1),
+            status="t3-thread" if wt_name.startswith("t3-") else "worktree",
+            worktree=norm[: single.end()].rstrip("/"),
+            agents=(),
+        )
+    return None
 
 
 def _extract_thread_ids_from_ref(ref: Any) -> list[str]:
@@ -262,6 +395,8 @@ class LaneIndex:
         self.by_worktree: list[tuple[str, LaneMeta]] = []
         self.known_projects: set[str] = {lane.project for lane in lanes if lane.project}
         self._realpath_cache: dict[str, str] = {}
+        self._git_info_cache: dict[str, tuple[str, str] | None] = {}
+        self._fallback_lanes: dict[tuple[str, str], LaneMeta] = {}
         known_roots_map: dict[str, str] = {}
         self._project_roots_by_project: dict[str, set[str]] = {}
         self.coordinator_sessions: dict[str, str] = {}
@@ -384,6 +519,8 @@ class LaneIndex:
     def get_lane(self, lane_id: str, project: str = "") -> LaneMeta | None:
         if (project, lane_id) in self.by_id:
             return self.by_id[(project, lane_id)]
+        if (project, lane_id) in self._fallback_lanes:
+            return self._fallback_lanes[(project, lane_id)]
         if lane_id == COORDINATOR_LANE_ID:
             return LaneMeta(lane_id=COORDINATOR_LANE_ID, project=project, status="coordinator", worktree="", agents=())
         if not project:
@@ -585,7 +722,94 @@ class LaneIndex:
                         ),
                         session_role,
                     )
+        # 4. Standalone repo / branch / worktree / T3-thread attribution when Lanefather is absent or has no match.
+        standalone = self._standalone_match(record, resolved_cwd)
+        if standalone is not None:
+            return standalone, session_role
         return None, session_role
+
+    def _git_repo_and_branch(self, raw_path: str) -> tuple[str, str] | None:
+        if raw_path not in self._git_info_cache:
+            self._git_info_cache[raw_path] = _resolve_git_repo_and_branch(raw_path)
+        return self._git_info_cache[raw_path]
+
+    def _standalone_match(self, record: RequestRecord, resolved_cwd: str) -> LaneMeta | None:
+        """Attribute a record using T3 worktree thread id, `.claude/worktrees/<name>`, git repo/branch, or cwd
+        when Lanefather state is absent or has no matching lane."""
+        raw_path = record.project
+        if not raw_path:
+            return None
+        # 1. T3 worktree thread path (works whether or not Lanefather state exists).
+        for cand in (raw_path, resolved_cwd) if resolved_cwd and resolved_cwd != raw_path else (raw_path,):
+            t3_lane = _match_t3_worktree_path(cand)
+            if t3_lane is not None:
+                self._fallback_lanes[(t3_lane.project, t3_lane.lane_id)] = t3_lane
+                return t3_lane
+
+        # When Lanefather lanes exist, keep pending `lane-*` worktrees and detached review checkouts
+        # unattributed so late binding upgrades them once their lane JSON appears.
+        has_lanes = bool(self.lanes)
+        if has_lanes and (
+            _WORKTREE_LANE_RE.search(raw_path)
+            or extract_review_checkout_root(raw_path)
+            or (
+                resolved_cwd
+                and resolved_cwd != raw_path
+                and (_WORKTREE_LANE_RE.search(resolved_cwd) or extract_review_checkout_root(resolved_cwd))
+            )
+        ):
+            return None
+
+        # 2. `.claude/worktrees/<name>` or `.codex/worktrees/<name>` worktree path.
+        for cand in (raw_path, resolved_cwd) if resolved_cwd and resolved_cwd != raw_path else (raw_path,):
+            wt_match = _ANY_WORKTREE_RE.match(cand.rstrip("/"))
+            if wt_match:
+                repo_name = Path(wt_match.group(1).rstrip("/")).name
+                wt_name = wt_match.group(2)
+                if repo_name and wt_name:
+                    meta = LaneMeta(
+                        lane_id=wt_name,
+                        project=repo_name,
+                        status="worktree",
+                        worktree=cand[: wt_match.end()].rstrip("/"),
+                        agents=(),
+                    )
+                    self._fallback_lanes[(meta.project, meta.lane_id)] = meta
+                    return meta
+
+        # 3. Real Git repository checkout on disk -> (repo_name, branch).
+        git_info = self._git_repo_and_branch(raw_path)
+        if git_info is None and resolved_cwd and resolved_cwd != raw_path:
+            git_info = self._git_repo_and_branch(resolved_cwd)
+        if git_info is not None:
+            repo_name, branch = git_info
+            if repo_name and branch:
+                meta = LaneMeta(
+                    lane_id=branch,
+                    project=repo_name,
+                    status="branch",
+                    worktree="",
+                    agents=(),
+                )
+                self._fallback_lanes[(meta.project, meta.lane_id)] = meta
+                return meta
+
+        # 4. Standalone fallback when no Lanefather state exists: derive repo/workspace name from cwd.
+        if not has_lanes:
+            norm = raw_path.rstrip("/")
+            name = Path(norm).name
+            home_str = str(Path.home()).rstrip("/")
+            if name and name not in _GENERIC_DIRS and norm != home_str:
+                meta = LaneMeta(
+                    lane_id="workspace",
+                    project=name,
+                    status="repo",
+                    worktree="",
+                    agents=(),
+                )
+                self._fallback_lanes[(meta.project, meta.lane_id)] = meta
+                return meta
+        return None
 
     def match(self, record: RequestRecord) -> LaneMeta | None:
         return self.match_with_role(record)[0]

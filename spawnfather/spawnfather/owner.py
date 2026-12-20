@@ -44,6 +44,64 @@ Owner = dict[str, Any]
 
 TOOL_NAMES = ("spawnfather", "junkfather")
 
+# Antigravity / T3 Code session environment variables, ranked most-specific first so an explicit
+# conversation/thread/session id wins over a generic marker when both Antigravity and T3 vars are set.
+EXTERNAL_AGENT_VARS: tuple[tuple[str, str], ...] = (
+    ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
+    ("T3_THREAD_ID", "t3"),
+    ("T3CODE_THREAD_ID", "t3"),
+    ("T3_CODE_THREAD_ID", "t3"),
+    ("ANTIGRAVITY_SESSION_ID", "antigravity"),
+    ("T3_SESSION_ID", "t3"),
+    ("ANTIGRAVITY_AGENT", "antigravity"),
+    ("T3_ACP_MCP_ENDPOINT", "t3"),
+)
+_SHELL_BASENAMES = frozenset({"sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "ash"})
+
+
+def _external_agent(env: Mapping[str, str]) -> tuple[str, str] | None:
+    """Return `(kind, session_id)` for the most specific Antigravity or T3 Code session variable set in `env`."""
+    for var, kind in EXTERNAL_AGENT_VARS:
+        value = (env.get(var) or "").strip()
+        if value:
+            return kind, value
+    return None
+
+
+def _is_shell_cmd(cmd: str) -> bool:
+    words = cmd.strip().split()
+    if not words:
+        return False
+    base = os.path.basename(words[0]).lstrip("-")
+    return base in _SHELL_BASENAMES
+
+
+def _nearest_external_ancestor(table: _procs.Table | None, me: int, kind: str,
+                               env: Mapping[str, str]) -> _procs.Proc | None:
+    """Nearest live agent/launcher ancestor for an Antigravity or T3 Code session."""
+    if table is None:
+        return None
+    pid_vars = ("ANTIGRAVITY_PID",) if kind == "antigravity" else ("T3_PID", "T3CODE_PID")
+    for var in pid_vars:
+        raw = (env.get(var) or "").strip()
+        if raw.isdigit():
+            proc = table.get(int(raw))
+            if proc is not None:
+                return proc
+    primary = _safety.antigravity if kind == "antigravity" else _safety.t3
+    secondary = _safety.t3 if kind == "antigravity" else _safety.antigravity
+    proc = nearest(table, me, primary) or nearest(table, me, secondary)
+    if proc is not None:
+        return proc
+    ancestors = table.ancestors(me)
+    for anc_pid in ancestors:
+        if anc_pid <= 1:
+            continue
+        anc = table.get(anc_pid)
+        if anc is not None and not _is_shell_cmd(anc.cmd):
+            return anc
+    return next((table.procs[p] for p in ancestors if p in table.procs and table.procs[p].tty), None)
+
 
 LANE_PREFIX = "lane:"
 LANE_ID = re.compile(r"\A[A-Za-z0-9_.-]{1,128}\Z")
@@ -136,6 +194,7 @@ def detect(env: Mapping[str, str], table: _procs.Table | None, cwd: str, me: int
                     "pid_start": None, "lane": lane_of(env, cwd)}
     session = env.get("CLAUDE_CODE_SESSION_ID")
     codex = env.get("CODEX_THREAD_ID") or env.get("CODEX_SESSION_ID")
+    external = None if (session or codex) else _external_agent(env)
     if session:
         owner.update(kind="claude", session=session)
         pid = int(env["CLAUDE_PID"]) if (env.get("CLAUDE_PID") or "").isdigit() else None
@@ -145,6 +204,10 @@ def detect(env: Mapping[str, str], table: _procs.Table | None, cwd: str, me: int
     elif codex:
         owner.update(kind="codex", session=codex)
         proc = nearest(table, me, _safety.codex)
+    elif external is not None:
+        ext_kind, ext_session = external
+        owner.update(kind=ext_kind, session=ext_session)
+        proc = _nearest_external_ancestor(table, me, ext_kind, env)
     else:
         proc = None
         if table is not None and me in table.procs:
@@ -210,13 +273,19 @@ def hand_target(to: str, env: Mapping[str, str], table: _procs.Table | None, cwd
 
 def from_env(env: Mapping[str, str], parent: int | None = None) -> Owner:
     """Whoever runs this command, from the environment alone (no process table): an agent session by
-    CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID (with CLAUDE_PID), else this process's parent. Event actors use it
-    (events.caller); unlike `detect` it ignores CODEX_SESSION_ID and names a Codex caller kind "claude", which only
-    the agent-or-process distinction of an actor reads (fathers#79)."""
+    CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, Antigravity or T3 Code session variables (with CLAUDE_PID), else this
+    process's parent. Event actors use it (events.caller); unlike `detect` it ignores CODEX_SESSION_ID and names a
+    Codex caller kind "claude", which only the agent-or-process distinction of an actor reads (fathers#79)."""
     session = env.get("CLAUDE_CODE_SESSION_ID") or env.get("CODEX_THREAD_ID")
+    kind = "claude" if session else "shell"
+    if not session:
+        external = _external_agent(env)
+        if external is not None:
+            kind, session = external
     pid = env.get("CLAUDE_PID", "")
-    return {"kind": "claude" if session else "shell", "session": session,
-            "pid": int(pid) if session and pid.isdigit() else (os.getppid() if parent is None else parent),
+    return {"kind": kind, "session": session,
+            "pid": int(pid) if session and kind == "claude" and pid.isdigit()
+            else (os.getppid() if parent is None else parent),
             "lane": env.get("SPAWNFATHER_LANE") or env.get("JUNKFATHER_LANE") or env.get("LANEFATHER_LANE")}
 
 

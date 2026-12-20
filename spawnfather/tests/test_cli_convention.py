@@ -28,7 +28,8 @@ PACKAGE = Path(__file__).resolve().parents[1]
 TOOL = cliconvention.Tool("spawnfather", (sys.executable, "-m", "spawnfather"), (
     Command("own"), Command("own-resource"), Command("adopt"), Command("list", json=()), Command("status", json=()),
     Command("capabilities", json=()), Command("changelog", json=(), option=("--since", "0.0.1")), Command("reap"),
-    Command("hand"), Command("extend"), Command("sweep", json=()), Command("settings", json=()), Command("hook"),
+    Command("hand"), Command("extend"), Command("sweep", json=()), Command("gc", json=()),
+    Command("settings", json=()), Command("hook"),
     Command("version"),
 ), main=spawnfather_cli.main)
 EXPECTED: dict[str, str] = {}  # each case passes (fathers#153 emptied the list)
@@ -39,10 +40,12 @@ class CLIConvention(cliconvention.conformance(TOOL, expected=EXPECTED)):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("CLAUDE", "CODEX", "LANEFATHER_", "SPAWNFATHER_", "JUNKFATHER_"))}
+                       if not key.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY_", "T3_", "T3CODE_",
+                                              "LANEFATHER_", "SPAWNFATHER_", "JUNKFATHER_"))}
         environment.update(SPAWNFATHER_STATE=str(root / "state"), SPAWNFATHER_CLAUDE_SESSIONS=str(root / "sessions"),
                            SPAWNFATHER_LANE_RECORDS=str(root / "no-lanes"),
                            SPAWNFATHER_SCRATCH_ROOTS=str(root / "scratch"), SPAWNFATHER_REPOS="",
+                           T3_WORKTREES_DIR="",
                            SPAWNFATHER_SLOTFATHER=str(root / "no-slotfather"),
                            SPAWNFATHER_AGENT_BROWSER=str(root / "no-agent-browser"),
                            SPAWNFATHER_AGENT_BROWSER_BIN="",

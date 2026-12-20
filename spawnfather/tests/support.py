@@ -34,7 +34,9 @@ from spawnfather import browser, cli, procs, settings  # noqa: E402
 from spawnfather.entry import Entry  # noqa: E402
 from spawnfather.state import Store  # noqa: E402
 
-AGENT_VARIABLES = ("CLAUDE", "CODEX", "LANEFATHER_", "SPAWNFATHER_", "JUNKFATHER_")
+AGENT_VARIABLES = (
+    "CLAUDE", "CODEX", "ANTIGRAVITY_", "T3_", "T3CODE_", "LANEFATHER_", "SPAWNFATHER_", "JUNKFATHER_",
+)
 FAKE_START = "Thu Nov 12 10:00:00 2026"
 _REAL_TABLE_READ = procs.Table.read
 _REAL_IDENTITIES = procs.identities
@@ -123,6 +125,7 @@ class Case(unittest.TestCase):
                     "SPAWNFATHER_SLOTFATHER": str(self.tmp / "no-slotfather"),
                     "SPAWNFATHER_AGENT_BROWSER": str(self.tmp / "no-agent-browser"),
                     "SPAWNFATHER_AGENT_BROWSER_BIN": "", "SPAWNFATHER_REPOS": "",
+                    "T3_WORKTREES_DIR": "",
                     "SPAWNFATHER_LANEFATHER_STATE": str(self.tmp / "no-lanefather"),
                     "SPAWNFATHER_LANE_RECORDS": str(self.tmp / "no-lanes")}
         self.env.update(isolated, PYTHONDONTWRITEBYTECODE="1")

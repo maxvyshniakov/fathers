@@ -34,7 +34,7 @@ import sys
 import time
 from typing import Any
 
-from fathers_common.worktrees import prune_worktree_admin_entries
+from fathers_common.worktrees import inspect_t3_multi_repo_thread, prune_worktree_admin_entries
 
 from . import browser as _browser
 from . import cpu as _cpu
@@ -258,10 +258,11 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
 
 
 def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str], lanes: _worktrees.Lanes,
-                           dry_run: bool) -> tuple[list[str], list[str]]:
+                           dry_run: bool, extra_roots: Sequence[Path] = ()) -> tuple[list[str], list[str]]:
     """Remove stale `.git/worktrees/<name>` admin entries only for unowned, unlocked, missing worktrees under
-    `main`'s managed agent worktree roots (`.claude/worktrees/`, `.codex/worktrees/`), never running repo-wide
-    `git worktree prune` so broken symlinks and external unlocked missing worktrees stay intact (fathers#286)."""
+    `main`'s managed agent worktree roots (`.claude/worktrees/`, `.codex/worktrees/`, and any `extra_roots` such as
+    the T3 worktrees root), never running repo-wide `git worktree prune` so broken symlinks and external unlocked
+    missing worktrees stay intact (fathers#286)."""
     if not common:
         return [], []
     real_main = os.path.realpath(main)
@@ -281,6 +282,10 @@ def _prune_stale_worktrees(main: str, common: str | None, owned: dict[str, str],
         resolved = _safe_resolved_root(os.path.join(real_main, *rel))
         if resolved is not None:
             managed_roots.append((resolved, is_claude))
+    for extra in extra_roots:
+        resolved = _safe_resolved_root(os.fsdecode(extra))
+        if resolved is not None and all(r != resolved for r, _ in managed_roots):
+            managed_roots.append((resolved, False))
     if not managed_roots:
         return [], []
 
@@ -390,6 +395,182 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | No
         found["pruned"] += pruned
         found["notes"] += prune_notes
     return found
+
+
+def gc_worktrees(store: Store, *, dry_run: bool = False, repos: Sequence[str] | None = None,
+                 t3_root_dir: str | None = None, idle: float = WORKTREE_IDLE,
+                 table: _procs.Table | None = None, cwds: dict[int, str] | None = None,
+                 now: float | None = None, grace: float | None = None) -> dict[str, Any]:
+    """Standalone GC of stale merged, clean, idle worktrees under `~/.t3/worktrees` (`$T3_WORKTREES_DIR` /
+    `--t3-root`) and `.claude/worktrees/` inside given/discovered repos. Works without Lanefather installed (when
+    Lanefather state is absent, proceeds cleanly; when present, respects active lanes) and preserves multi-repo T3
+    sibling unit safety."""
+    now = time.time() if now is None else now
+    grace = _settings.value("reap.grace", store.root) if grace is None else grace
+    resolved_t3_root = _worktrees.t3_root(t3_root_dir)
+    report: dict[str, Any] = {
+        "v": VERSION,
+        "at": now,
+        "dry_run": dry_run,
+        "t3_root": str(resolved_t3_root) if resolved_t3_root is not None else None,
+        "repos": [],
+        "removed": [],
+        "kept": [],
+        "pruned": [],
+        "notes": [],
+    }
+    try:
+        table = table or _procs.Table.read()
+    except _procs.ProcError as error:
+        report["notes"].append(f"process table cannot be read: {error}")
+        return report
+    if cwds is None:
+        cwds = _procs.working_dirs_or_none(os.getuid())
+    lanes = _worktrees.lane_worktrees()
+    if not lanes.known:
+        report["notes"].append(
+            "Lanefather's project registry cannot be read: no worktree under .claude/worktrees is removed"
+        )
+    owned = _resources.owned_keys(store)
+
+    explicit_repos = (
+        [os.path.realpath(os.path.expanduser(r)) for r in repos]
+        if repos
+        else _worktrees.repositories()
+    )
+    t3_pairs = _worktrees.discover_t3_worktrees(resolved_t3_root)
+    t3_root_real = os.path.realpath(os.fsdecode(resolved_t3_root)) if resolved_t3_root is not None else None
+
+    targets_by_repo: dict[str, set[str]] = {}
+    repo_order: list[str] = []
+
+    def _add_repo(repo_path: str) -> None:
+        if repo_path not in targets_by_repo:
+            targets_by_repo[repo_path] = set()
+            repo_order.append(repo_path)
+
+    for repo_path in explicit_repos:
+        _add_repo(repo_path)
+    for t3_main, t3_wt in t3_pairs:
+        _add_repo(t3_main)
+        targets_by_repo[t3_main].add(t3_wt)
+
+    actor = _events.tool("gc")
+    extra_prune_roots = (resolved_t3_root,) if resolved_t3_root is not None else ()
+    removed_thread_dirs: set[str] = set()
+
+    for repo_path in repo_order:
+        items = _worktrees.listing(repo_path)
+        if items is None:
+            report["notes"].append(f"{repo_path}: git cannot list its worktrees")
+            continue
+        main = str(items[0]["path"])
+        common = _worktrees.common_dir(main)
+        if main not in report["repos"]:
+            report["repos"].append(main)
+        claude_root = os.path.join(main, ".claude", "worktrees")
+        claude_prefix = claude_root.rstrip("/") + "/"
+        t3_prefix = (t3_root_real.rstrip("/") + "/") if t3_root_real else ""
+        wanted_paths = targets_by_repo.get(repo_path, set()) | targets_by_repo.get(main, set())
+
+        for item in items[1:]:
+            path = str(item["path"])
+            listed = str(item.get("listed") or path)
+            in_claude = path.startswith(claude_prefix) or listed.startswith(claude_prefix)
+            in_t3 = bool(t3_prefix) and (path.startswith(t3_prefix) or listed.startswith(t3_prefix))
+            if not (in_claude or in_t3 or path in wanted_paths):
+                continue
+            if item.get("prunable") or not os.path.isdir(path):
+                continue
+            if f"worktree:{path}" in owned:
+                report["kept"].append({
+                    "kind": "worktree", "id": path, "repo": main, "branch": item.get("branch"),
+                    "why": "owned by an active spawnfather entry",
+                })
+                continue
+            if path in lanes.paths:
+                report["kept"].append({
+                    "kind": "worktree", "id": path, "repo": main, "branch": item.get("branch"),
+                    "why": "a Lanefather lane that is not done names it",
+                })
+                continue
+            branch = item.get("branch")
+            resource: dict[str, Any] = {
+                "kind": "worktree", "id": path, "repo": main, "common": common, "branch": branch,
+            }
+            key = _resources.key(resource)
+            t3_thread = (
+                inspect_t3_multi_repo_thread(listed, t3_root=resolved_t3_root)
+                or (inspect_t3_multi_repo_thread(path, t3_root=resolved_t3_root) if listed != path else None)
+            )
+            why = _worktrees.refusal(
+                item, main, table, cwds, items, idle=idle, now=now, lanes=lanes, t3_root_dir=resolved_t3_root,
+            )
+            steps: list[list[str]] = []
+            if why is None:
+                try:
+                    steps = _worktrees.plan(
+                        resource, idle=idle, now=now, lanes=lanes, t3_root_dir=resolved_t3_root,
+                    )
+                except _resources.Refused as refused:
+                    why = str(refused).removeprefix("kept: ")
+            if why is not None:
+                report["kept"].append({
+                    **resource, "name": branch, "age": max(0.0, now - _worktrees.activity(path)),
+                    "key": key, "why": why,
+                })
+                continue
+            removed: dict[str, Any] = {
+                **resource, "size": _worktrees.size(path),
+                "delete_branch": branch if len(steps) > 1 else None,
+                "result": "would-remove" if dry_run else "removed",
+            }
+            if not dry_run:
+                outcome = _resources.stop(resource, grace, _resources.Snapshot(None).bound(resource), commands=steps)
+                done = outcome["result"] in _reap.STOPPED
+                subject = {
+                    "type": "resource", "id": key, "kind": "worktree",
+                    **({"label": str(branch)} if branch else {}),
+                }
+                _resources.stopped_event(store, subject, actor, "stale, clean, merged and idle", resource, outcome,
+                                         done)
+                if not done:
+                    report["kept"].append({
+                        **resource, "name": branch, "key": key,
+                        "why": str(outcome.get("error") or "remove failed"),
+                    })
+                    continue
+                if outcome.get("warning"):
+                    removed["warning"] = outcome["warning"]
+                if t3_thread is not None:
+                    removed_thread_dirs.add(t3_thread.thread_dir)
+            report["removed"].append(removed)
+
+        pruned, prune_notes = _prune_stale_worktrees(
+            main, common, owned, lanes, dry_run, extra_roots=extra_prune_roots,
+        )
+        report["pruned"] += pruned
+        report["notes"] += prune_notes
+
+    if not dry_run:
+        for thread_dir in sorted(removed_thread_dirs):
+            with contextlib.suppress(OSError):
+                os.rmdir(thread_dir)
+
+    return report
+
+
+def gc_text(report: dict[str, Any]) -> str:
+    dry_run = bool(report.get("dry_run"))
+    lines = worktrees_text(report, dry_run)
+    for item in map(as_dict, as_list(report.get("kept"))):
+        lines.append(f"kept worktree {item.get('id')}: {item.get('why')}")
+    lines.append(
+        f"{len(as_list(report.get('removed')))} {'would remove' if dry_run else 'removed'}, "
+        f"{len(as_list(report.get('kept')))} kept, {len(as_list(report.get('pruned')))} pruned"
+        + (" (dry run)" if dry_run else "")
+    )
+    return "\n".join(lines)
 
 
 def cpu_report(table: _procs.Table, cwds: dict[int, str],
@@ -649,6 +830,9 @@ def plist(command: list[str], interval: int, directory: Path) -> str:
     t3_home = os.environ.get("T3_HOME")
     if t3_home:
         environment["T3_HOME"] = os.path.abspath(os.path.expanduser(t3_home))
+    t3_worktrees = os.environ.get("T3_WORKTREES_DIR")
+    if t3_worktrees:
+        environment["T3_WORKTREES_DIR"] = os.path.abspath(os.path.expanduser(t3_worktrees))
     data = {"Label": LABEL, "ProgramArguments": command, "StartInterval": interval, "RunAtLoad": True,
             "ProcessType": "Background", "LowPriorityIO": True, "Nice": 10, "EnvironmentVariables": environment,
             "StandardOutPath": str(directory / "sweep.out"), "StandardErrorPath": str(directory / "sweep.out")}

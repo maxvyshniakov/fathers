@@ -67,6 +67,7 @@ from fathers_common.worktrees import (
     nested_repository,
     parse_worktree_porcelain_z,
     t3_thread_sibling_refusal,
+    t3_worktrees_root,
     worktree_activity,
 )
 
@@ -432,7 +433,8 @@ def keep_file(path: str) -> str | None:
 
 def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds: Mapping[int, str] | None,
             entries: Sequence[Mapping[str, Any]], idle: float | None = None, now: float | None = None,
-            lanes: Lanes | None = None, exclude: Sequence[int] = (), evidence: Evidence = NONE) -> str | None:
+            lanes: Lanes | None = None, exclude: Sequence[int] = (), evidence: Evidence = NONE,
+            t3_root_dir: str | os.PathLike[str] | None = None) -> str | None:
     """Why this worktree (a `listing` item) must be kept, or None when it may be removed. `idle`: the sweep's
     unowned worktrees must also be idle that long; `lanes`: worktrees of live Lanefather lanes; `exclude`: processes
     that do not count as using it; `evidence`: the requester's bases, disposable patterns and override. The cheap
@@ -509,9 +511,10 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
         return None
 
     listed = str(item.get("listed") or path)
-    t3_thread = inspect_t3_multi_repo_thread(listed)
+    effective_t3_root = _effective_t3_root(t3_root_dir)
+    t3_thread = inspect_t3_multi_repo_thread(listed, t3_root=effective_t3_root)
     if t3_thread is None and listed != path:
-        t3_thread = inspect_t3_multi_repo_thread(path)
+        t3_thread = inspect_t3_multi_repo_thread(path, t3_root=effective_t3_root)
 
     def t3_siblings() -> str | None:
         if t3_thread is None:
@@ -609,7 +612,8 @@ def branch_tip(repo: str, branch: str | None, entries: Sequence[Mapping[str, Any
 
 
 def plan(resource: Mapping[str, Any], idle: float | None = None, now: float | None = None,
-         lanes: Lanes | None = None, exclude: Sequence[int] = (), evidence: Evidence = NONE) -> list[list[str]]:
+         lanes: Lanes | None = None, exclude: Sequence[int] = (), evidence: Evidence = NONE,
+         t3_root_dir: str | os.PathLike[str] | None = None) -> list[list[str]]:
     """The one guarded removal of a worktree, for an owned entry's stop (resources.Worktree), the sweep's unowned
     ones and a requester's one-shot removal (`reap --worktree`) alike: everything read again now (the git listing,
     the repository's identity, the process table, the working directories), then the steps to run; Refused, saying
@@ -625,7 +629,7 @@ def plan(resource: Mapping[str, Any], idle: float | None = None, now: float | No
     if recorded and common_dir(repo) != recorded:
         raise Refused(f"its repository is not the one recorded ({recorded}); nothing was removed")
     why = refusal(item, repo, _procs.read_or_none(), _procs.working_dirs_or_none(os.getuid()), items, idle, now,
-                  lanes, exclude, evidence)
+                  lanes, exclude, evidence, t3_root_dir=t3_root_dir)
     if why:
         raise Refused(f"kept: {why}")
     steps: list[list[str]] = []
@@ -650,6 +654,80 @@ def size(path: str) -> int | None:
     ran = run(["du", "-sk", path], timeout=RESOURCE_TIMEOUT)
     words = ran.out.split()
     return int(words[0]) * 1024 if ran.code == 0 and words and words[0].isdigit() else None
+
+
+def t3_root(override: str | os.PathLike[str] | None = None) -> Path | None:
+    """T3 Code's worktrees root: explicit `override`, else `$T3_WORKTREES_DIR` (empty disables), else
+    `$T3_HOME/worktrees` or `~/.t3/worktrees`."""
+    if override is not None:
+        raw = os.fsdecode(override).strip()
+        return Path(raw).expanduser() if raw else None
+    if "T3_WORKTREES_DIR" in os.environ:
+        raw = os.environ["T3_WORKTREES_DIR"].strip()
+        return Path(raw).expanduser() if raw else None
+    return t3_worktrees_root()
+
+
+def _effective_t3_root(override: str | os.PathLike[str] | None = None) -> Path | None:
+    """T3 root passed to `inspect_t3_multi_repo_thread` (falls back to `t3_worktrees_root()` even if scanning is
+    disabled via empty `T3_WORKTREES_DIR`, so multi-repo sibling safety still holds)."""
+    if override is not None:
+        raw = os.fsdecode(override).strip()
+        if raw:
+            return Path(raw).expanduser()
+    env_dir = os.environ.get("T3_WORKTREES_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return None
+
+
+def discover_t3_worktrees(root: Path | None) -> list[tuple[str, str]]:
+    """Discover linked Git worktrees under a T3 worktrees root (`<root>/<project>/<wt>` and multi-repo
+    `<root>/<project>/t3-<id>/<repo>`), returning sorted `(main_repo_path, worktree_realpath)` pairs."""
+    if root is None or root.is_symlink() or not root.is_dir():
+        return []
+    candidates: list[str] = []
+
+    def _is_worktree_dir(path: Path) -> bool:
+        git_marker = path / ".git"
+        return not git_marker.is_symlink() and git_marker.is_file()
+
+    try:
+        projects = sorted(root.iterdir())
+    except OSError:
+        return []
+    for project_dir in projects:
+        if project_dir.is_symlink() or not project_dir.is_dir():
+            continue
+        try:
+            entries = sorted(project_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if _is_worktree_dir(entry):
+                candidates.append(os.path.realpath(entry))
+            elif entry.name.startswith("t3-") and entry.name != "t3-":
+                try:
+                    siblings = sorted(entry.iterdir())
+                except OSError:
+                    continue
+                for sibling in siblings:
+                    if not sibling.is_symlink() and sibling.is_dir() and _is_worktree_dir(sibling):
+                        candidates.append(os.path.realpath(sibling))
+    found: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for wt_path in candidates:
+        items = listing(wt_path)
+        if not items:
+            continue
+        main = str(items[0]["path"])
+        pair = (main, wt_path)
+        if pair not in seen:
+            seen.add(pair)
+            found.append(pair)
+    return sorted(found)
 
 
 def repositories() -> list[str]:

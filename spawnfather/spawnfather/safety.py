@@ -22,9 +22,58 @@ from .state import Store, as_dict, as_list, read_json
 
 CLAUDE = _agents.CLAUDE
 CODEX = _agents.CODEX
+ANTIGRAVITY = re.compile(
+    r"(^|/)(antigravity(?:-[\w-]+)?|agy|language_server_(?:macos|linux)(?:_[\w-]+)?)$"
+    r"|/Antigravity\.app/Contents/",
+    re.IGNORECASE,
+)
+T3 = re.compile(
+    r"(^|/)(t3-code|t3code|t3-acp|acp-mcp)$|/T3[ -]Code\.app/Contents/",
+    re.IGNORECASE,
+)
+_APP_BUNDLE = re.compile(r"(/(?:[^ ]| (?![-/]))*?\.app/Contents/\S*)")
+_INTERPRETER = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|Python|node|bun|deno)$")
 
 
 AGENT_LOCK = re.compile(r"^claude agent\b.*\(pid (\d+)\)")
+
+
+def _cmd_targets(cmd: str) -> tuple[str, ...]:
+    """Executable (and script arg when run via an interpreter) of `cmd`."""
+    stripped = cmd.strip()
+    if not stripped:
+        return ()
+    matched = _APP_BUNDLE.match(stripped)
+    if matched:
+        exe, rest = matched[1], stripped[matched.end():].split()
+    else:
+        words = stripped.split()
+        exe, rest = words[0], words[1:]
+    if os.path.basename(exe) == "env":
+        idx = 0
+        while idx < len(rest):
+            word = rest[idx]
+            if word == "--":
+                idx += 1
+                break
+            if word in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                idx += 2
+                continue
+            if word.startswith("-") or ("=" in word and not word.startswith("=")):
+                idx += 1
+                continue
+            break
+        if idx < len(rest):
+            return _cmd_targets(" ".join(rest[idx:]))
+        return (exe,)
+    if _INTERPRETER.match(os.path.basename(exe)):
+        for word in rest:
+            if word == "--":
+                continue
+            if word.startswith("-"):
+                continue
+            return (exe, word)
+    return (exe,)
 
 
 def agent_lock_pid(lock: str) -> int | None:
@@ -43,9 +92,19 @@ def codex(cmd: str) -> bool:
     return _agents.is_codex(cmd)
 
 
+def antigravity(cmd: str) -> bool:
+    """An Antigravity session's process, by its command."""
+    return any(ANTIGRAVITY.search(target) for target in _cmd_targets(cmd))
+
+
+def t3(cmd: str) -> bool:
+    """A T3 Code session's process, by its command."""
+    return any(T3.search(target) for target in _cmd_targets(cmd))
+
+
 def agent(proc: _procs.Proc) -> bool:
-    """An agent session's process (Claude Code or Codex)."""
-    return _agents.is_agent(proc.cmd)
+    """An agent session's process (Claude Code, Codex, Antigravity or T3 Code)."""
+    return _agents.is_agent(proc.cmd) or antigravity(proc.cmd) or t3(proc.cmd)
 
 
 def protected(table: _procs.Table) -> set[int]:

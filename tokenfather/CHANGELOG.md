@@ -7,6 +7,11 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Added
 
+- Standalone attribution without Lanefather: when `~/.local/state/lanefather` is absent or has no matching lane,
+  `LaneIndex` now attributes sessions using T3 worktree thread IDs (`~/.t3/worktrees/<project>/t3-<id>/<repo>` or
+  `<project>/<wt>`), `.claude/worktrees/<name>` / `.codex/worktrees/<name>` paths, live Git repository name + branch
+  (read directly from `.git/HEAD` with zero subprocesses), or workspace directory name, while keeping full backward
+  compatibility with existing Lanefather state files and rollup/report JSON schemas.
 - `tokenfather` title-based task-role inference now recognizes explicit `research:` / `researcher:` task titles as the
   canonical `research` role.
 
