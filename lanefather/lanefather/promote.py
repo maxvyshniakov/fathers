@@ -592,7 +592,11 @@ def step_batch_gate(run: PromoteRun) -> None:
 def step_review_refusals(run: PromoteRun) -> None:
     prog = run.store.prog
     report = review_gate.gate_report(run.store, run.cwd, run.common, run.sha)
-    refusals = [e["text"] for e in report["unfinished"]] + [e["text"] for e in report["blocking"]]
+    refusals = (
+        [e["text"] for e in report["unfinished"]]
+        + [e["text"] for e in report["blocking"]]
+        + [e["text"] for e in report["unknown"]]
+    )
     if refusals and not run.force_reason:
         started_any = False
         if not review.review_start_manual(run.store.project):

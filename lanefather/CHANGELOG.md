@@ -8,6 +8,17 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- Structured review finding telemetry (`missed_by`, `fix_layer`, and `package` for `owned-pkg`/`third-party` findings)
+  is now parsed and preserved by `reviewer._parse_findings`, and `lanefather stats` aggregates `overall_reviews`,
+  `overall_findings`, `by_category`, `by_missed_by`, and `by_fix_layer` across finished lane, delta, and `--overall`
+  reviews.
+- `lanefather promote` and `lanefather findings` now gate non-lane changes (standalone and mixed lane + direct batches)
+  outside exempt documentation and tiny housekeeping edits (`<= 3` files, `<= 30` lines, `0` binary files, non-steering,
+  non-oracle, non-`double`, non-explicit-`full`) unless covered by a full-diff `--overall` review whose trailing commits
+  are verified `fixed:` commits that advance past the reviewed tip with a changed tree. Unknown merges also hold
+  `promote` unless covered by a full-diff `--overall` review, and narrower `dev..sha` overall reviews no longer shadow
+  `promote --ship`'s wider `origin/main..sha` overall review.
+
 - `lanefather gc` now collects long-idle (≥ 7 days) merged `integrate/*` worktrees via
   `spawnfather reap --worktree --keep-branch --allow-integration` while keeping the `integrate/*` branch ref intact
   (fathers#312). Eligible only when `HEAD` is in `origin/<promoted>`, clean, unlocked, free of `.keep`, `_own_work` is

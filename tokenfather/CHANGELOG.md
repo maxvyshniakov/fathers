@@ -7,6 +7,9 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Added
 
+- `tokenfather` title-based task-role inference now recognizes explicit `research:` / `researcher:` task titles as the
+  canonical `research` role.
+
 - `tokenfather report` parses canonical `Role: <role>` headers from the first user message into `by_role` (falling
   back to `main`/`subagent`) with per-role `output_tokens`, `sessions`, and `by_model_effort` breakdowns, adds
   `turn_patterns` waste detectors (`truncation_spill_reads`, `same_path_rewrites`,

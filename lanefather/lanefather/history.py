@@ -1066,9 +1066,12 @@ def _review_stats(
             if finished is None or finished < cutoff:
                 continue
         unreadable_answers += _count_unreadable_findings(rev.findings)
+        all_findings = list(rev.findings)
         if rev.delta_raw is not None and rev.delta_raw.get("status") == "finished":
-            unreadable_answers += _count_unreadable_findings(review_record.extract_findings(rev.delta_raw))
-        for finding in rev.findings:
+            delta_findings = review_record.extract_findings(rev.delta_raw)
+            unreadable_answers += _count_unreadable_findings(delta_findings)
+            all_findings.extend(delta_findings)
+        for finding in all_findings:
             cat = _as_str(finding.get("category"))
             if cat:
                 by_category[cat] = by_category.get(cat, 0) + 1
@@ -1080,7 +1083,7 @@ def _review_stats(
                 by_fix_layer[layer] = by_fix_layer.get(layer, 0) + 1
         if is_overall:
             overall_reviews += 1
-            overall_findings += len(rev.findings)
+            overall_findings += len(all_findings)
             continue
         reviewed_lanes += 1
         for key, count in review_record.mark_counts(rev.findings).items():
@@ -1471,9 +1474,12 @@ def command(args: Any, store: state.Store) -> int:
     else:
         print(f"  no finished lane reviews; gate: {gate['held']} held, {gate['overridden']} overridden")
     for label, key in (("missed_by", "by_missed_by"), ("fix_layer", "by_fix_layer"), ("category", "by_category")):
-        counts_map = rev.get(key) or {}
+        raw_counts: Any = rev.get(key)
+        counts_map: dict[str, int] = cast(dict[str, int], raw_counts) if isinstance(raw_counts, dict) else {}
         if counts_map:
-            ranked = ", ".join(f"{k} {v}" for k, v in sorted(counts_map.items(), key=lambda kv: (-kv[1], kv[0])))
+            ranked = ", ".join(
+                f"{k} {v}" for k, v in sorted(counts_map.items(), key=lambda kv: (-kv[1], kv[0]))
+            )
             print(f"  {label}: {ranked}")
 
     if report["reviewers"]:

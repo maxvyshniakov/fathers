@@ -2216,6 +2216,13 @@ def start_overall_review(store: state.Store, cwd: str, sha: str, base: str) -> s
     prog = store.prog
     label = ship_review_label(sha)
     rev = review_record.ReviewRecord.load(store, label)
+    if rev.exists and rev.raw:
+        existing_base = str(rev.raw.get("base") or "")
+        if existing_base and base and not git_ok(cwd, "merge-base", "--is-ancestor", existing_base, base):
+            # A narrower `dev..sha` overall review already occupies `ship-<sha[:12]>`; keep it intact and
+            # track the wider `origin/main..sha` ship review under a range-qualified label.
+            label = f"ship-{sha[:12]}-since-{base[:8]}"
+            rev = review_record.ReviewRecord.load(store, label)
     verdict = rev.verdict
     if isinstance(verdict, (review_record.Unmarked, review_record.Complete)):
         return (

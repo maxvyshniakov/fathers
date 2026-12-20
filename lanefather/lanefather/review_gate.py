@@ -1,6 +1,7 @@
 """The review gate (fathers#109, #74, #252): `gate_report`, `review_refusals`, `covering_batch_review`, `findings`."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import os
 from typing import Any, cast
@@ -224,8 +225,8 @@ def _overall_covers_non_lane(
     """Whether an `--overall` review of `raw_base..raw_tip` covers non-lane commits `base..sha`.
 
     Covers `base..sha` when `raw_base` is at or before `base`, `raw_tip` is an ancestor of `sha`, and either
-    `raw_tip` matches `sha` (commit or tree) or every commit after `raw_tip` up to `sha` is accounted for by
-    `fixed:<commit>` marks on that review.
+    `raw_tip` matches `sha` (commit or tree) or every trailing commit in `raw_tip..sha` is directly named by a
+    `fixed:<commit>` mark on that review that strictly advances past `raw_tip` and lies in `sha`.
     """
     if not raw_tip or not raw_base:
         return False
@@ -235,35 +236,44 @@ def _overall_covers_non_lane(
         return False
     if raw_tip == sha:
         return True
-    if git(cwd, "rev-parse", f"{raw_tip}^{{tree}}", check=False) == git(cwd, "rev-parse", f"{sha}^{{tree}}", check=False):
+    raw_tip_tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{raw_tip}^{{tree}}", check=False)
+    sha_tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}", check=False)
+    if raw_tip_tree and raw_tip_tree == sha_tree:
         return True
     fix_commits: set[str] = set()
     for finding in rev.findings:
-        raw_mark = finding.get("mark")
-        if not isinstance(raw_mark, dict) or raw_mark.get("kind") != "fixed":
+        raw_mark: Any = finding.get("mark")
+        if not isinstance(raw_mark, dict):
             continue
-        raw_merge = raw_mark.get("merge")
+        mark_dict = cast(dict[str, Any], raw_mark)
+        if mark_dict.get("kind") != "fixed":
+            continue
+        raw_merge: Any = mark_dict.get("merge")
         if isinstance(raw_merge, str) and raw_merge:
             resolved = git(cwd, "rev-parse", "--verify", "--quiet", f"{raw_merge}^{{commit}}", check=False)
-            if resolved:
+            if (
+                resolved
+                and resolved != raw_tip
+                and git_ok(cwd, "merge-base", "--is-ancestor", raw_tip, resolved)
+                and git_ok(cwd, "merge-base", "--is-ancestor", resolved, sha)
+            ):
                 fix_commits.add(resolved)
     if not fix_commits:
         return False
     trailing = git(cwd, "rev-list", f"{raw_tip}..{sha}", check=False).split()
-    return bool(trailing) and all(
-        any(git_ok(cwd, "merge-base", "--is-ancestor", commit, fix_sha) for fix_sha in fix_commits)
-        for commit in trailing
-    )
+    return bool(trailing) and all(commit in fix_commits for commit in trailing)
 
 
-def _find_covering_overall(
+def _find_covering_overalls(
     store: state.Store, cwd: str, base: str, sha: str
-) -> tuple[review_record.ReviewRecord, str] | None:
-    """Best `--overall` review covering non-lane commits `base..sha`, if any."""
+) -> list[tuple[review_record.ReviewRecord, str]]:
+    """All full-diff `--overall` reviews covering non-lane commits `base..sha`, newest first."""
     candidates: list[tuple[review_record.ReviewRecord, str]] = []
     for rev in review_record.ReviewRecord.all(store):
         raw = rev.raw
         if not raw or raw.get("kind") != "overall" or rev.is_recovered:
+            continue
+        if raw.get("paths") or raw.get("area"):
             continue
         raw_tip = raw.get("tip") if isinstance(raw.get("tip"), str) else raw.get("sha")
         raw_base = raw.get("base")
@@ -271,10 +281,35 @@ def _find_covering_overall(
             continue
         if _overall_covers_non_lane(cwd, base, sha, rev, raw_base, raw_tip):
             candidates.append((rev, raw_tip))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (_batch_verdict_rank(item[0].verdict), _batch_timestamp(item[0])), reverse=True)
-    return candidates[0]
+    candidates.sort(key=lambda item: (_batch_timestamp(item[0]), _batch_verdict_rank(item[0].verdict)), reverse=True)
+    return candidates
+
+
+def _commits_diff_stats(cwd: str, commits: Sequence[str]) -> review_class.DiffStats:
+    """Aggregate diff stats across a list of standalone non-lane commits (each diffed against its first parent)."""
+    paths_seen: dict[str, None] = {}
+    lines = 0
+    binary_files = 0
+    for commit in commits:
+        parent = git(cwd, "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
+        if not parent:
+            continue
+        part = review_class.diff_stats(cwd, parent, commit)
+        for p in part.paths:
+            paths_seen[p] = None
+        lines += part.lines
+        binary_files += part.binary_files
+    all_paths = tuple(paths_seen.keys())
+    return review_class.DiffStats(paths=all_paths, files=len(all_paths), lines=lines, binary_files=binary_files)
+
+
+def _is_sync_merge(cwd: str, commit: str, base: str) -> bool:
+    """Whether `commit` is a merge whose non-first parents are all already in `base` (e.g. `git merge origin/dev`)."""
+    line = git(cwd, "rev-list", "--parents", "-n", "1", commit, check=False)
+    parts = line.split()
+    if len(parts) < 3:
+        return False
+    return all(git_ok(cwd, "merge-base", "--is-ancestor", parent, base) for parent in parts[2:])
 
 
 def gate_report(store: state.Store, cwd: str, common: str, sha: str,
@@ -296,6 +331,8 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
     batches = _batch_coverages(store, cwd, sha)
     reported_batches: set[str] = set()
     known = 0
+    known_merges: set[str] = set()
+    known_lane_fix_commits: set[str] = set()
     for record in store.lanes():
         raw_landed: Any = record.get("landed")
         landed_info = cast(dict[str, Any], raw_landed) if isinstance(raw_landed, dict) else {}
@@ -308,6 +345,7 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
         if base and git_ok(cwd, "merge-base", "--is-ancestor", merge, base):
             continue
         known += 1
+        known_merges.add(merge)
         if shipped and git_ok(cwd, "merge-base", "--is-ancestor", merge, shipped):
             continue
         lane_id = str(record["id"])
@@ -387,13 +425,21 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
                             fix_merge = raw_fix_merge if isinstance(raw_fix_merge, str) else ""
                             if not mark:
                                 report["blocking" if held else "reported"].append(entry)
-                            elif mark.get("kind") == "fixed" and (
-                                not fix_merge or not git_ok(cwd, "merge-base", "--is-ancestor", fix_merge, sha)
-                            ):
-                                report["blocking" if held else "reported"].append(dict(entry, text=(
-                                    f"batch review {b_rev.label}: finding #{finding.get('n')} "
-                                    f"is marked fixed by {fix_merge[:10]}, which is not in {sha[:10]}"
-                                )))
+                            elif mark.get("kind") == "fixed":
+                                resolved_fix = (
+                                    git(cwd, "rev-parse", "--verify", "--quiet", f"{fix_merge}^{{commit}}", check=False)
+                                    if fix_merge
+                                    else ""
+                                )
+                                if not resolved_fix or not git_ok(
+                                    cwd, "merge-base", "--is-ancestor", resolved_fix, sha
+                                ):
+                                    report["blocking" if held else "reported"].append(dict(entry, text=(
+                                        f"batch review {b_rev.label}: finding #{finding.get('n')} "
+                                        f"is marked fixed by {fix_merge[:10]}, which is not in {sha[:10]}"
+                                    )))
+                                else:
+                                    known_lane_fix_commits.add(resolved_fix)
                 continue
         if isinstance(
             verdict,
@@ -433,82 +479,178 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
             fix_merge = raw_fix_merge if isinstance(raw_fix_merge, str) else ""
             if not mark:
                 report["blocking" if held else "reported"].append(entry)
-            elif mark.get("kind") == "fixed" and (
-                not fix_merge or not git_ok(cwd, "merge-base", "--is-ancestor", fix_merge, sha)
-            ):
-                report["blocking" if held else "reported"].append(dict(entry, text=(
-                    f"lane {record['id']} ({ticket_ref}): finding #{finding.get('n')} "
-                    f"is marked fixed by {fix_merge[:10]}, which is not in {sha[:10]}")))
+            elif mark.get("kind") == "fixed":
+                resolved_fix = (
+                    git(cwd, "rev-parse", "--verify", "--quiet", f"{fix_merge}^{{commit}}", check=False)
+                    if fix_merge
+                    else ""
+                )
+                if not resolved_fix or not git_ok(cwd, "merge-base", "--is-ancestor", resolved_fix, sha):
+                    report["blocking" if held else "reported"].append(dict(entry, text=(
+                        f"lane {record['id']} ({ticket_ref}): finding #{finding.get('n')} "
+                        f"is marked fixed by {fix_merge[:10]}, which is not in {sha[:10]}")))
+                else:
+                    known_lane_fix_commits.add(resolved_fix)
+    effective_base = base
+    if (
+        shipped
+        and base
+        and git_ok(cwd, "merge-base", "--is-ancestor", base, shipped)
+        and git_ok(cwd, "merge-base", "--is-ancestor", shipped, sha)
+    ):
+        effective_base = shipped
     if not known:
         merges = git(cwd, "rev-list", "--merges", f"{base}..{sha}" if base else sha, check=False).split()
         report["unknown"] = [{"merge": m, "text": f"merge {m[:10]}: no lane state here knows it; run where the lanes' "
                                                   "state lives"} for m in merges[:20]]
-        if not merges and base and base != sha and not git_ok(cwd, "merge-base", "--is-ancestor", sha, base) and not (
-            shipped and git_ok(cwd, "merge-base", "--is-ancestor", sha, shipped)
-        ):
-            covering = _find_covering_overall(store, cwd, base, sha)
-            if covering is not None:
-                o_rev, o_tip = covering
-                o_verdict = o_rev.verdict
-                _, o_words = o_rev.summary(prog=store.prog)
-                if isinstance(
-                    o_verdict,
-                    (review_record.Absent, review_record.Running, review_record.Died, review_record.Failed,
-                     review_record.PartialPanel, review_record.PartialEvidence),
-                ):
+    if (
+        effective_base
+        and effective_base != sha
+        and not git_ok(cwd, "merge-base", "--is-ancestor", sha, effective_base)
+        and not (shipped and git_ok(cwd, "merge-base", "--is-ancestor", sha, shipped))
+    ):
+        accounted = known_merges | known_lane_fix_commits
+        first_parents = git(cwd, "rev-list", "--first-parent", f"{effective_base}..{sha}", check=False).split()
+        uncovered = [
+            commit
+            for commit in first_parents
+            if commit not in accounted and not _is_sync_merge(cwd, commit, effective_base)
+        ]
+        if uncovered:
+            cover_base = (
+                effective_base
+                if not known
+                else (git(cwd, "rev-parse", "--verify", "--quiet", f"{uncovered[-1]}^", check=False) or effective_base)
+            )
+            stats = (
+                review_class.diff_stats(cwd, effective_base, sha)
+                if not known
+                else _commits_diff_stats(cwd, uncovered)
+            )
+            req = review_class.required_class(
+                stats.paths,
+                lines=stats.lines,
+                files=stats.files,
+                binary_files=stats.binary_files,
+                project=store.project,
+                root=cwd,
+            )
+            coverings = _find_covering_overalls(store, cwd, cover_base, sha)
+            if coverings:
+                report["unknown"] = []
+                finished_coverings = [
+                    (o_rev, o_tip)
+                    for o_rev, o_tip in coverings
+                    if isinstance(
+                        o_rev.verdict,
+                        (review_record.Complete, review_record.Unmarked, review_record.PartialPanel,
+                         review_record.PartialEvidence),
+                    )
+                ]
+                if not finished_coverings:
+                    o_rev, _ = coverings[0]
+                    _, o_words = o_rev.summary(prog=store.prog)
                     report["unfinished"].append({
                         "lane": None, "ticket": None, "batch": o_rev.label,
                         "text": f"overall review {o_rev.label}: {o_words}",
                     })
                 else:
-                    for finding in o_rev.findings:
-                        raw_mark = finding.get("mark")
-                        mark = cast(dict[str, Any], raw_mark) if isinstance(raw_mark, dict) else {}
-                        sev = finding.get("severity") if isinstance(finding.get("severity"), str) else "P2"
-                        title = finding.get("title") if isinstance(finding.get("title"), str) else ""
-                        entry = {
-                            "lane": None, "ticket": None, "batch": o_rev.label,
-                            "n": finding.get("n"), "severity": sev,
-                            "title": title, "file": finding.get("file"),
-                            "line": finding.get("line"),
-                            "text": _batch_finding_line(o_rev.label, o_tip, finding, prog=store.prog),
-                        }
-                        held = review_class.blocks_gate(sev, blocks)
-                        raw_fix_merge = mark.get("merge")
-                        fix_merge = raw_fix_merge if isinstance(raw_fix_merge, str) else ""
-                        if not mark:
-                            report["blocking" if held else "reported"].append(entry)
-                        elif mark.get("kind") == "fixed" and (
-                            not fix_merge or not git_ok(cwd, "merge-base", "--is-ancestor", fix_merge, sha)
-                        ):
-                            report["blocking" if held else "reported"].append(dict(entry, text=(
-                                f"overall review {o_rev.label}: finding #{finding.get('n')} "
-                                f"is marked fixed by {fix_merge[:10]}, which is not in {sha[:10]}"
-                            )))
-            else:
-                stats = review_class.diff_stats(cwd, base, sha)
-                req = review_class.required_class(
-                    stats.paths,
-                    lines=stats.lines,
-                    files=stats.files,
-                    binary_files=stats.binary_files,
-                    project=store.project,
-                    root=cwd,
+                    if req.min_class == "double":
+                        double_problems = [
+                            review_class.double_review_problem(o_rev.raw, label=o_rev.label, prog=store.prog)
+                            for o_rev, _ in finished_coverings
+                        ]
+                        if all(err is not None for err in double_problems) and double_problems[0] is not None:
+                            report["unfinished"].append({
+                                "lane": None, "ticket": None, "batch": finished_coverings[0][0].label,
+                                "text": f"overall review {finished_coverings[0][0].label}: {double_problems[0]}",
+                            })
+                    sha_tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}", check=False)
+                    for o_rev, o_tip in finished_coverings:
+                        o_verdict = o_rev.verdict
+                        _, o_words = o_rev.summary(prog=store.prog)
+                        if isinstance(o_verdict, (review_record.PartialPanel, review_record.PartialEvidence)):
+                            report["unfinished"].append({
+                                "lane": None, "ticket": None, "batch": o_rev.label,
+                                "text": f"overall review {o_rev.label}: {o_words}",
+                            })
+                            if isinstance(o_verdict, review_record.PartialEvidence):
+                                continue
+                        o_tip_tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{o_tip}^{{tree}}", check=False)
+                        for finding in o_rev.findings:
+                            raw_mark = finding.get("mark")
+                            mark = cast(dict[str, Any], raw_mark) if isinstance(raw_mark, dict) else {}
+                            sev = finding.get("severity") if isinstance(finding.get("severity"), str) else "P2"
+                            title = finding.get("title") if isinstance(finding.get("title"), str) else ""
+                            entry = {
+                                "lane": None, "ticket": None, "batch": o_rev.label,
+                                "n": finding.get("n"), "severity": sev,
+                                "title": title, "file": finding.get("file"),
+                                "line": finding.get("line"),
+                                "text": _batch_finding_line(o_rev.label, o_tip, finding, prog=store.prog),
+                            }
+                            held = review_class.blocks_gate(sev, blocks)
+                            raw_fix_merge = mark.get("merge")
+                            fix_merge = raw_fix_merge if isinstance(raw_fix_merge, str) else ""
+                            if not mark:
+                                report["blocking" if held else "reported"].append(entry)
+                            elif mark.get("kind") == "fixed":
+                                resolved_fix = (
+                                    git(cwd, "rev-parse", "--verify", "--quiet", f"{fix_merge}^{{commit}}", check=False)
+                                    if fix_merge
+                                    else ""
+                                )
+                                if not resolved_fix or not git_ok(
+                                    cwd, "merge-base", "--is-ancestor", resolved_fix, sha
+                                ):
+                                    report["blocking" if held else "reported"].append(dict(entry, text=(
+                                        f"overall review {o_rev.label}: finding #{finding.get('n')} "
+                                        f"is marked fixed by {fix_merge[:10]}, which is not in {sha[:10]}"
+                                    )))
+                                else:
+                                    fix_tree = git(
+                                        cwd, "rev-parse", "--verify", "--quiet", f"{resolved_fix}^{{tree}}", check=False
+                                    )
+                                    advances = (
+                                        resolved_fix != o_tip
+                                        and git_ok(cwd, "merge-base", "--is-ancestor", o_tip, resolved_fix)
+                                    )
+                                    changed_tree = (
+                                        bool(fix_tree)
+                                        and bool(o_tip_tree)
+                                        and bool(sha_tree)
+                                        and o_tip_tree not in {fix_tree, sha_tree}
+                                    )
+                                    if not advances or not changed_tree:
+                                        report["blocking" if held else "reported"].append(dict(entry, text=(
+                                            f"overall review {o_rev.label}: finding #{finding.get('n')} "
+                                            f"is marked fixed by {fix_merge[:10]}, which does not advance past "
+                                            f"reviewed tip {o_tip[:10]} with a changed tree"
+                                        )))
+            elif not report["unknown"]:
+                explicit_full_hit = any(
+                    any(
+                        review_class.path_matches_glob(g, p, root=cwd, project=store.project)
+                        for g in store.project.review_classes.full
+                    )
+                    for p in stats.paths
                 )
                 tiny_housekeeping = (
                     stats.files <= DIRECT_EXEMPT_MAX_FILES
                     and stats.lines <= DIRECT_EXEMPT_MAX_LINES
+                    and stats.binary_files == 0
                     and not req.steering_touched
                     and not req.oracle_touched
+                    and not explicit_full_hit
                     and req.min_class != "double"
                 )
                 if req.min_class != "none" and not tiny_housekeeping:
                     report["unfinished"].append({
                         "lane": None, "ticket": None,
                         "text": (
-                            f"unreviewed non-lane change {base[:10]}..{sha[:10]} "
+                            f"unreviewed non-lane change {cover_base[:10]}..{sha[:10]} "
                             f"({stats.files} file(s), {stats.lines} line(s); {req.reason}): "
-                            f"record a review with `{store.prog} review --overall {sha[:10]} --since {base[:10]} "
+                            f"record a review with `{store.prog} review --overall {sha[:10]} --since {cover_base[:10]} "
                             "--record <file> --reviewer <alias>`"
                         ),
                     })
@@ -516,10 +658,14 @@ def gate_report(store: state.Store, cwd: str, common: str, sha: str,
 
 
 def review_refusals(store: state.Store, cwd: str, common: str, sha: str) -> list[str]:
-    """What holds the move of dev: each lane whose review is unfinished, and each blocking finding with its mark
-    commands (fathers#109)."""
+    """What holds the move of dev: each lane whose review is unfinished, each blocking finding with its mark
+    commands, and any unknown merge not covered by an overall review (fathers#109)."""
     report = gate_report(store, cwd, common, sha)
-    return [e["text"] for e in report["unfinished"]] + [e["text"] for e in report["blocking"]]
+    return (
+        [e["text"] for e in report["unfinished"]]
+        + [e["text"] for e in report["blocking"]]
+        + [e["text"] for e in report["unknown"]]
+    )
 
 
 def findings(args: Any, store: state.Store) -> int:

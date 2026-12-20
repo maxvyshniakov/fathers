@@ -1082,10 +1082,11 @@ Under `"v": 1`, `stats --json` returns the existing `checks` and `reviewers` tab
   `"category": "backfill"`, excluded from `total`/`lane`/`promote`/`reasons`/`batches`, `review.gate`, `lane_flow`,
   `specifier`, and `health` bypass counts, and reported separately as `overrides.backfill`, `outcomes.backfilled`, and
   `health.backfilled_lanes` (fathers#304).
-- `review`: `reviewed_lanes`, `findings` (plus `p0`, `p1`, `p2`, `p3`, `fixed`, `rejected`, `unmarked`), `findings_per_lane`,
-  `fixed_share`, `rejected_share`, `unmarked_share`, `promoted_lanes`, `promoted_without_finished_review`,
-  `promoted_without_finished_review_share`, `unreadable_answers`, and `gate` (`held`, `overridden`) counting held items
-  and override events recorded in review-gate `override` events.
+- `review`: `reviewed_lanes`, `overall_reviews`, `overall_findings`, `findings` (plus `p0`, `p1`, `p2`, `p3`, `fixed`,
+  `rejected`, `unmarked`), `findings_per_lane`, `fixed_share`, `rejected_share`, `unmarked_share`, `promoted_lanes`,
+  `promoted_without_finished_review`, `promoted_without_finished_review_share`, `unreadable_answers`, `by_category`,
+  `by_missed_by`, `by_fix_layer`, and `gate` (`held`, `overridden`) counting held items and override events recorded in
+  review-gate `override` events.
 - `specifier`: pre-lane specifier adoption and review outcomes across the window: `lanes`, `note`, `waived`,
   `undeclared`, `exempt_fix`, `specified_share`, `groups.<view>` (`note`, `waived`, `exempt`, `undeclared`, each with
   `reviewed`, `p1`, `p2`, `blocking_per_reviewed_lane`, `landed`, `fix_rounds`), and top-5 `waive_reasons`.

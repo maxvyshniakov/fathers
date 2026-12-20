@@ -419,7 +419,7 @@ class PromoteInstallDeployTests(LaneCase):
                 script = f"#!{sys.executable}\n" + script
             self.write(self.integration, path, script).chmod(0o755)
         self.commit(self.integration, {}, "step stand-ins")
-        self.git(self.repo, "branch", "dev")
+        self.git(self.repo, "branch", "dev", self.tip())
         self.remote = self.tmp / "remote.git"
         self.git(self.tmp, "init", "-q", "--bare", str(self.remote))
         (self.tmp / "no-hooks").mkdir()
@@ -833,6 +833,7 @@ class SingleBranchNoRustProjectTests(LaneCase):
                 '[promote]\nbranches = ["main"]\n'
             ),
         }, "single-main no-rust policy")
+        self.git(self.repo, "merge", "--ff-only", self.tip())
         # Confirm no `dev` branch exists and set up a bare remote with only `main`.
         self.assertEqual(self.git(self.repo, "rev-parse", "--verify", "--quiet", "refs/heads/dev", check=False)
                          if False else subprocess.run(
