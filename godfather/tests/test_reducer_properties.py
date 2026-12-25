@@ -21,7 +21,6 @@ settings.load_profile("ci")
 NOON = datetime.datetime(2026, 11, 12, 12, tzinfo=datetime.UTC)
 SCREENS = {"main", "overview-events", "overview-details", "page", "page-panel"}
 TABLES = {"main", "page"}  # where a row's actions open
-SETTINGS = {"settings", "settings-edit", "settings-small"}
 # Where one key can lead from each mode, besides the mode itself. Settings opens on its own event, never on a key.
 LEADS = {
     "main": SCREENS | {"filter", "actions", "help", "news"},
@@ -120,9 +119,11 @@ class ReducerProperties(unittest.TestCase):
 
     @staticmethod
     def offering(model: dict[str, Any]) -> dict[str, Any]:
-        """`model` with rows that offer actions, and two logs for EVENTS to switch between."""
-        rows = {group: [{**row, "start": "t0"} for row in model[group]] for group in ("holders", "waiters")}
-        return {**model, **rows, "actions": ("reprioritize", "ask-yield"),
+        """`model` as of NOON, whatever the clock says, with rows that offer actions, and two logs for EVENTS to
+        switch between."""
+        rows = {group: [{**row, "start": "t0", "since": NOON, "granted": row["granted"] and NOON}
+                        for row in model[group]] for group in ("holders", "waiters")}
+        return {**model, **rows, "updated": NOON, "actions": ("reprioritize", "ask-yield"),
                 "sources": [("slotfather", "slot"), ("spawnfather", "spawn")]}
 
     def build(self, state: Any, step: Step) -> Any:
