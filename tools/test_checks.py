@@ -200,7 +200,10 @@ class SelectionTests(unittest.TestCase):
         missing: list[str] = []
         for pkg in checks.PACKAGES:
             declared = checks.CHECKS_BY_NAME[f"{pkg} tests"].inputs
-            for path in sorted((ROOT / pkg / "tests").glob("*.py")):
+            tests = ROOT / pkg / "tests"
+            for path in sorted(tests.rglob("*.py")):
+                if "fixtures" in path.relative_to(tests).parts:
+                    continue
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
                 for node in ast.walk(tree):
                     if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)):
