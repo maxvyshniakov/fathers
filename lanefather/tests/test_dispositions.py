@@ -196,6 +196,15 @@ class DispositionCliTests(unittest.TestCase):
         self.assertIn("asks for the reviewer's report", self.review(later, code=1))
         self.assertFalse(self.stamped())
 
+    def test_a_refused_fix_disposition_does_not_leak_tree_coverage(self) -> None:
+        reviewed = self.commit(".lanefather.toml", "[review]\nrequired = true\ndispositions = true\n")
+        self.review(reviewed, "--report", self.report("F1\nF2\n"), code=1)
+        first = self.commit("app.py", "x = 2\n")
+        self.assertIn("wave1/F2: no disposition", self.review(first, f"F1=fixed:{first}", code=1))
+        self.assertIn("asks for the reviewer's report",
+                      self.review(first, "F1=rejected:no", "F2=rejected:no", code=1))
+        self.assertFalse(self.stamped())
+
     def test_an_unreadable_ledger_refuses_instead_of_losing_findings(self) -> None:
         row: dict[str, object] = {"label": "a", "digest": "d", "findings": {"F1": None}, "commits": [], "trees": []}
         for data in ("{", "[]", json.dumps({"v": True, "reviews": []}), json.dumps({"v": 2, "reviews": []}),

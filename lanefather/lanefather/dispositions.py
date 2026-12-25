@@ -341,10 +341,10 @@ def settle(
                 review.findings[finding] = _checked(cwd, commit, value, repos)
             except ValueError as error:
                 problems.append(f"{f'{named}/' if named else ''}{finding}: {error}")
-        if _cover(held, commit, tree) or changing:
+        problems += [f"{name}: {why or 'no disposition'}"
+                     for review in held for name, why in unsatisfied(cwd, review, commit)]
+        if (not problems and _cover(held, commit, tree)) or changing:
             _write_reviews(common, reviews)
-    problems += [f"{name}: {why or 'no disposition'}"
-                 for review in held for name, why in unsatisfied(cwd, review, commit)]
     if problems:
         raise LaneError(
             f"review stamp refused for {commit[:10]}:\n  " + "\n  ".join(problems)
