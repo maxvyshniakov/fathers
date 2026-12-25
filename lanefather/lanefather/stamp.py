@@ -1,11 +1,13 @@
-"""Verified-tree, reviewed-tree and UI-reviewed-tree stamp ledgers with `.md`-only equivalence.
+"""Tree stamp ledgers: verified, reviewed and UI-reviewed trees.
 
 One ledger per stamp kind (`KINDS`), so a stamp of one kind never stands in for another:
 
-- `verify`, verified trees: `<git common dir>/<stamp_file>` (default `verified-trees`)
-- `review`, reviewed trees: `<git common dir>/<review_stamp_file>` (default `reviewed-trees`)
+- `verify`, verified trees: `<git common dir>/<stamp_file>` (default `verified-trees`); a stamp also covers a tree
+  that differs from the stamped one only in `.md` files
+- `review`, reviewed trees: `<git common dir>/<review_stamp_file>` (default `reviewed-trees`); `.md`-only as above
 - `ui-review`, UI-reviewed trees: `<git common dir>/<ui_review_stamp_file>` (default `ui-reviewed-trees`); with
-  `[gate] ui_review_paths` a stamp covers every tree that differs from the stamped one in none of those paths
+  `[gate] ui_review_paths` a stamp covers every tree that differs from the stamped one in none of those paths, and
+  the `.md`-only rule is not used
 
 Row format (at most 50 entries retained, oldest evicted first):
   <tree> <commit> <timestamp>[ <token>]
