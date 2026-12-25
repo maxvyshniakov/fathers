@@ -1,7 +1,7 @@
 """Lane attribution: join RequestRecords to Lanefather lanes via fathers#200 agent metadata or worktree-cwd fallback."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 import json
 import os
@@ -391,6 +391,10 @@ def load_lanes(lane_dirs: list[Path]) -> list[LaneMeta]:
     return found
 
 
+def _coordinator_lane(project: str) -> LaneMeta:
+    return LaneMeta(lane_id=COORDINATOR_LANE_ID, project=project, status="coordinator", worktree="", agents=())
+
+
 class LaneIndex:
     """Fast lookup from a RequestRecord to its attributed LaneMeta."""
 
@@ -543,7 +547,7 @@ class LaneIndex:
         if (project, lane_id) in self._fallback_lanes:
             return self._fallback_lanes[(project, lane_id)]
         if lane_id == COORDINATOR_LANE_ID:
-            return LaneMeta(lane_id=COORDINATOR_LANE_ID, project=project, status="coordinator", worktree="", agents=())
+            return _coordinator_lane(project)
         if not project:
             matches = self._by_bare_id.get(lane_id) or []
             if len(matches) == 1:
@@ -664,32 +668,19 @@ class LaneIndex:
             return self.by_session[record.session_id], session_role
         if record.agent_id and record.agent_id != record.session_id and record.agent_id in self.by_session:
             return self.by_session[record.agent_id], session_role
-        # 2. Fallback: lane's worktree or recorded review checkout path against the request's project/cwd.
+        # 2. Fallback: the request's project/cwd against lane worktrees, review checkouts and integrate/* worktrees.
         resolved_cwd = ""
         if record.project:
             resolved_cwd = self._realpath(record.project)
-            path_lane, is_review = self._match_lane_path(record.project, resolved_cwd)
+            path_lane, is_review = self._match_managed_path(record.project, resolved_cwd)
             if path_lane is not None:
                 return path_lane, "review" if is_review else session_role
-        # 3. Coordinator attribution: integrate/* worktrees or known coordinator parent sessions on known projects.
-        if record.project and _INTEGRATE_WORKTREE_RE.match(record.project):
-            coord_proj = self._project_for_path(record.project)
-            if coord_proj:
-                return (
-                    LaneMeta(
-                        lane_id=COORDINATOR_LANE_ID,
-                        project=coord_proj,
-                        status="coordinator",
-                        worktree="",
-                        agents=(),
-                    ),
-                    session_role,
-                )
-        if record.agent_role == "main":
-            # When Lanefather state exists, never attribute explicit lane-* worktrees or detached review checkouts
-            # to coordinator; leave them unattributed so late binding upgrades them once the lane JSON exists.
+            # When Lanefather state exists, never give explicit lane-* worktrees or detached review checkouts
+            # a fallback; leave them unattributed so late binding upgrades them once the lane JSON exists.
             if self._is_pending_lane_path(record.project, resolved_cwd):
                 return None, session_role
+        # 3. Known coordinator parent sessions on known projects.
+        if record.agent_role == "main":
             coord_ws: str | None = None
             if record.session_id and record.session_id in self.coordinator_sessions:
                 coord_ws = self.coordinator_sessions[record.session_id]
@@ -702,22 +693,21 @@ class LaneIndex:
                     else self._project_for_path(coord_ws)
                 )
                 if coord_proj:
-                    return (
-                        LaneMeta(
-                            lane_id=COORDINATOR_LANE_ID,
-                            project=coord_proj,
-                            status="coordinator",
-                            worktree="",
-                            agents=(),
-                        ),
-                        session_role,
-                    )
-        # 4. Standalone repo / branch / worktree / T3-thread attribution when Lanefather is absent or has no match.
-        standalone = self._standalone_match(record, resolved_cwd)
-        if standalone is not None:
-            return standalone, session_role
-        # 5. A delegated subagent without a lane marker of its own belongs to the session that delegated it.
-        return self._inherited_match(record, resolved_cwd), session_role
+                    return _coordinator_lane(coord_proj), session_role
+        # 4. Attribution without a Lanefather match, most specific first.
+        return next(self._fallback_matches(record, resolved_cwd), None), session_role
+
+    def _match_managed_path(self, raw_path: str, resolved: str) -> tuple[LaneMeta | None, bool]:
+        """Return `(lane, is_review_checkout)` for a path Lanefather state accounts for: a lane, else the
+        coordinator for an `integrate*` worktree of a known project. A pending lane path matches neither."""
+        lane, is_review = self._match_lane_path(raw_path, resolved)
+        if lane is not None:
+            return lane, is_review
+        if _INTEGRATE_WORKTREE_RE.match(raw_path) and not self._is_pending_lane_path(raw_path, resolved):
+            coord_proj = self._project_for_path(raw_path)
+            if coord_proj:
+                return _coordinator_lane(coord_proj), False
+        return None, False
 
     def _match_lane_path(self, raw_path: str, resolved: str) -> tuple[LaneMeta | None, bool]:
         """Return `(lane, is_review_checkout)` for a path inside a lane's worktree or recorded review checkout."""
@@ -761,36 +751,46 @@ class LaneIndex:
                 chain.append(parent)
         return chain
 
-    def _inherited_match(self, record: RequestRecord, resolved_cwd: str) -> LaneMeta | None:
-        """Attribute a subagent to its nearest attributable ancestor: a lane session, a worktree, or a coordinator."""
+    def _fallback_matches(self, record: RequestRecord, resolved_cwd: str) -> Iterator[LaneMeta]:
+        """Yield fallback attributions, most specific first: the record's own named worktree, then for a delegated
+        subagent the session that delegated it, then the Git branch or workspace its cwd is in."""
+        if record.project:
+            named = self._match_named_worktree(record.project, resolved_cwd)
+            if named is not None:
+                yield named
+        inherited, is_pending = self._inherited_match(record, resolved_cwd)
+        if inherited is not None:
+            yield inherited
+        if not is_pending:
+            generic = self._match_branch_or_workspace(record.project, resolved_cwd)
+            if generic is not None:
+                yield generic
+
+    def _inherited_match(self, record: RequestRecord, resolved_cwd: str) -> tuple[LaneMeta | None, bool]:
+        """Return `(lane, is_pending)` from a subagent's nearest attributable ancestor: a lane session, a worktree
+        or a coordinator. `is_pending` says that ancestor works in a lane whose JSON is not there yet."""
         if record.agent_role != "subagent" or self._is_pending_lane_path(record.project, resolved_cwd):
-            return None
+            return None, False
         for sid in self._delegation_chain(record):
             if sid in self.by_session:
-                return self.by_session[sid]
+                return self.by_session[sid], False
             worktree = self._session_worktrees.get(sid, "")
             if worktree:
                 resolved_wt = self._realpath(worktree)
-                lane, _is_review = self._match_lane_path(worktree, resolved_wt)
+                lane, _is_review = self._match_managed_path(worktree, resolved_wt)
                 if lane is not None:
-                    return lane
+                    return lane, False
                 if self._is_pending_lane_path(worktree, resolved_wt):
-                    return None
+                    return None, True
                 named = self._match_named_worktree(worktree, resolved_wt)
                 if named is not None:
-                    return named
+                    return named, False
             if sid in self.coordinator_sessions:
                 coord_proj = self._project_for_path(record.project or self.coordinator_sessions[sid])
-                if not coord_proj:
-                    return None
-                return LaneMeta(
-                    lane_id=COORDINATOR_LANE_ID,
-                    project=coord_proj,
-                    status="coordinator",
-                    worktree="",
-                    agents=(),
-                )
-        return None
+                # Outside known projects a delegating session is no coordinator: its own parent may still match.
+                if coord_proj:
+                    return _coordinator_lane(coord_proj), False
+        return None, False
 
     def _match_named_worktree(self, raw_path: str, resolved: str) -> LaneMeta | None:
         """Attribute a T3, `.claude/worktrees/<name>` or `.codex/worktrees/<name>` worktree path by its name."""
@@ -824,24 +824,18 @@ class LaneIndex:
             self._git_info_cache[raw_path] = _resolve_git_repo_and_branch(raw_path)
         return self._git_info_cache[raw_path]
 
-    def _standalone_match(self, record: RequestRecord, resolved_cwd: str) -> LaneMeta | None:
-        """Attribute a record using T3 worktree thread id, `.claude/worktrees/<name>`, git repo/branch, or cwd
-        when Lanefather state is absent or has no matching lane."""
-        raw_path = record.project
+    def _match_branch_or_workspace(self, raw_path: str, resolved_cwd: str) -> LaneMeta | None:
+        """Attribute a path by its Git repo/branch or directory name when Lanefather state is absent or does not
+        manage that repo."""
         if not raw_path:
             return None
-        # 1-2. T3 thread worktree (with or without Lanefather state), then `.claude`/`.codex` worktree name.
-        named = self._match_named_worktree(raw_path, resolved_cwd)
-        if named is not None:
-            return named
-
         # When Lanefather lanes exist, keep pending `lane-*` worktrees and detached review checkouts
         # unattributed so late binding upgrades them once their lane JSON appears.
         has_lanes = bool(self.lanes)
         if self._is_pending_lane_path(raw_path, resolved_cwd):
             return None
 
-        # 3. Real Git repository checkout on disk -> (repo_name, branch).
+        # 1. Real Git repository checkout on disk -> (repo_name, branch).
         # When Lanefather lanes exist, skip known Lanefather project roots so late-binding to coordinator/lanes
         # is never blocked by an eager branch stamp.
         if not has_lanes or (
@@ -864,7 +858,7 @@ class LaneIndex:
                     self._fallback_lanes[(meta.project, meta.lane_id)] = meta
                     return meta
 
-        # 4. Standalone fallback when no Lanefather state exists: derive repo/workspace name from cwd.
+        # 2. Standalone fallback when no Lanefather state exists: derive repo/workspace name from cwd.
         if not has_lanes:
             norm = raw_path.rstrip("/")
             name = Path(norm).name
@@ -890,10 +884,10 @@ class LaneIndex:
         if key in self.by_id or key in self._fallback_lanes:
             return
         resolved_cwd = self._realpath(record.project) if record.project else ""
-        inferred = self._standalone_match(record, resolved_cwd)
-        if inferred is not None and inferred.lane_id == record.lane_id and inferred.project == record.lane_project:
-            self._fallback_lanes[key] = inferred
-            return
+        for inferred in self._fallback_matches(record, resolved_cwd):
+            if (inferred.project, inferred.lane_id) == key:
+                self._fallback_lanes[key] = inferred
+                return
         if record.lane_id.startswith("t3-"):
             self._fallback_lanes[key] = LaneMeta(
                 lane_id=record.lane_id,
