@@ -329,11 +329,13 @@ class Scheduler(RuleBasedStateMachine):
             self.reached["a yield started its asker"] += 1
             assert {asker["label"] for _, asker in asks} <= set(started), f"{asks} yielded for nothing"
 
-    def teardown(self) -> None:
-        """No starvation: from wherever the history ended, everything that waits starts, though a short interactive
-        request keeps coming. Without the memory budget, which promises a request that exceeds it no turn."""
-        if not self.order or self.budget:
-            return
+    @precondition(lambda self: len(self.requests) > len(self.taken))
+    @rule()
+    def drain(self) -> None:
+        """No starvation: from wherever the history is, everything that waits starts, though a short interactive
+        request keeps coming. Under a memory budget nothing more comes: it promises a request it holds back no turn
+        before later ones that fit it. A rule, not teardown(), which also runs while a failure unwinds and would
+        replace it with its own."""
         self.memory, self.draining = "normal", True
         old = set(self.facts)
         ends = {label: self.now + self.facts[label]["run"] for label in self.taken}
@@ -342,7 +344,8 @@ class Scheduler(RuleBasedStateMachine):
         limit = self.now + sum(AGEING.values()) + 600 + 2 * runs + 600 * len(self.requests)
         self.look()
         while waits := {entry["label"] for entry in self.split()[0]} & old:
-            self.reached["a wait outlasted the history"] += 1
+            self.reached["a wait under a budget drained" if self.budget else
+                         "a wait beside new requests drained"] += 1
             assert self.now < limit, f"{sorted(waits)} starved"
             self.now += 60
             for entry in self.split()[1]:
@@ -350,9 +353,10 @@ class Scheduler(RuleBasedStateMachine):
                                       + self.facts[entry["label"]]["run"])
                 if end <= self.now:
                     self.remove(entry)
-            if len(self.split()[0]) < len(waits) + 3:
+            if not self.budget and len(self.split()[0]) < len(waits) + 3:
                 self.add(1, "interactive", run=120)
             self.look()
+        self.draining = False
 
 
 class ScheduleOracleTests(unittest.TestCase):
@@ -362,8 +366,9 @@ class ScheduleOracleTests(unittest.TestCase):
             max_examples=300, stateful_step_count=30))
         for effect in ("a head kept its promise over looks", "an aged request started", "a yield started its asker",
                        "a lease yielded for the last time",
-                       "like requests kept their order", "a wait outlasted the history", "held back: memory",
-                       "held back: budget", "held back: group_cap"):
+                       "like requests kept their order", "a wait beside new requests drained",
+                       "a wait under a budget drained", "held back: memory", "held back: budget",
+                       "held back: group_cap"):
             self.assertGreater(Scheduler.reached[effect], 0, f"no history reached: {effect}")
 
 
