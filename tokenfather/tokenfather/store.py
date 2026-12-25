@@ -254,11 +254,13 @@ class RollupStore:
                 host = host_name()
 
                 discovered_lane_dirs = discover_lane_dirs(root_home, lane_dirs)
-                t3_aliases, t3_coordinators = load_t3_lane_context(root_home)
+                t3_context = load_t3_lane_context(root_home)
                 lane_index = LaneIndex(
                     load_lanes(discovered_lane_dirs),
-                    session_aliases=t3_aliases,
-                    coordinator_sessions=t3_coordinators,
+                    session_aliases=t3_context.session_aliases,
+                    coordinator_sessions=t3_context.coordinator_sessions,
+                    session_parents=t3_context.session_parents,
+                    session_worktrees=t3_context.session_worktrees,
                 )
 
                 files_scanned = 0

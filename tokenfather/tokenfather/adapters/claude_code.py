@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from ..pricing import policy_for_provider
@@ -29,13 +30,18 @@ from .t3 import (
 )
 
 CLAUDE_CODE_T3_PROVIDERS: tuple[str, ...] = ("claudeAgent", "claude-code")
+SYNTHETIC_MODEL = "<synthetic>"
+_LIMIT_TEXT_RE = re.compile(
+    r"^\s*(?:you(?:'|\u2019)ve (?:hit|reached) your [^\n]{0,60}?\blimit\b|claude (?:ai )?usage limit reached\b)",
+    re.IGNORECASE,
+)
 
 
 def _as_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def _extract_user_text(message: dict[str, Any]) -> str:
+def _extract_text(message: dict[str, Any]) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return content
@@ -48,6 +54,22 @@ def _extract_user_text(message: dict[str, Any]) -> str:
         if block is not None and block.get("type") == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
     return "\n".join(parts)
+
+
+def _is_quota_limited(obj: dict[str, Any], message: dict[str, Any]) -> bool:
+    """Return True when a `<synthetic>` line reports a rate-limit/quota refusal.
+
+    The structured `error` decides when present, then `apiErrorStatus`; the text only decides for lines with neither.
+    """
+    if message.get("model") != SYNTHETIC_MODEL:
+        return False
+    error = obj.get("error")
+    if isinstance(error, str) and error:
+        return error == "rate_limit"
+    status = obj.get("apiErrorStatus")
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status == 429
+    return bool(_LIMIT_TEXT_RE.search(_extract_text(message)))
 
 
 def _read_subagent_meta(path: Path) -> dict[str, Any]:
@@ -189,7 +211,7 @@ class ClaudeCodeAdapter:
                     continue
                 user_msg = as_dict(obj.get("message"))
                 if user_msg is not None:
-                    user_text = _extract_user_text(user_msg)
+                    user_text = _extract_text(user_msg)
                     if user_text.strip():
                         first_user_seen = True
                         if not native_subagent and t3_info is None and SUBAGENT_HEADER_RE.search(user_text):
@@ -236,6 +258,7 @@ class ClaudeCodeAdapter:
                         "tools": list(last_entry.get("tools") or []),
                         "shell_commands": list(last_entry.get("shell_commands") or []),
                         "compacted": bool(last_entry.get("compacted", False)),
+                        "quota_limited": last_entry.get("quota_limited") is True,
                         "_from_prev": True,
                         "_updated": False,
                         "_prev_time": last_entry.get("prev_time"),
@@ -264,6 +287,7 @@ class ClaudeCodeAdapter:
                     "tools": tools_list,
                     "shell_commands": cmds_list,
                     "compacted": compacted,
+                    "quota_limited": _is_quota_limited(obj, message),
                 }
                 entry = new_entry
                 compacted = False
@@ -410,6 +434,7 @@ class ClaudeCodeAdapter:
                 cache_miss=miss,
                 cache_miss_reason=reason,
                 task_role=task_role,
+                quota_limited=entry["quota_limited"] is True,
             ))
 
             last_entry = {
@@ -423,6 +448,7 @@ class ClaudeCodeAdapter:
                 "tools": list(entry["tools"]),
                 "shell_commands": list(entry["shell_commands"]),
                 "compacted": bool(entry["compacted"]),
+                "quota_limited": entry["quota_limited"] is True,
                 "prev_time": ref_prev_time_str,
                 "prev_model": ref_prev_model,
                 "prev_effort": ref_prev_effort,

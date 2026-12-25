@@ -33,8 +33,8 @@ def _iso_week(day_str: str) -> str:
     return f"{iso.year}-W{iso.week:02d}"
 
 
-def _is_synthetic_quota_row(rec: RequestRecord) -> bool:
-    """Return True for zero-token `<synthetic>` quota/limit sentinel rows."""
+def _is_synthetic_row(rec: RequestRecord) -> bool:
+    """Return True for zero-token `<synthetic>` rows the harness wrote itself (no model was called)."""
     return (
         rec.model == "<synthetic>"
         and rec.input_tokens == 0
@@ -43,6 +43,11 @@ def _is_synthetic_quota_row(rec: RequestRecord) -> bool:
         and rec.cache_write_tokens == 0
         and rec.reasoning_tokens == 0
     )
+
+
+def _is_synthetic_quota_row(rec: RequestRecord) -> bool:
+    """Return True for `<synthetic>` rows recording a real rate-limit/quota refusal, not auth, billing or no-op rows."""
+    return rec.quota_limited and _is_synthetic_row(rec)
 
 
 def build_report(
@@ -233,7 +238,7 @@ def build_report(
 
         if _is_synthetic_quota_row(rec):
             quota_limit_hits += 1
-        elif pricing.uses_default(rec.model):
+        elif not _is_synthetic_row(rec) and pricing.uses_default(rec.model):
             default_priced_models.add(rec.model or "unknown")
             default_priced_requests += 1
             default_priced_wu += comp["total"]

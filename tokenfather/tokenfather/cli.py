@@ -150,11 +150,13 @@ def cmd_report(args: Any) -> int:
     models_path = Path(args.models) if args.models else None
     if not args.no_collect:
         store.collect(models_path=models_path)
-    t3_aliases, t3_coordinators = load_t3_lane_context()
+    t3_context = load_t3_lane_context()
     lane_index = LaneIndex(
         load_lanes(discover_lane_dirs()),
-        session_aliases=t3_aliases,
-        coordinator_sessions=t3_coordinators,
+        session_aliases=t3_context.session_aliases,
+        coordinator_sessions=t3_context.coordinator_sessions,
+        session_parents=t3_context.session_parents,
+        session_worktrees=t3_context.session_worktrees,
     )
     cache_policies = load_provider_cache_policies(models_path)
     records = store.read_records(
@@ -182,11 +184,13 @@ def cmd_report(args: Any) -> int:
 
 def cmd_status(args: Any) -> int:
     store = RollupStore(Path(args.state_dir) if args.state_dir else None)
-    t3_aliases, t3_coordinators = load_t3_lane_context()
+    t3_context = load_t3_lane_context()
     lane_index = LaneIndex(
         load_lanes(discover_lane_dirs()),
-        session_aliases=t3_aliases,
-        coordinator_sessions=t3_coordinators,
+        session_aliases=t3_context.session_aliases,
+        coordinator_sessions=t3_context.coordinator_sessions,
+        session_parents=t3_context.session_parents,
+        session_worktrees=t3_context.session_worktrees,
     )
     records = store.read_records(lane_index=lane_index, cache_policies=load_provider_cache_policies())
     pricing = load_pricing()

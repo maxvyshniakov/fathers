@@ -244,6 +244,33 @@ class RollupAndReportTests(unittest.TestCase):
         )
         self.assertIn("warning: 1 model(s) fell back to [pricing.default]: gemini-4-unlisted", rendered)
 
+    def test_pricing_falls_back_to_model_family_across_version_bumps(self) -> None:
+        models_toml = self.tmp / "models-family.toml"
+        models_toml.write_text(
+            '[models.opus]\nid = "claude-opus-5-6"\n[models.sonnet]\nid = "claude-sonnet-5-6"\n'
+            '[models.flash]\nid = "gemini-3.8-flash"\n'
+            '[pricing.default]\ntier_multiplier = 1.0\n[pricing.opus]\ntier_multiplier = 0.9\n'
+            '[pricing.sonnet]\ntier_multiplier = 0.2\n[pricing.flash]\ntier_multiplier = 0.1\n'
+            '[pricing.fable]\ntier_multiplier = 0.7\n[pricing."claude-opus-4"]\ntier_multiplier = 0.4\n',
+            encoding="utf-8",
+        )
+        pricing = load_pricing(models_toml)
+        for model, expected in (
+            ("claude-opus-5-5", 0.9),
+            ("claude-opus-5-5-high", 0.9),
+            ("Claude-Sonnet-5-5", 0.2),
+            ("claude-fable-5-1", 0.7),  # [pricing.fable] without a [models] entry
+            ("gemini-3.7-flash-low", 0.1),
+            ("claude-opus-4-1", 0.4),  # an ID prefix is more specific than the family
+        ):
+            with self.subTest(model=model):
+                self.assertFalse(pricing.uses_default(model))
+                self.assertEqual(expected, pricing.for_model(model).tier_multiplier)
+        # Unknown families, another vendor's family name and part of a word stay on [pricing.default].
+        for model in ("gpt-6-luna", "gpt-6-flash", "claude-opusculum-1", "opusx", "", "<synthetic>"):
+            with self.subTest(model=model):
+                self.assertTrue(pricing.uses_default(model))
+
     def test_report_excludes_zero_token_synthetic_quota_rows_from_default_priced_models(self) -> None:
         from tokenfather.schema import RequestRecord
 
@@ -268,16 +295,25 @@ class RollupAndReportTests(unittest.TestCase):
                 host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
                 agent_type="main", transcript_path="", model="<synthetic>", effort="",
                 input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
-                lane_id="lane-1", lane_project="fathers",
+                lane_id="lane-1", lane_project="fathers", quota_limited=True,
             ),
             RequestRecord(
                 provider="claude-code", request_id="r-quota-2", time="2026-12-07T01:06:00Z", day="2026-12-07",
                 host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
                 agent_type="main", transcript_path="", model="<synthetic>", effort="",
                 input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
+                lane_id="lane-1", lane_project="fathers", quota_limited=True,
+            ),
+            # Zero-token no-op, auth or billing row: neither a quota hit nor a model without a price.
+            RequestRecord(
+                provider="claude-code", request_id="r-noop", time="2026-12-07T01:06:30Z", day="2026-12-07",
+                host="h", project="/repo/fathers", session_id="s1", agent_id="a1", agent_role="main",
+                agent_type="main", transcript_path="", model="<synthetic>", effort="",
+                input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
                 lane_id="lane-1", lane_project="fathers",
             ),
         ]
+        recs = [RequestRecord.from_dict(rec.to_dict()) for rec in recs]
         rep = build_report(recs, pricing)
         health = rep["health"]
         self.assertTrue(health["ok"])

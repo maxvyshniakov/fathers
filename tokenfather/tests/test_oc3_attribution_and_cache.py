@@ -16,6 +16,7 @@ from tokenfather import cli
 from tokenfather.adapters.antigravity import AntigravityAdapter, T3WorkspaceIndex
 from tokenfather.adapters.claude_code import ClaudeCodeAdapter
 from tokenfather.adapters.codex import CodexAdapter
+from tokenfather.adapters.t3 import load_t3_lane_context
 from tokenfather.attribution import LaneIndex, load_lanes
 from tokenfather.pricing import load_pricing, load_provider_cache_policies, policy_for_provider
 from tokenfather.report import build_report
@@ -1848,6 +1849,103 @@ class OC3AttributionAndCacheTests(unittest.TestCase):
             conn.close()
         t3_idx = T3WorkspaceIndex.from_sqlite(db_path, providers=None)
         self.assertNotIn("parent-forked", t3_idx.coordinator_sessions())
+
+    def test_delegated_subagents_inherit_parent_lane_or_coordinator(self) -> None:
+        home = self.tmp / "home-inherit"
+        repo = home / "nomlex"
+        repo.mkdir(parents=True)
+        wt = f"{repo}/.claude/worktrees"
+        lanes_dir = self.tmp / "lanes-inherit"
+        lanes_dir.mkdir()
+        for lane_id, agents in (("l1", [{"thread_id": "t-lane"}]), ("l2", [])):
+            (lanes_dir / f"{lane_id}.json").write_text(
+                json.dumps({
+                    "id": lane_id, "status": "active", "common_dir": str(repo / ".git"),
+                    "worktree": f"{wt}/lane-{lane_id}", "agents": agents,
+                }),
+                encoding="utf-8",
+            )
+
+        db_path = home / ".t3" / "userdata" / "statev2.sqlite"
+        _create_t3_sqlite(db_path)
+        # thread -> (native id, parent, worktree)
+        threads: dict[str, tuple[str, str, str]] = {
+            "t-coord": ("n-coord", "", ""),
+            "t-child": ("n-child", "t-coord", ""),
+            "t-grandchild": ("n-grandchild", "t-child", ""),
+            "t-lane": ("n-lane", "t-coord", ""),
+            "t-lane-scout": ("n-lane-scout", "t-lane", ""),
+            "t-in-l2": ("n-in-l2", "t-coord", f"{wt}/lane-l2"),
+            "t-in-l2-scout": ("n-in-l2-scout", "t-in-l2", ""),
+            "t-named": ("n-named", "t-coord", f"{wt}/fix-ui"),
+            "t-named-scout": ("n-named-scout", "t-named", ""),
+            "t-pending": ("n-pending", "t-coord", f"{wt}/lane-new"),
+            "t-pending-scout": ("n-pending-scout", "t-pending", ""),
+            "t-loop-a": ("n-loop-a", "t-loop-b", ""),
+            "t-loop-b": ("n-loop-b", "t-loop-a", ""),
+        }
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO projection_projects VALUES (?, ?)", ("proj-nx", str(repo)))
+            for tid, (native, parent, worktree) in threads.items():
+                lineage = {"parentThreadId": parent, "relationshipToParent": "subagent"} if parent else {}
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                    (tid, "proj-nx", json.dumps({"worktreePath": worktree or None, "lineage": lineage})),
+                )
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+                    (f"pt-{tid}", tid, "antigravity", json.dumps({"nativeThreadRef": {"nativeId": native}})),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ctx = load_t3_lane_context(home)
+        idx = LaneIndex(
+            load_lanes([lanes_dir]),
+            session_aliases=ctx.session_aliases,
+            coordinator_sessions=ctx.coordinator_sessions,
+            session_parents=ctx.session_parents,
+            session_worktrees=ctx.session_worktrees,
+        )
+
+        def _rec(sid: str, agent: str, project: str, role: str = "subagent") -> RequestRecord:
+            return RequestRecord(
+                provider="antigravity", request_id=f"{sid}:{agent}:{project}", time="2026-12-21T10:00:00Z",
+                day="2026-12-21", host="h", project=project, session_id=sid, agent_id=agent, agent_role=role,
+                agent_type=role, transcript_path="", model="claude-opus-5-6", effort="",
+                input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0,
+            )
+
+        root = str(repo)
+        cases: tuple[tuple[str, RequestRecord, str], ...] = (
+            ("Antigravity child of a coordinator", _rec("t-child", "n-child", root), "coordinator"),
+            ("child without a cwd uses the parent's workspace", _rec("t-child", "n-child", ""), "coordinator"),
+            ("grandchild", _rec("t-grandchild", "n-grandchild", root), "coordinator"),
+            ("Claude Code child sharing the session id", _rec("n-coord", "agent-1", root), "coordinator"),
+            ("Claude Code delegate known by native id", _rec("n-child", "n-child", root), "coordinator"),
+            ("child of a lane's agent", _rec("t-lane-scout", "n-lane-scout", root), "l1"),
+            ("child of a thread in a lane worktree", _rec("t-in-l2-scout", "n-in-l2-scout", root), "l2"),
+            ("child of a thread in a named worktree", _rec("t-named-scout", "n-named-scout", root), "fix-ui"),
+            ("own lane worktree beats the parent", _rec("t-lane-scout", "n-lane-scout", f"{wt}/lane-l2"), "l2"),
+            ("own unregistered lane waits for its JSON", _rec("t-child", "n-child", f"{wt}/lane-new"), ""),
+            ("parent's unregistered lane waits too", _rec("t-pending-scout", "n-pending-scout", root), ""),
+            ("coordinator child in an unknown repo", _rec("t-child", "n-child", "/srv/forks/nomlex"), ""),
+            ("lineage cycle", _rec("t-loop-a", "n-loop-a", root), ""),
+            ("main session never inherits", _rec("t-child", "n-child", root, "main"), ""),
+        )
+        for name, rec, expected in cases:
+            with self.subTest(name):
+                idx.attribute([rec])
+                self.assertEqual(expected, rec.lane_id)
+                self.assertEqual("nomlex" if expected else "", rec.lane_project)
+
+        # One orchestrator with many delegates: nearly all usage has a lane now.
+        fleet = [_rec("t-coord", "n-coord", root, "main"), *(_rec("n-coord", f"agent-{i}", root) for i in range(9))]
+        idx.attribute(fleet)
+        health = build_report(fleet, load_pricing(self.tmp / "missing.toml"), lane_index=idx)["health"]
+        self.assertEqual(0.0, health["unattributed_wu_pct"])
 
     def test_coordinator_excluded_from_day_week_lane_counts_and_keeps_coordinator_status(self) -> None:
         coord_rec = RequestRecord(

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import tomllib
 from typing import Any
 
@@ -57,8 +58,20 @@ TIER_MULTIPLIERS: dict[str, float] = {
 }
 
 
+_MODEL_TOKEN_RE = re.compile(r"[-._:/\s]+")
+
+
 def _empty_str_set() -> set[str]:
     return set()
+
+
+def _empty_str_dict() -> dict[str, str]:
+    return {}
+
+
+def _vendor(model: str) -> str:
+    """Return the leading vendor word of a model ID (`claude-opus-5-5` -> `claude`)."""
+    return _MODEL_TOKEN_RE.split(model.lower(), maxsplit=1)[0]
 
 
 @dataclass
@@ -67,6 +80,7 @@ class PricingTable:
     by_model: dict[str, PriceWeights]
     source: str
     aliases: set[str] = field(default_factory=_empty_str_set)
+    alias_vendors: dict[str, str] = field(default_factory=_empty_str_dict)
 
     def _resolve_key(self, model: str) -> str | None:
         if not model:
@@ -85,6 +99,17 @@ class PricingTable:
         )
         for key in candidates:
             if lower.startswith(key.lower()):
+                return key
+        return self._resolve_family_key(lower)
+
+    def _resolve_family_key(self, lower: str) -> str | None:
+        """Match another version of a configured family (`claude-opus-5-5` -> `opus`), so an ID bump in models.toml
+        does not reprice history. An alias only covers the vendor of its own model ID."""
+        families = {key.lower(): key for key in self.by_model}
+        vendor, *words = _MODEL_TOKEN_RE.split(lower)
+        for word in words:
+            key = families.get(word)
+            if key is not None and self.alias_vendors.get(key, vendor) == vendor:
                 return key
         return None
 
@@ -164,6 +189,7 @@ def load_pricing(models_path: Path | None = None) -> PricingTable:
             )
 
     aliases: set[str] = set()
+    alias_vendors: dict[str, str] = {}
     models_section = as_dict(data.get("models"))
     if models_section is not None:
         for alias, raw_entry in models_section.items():
@@ -193,6 +219,7 @@ def load_pricing(models_path: Path | None = None) -> PricingTable:
             if alias != model_id:
                 by_model[alias] = weights
                 aliases.add(alias)
+                alias_vendors[alias] = _vendor(model_id)
 
     # Load standalone [pricing.<model>] entries even when not declared under [models] (e.g. Antigravity/Gemini).
     if pricing_section is not None:
@@ -213,7 +240,13 @@ def load_pricing(models_path: Path | None = None) -> PricingTable:
                 tier_multiplier=_float(entry, "tier_multiplier", TIER_MULTIPLIERS.get(tier, 1.0)),
             )
 
-    return PricingTable(default=default, by_model=by_model, source=str(path), aliases=aliases)
+    return PricingTable(
+        default=default,
+        by_model=by_model,
+        source=str(path),
+        aliases=aliases,
+        alias_vendors=alias_vendors,
+    )
 
 
 def load_provider_cache_policies(models_path: Path | None = None) -> dict[str, ProviderCachePolicy]:
