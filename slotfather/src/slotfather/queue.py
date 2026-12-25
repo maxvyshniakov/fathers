@@ -267,6 +267,11 @@ def live_host(
     )
 
 
+def budget(directory: Path, settings: dict[str, Any]) -> _schedule.Budget:
+    """The queue's memory budget by `settings`, for a plan made outside Admission; RAM and history are read lazily."""
+    return _schedule.Budget(settings, live_host(directory=directory), memory_estimator(directory))
+
+
 def admission(
     directory: Path,
     waiters: list[_schedule.Entry],

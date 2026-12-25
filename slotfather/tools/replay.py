@@ -370,6 +370,13 @@ class Replay:
         `step` seconds, fixed per request."""
         return random.Random(f"step-{number}").uniform(0, float(self.policy.get("step", 120)))
 
+    def memory(self) -> tuple[sf_schedule.Host, sf_schedule.Estimate | None]:
+        """The replayed host's memory and the expected peaks: none unless the policy gives its RAM."""
+        ram_mb: object = self.policy.get("memory_ram_mb")
+        if not isinstance(ram_mb, (int, float)) or isinstance(ram_mb, bool) or ram_mb <= 0:
+            return sf_schedule.Host(), None
+        return sf_schedule.Host(ram_mb=float(ram_mb)), lambda e: self.estimates.peak_mb(e.get("label"), e.get("cmd"))
+
     def decide(self, waiting: list[dict[str, Any]], held: list[dict[str, Any]], moment: float) -> list[dict[str, Any]]:
         """The grants of the policy's order with its settings (the queue's defaults, and what it changes)."""
         name = str(self.policy["order"])
@@ -385,14 +392,7 @@ class Replay:
                             window=sf_config.overtake_window(), p90=self.p90).grants
             by_id = {e["id"]: e for e in waiting}
             return [by_id[e["id"]] for e in found]
-        ram_mb: object = self.policy.get("memory_ram_mb")
-        ram_limit = (
-            float(ram_mb) if isinstance(ram_mb, (int, float)) and not isinstance(ram_mb, bool) and ram_mb > 0 else None
-        )
-        host = sf_schedule.Host(ram_mb=ram_limit) if ram_limit is not None else sf_schedule.Host()
-        mem_est: sf_schedule.Estimate | None = (
-            (lambda e: self.estimates.peak_mb(e.get("label"), e.get("cmd"))) if ram_limit is not None else None
-        )
+        host, mem_est = self.memory()
         outcome = sf_schedule.Admission(
             waiting,
             held,
@@ -407,7 +407,7 @@ class Replay:
         ).plan_grants()
         if settings.get("keep"):  # the head keeps its reservation from look to look, as grant() keeps it
             sf_schedule.reservations(waiting, outcome.plan)
-        if ram_limit is not None:
+        if mem_est is not None:
             self.memory_deferred += len(outcome.gated)
         return [item.entry for item in outcome.started]
 
@@ -537,7 +537,8 @@ class Replay:
                     holders = list(held.values())
                     wanted = sf_schedule.yield_asks(
                         ordered, holders, self.slots, moment, self.estimate, settings=settings,
-                                           asked=[held[n] for n in asked], window=sf_config.overtake_window())
+                                           asked=[held[n] for n in asked], window=sf_config.overtake_window(),
+                                           budget=sf_schedule.Budget(settings, *self.memory()))
                     chosen = {int(h["id"]): int(w["id"]) for h, w in wanted}
                     for num in [n for n in asked if n not in chosen]:
                         del asked[num]  # withdrawn

@@ -44,7 +44,7 @@ A waiting request moves up one class after waiting *aging_batch* seconds as batc
 
 **Long waits.** A request that has waited *warn_wait* seconds (1800; `0`: never) says so on its client's stderr and again every 15 minutes: `slot: LABEL (pid N, CLASS) waiting 45m00s behind 3 earlier requests and 8 running leases: est. start 18:40; reprioritize with: slotfather reprioritize N interactive` (no hint once it is interactive). Each such line also goes to queue.log as `waiting long: ...`, which EVENTS shows, and `status` flags the request with `long-wait=45m00s` (`status --json`: `long_wait`, `waited`).
 
-**Expected starts.** `status` gives every waiting request `est-start=` (UTC), and `status --json` `est_start`: when the queue is expected to start it if nothing more comes. `schedule.forecast()` plays the queue forward with the same `plan()`: each held lease ends at its expected end (overrun counted), each grant runs its expected run, the head keeps its reservation, and requests age as they wait; memory, yields and give-ups are left out, except that a request memory holds back now has no expected start. `?` (`null`) where it cannot tell: slots held in an earlier queue. `status` also shows the class a request is served in (`priority=`, `aged-from=`, `reprioritized-from=`; JSON `effective_priority`, `aged`, `reprioritized`) and marks the head with its reserved start (`head reserved=`; JSON `head`, `reserved`).
+**Expected starts.** `status` gives every waiting request `est-start=` (UTC), and `status --json` `est_start`: when the queue is expected to start it if nothing more comes. `schedule.forecast()` plays the queue forward with the same `plan()`: each held lease ends at its expected end (overrun counted), each grant runs its expected run, the head keeps its reservation, and requests age as they wait; the expected-peak budget counts; memory pressure, yields and give-ups are left out, except that a request memory holds back now has no expected start. `?` (`null`) where it cannot tell: slots held in an earlier queue. `status` also shows the class a request is served in (`priority=`, `aged-from=`, `reprioritized-from=`; JSON `effective_priority`, `aged`, `reprioritized`) and marks the head with its reserved start (`head reserved=`; JSON `head`, `reserved`).
 
 #### Example
 
@@ -92,6 +92,13 @@ beside running leases whose expected peak memory and a new request's exceed it, 
 (`memory_budget_block`), and so does `advise` for the request it is asked about (fathers#206), along with effective
 `memory_gib`, `gib_per_slot` (`gib_per_slot_source`: `"configured"` or `"derived"`), `recommended_gib_per_slot`,
 `memory_budget_mb`, and `memory_expected_mb` even in `fixed` capacity mode on macOS.
+A waiting request whose slots are free but whose expected peak is not takes its turn like one short of slots
+(fathers#323): smaller requests pass it within the overtaking window; after it, it is the head, its start is reserved for
+when the running leases' expected ends free its memory, and a later request passes only if it ends before then or takes
+slots and memory the head will not need. A request above the whole budget is promised an idle machine the same way.
+A request that memory pressure or CPU load holds back takes no slots or memory from those behind it and is not the head,
+so under a warning a 1-slot request starts past a larger one that must wait. A lease is asked to yield only when the
+budget would let the waiting request start in its place.
 `SLOTFATHER_LOADAVG` replaces the host's load averages for tests. A Slotfather before this rule grants regardless
 of the load, so until every client is updated an older client's look may start a request the newer ones hold back.
 

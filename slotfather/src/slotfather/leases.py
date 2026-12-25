@@ -27,19 +27,21 @@ from . import state as _state
 
 def ask(directory: Path, live: list[tuple[Path, dict[str, Any]]], held: list[dict[str, Any]],
         waiters: list[dict[str, Any]], estimate: _schedule.Estimate, other: int, settings: dict[str, Any],
-        slots: int, moment: float, window: float) -> None:
+        slots: int, moment: float, window: float, budget: _schedule.Budget) -> None:
     """Writes the yield requests yield_asks() wants and withdraws the others. Under the queue lock. `settings` are
     the saved ones without this client's environment, so that every client's look asks alike (a waiter whose
-    client asks later or never says so on its entry); `slots`, `moment` and `window` are the look's (grant())."""
+    client asks later or never says so on its entry), and `budget` is theirs; `slots`, `moment` and `window` are the
+    look's (grant())."""
     paths = {id(e): path for path, e in live}
     wanted = _schedule.yield_asks(waiters, held, slots, moment, estimate, other, settings,
-                        asked=[e for e in held if _state.marker(paths[id(e)]).exists()], window=window)
+                        asked=[e for e in held if _state.marker(paths[id(e)]).exists()], window=window,
+                        budget=budget)
     asks = {id(h): w for h, w in wanted}
     # Idle leases (#12): a yieldable one is asked while a request waits that its slots would start.
     idle = [h for h in held if id(h) in paths and id(h) not in asks
             and _idle.idle_since(paths[id(h)], settings, moment) is not None]
     asks.update({id(h): w for h, w in _schedule.idle_asks(waiters, [h for h in held if id(h) not in asks], idle,
-                                                          slots, moment, estimate, other, settings, window)})
+                                                          slots, moment, estimate, other, settings, window, budget)})
     for path, entry in live:
         place = _state.marker(path)
         if id(entry) in asks:
@@ -165,6 +167,7 @@ def ask_yield(pid: int, start: str, directory: Path | None = None) -> tuple[dict
         other = _queue.used_elsewhere(directory, table)
         slots = _settings.total()
         window = _config.overtake_window()
+        budget = _queue.budget(directory, settings)
         chosen = None
         for waiter in ranked:
             if CLASS_RANK[_schedule.effective_priority(waiter, settings, moment)] <= own:
@@ -173,7 +176,7 @@ def ask_yield(pid: int, start: str, directory: Path | None = None) -> tuple[dict
             trial = _schedule.plan([*(e for e in ranked), _entry.trial_yielded(entry, behind)], held,
                                    slots, moment, estimate=estimate,
                                    other=other, settings=settings,
-                                   window=window, p90=p90)
+                                   window=window, p90=p90, budget=budget)
             if any(g is waiter for g in trial.grants):
                 chosen = waiter
                 break
@@ -229,7 +232,8 @@ def yield_lease(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
             waiters = [e for _, e in live if _entry.is_waiting(e)] + [_entry.trial_yielded(entry, behind)]
             trial = _schedule.plan(waiters, held, _settings.total(), time.time(), estimate=_queue.estimator(directory),
                          other=_queue.used_elsewhere(directory, table), settings=effective,
-                         window=_config.overtake_window(), p90=_queue.estimator(directory, p90=True))
+                         window=_config.overtake_window(), p90=_queue.estimator(directory, p90=True),
+                         budget=_queue.budget(directory, shared))
             if not any(e is asker for e in trial.grants):
                 asker = None
         if asker is None:  # it started, left or would still not start; the next look would withdraw the request
@@ -413,8 +417,9 @@ def grant(directory: Path, table: _queue.Table) -> str | None:
     window = _config.overtake_window()
     _schedule.fit(waiters, slots)
     host = _queue.live_host(directory=directory, unleased_cpu=_queue.unleased_cpu_reader(held))
-    outcome = _queue.admission(directory, waiters, held, slots, other, moment=moment, settings=settings,
-                               shared_settings=shared, estimate=estimate, host=host).plan_grants()
+    admission = _queue.admission(directory, waiters, held, slots, other, moment=moment, settings=settings,
+                                 shared_settings=shared, estimate=estimate, host=host)
+    outcome = admission.plan_grants()
     if host.memory_sampled:
         _state.write_memory_hold(directory, *host.memory, now=moment)
     starting = [item.entry for item in outcome.started]
@@ -469,7 +474,7 @@ def grant(directory: Path, table: _queue.Table) -> str | None:
     rest = [e for e in waiters if not any(e is g for g in starting) and id(e) not in capped_ids]
     with contextlib.suppress(OSError, _config.SlotError):
         ask(directory, live, held + starting, rest, estimate, other, shared,
-            _settings.total(), time.time(), window)
+            _settings.total(), time.time(), window, admission.shared_budget)
     return outcome.reason
 
 
