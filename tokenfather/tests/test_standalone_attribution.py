@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tokenfather.attribution import LaneIndex, discover_lane_dirs, load_lanes
+from tokenfather.attribution import LaneIndex, LaneMeta, discover_lane_dirs, load_lanes
 from tokenfather.pricing import load_pricing
 from tokenfather.report import build_report
 from tokenfather.schema import RequestRecord
@@ -248,6 +248,118 @@ class StandaloneAttributionTests(unittest.TestCase):
         rec = _rec("r-f10", "/Users/alice/fathers/.claude/worktrees/lane-42/spawnfather", agent_role="main")
         idx.attribute([rec])
         self.assertEqual(("fathers", "lane-42"), (rec.lane_project, rec.lane_id))
+
+    def _known_project_lanes(self, repo: Path) -> Path:
+        """Lanefather state that manages `repo` through one lane no session belongs to."""
+        lanes_dir = self.tmp / f"lanes-{repo.name}"
+        lanes_dir.mkdir()
+        (lanes_dir / "l1.json").write_text(
+            json.dumps({
+                "id": "l1",
+                "status": "active",
+                "common_dir": str(repo / ".git"),
+                "worktree": str(repo / ".claude" / "worktrees" / "lane-l1"),
+                "agents": [],
+            }),
+            encoding="utf-8",
+        )
+        return lanes_dir
+
+    def test_subagent_inherits_parent_worktree_before_branch_or_workspace_fallback(self) -> None:
+        # `other-app` is a checkout on disk that Lanefather does not manage; `plain` has no `.git`.
+        other = self.tmp / "other-app"
+        (other / ".git").mkdir(parents=True)
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        lanes_dir = self._known_project_lanes(self.tmp / "nomlex")
+        parents = {
+            "scout": "t-named", "nested": "scout", "t3-scout": "t-t3", "pending-scout": "t-pending",
+            "orphan": "t-gone",
+        }
+        coordinators = {"t-named": str(other), "scout": str(other)}
+
+        for mode, lanes in (("standalone", []), ("mixed", load_lanes([lanes_dir]))):
+            for repo in (other, plain):
+                idx = LaneIndex(
+                    lanes,
+                    session_parents=parents,
+                    coordinator_sessions=coordinators,
+                    session_worktrees={
+                        "t-named": f"{repo}/.claude/worktrees/fix-ui",
+                        "t-t3": f"/Users/alice/.t3/worktrees/{repo.name}/t3-abc",
+                        "t-pending": f"{repo}/.claude/worktrees/lane-new",
+                    },
+                )
+                if repo is other:
+                    fallback = "main"
+                else:
+                    fallback = "" if lanes else "workspace"
+                cases = (
+                    ("scout", "subagent", str(repo), "fix-ui"),
+                    ("nested", "subagent", str(repo), "fix-ui"),
+                    ("t3-scout", "subagent", str(repo), "t3-abc"),
+                    # The subagent's own worktree beats the parent's.
+                    ("scout", "subagent", f"{repo}/.claude/worktrees/own", "own"),
+                    # A parent in a lane Lanefather has not recorded yet: wait for it, do not stamp the branch.
+                    ("pending-scout", "subagent", str(repo), "" if lanes else "lane-new"),
+                    # Nothing to inherit: the generic fallback still applies.
+                    ("orphan", "subagent", str(repo), fallback),
+                    ("scout", "main", str(repo), fallback),
+                )
+                for sid, role, project, expected in cases:
+                    with self.subTest(mode=mode, repo=repo.name, sid=sid, role=role, project=project):
+                        rec = _rec("r", project, session_id=sid, agent_role=role)
+                        idx.attribute([rec])
+                        self.assertEqual((repo.name if expected else "", expected), (rec.lane_project, rec.lane_id))
+
+    def test_integrate_worktree_is_coordinator_for_its_thread_and_subagents(self) -> None:
+        repo = self.tmp / "nomlex"
+        integrate = f"{repo}/.claude/worktrees/integrate-batch"
+        for mode, lanes, expected in (
+            ("managed", load_lanes([self._known_project_lanes(repo)]), "coordinator"),
+            ("standalone", [], "integrate-batch"),
+        ):
+            idx = LaneIndex(
+                lanes, session_parents={"t-int-scout": "t-int"}, session_worktrees={"t-int": integrate},
+            )
+            for sid, role, project in (
+                ("t-int", "main", integrate),
+                ("t-int-scout", "subagent", str(repo)),
+                ("t-int-scout", "subagent", ""),
+            ):
+                with self.subTest(mode=mode, sid=sid, project=project):
+                    rec = _rec("r", project, session_id=sid, agent_role=role)
+                    idx.attribute([rec])
+                    self.assertEqual(("nomlex", expected), (rec.lane_project, rec.lane_id))
+
+    def test_inherited_worktree_status_survives_collect_read_report(self) -> None:
+        from tokenfather.store import RollupStore
+
+        repo = self.tmp / "nomlex"
+        for mode, lanes in (("managed", load_lanes([self._known_project_lanes(repo)])), ("standalone", [])):
+            with self.subTest(mode=mode):
+
+                def _index(lanes: list[LaneMeta] = lanes) -> LaneIndex:
+                    return LaneIndex(
+                        lanes,
+                        session_parents={"t-named-scout": "t-named"},
+                        session_worktrees={"t-named": f"{repo}/.claude/worktrees/fix-ui"},
+                    )
+
+                rec = _rec("r-scout", str(repo), session_id="t-named-scout", agent_role="subagent")
+                _index().attribute([rec])
+                self.assertEqual(("nomlex", "fix-ui"), (rec.lane_project, rec.lane_id))
+                store = RollupStore(self.tmp / f"rollup-{mode}", events_log=self.tmp / "events.jsonl")
+                store.daily_dir.mkdir(parents=True)
+                (store.daily_dir / "2026-12-20.jsonl").write_text(json.dumps(rec.to_dict()) + "\n", encoding="utf-8")
+
+                # A fresh index, as in a separate `tokenfather report`; the window holds no row of the parent.
+                fresh_idx = _index()
+                loaded = store.read_records(lane_index=fresh_idx)
+                rep = build_report(loaded, load_pricing(self.tmp / "missing.toml"), lane_index=fresh_idx)
+                by_lane = {(row["project"], row["lane_id"]): row["status"] for row in rep["by_lane"].values()}
+                self.assertEqual({("nomlex", "fix-ui"): "worktree"}, by_lane)
 
 
 if __name__ == "__main__":

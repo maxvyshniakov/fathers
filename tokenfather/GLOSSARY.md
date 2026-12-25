@@ -20,7 +20,8 @@ in the [fathers glossary](../GLOSSARY.md).
 - **Lane attribution**: joining a `RequestRecord` to a Lanefather lane (`lane_id`, `lane_project`). Tokenfather first
   matches unique 1:1 agent and reviewer metadata (`transcript_path`, `subagent_id`, `session_id`/`thread_id`, and
   `<label>.review.json` sidecar receipts), then falls back to longest-prefix matching against the lane's worktree or
-  detached `<label>-checkout-<pid>` review checkout path.
+  detached `<label>-checkout-<pid>` review checkout path. A delegated subagent with no lane marker of its own inherits
+  its nearest attributable parent session's lane, worktree or `coordinator`.
 - **Causal cache miss**: a non-first request with context over 30,000 tokens where uncached context
   (`input_tokens + cache_write_tokens`) exceeds 50% of context and prior context was not mostly served from cache
   (`cache_read_tokens < 80%` of prior context). Classified by cause (`cache_miss_reason`): `model_switch`, `compaction`,

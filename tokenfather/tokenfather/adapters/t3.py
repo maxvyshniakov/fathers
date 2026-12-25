@@ -130,6 +130,16 @@ class T3ThreadInfo:
     worktree_path: str = ""
 
 
+@dataclass(frozen=True)
+class T3LaneContext:
+    """Session relations from statev2.sqlite that `LaneIndex` joins on (keys are T3 thread IDs and native IDs)."""
+
+    session_aliases: dict[str, tuple[str, ...]]
+    coordinator_sessions: dict[str, str]
+    session_parents: dict[str, str]
+    session_worktrees: dict[str, str]
+
+
 class T3WorkspaceIndex:
     """Read-only lookup between provider native conversation/session IDs and T3 thread metadata."""
 
@@ -139,6 +149,8 @@ class T3WorkspaceIndex:
         *,
         thread_native_ids: Mapping[str, Iterable[str]] | None = None,
         coordinator_workspaces: Mapping[str, str] | None = None,
+        thread_parents: Mapping[str, str] | None = None,
+        thread_worktrees: Mapping[str, str] | None = None,
     ):
         self._by_conv_id: dict[str, T3ThreadInfo] = dict(by_conv_id) if by_conv_id else {}
         by_thread_id: dict[str, list[str]] = {}
@@ -169,6 +181,8 @@ class T3WorkspaceIndex:
             tid: tuple(cids) for tid, cids in by_thread_id.items()
         }
         self._coordinator_workspaces: dict[str, str] = coord_ws
+        self._thread_parents: dict[str, str] = dict(thread_parents) if thread_parents else {}
+        self._thread_worktrees: dict[str, str] = dict(thread_worktrees) if thread_worktrees else {}
 
     def lookup(self, conv_id: str) -> T3ThreadInfo | None:
         return self._by_conv_id.get(conv_id)
@@ -179,6 +193,24 @@ class T3WorkspaceIndex:
     def coordinator_sessions(self) -> dict[str, str]:
         """Return mapping of coordinator thread/native session ID -> workspace path."""
         return dict(self._coordinator_workspaces)
+
+    def _with_native_ids(self, by_thread: Mapping[str, str]) -> dict[str, str]:
+        """Extend a thread-keyed mapping to native IDs, skipping a native ID whose threads disagree."""
+        values: dict[str, set[str]] = {}
+        for thread_id, native_ids in self._by_thread_id.items():
+            for native_id in native_ids:
+                values.setdefault(native_id, set()).add(by_thread.get(thread_id, ""))
+        merged = {nid: next(iter(vals)) for nid, vals in values.items() if len(vals) == 1 and "" not in vals}
+        merged.update(by_thread)
+        return merged
+
+    def session_parents(self) -> dict[str, str]:
+        """Return mapping of delegated subagent thread/native session ID -> parent T3 thread ID."""
+        return self._with_native_ids(self._thread_parents)
+
+    def session_worktrees(self) -> dict[str, str]:
+        """Return mapping of thread/native session ID -> the worktree T3 bound to that thread."""
+        return self._with_native_ids(self._thread_worktrees)
 
     def session_aliases(self) -> dict[str, tuple[str, ...]]:
         """Return bidirectional thread_id <-> nativeId aliases (plus sibling thread_ids sharing a nativeId)
@@ -230,7 +262,8 @@ class T3WorkspaceIndex:
                     projects[project_id] = workspace_root
 
             threads: dict[str, tuple[str, bool, str, str]] = {}
-            parent_thread_ids: set[str] = set()
+            thread_parents: dict[str, str] = {}
+            thread_worktrees: dict[str, str] = {}
             for thread_id, project_id, payload_json in conn.execute(
                 "SELECT thread_id, project_id, payload_json FROM orchestration_v2_projection_threads"
             ):
@@ -251,8 +284,12 @@ class T3WorkspaceIndex:
                 )
                 raw_parent = lineage.get("parentThreadId") if lineage is not None else None
                 if is_subagent and isinstance(raw_parent, str) and raw_parent.strip():
-                    parent_thread_ids.add(raw_parent.strip())
+                    thread_parents[thread_id] = raw_parent.strip()
+                if worktree_path:
+                    thread_worktrees[thread_id] = worktree_path
                 threads[thread_id] = (workspace, is_subagent, title, worktree_path)
+
+            parent_thread_ids = set(thread_parents.values())
 
             if providers is None:
                 provider_rows = conn.execute(
@@ -303,6 +340,8 @@ class T3WorkspaceIndex:
                 by_conv_id,
                 thread_native_ids=thread_native_ids,
                 coordinator_workspaces=coordinator_workspaces,
+                thread_parents=thread_parents,
+                thread_worktrees=thread_worktrees,
             )
         except (sqlite3.Error, OSError):
             return cls()
@@ -316,15 +355,20 @@ def load_t3_lane_context(
     home: Path | None = None,
     *,
     db_path: Path | None = None,
-) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
-    """Return (session_aliases, coordinator_sessions) from read-only statev2.sqlite in one pass."""
+) -> T3LaneContext:
+    """Return session aliases, coordinators, parents and worktrees from read-only statev2.sqlite in one pass."""
     resolved = (
         db_path
         if db_path is not None
         else (home or Path.home()).expanduser() / ".t3" / "userdata" / "statev2.sqlite"
     )
     index = T3WorkspaceIndex.from_sqlite(resolved, providers=None)
-    return index.session_aliases(), index.coordinator_sessions()
+    return T3LaneContext(
+        session_aliases=index.session_aliases(),
+        coordinator_sessions=index.coordinator_sessions(),
+        session_parents=index.session_parents(),
+        session_worktrees=index.session_worktrees(),
+    )
 
 
 def load_t3_session_aliases(
@@ -333,8 +377,7 @@ def load_t3_session_aliases(
     db_path: Path | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Return bidirectional T3 thread_id <-> provider nativeId aliases from read-only statev2.sqlite."""
-    aliases, _coords = load_t3_lane_context(home=home, db_path=db_path)
-    return aliases
+    return load_t3_lane_context(home=home, db_path=db_path).session_aliases
 
 
 def infer_home_from_transcript(transcript_path: Path, home: Path | None) -> Path | None:
