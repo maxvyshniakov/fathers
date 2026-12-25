@@ -31,6 +31,11 @@ def stamp(offset: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(M + offset))
 
 
+def guess_of(entry: Entry) -> float | None:
+    """The estimate of a simulated request, which may be wrong or missing; its `run` is what it really takes."""
+    return entry["guess"]
+
+
 def run_of(entry: Entry) -> float | None:
     """The estimate: the entry's own `run`, which plan() does not read; None where the history knows none."""
     return entry["run"]
@@ -225,18 +230,26 @@ class PlanTests(unittest.TestCase):
 
 @st.composite
 def workloads(draw: st.DrawFn) -> tuple[int, list[tuple[int, Entry]]]:
-    """A capacity and the requests that come to it, each at its step, with the run it will really have."""
+    """A capacity and the requests that come to it, each at its step, with the run it will really have and a guess
+    of it."""
     slots = draw(st.integers(1, 8))
     arrivals = sorted(draw(st.lists(st.integers(0, 60), min_size=1, max_size=20)))
     return slots, [(at, {"label": f"r{number}", "cmd": "work", "count": draw(st.integers(1, slots)),
                          "state": "waiting", "since": stamp(at * STEP),
                          "priority": draw(st.sampled_from(sorted(CLASSES))),
-                         "run": float(STEP * draw(st.integers(1, 40)))})
+                         "run": float(STEP * draw(st.integers(1, 40))), "guess": draw(optional(RUNS)),
+                         "meta": draw(st.sampled_from(({}, {"group": "browser"})))})
                    for number, at in enumerate(arrivals)]
 
 
-def simulate(slots: int, arrivals: list[tuple[int, Entry]], steps: int,
-             order: dict[str, Any]) -> tuple[dict[str, int], dict[str, float]]:
+def steps_of(arrivals: list[tuple[int, Entry]]) -> int:
+    """The steps within which every request has started, when an idle machine always starts one: one lease at a time
+    at the worst, after the last arrival."""
+    return 61 + sum(int(entry["run"]) // STEP for _, entry in arrivals)
+
+
+def simulate(slots: int, arrivals: list[tuple[int, Entry]], steps: int, order: dict[str, Any],
+             estimate: sf_schedule.Estimate = run_of) -> tuple[dict[str, int], dict[str, float]]:
     """The step each request starts at, with one look a step that grants and keeps reservations as grant() does; and
     the earliest start each head was promised, kept here because reservations() may drop the entry's own. A batch
     request that waited beside normal or interactive work is left out: it lets that go first (#5), and with it its
@@ -250,7 +263,7 @@ def simulate(slots: int, arrivals: list[tuple[int, Entry]], steps: int,
         moment = M + step * STEP
         waiting += [entry for at, entry in arrivals if at == step]
         held = [entry for entry in held if started[entry["label"]] * STEP + entry["run"] > step * STEP]
-        found = sf_schedule.plan(waiting, held, slots, moment, estimate=run_of, settings=order)
+        found = sf_schedule.plan(waiting, held, slots, moment, estimate=estimate, settings=order)
         if any(entry["priority"] != "batch" for entry in waiting):
             deferred |= {entry["label"] for entry in waiting if entry["priority"] == "batch"}
         if found.head is not None and found.reserved is not None:
@@ -269,19 +282,25 @@ def simulate(slots: int, arrivals: list[tuple[int, Entry]], steps: int,
 
 class NoStarvationTests(unittest.TestCase):
     @settings(max_examples=150)
+    @given(workload=workloads(), order=st.just(sf_config.ORDER_DEFAULTS) | ORDERS)
+    def test_every_request_starts_in_any_order_and_whatever_the_estimates(
+            self, workload: tuple[int, list[tuple[int, Entry]]], order: dict[str, Any]) -> None:
+        slots, arrivals = workload
+        started, _ = simulate(slots, arrivals, steps_of(arrivals), order, estimate=guess_of)
+        self.assertEqual({entry["label"] for _, entry in arrivals}, set(started))
+
+    @settings(max_examples=150)
     @given(workload=workloads())
-    def test_every_request_starts_and_a_head_by_its_promised_start(
+    def test_a_head_starts_by_its_promised_start(
             self, workload: tuple[int, list[tuple[int, Entry]]]) -> None:
         slots, arrivals = workload
-        # one lease at a time at the worst, after the last arrival
-        steps = 61 + sum(int(entry["run"]) // STEP for _, entry in arrivals)
         # Exact estimates: with the overrun guess a lease near its end is projected past it, and a request may take
         # slots as spare that the head needs a little sooner. No ageing: a request that came before the head and
         # ages into its class goes ahead of it.
         order = {**sf_config.ORDER_DEFAULTS, "overrun": 0.0, "aging_batch": 0.0, "aging_normal": 0.0}
-        started, promised = simulate(slots, arrivals, steps, order)
-        self.assertEqual({entry["label"] for _, entry in arrivals}, set(started))
+        started, promised = simulate(slots, arrivals, steps_of(arrivals), order)
         for label, start in promised.items():
+            self.assertIn(label, started)
             self.assertLessEqual(M + started[label] * STEP, start, f"{label} started after its promised start")
 
     @settings(max_examples=60)
