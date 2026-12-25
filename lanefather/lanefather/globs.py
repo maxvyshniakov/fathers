@@ -4,7 +4,7 @@ Patterns and paths are relative to the repository top:
 
 - `*` and `?` stay within a path segment, `**` spans segments; `**/` and a final `/**` also match nothing
 - `{a,b}` is expanded, nested braces too; braces without a comma of their own, such as `{a}`, are literal
-- a pattern without `*` and `?` is that file or everything below that directory; a final `/` names what is below
+- a pattern without `*` and `?`, or with a final `/`, names that path itself and everything below it
 
 Square brackets differ by key. In `[checks]` globs (`char_classes=True`) `[ab]` and `[!a]` are character classes. In
 `[gate]` globs they are literal, since `app/[id]` is a route directory: read as a class it would name `app/i` and let

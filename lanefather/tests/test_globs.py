@@ -23,9 +23,10 @@ class GlobTests(unittest.TestCase):
             "tsconfig*.json": (["tsconfig.base.json"], ["sub/tsconfig.json", "tsconfig.json/x"]),
             "src/?.py": (["src/a.py"], ["src/ab.py", "src//.py"]),
             "./README.md": (["README.md"], ["docs/README.md"]),
-            # A name without wildcards is that file, or everything below that directory; a final slash only the latter.
+            # A name without wildcards, or any pattern with a final slash, is that path itself and everything below it.
             "packages/ui": (["packages/ui", "packages/ui/a/b.css"], ["packages/ui2/a.css", "x/packages/ui/a"]),
-            "release-*/": (["release-notes/a/1.md"], ["docs/release-notes/1.md"]),
+            "packages/ui/": (["packages/ui", "packages/ui/a/b.css"], ["packages/ui2/a.css"]),
+            "release-*/": (["release-notes", "release-notes/a/1.md"], ["docs/release-notes/1.md"]),
             "{app,packages/{ui,web}}/**": (["app/a", "packages/ui/a", "packages/web/a"], ["packages/api/a"]),
             "{a,b}.md": (["a.md", "b.md"], ["c.md"]),
             "{a,}b": (["ab", "b"], ["{a,}b"]),
