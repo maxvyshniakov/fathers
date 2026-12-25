@@ -381,7 +381,7 @@ def _check_ui_review(
         project = configs[sha]
         checked = stamp.check_ui_review(
             str(root), common, sha, stamp_file=project.ui_review_stamp_file,
-            ui_paths=project.ui_review_paths, md_source=project.md_source,
+            ui_paths=project.ui_review_paths, md_source=project.md_source, env=env,
         )
         if checked.verified:
             if checked.match == "ui-unchanged" and checked.matched_tree is not None:
@@ -633,7 +633,7 @@ def run_pre_push(
     remaining: list[tuple[str, set[str]]] = []
     for sha, target_refs in pushed:
         checked = stamp.check_tree(str(root), common, sha, stamp_file=local_project.stamp_file,
-                                   md_source=local_project.md_source)
+                                   md_source=local_project.md_source, env=cleaned)
         if checked.verified:
             print(f"pre-push: {sha[:10]} already verified (stamped)", flush=True)
             continue

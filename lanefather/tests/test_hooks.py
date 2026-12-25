@@ -542,6 +542,46 @@ class UiReviewPrePushTests(HooksTestCase):
                 _git(self.repo, self.env, "checkout", "-q", "--", ".lanefather.toml")
                 _git(self.repo, self.env, "reset", "-q", "--hard", tip)
 
+    def test_stamp_checks_read_this_repository_when_the_hook_environment_names_another(self) -> None:
+        """Git runs hooks with `GIT_DIR` and friends set; the stamp checks must not follow them elsewhere."""
+        other = self.tmp / "other"
+        other.mkdir()
+        _git(other, self.env, "init", "-q", "-b", "dev")
+        base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        tip = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
+        server = self.verified(self.write_files({"server/api.py": "x\n"}, "server"))
+        cfg = config.load(self.repo / ".lanefather.toml")
+        hook_env = dict(self.env, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other))
+
+        def run(sha: str, remote_sha: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, hook_env, clear=True),
+                mock.patch.object(slots, "command", return_value=None),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                # No `env`: the hook reads the process environment, as when Git runs it.
+                rc = hooks.run_pre_push(f"refs/heads/dev {sha} refs/heads/dev {remote_sha}\n",
+                                        ["origin", "file:///remote"], cfg, cwd=self.repo)
+            return rc, out.getvalue(), err.getvalue()
+
+        rc, _out, err = run(tip, base)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"pre-push: {tip[:10]} changes UI paths (apps/web/a.tsx)", err)
+        self.assertIn(f"tree {self.tree(tip)[:10]} has no ui-review stamp", err)
+
+        self.ui_stamp(tip)
+        self.assertEqual(run(tip, base), (0, f"pre-push: {tip[:10]} UI review stamped (tree {self.tree(tip)[:10]})\n"
+                                             f"pre-push: {tip[:10]} already verified (stamped)\n", ""))
+        # The equivalence diff (`git diff-tree` of two trees) reads this repository too.
+        rc_server, out_server, _err = run(server, base)
+        self.assertEqual(rc_server, 0)
+        self.assertIn(f"matches {self.tree(tip)[:10]}, no UI path differs", out_server)
+        # The verified-tree check of a commit that changes no UI path: the `.md`-only diff, same environment.
+        docs = self.write_files({"docs/notes.md": "n\n"}, "docs")
+        self.assertEqual(run(docs, server), (0, f"pre-push: {docs[:10]} already verified (stamped)\n", ""))
+
     def test_tags_and_deletions_are_left_alone_and_every_refused_ref_is_named(self) -> None:
         base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
         one = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "one"))

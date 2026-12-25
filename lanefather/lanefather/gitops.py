@@ -1,6 +1,7 @@
 """Git calls: one subprocess each, refusing with the command and its error."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import subprocess
 from typing import Any
@@ -35,8 +36,10 @@ def _git_env() -> dict[str, str] | None:
     return normalize_tmpdir() if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES else None
 
 
-def git(cwd: Any, *args: str, check: bool = True) -> str:
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=_git_env())
+def git(cwd: Any, *args: str, check: bool = True, env: Mapping[str, str] | None = None) -> str:
+    """Run Git in `cwd`; `env` replaces the process environment (a hook passes one without Git's `GIT_*`)."""
+    run_env = _git_env() if env is None else normalize_tmpdir(dict(env))
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=run_env)
     if check and result.returncode:
         raise LaneError(f"git {' '.join(args)} in {cwd}: {result.stderr.strip()}")
     return result.stdout.strip()

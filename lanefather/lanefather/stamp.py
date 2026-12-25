@@ -16,7 +16,7 @@ run's stamp without losing earlier stamps.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import datetime
 import fcntl
@@ -318,7 +318,7 @@ def is_md_path(path: str, md_source: Sequence[str] = ()) -> bool:
     return path.endswith(".md") and not any(_names_source(glob, path) for glob in md_source)
 
 
-def _diff_paths(cwd: str, tree_a: str, tree_b: str) -> list[str] | None:
+def _diff_paths(cwd: str, tree_a: str, tree_b: str, env: Mapping[str, str] | None = None) -> list[str] | None:
     if not TREE_RE.fullmatch(tree_a) or not TREE_RE.fullmatch(tree_b):
         return None
     result = subprocess.run(
@@ -326,6 +326,7 @@ def _diff_paths(cwd: str, tree_a: str, tree_b: str) -> list[str] | None:
         cwd=cwd,
         capture_output=True,
         text=True,
+        env=None if env is None else dict(env),
     )
     if result.returncode != 0:
         return None
@@ -340,13 +341,16 @@ def check_tree(
     stamp_file: str = DEFAULT_STAMP_FILE,
     md_source: Sequence[str] = (),
     ui_paths: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> CheckResult:
     """Whether `rev`'s tree is in the ledger, or equivalent to a tree that is.
 
     Equivalent is `.md`-only: every differing path is Markdown that `md_source` does not name. With `ui_paths` (the
     UI review ledger) it is `ui-unchanged` instead: no differing path is one `ui_paths` names, Markdown included.
+    `env` is the environment of the Git calls: a hook passes one without Git's own `GIT_DIR` and the like, which
+    would point them at another repository or index than `cwd`'s.
     """
-    tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
+    tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False, env=env)
     if not tree:
         raise LaneUsageError(f"stamp: {rev} names no tree here")
     ledger = ledger_path(common, stamp_file)
@@ -357,7 +361,7 @@ def check_tree(
     for candidate in newest_first:
         if not TREE_RE.fullmatch(candidate) or candidate == tree:
             continue
-        paths = _diff_paths(cwd, candidate, tree)
+        paths = _diff_paths(cwd, candidate, tree, env)
         if not paths:
             continue
         if ui_paths:
@@ -424,13 +428,14 @@ def check_ui_review(
     stamp_file: str = UI_REVIEW_STAMP_FILE,
     ui_paths: Sequence[str] = (),
     md_source: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> CheckResult:
     """Check whether the screens of `rev`'s tree were looked at.
 
     True when the tree is recorded in `ui-reviewed-trees`, or differs from a recorded tree in no path `ui_paths`
     names (`[gate] ui_review_paths`). Without `ui_paths` the ledger reads like the others: exact, or `.md`-only.
     """
-    return check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=md_source, ui_paths=ui_paths)
+    return check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=md_source, ui_paths=ui_paths, env=env)
 
 
 def _require_common_dir(cwd: str) -> Path:
