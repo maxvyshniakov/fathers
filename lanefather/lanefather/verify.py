@@ -91,23 +91,30 @@ def read_verify_history(store: state.Store) -> list[dict[str, Any]]:
 
 
 def tree_flakes(store: state.Store, trees: Collection[str]) -> list[dict[str, Any]]:
-    """The recorded flakes of `trees`, the newest of each check."""
+    """The recorded flakes of `trees`, the newest of each check, with `failed_tests` a list of names and `cause`
+    present only when it is a known one."""
     found: dict[str, dict[str, Any]] = {}
     for entry in read_verify_history(store):
-        check = entry.get("check")
-        if entry.get("flake") is True and entry.get("tree") in trees and isinstance(check, str):
-            found[check] = entry
+        check, tree, tests = (entry.get(key) for key in ("check", "tree", "failed_tests"))
+        if entry.get("flake") is not True or not isinstance(check, str) or not isinstance(tree, str) \
+                or tree not in trees:
+            continue
+        names = failures.clean_names(cast(list[Any], tests)) if isinstance(tests, list) else []
+        flake = {**entry, "failed_tests": names}
+        if flake.get("cause") != CAUSE_INFRA:
+            flake.pop("cause", None)
+        found[check] = flake
     return list(found.values())
 
 
 def flake_line(entry: dict[str, Any]) -> str:
-    raw = entry.get("failed_tests")
-    names = failures.clean_names(cast(list[Any], raw)) if isinstance(raw, list) else []
+    """One line for a flake as `tree_flakes` or `record_verify_history` returns it."""
+    names: list[str] = entry["failed_tests"]
     shown = "; ".join(names[:_FLAKE_TESTS_SHOWN])
     if len(names) > _FLAKE_TESTS_SHOWN:
         shown += f"; ... {len(names) - _FLAKE_TESTS_SHOWN} more"
     how = "timed out (infra)" if entry.get("cause") == CAUSE_INFRA else "failed"
-    return (f"lane: flake: {entry['check']} {how}, then passed on the same tree {str(entry['tree'])[:10]}: "
+    return (f"lane: flake: {entry['check']} {how}, then passed on the same tree {entry['tree'][:10]}: "
             f"{shown or 'no failing test named in its log'}")
 
 

@@ -603,7 +603,7 @@ def promote(args: Any, store: state.Store) -> int:
             "local_errors": run.local_errors,
             "steps_run": run.steps_run,
             "rejected_follow_ups": run.rejected_follow_ups,
-            "flakes": [{"check": entry["check"], "failed_tests": entry.get("failed_tests"),
+            "flakes": [{"check": entry["check"], "failed_tests": entry["failed_tests"],
                         "cause": entry.get("cause")} for entry in flakes],
         }, sort_keys=True))
         return rc

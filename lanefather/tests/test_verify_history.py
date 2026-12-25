@@ -1,6 +1,7 @@
 """Tests for `lanefather.verify`: report parsing, failure classification, and verify-history flake logging."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -97,6 +98,22 @@ class VerifyHistoryTests(unittest.TestCase):
         self.assertEqual(verify.tree_flakes(self.store, {"d" * 40}), [flake])
         self.assertEqual(verify.tree_flakes(self.store, {"e" * 40}), [])
         self.assertIn("unit failed, then passed on the same tree dddddddddd: a; b; c", verify.flake_line(flake))
+
+    def test_a_malformed_history_row_is_skipped_and_its_optional_fields_are_dropped(self) -> None:
+        tree = "d" * 40
+        row = {"v": 1, "flake": True, "check": "unit", "tree": tree}
+        rows: list[dict[str, object]] = [
+            {**row, "failed_tests": ["a", 3, ["b"]], "cause": ["infra"]},
+            {**row, "check": "lint", "failed_tests": "abc", "cause": "infra"},
+            {**row, "tree": ["bad"]}, {**row, "tree": {"a": 1}}, {**row, "tree": None}, {**row, "check": ["unit"]},
+        ]
+        path = self.store.verify_history_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(item) + "\n" for item in rows), encoding="utf-8")
+        found = verify.tree_flakes(self.store, {tree})
+        self.assertEqual([(item["check"], item["failed_tests"], item.get("cause")) for item in found],
+                         [("unit", ["a"], None), ("lint", [], "infra")])
+        self.assertIn("unit failed, then passed on the same tree dddddddddd: a", verify.flake_line(found[0]))
 
     def test_cancelled_and_unrun_checks_neither_make_a_flake_nor_hide_one(self) -> None:
         self._record({"id": "stopped", "status": "cancelled"}, {"id": "red", "status": "failed"})
