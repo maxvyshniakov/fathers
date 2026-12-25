@@ -211,6 +211,10 @@ class DispositionCliTests(unittest.TestCase):
             "git@github.com:acme/ui.kit.git": "acme/ui.kit",
             "https://github.com/acme/ui.kit": "acme/ui.kit",
             "ssh://git@github.com/acme/app.git/": "acme/app",
+            "https://user:token@github.com/acme/app.git": "acme/app",
+            "https://www.github.com/acme/app": "acme/app",
+            "https://git.example.com/github.com/acme/app.git": None,
+            "git@git.example.com:github.com/acme/app.git": None,
             "https://notgithub.com/acme/app": None,
         }.items():
             with self.subTest(url=url):
