@@ -11,7 +11,8 @@ barrier + `pre-push` gate), and atomic branch promotion (`dev` / `main`). Standa
 - `lanefather stamp record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--file NAME] [--json]`
   Manage the tree stamp ledgers in the Git common directory: `verified-trees` and `reviewed-trees` (the stamped
   tree, or one that differs only in `.md` files) and `ui-reviewed-trees` (the stamped tree, or one that differs in
-  no `[gate] ui_review_paths` path).
+  no `[gate] ui_review_paths` path). `stamp review --report FILE` also records the reviewer's `F*` and `W*` IDs and
+  stamps only when each has a disposition ([reference](docs/reference.md#review-findings-and-dispositions)).
 - `lanefather hooks sync [--check] [--force] [--json] | install [--force] [--json] | pre-push`
   Install and sync the canonical `reference-transaction` one-writer hook and clean-worktree `pre-push` gate. With
   `[gate] ui_review_paths`, a push that changes one of those paths needs `lanefather stamp ui-review` first.

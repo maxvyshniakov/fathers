@@ -25,7 +25,7 @@ from types import FrameType
 from typing import IO, Any, cast
 import uuid
 
-from . import config, gitops, slots, stamp, state
+from . import config, failures, gitops, slots, stamp, state
 from .errors import LaneError, LaneUsageError
 from .globs import matches_any, normalize_relpath
 
@@ -351,12 +351,15 @@ def _step_result_row(
     seconds: float,
     log: str,
     blocked_by: list[str] | None = None,
+    *,
+    timed_out: bool = False,
 ) -> dict[str, Any]:
     return {
         "id": step.name,
         "suite": step.suite,
         "status": outcome,
         "seconds": round(seconds, 3),
+        "timed_out": timed_out,
         "log": log,
         "blocked_by": list(blocked_by) if blocked_by else [],
     }
@@ -559,7 +562,9 @@ def run_steps(
                     _kill_process_group(active.proc)
                     active.handle.write(f"\nlanefather verify: timed out after {active.step.timeout:g}s\n".encode())
                     active.handle.close()
-                    results[name] = _step_result_row(active.step, "failed", elapsed, str(active.log_path))
+                    results[name] = _step_result_row(
+                        active.step, "failed", elapsed, str(active.log_path), timed_out=True
+                    )
                     del running[name]
                     failed_or_blocked.add(name)
                     progressed = True
@@ -571,6 +576,7 @@ def run_steps(
                 time.sleep(_POLL_INTERVAL)
 
         ordered_rows = [results[s.name] for s in selected]
+        failures.name_failed_tests(ordered_rows, root)
         report = {
             "v": 1,
             "checks": ordered_rows,
@@ -890,10 +896,13 @@ def command(args: Any, store: state.Store) -> int:
     checks_rows = report.get("checks")
     if isinstance(checks_rows, list) and checks_rows:
         from . import verify as _verify
-        _verify.record_verify_history(
+        recorded = _verify.record_verify_history(
             active_store,
             start_tree if is_clean else _verify.DIRTY_TREE,
             cast(list[dict[str, Any]], checks_rows),
             clean=is_clean,
         )
+        for entry in recorded:
+            if entry["flake"]:
+                print(_verify.flake_line(entry), flush=True)
     return exit_code

@@ -1,0 +1,64 @@
+▶ suite
+  ✖ fails here (0.622625ms)
+  ✔ ok (0.055542ms)
+✖ suite (1.1835ms)
+▶ parent
+  ✖ child (0.045083ms)
+✖ parent (0.193084ms)
+⚠ todo one (0.031833ms) # TODO
+ℹ tests 5
+ℹ suites 1
+ℹ pass 1
+ℹ fail 3
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 1
+ℹ duration_ms 72.487667
+
+✖ failing tests:
+
+test at a.test.mjs:2:24
+✖ fails here (0.622625ms)
+  AssertionError [ERR_ASSERTION]: 1 == 2
+      at TestContext.<anonymous> (file:///work/n/a.test.mjs:2:51)
+      at Test.runInAsyncScope (node:internal/test_runner/test:896:14)
+      at Test.run (node:internal/test_runner/test:1446:25)
+      at Test.start (node:internal/test_runner/test:1306:17)
+      at node:internal/test_runner/test:1949:81
+      at node:internal/per_context/primordials:567:39
+      at new Promise (<anonymous>)
+      at node:internal/per_context/primordials:558:3
+      at Suite.run (node:internal/test_runner/test:1949:23)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:363:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 2,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at a.test.mjs:3:34
+✖ child (0.045083ms)
+  Error: x
+      at TestContext.<anonymous> (file:///work/n/a.test.mjs:3:58)
+      at Test.runInAsyncScope (node:internal/test_runner/test:896:14)
+      at Test.run (node:internal/test_runner/test:1446:25)
+      at Test.start (node:internal/test_runner/test:1306:17)
+      at TestContext.test (node:internal/test_runner/test:409:20)
+      at TestContext.<anonymous> (file:///work/n/a.test.mjs:3:34)
+      at Test.runInAsyncScope (node:internal/test_runner/test:896:14)
+      at Test.run (node:internal/test_runner/test:1446:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1018:18)
+      at Suite.postRun (node:internal/test_runner/test:1588:19)
+
+test at a.test.mjs:3:79
+⚠ todo one (0.031833ms) # TODO
+  Error: t
+      at TestContext.<anonymous> (file:///work/n/a.test.mjs:3:118)
+      at Test.runInAsyncScope (node:internal/test_runner/test:896:14)
+      at Test.run (node:internal/test_runner/test:1446:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1018:18)
+      at Test.postRun (node:internal/test_runner/test:1588:19)
+      at Test.run (node:internal/test_runner/test:1511:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1018:7)

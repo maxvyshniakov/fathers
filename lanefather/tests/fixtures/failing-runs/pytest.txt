@@ -1,0 +1,36 @@
+FFE                                                                      [100%]
+==================================== ERRORS ====================================
+___________________________ ERROR at setup of test_e ___________________________
+
+    @pytest.fixture
+>   def boom(): raise RuntimeError("no")
+                ^^^^^^^^^^^^^^^^^^^^^^^^
+E   RuntimeError: no
+
+test_a.py:6: RuntimeError
+=================================== FAILURES ===================================
+______________________________ TestX.test_p[x y] _______________________________
+
+self = <test_a.TestX object at 0x109441810>, a = 'x y'
+
+    @pytest.mark.parametrize("a",["x y","b - c"])
+>   def test_p(self,a): assert a==1
+                        ^^^^^^^^^^^
+E   AssertionError: assert 'x y' == 1
+
+test_a.py:4: AssertionError
+_____________________________ TestX.test_p[b - c] ______________________________
+
+self = <test_a.TestX object at 0x109441950>, a = 'b - c'
+
+    @pytest.mark.parametrize("a",["x y","b - c"])
+>   def test_p(self,a): assert a==1
+                        ^^^^^^^^^^^
+E   AssertionError: assert 'b - c' == 1
+
+test_a.py:4: AssertionError
+=========================== short test summary info ============================
+FAILED test_a.py::TestX::test_p[x y] - AssertionError: assert 'x y' == 1
+FAILED test_a.py::TestX::test_p[b - c] - AssertionError: assert 'b - c' == 1
+ERROR test_a.py::test_e - RuntimeError: no
+2 failed, 1 error in 0.02s

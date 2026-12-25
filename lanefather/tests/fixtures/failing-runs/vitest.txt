@@ -1,0 +1,85 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90m/work/v[39m
+
+ [31m❯[39m src/b.test.ts [2m([22m[2m0 test[22m[2m)[22m
+ [31m❯[39m src/a.test.ts [2m([22m[2m4 tests[22m[2m | [22m[31m3 failed[39m[2m)[22m[32m 7[2mms[22m[39m
+   [31m❯[39m outer [2m(3)[22m
+     [31m❯[39m inner [2m(1)[22m
+[31m       [31m×[31m adds 1 > 0[39m[32m 4[2mms[22m[39m
+[31m     [31m×[31m each 1[39m[32m 0[2mms[22m[39m
+[31m     [31m×[31m each 2[39m[32m 0[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Suites 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m src/b.test.ts[2m [ src/b.test.ts ][22m
+[31m[1mError[22m: Cannot find module './missing' imported from /work/v/src/b.test.ts[39m
+[36m [2m❯[22m src/b.test.ts:[2m1:1[22m[39m
+    [90m  1|[39m [35mimport[39m [32m'./missing'[39m
+    [90m   |[39m [31m^[39m
+    [90m  2|[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯[22m[39m
+
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 3 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m src/a.test.ts[2m > [22mouter[2m > [22minner[2m > [22madds 1 > 0
+[31m[1mAssertionError[22m: expected 1 to be 2 // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 2[39m
+[31m+ 1[39m
+
+[36m [2m❯[22m src/a.test.ts:[2m2:78[22m[39m
+    [90m  1|[39m [35mimport[39m {describe[33m,[39mit[33m,[39mexpect[33m,[39mtest} [35mfrom[39m [32m'vitest'[39m
+    [90m  2|[39m describe('outer',()=>{ describe('inner',()=>{ it('adds 1 > 0',()=>{exp…
+    [90m   |[39m                                                                              [31m^[39m
+    [90m  3|[39m test('prints fake', ()=>{ console.log(' FAIL  src/fake.test.ts > not r…
+    [90m  4|[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m src/a.test.ts[2m > [22mouter[2m > [22meach 1
+[31m[1mAssertionError[22m: expected 1 to be 3 // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 3[39m
+[31m+ 1[39m
+
+[36m [2m❯[22m src/a.test.ts:[2m2:133[22m[39m
+    [90m  1|[39m [35mimport[39m {describe[33m,[39mit[33m,[39mexpect[33m,[39mtest} [35mfrom[39m [32m'vitest'[39m
+    [90m  2|[39m describe('outer',()=>{ describe('inner',()=>{ it('adds 1 > 0',()=>{exp…
+    [90m   |[39m                                                                                                                                     [31m^[39m
+    [90m  3|[39m test('prints fake', ()=>{ console.log(' FAIL  src/fake.test.ts > not r…
+    [90m  4|[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m src/a.test.ts[2m > [22mouter[2m > [22meach 2
+[31m[1mAssertionError[22m: expected 2 to be 3 // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 3[39m
+[31m+ 2[39m
+
+[36m [2m❯[22m src/a.test.ts:[2m2:133[22m[39m
+    [90m  1|[39m [35mimport[39m {describe[33m,[39mit[33m,[39mexpect[33m,[39mtest} [35mfrom[39m [32m'vitest'[39m
+    [90m  2|[39m describe('outer',()=>{ describe('inner',()=>{ it('adds 1 > 0',()=>{exp…
+    [90m   |[39m                                                                                                                                     [31m^[39m
+    [90m  3|[39m test('prints fake', ()=>{ console.log(' FAIL  src/fake.test.ts > not r…
+    [90m  4|[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m2 failed[39m[22m[90m (2)[39m
+[2m      Tests [22m [1m[31m3 failed[39m[22m[2m | [22m[1m[32m1 passed[39m[22m[90m (4)[39m
+[2m   Start at [22m 09:16:12
+[2m   Duration [22m 149ms[2m (worker 34%, tests 30%, import 25%, transform 10%, environment 1%)[22m
+

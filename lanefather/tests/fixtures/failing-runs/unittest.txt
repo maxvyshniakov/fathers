@@ -1,0 +1,64 @@
+test_imp (unittest.loader._FailedTest.test_imp) ... ERROR
+test_f (test_u.U.test_f)
+doc line ... FAIL
+test_s (test_u.U.test_s) ... 
+  test_s (test_u.U.test_s) (i=0) ... FAIL
+  test_s (test_u.U.test_s) (i=1) ... FAIL
+tearDownClass (test_u.U) ... ERROR
+
+======================================================================
+ERROR: test_imp (unittest.loader._FailedTest.test_imp)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_imp
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/unittest/loader.py", line 403, in _find_test_path
+    module = self._get_module_from_name(name)
+  File "/usr/local/lib/python3.13/unittest/loader.py", line 346, in _get_module_from_name
+    __import__(name)
+    ~~~~~~~~~~^^^^^^
+  File "/work/u/tests/test_imp.py", line 1, in <module>
+    import nope
+ModuleNotFoundError: No module named 'nope'
+
+
+======================================================================
+ERROR: tearDownClass (test_u.U)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/u/tests/test_u.py", line 10, in tearDownClass
+    def tearDownClass(cls): raise RuntimeError
+                            ^^^^^^^^^^^^^^^^^^
+RuntimeError
+
+======================================================================
+FAIL: test_f (test_u.U.test_f)
+doc line
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/u/tests/test_u.py", line 5, in test_f
+    self.fail()
+    ~~~~~~~~~^^
+AssertionError: None
+
+======================================================================
+FAIL: test_s (test_u.U.test_s) (i=0)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/u/tests/test_u.py", line 8, in test_s
+    with self.subTest(i=i): self.assertEqual(i,5)
+                            ~~~~~~~~~~~~~~~~^^^^^
+AssertionError: 0 != 5
+
+======================================================================
+FAIL: test_s (test_u.U.test_s) (i=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/u/tests/test_u.py", line 8, in test_s
+    with self.subTest(i=i): self.assertEqual(i,5)
+                            ~~~~~~~~~~~~~~~~^^^^^
+AssertionError: 1 != 5
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.003s
+
+FAILED (failures=3, errors=2)

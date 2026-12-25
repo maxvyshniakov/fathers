@@ -63,6 +63,8 @@ COMMANDS: dict[str, Command] = {
                      "check, list, lifecycle",
                      "record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--review] "
                      "[--token HEX32] [--file NAME] [--json] | "
+                     "review [REV] [--report FILE [--label NAME]] "
+                     "[--disposition [LABEL/]ID=fixed:SHA|ticket:URL|rejected:REASON]... | "
                      "list [--kind KIND] [--review] [--file NAME] [--json] | "
                      "start | finish STATE [--token HEX32] | abort|complete TOKEN",
                      "check HEAD --json"),
@@ -184,6 +186,9 @@ def build_parser() -> _Parser:
     p.add_argument("--review", action="store_true")
     p.add_argument("--token")
     p.add_argument("--file")
+    p.add_argument("--report", type=Path)
+    p.add_argument("--label")
+    p.add_argument("--disposition", action="append", default=[])
     p.add_argument("--json", action="store_true")
 
     # hooks
