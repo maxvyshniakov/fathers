@@ -1403,6 +1403,114 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual(1, len(recs_ign))
         self.assertEqual("", recs_ign[0].project)
 
+    def test_claude_code_rejects_non_string_external_fields(self) -> None:
+        sub_dir = self.tmp / ".claude" / "projects" / "-Users-test-proj" / "sess-strict" / "subagents"
+        sub_dir.mkdir(parents=True)
+        transcript = sub_dir / "agent-strict.jsonl"
+        (sub_dir / "agent-strict.meta.json").write_text(
+            json.dumps({"agentType": 123, "pickedEffortModel": "claude-meta-model"}),
+            encoding="utf-8",
+        )
+        base_usage = {"input_tokens": 100, "output_tokens": 50}
+        lines = [
+            # Non-string message.id falls through to requestId; non-string cwd/sessionId/model/effort/tool name ignored.
+            json.dumps({
+                "type": "assistant", "requestId": "req-fallback", "uuid": "u-1",
+                "cwd": 999, "sessionId": True, "timestamp": "2026-12-20T10:00:00Z",
+                "effort": 789, "perTurnEffort": "high",
+                "message": {
+                    "id": 123, "model": 456, "usage": base_usage,
+                    "content": [
+                        {"type": "tool_use", "name": 42, "input": {"command": 99}},
+                        {"type": "tool_use", "name": "Read", "input": {}},
+                    ],
+                },
+            }),
+            # All ID candidates non-string -> line skipped.
+            json.dumps({
+                "type": "assistant", "requestId": True, "uuid": ["u-2"],
+                "timestamp": "2026-12-20T10:00:05Z",
+                "message": {"id": 123, "model": "claude-opus-5-5", "usage": base_usage, "content": []},
+            }),
+            # Non-string effort/perTurnEffort on first block; streaming update supplies valid perTurnEffort.
+            json.dumps({
+                "type": "assistant", "timestamp": "2026-12-20T10:00:10Z",
+                "effort": 111, "perTurnEffort": False,
+                "message": {"id": "m-stream", "model": "claude-opus-5-5", "usage": base_usage, "content": []},
+            }),
+            json.dumps({
+                "type": "assistant", "timestamp": "2026-12-20T10:00:11Z",
+                "effort": 222, "perTurnEffort": "low",
+                "message": {
+                    "id": "m-stream", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 80}, "content": [],
+                },
+            }),
+            # Both initial and streaming update have non-string effort/perTurnEffort -> empty string.
+            json.dumps({
+                "type": "assistant", "timestamp": "2026-12-20T10:00:20Z",
+                "effort": 111, "perTurnEffort": False,
+                "message": {"id": "m-stream2", "model": "claude-opus-5-5", "usage": base_usage, "content": []},
+            }),
+            json.dumps({
+                "type": "assistant", "timestamp": "2026-12-20T10:00:21Z",
+                "effort": 222, "perTurnEffort": True,
+                "message": {
+                    "id": "m-stream2", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 80}, "content": [],
+                },
+            }),
+        ]
+        recs = ClaudeCodeAdapter().parse_lines(transcript, lines, {}, "h")
+        self.assertEqual(["req-fallback", "m-stream", "m-stream2"], [r.request_id for r in recs])
+        r0 = recs[0]
+        self.assertEqual("", r0.project)
+        self.assertEqual("sess-strict", r0.session_id)
+        self.assertEqual("claude-meta-model", r0.model)
+        self.assertEqual("high", r0.effort)
+        self.assertEqual(["Read"], r0.tools)
+        self.assertEqual("low", recs[1].effort)
+        self.assertEqual("", recs[2].effort)
+
+        # Corrupt cursor last_entry with non-string fields must not coerce via str().
+        corrupt_cursor: dict[str, object] = {
+            "seen_ids": ["m-cur"],
+            "cwd": "/fallback/cwd",
+            "session_id": "fallback-sess",
+            "last_entry": {
+                "msg_id": "m-cur",
+                "timestamp": "2026-12-20T10:01:00Z",
+                "cwd": 123,
+                "session_id": 456,
+                "model": 789,
+                "effort": ["high"],
+                "usage": {"input_tokens": 55_000, "output_tokens": 10},
+                "tools": ["Grep", 42],
+                "shell_commands": ["ls", None],
+                "compacted": "yes",
+                "prev_time": 12345,
+                "prev_model": 999,
+                "prev_effort": True,
+                "prev_context_tokens": 55_000,
+            },
+        }
+        update_line = json.dumps({
+            "type": "assistant", "timestamp": "2026-12-20T10:01:05Z",
+            "message": {
+                "id": "m-cur", "model": "claude-opus-5-5",
+                "usage": {"input_tokens": 55_000, "output_tokens": 50}, "content": [],
+            },
+        })
+        cur_recs = ClaudeCodeAdapter().parse_lines(transcript, [update_line], corrupt_cursor, "h")
+        self.assertEqual(1, len(cur_recs))
+        rc = cur_recs[0]
+        self.assertEqual("/fallback/cwd", rc.project)
+        self.assertEqual("fallback-sess", rc.session_id)
+        self.assertEqual("", rc.model)
+        self.assertEqual("", rc.effort)
+        self.assertEqual(["Grep"], rc.tools)
+        self.assertFalse(rc.cache_miss)
+
 
 if __name__ == "__main__":
     unittest.main()
