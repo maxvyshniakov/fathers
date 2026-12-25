@@ -9,11 +9,12 @@ and stamps the tree only when each has a disposition:
 - `rejected:<reason>`
 
 The IDs are recorded before anything is refused, so a later command cannot leave one out. A review holds for every
-commit that contains a commit it was recorded for, and for every tree it was recorded for (an amended message).
+commit that contains a commit it was recorded for, and for every tree it was recorded for (an amended message). Its
+report covers the trees it was recorded for and those of the commits its `fixed:` dispositions name, once stamped.
 """
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Collection, Generator, Iterable, Sequence
 import contextlib
 from dataclasses import dataclass, field
 import fcntl
@@ -195,6 +196,39 @@ def reviews_of(cwd: str, reviews: Iterable[Review], commit: str) -> list[Review]
     ]
 
 
+def has_report(reviews: Iterable[Review], trees: Collection[str | None]) -> bool:
+    """Whether a reviewer's report covers one of `trees` (`_cover` records which it does)."""
+    return any(tree in trees for review in reviews for tree in review.trees)
+
+
+def _cover(held: Iterable[Review], commit: str, tree: str) -> bool:
+    """Let the report of each review with a finding `fixed:<commit>` cover `tree`, that commit's; whether one is new.
+
+    The fix answers the report, so it needs no report of its own; a commit after it does.
+    """
+    fixed = [review for review in held if f"fixed:{commit}" in review.findings.values() and tree not in review.trees]
+    for review in fixed:
+        review.trees.append(tree)
+    return bool(fixed)
+
+
+def unsatisfied(cwd: str, review: Review, commit: str) -> list[tuple[str, str | None]]:
+    """The findings of `review` that hold `commit` back, as (LABEL/ID, why); no reason: it has no disposition.
+
+    A fix made on another branch, or rebased away, is not in the commit.
+    """
+    found: list[tuple[str, str | None]] = []
+    for finding, value in review.findings.items():
+        name = f"{review.label}/{finding}"
+        if value is None:
+            found.append((name, None))
+        elif value.startswith("fixed:"):
+            fix = value.removeprefix("fixed:")
+            if not _HASH.fullmatch(fix) or not _contains(cwd, commit, fix):
+                found.append((name, f"fixed:{fix[:10]} is not in {commit[:10]}"))
+    return found
+
+
 # ---- dispositions --------------------------------------------------------------------------------------------------
 
 def ticket_repos(common: Path | str, project: config.Config) -> tuple[str, ...]:
@@ -307,23 +341,17 @@ def settle(
                 review.findings[finding] = _checked(cwd, commit, value, repos)
             except ValueError as error:
                 problems.append(f"{f'{named}/' if named else ''}{finding}: {error}")
-        if changing:
+        if _cover(held, commit, tree) or changing:
             _write_reviews(common, reviews)
-    # A fix made on another branch, or rebased away, is not in this commit.
-    for review in held:
-        for finding, value in review.findings.items():
-            if value is not None and value.startswith("fixed:"):
-                fix = value.removeprefix("fixed:")
-                if not _contains(cwd, commit, fix):
-                    problems.append(f"{review.label}/{finding}: fixed:{fix[:10]} is not in {commit[:10]}")
-    problems += [f"{name}: no disposition" for review in held for name in review.open]
+    problems += [f"{name}: {why or 'no disposition'}"
+                 for review in held for name, why in unsatisfied(cwd, review, commit)]
     if problems:
         raise LaneError(
             f"review stamp refused for {commit[:10]}:\n  " + "\n  ".join(problems)
             + f"\ngive each with `{project.command} stamp review {commit[:10]} --disposition LABEL/ID=fixed:<sha>|"
             "ticket:<url>|rejected:<reason>`"
         )
-    if project.review_dispositions and not any(tree in review.trees for review in held):
+    if project.review_dispositions and not has_report(held, {tree}):
         raise LaneError(
             f"review stamp refused: [review] dispositions asks for the reviewer's report on {commit[:10]}; run "
             f"`{project.command} stamp review {commit[:10]} --report <file>`"

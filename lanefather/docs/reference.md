@@ -627,18 +627,19 @@ lanefather stamp review 5d6e7f8 \
   command that passes the report, `ID` alone means the one open finding of that name and `LABEL/ID` a certain one.
   Another report may not take a label that still has open findings.
 - **Dispositions**: `fixed:<sha>` is a commit (7 or more hex digits, not a ref) that the stamped commit contains, and is
-  checked again at each later `stamp review`. `ticket:<url>` is `https://github.com/<owner>/<repo>/issues/<n>` in this
-  repository (`[tickets] repo`, else `origin`) or in one `[review] ticket_repos` names; nothing asks GitHub whether it
-  exists. `rejected:<reason>` needs a reason. A later disposition replaces an earlier one.
+  checked again at each later `stamp review` and `promote`. `ticket:<url>` is
+  `https://github.com/<owner>/<repo>/issues/<n>` in this repository (`[tickets] repo`, else `origin`) or in one
+  `[review] ticket_repos` names; nothing asks GitHub whether it exists. `rejected:<reason>` needs a reason. A later
+  disposition replaces an earlier one.
 - **The record** is `<git common dir>/review-findings.json`, shared by every worktree. The IDs and the valid
   dispositions are written before the command refuses, so a later command cannot leave one out. A review holds for
   every commit that contains a commit it was recorded for, and for the same tree under another commit. After a rebase
   that changes the tree, pass the report again: its dispositions are kept, and each `fixed:` must be in the new history.
   Reviews with an open ID are kept; of the others, the latest 50. A file that cannot be read refuses the stamp.
-- **Promote**: `lanefather promote <sha>` refuses while a review that holds for `<sha>` has an open ID, also without
-  `[review] required`, and prints each `W*` rejected since the branches it moves (`rejected_follow_ups` in `--json`).
-  `--skip-review <reason>` promotes anyway and records the reason with what it skipped. The pre-push hook does not look
-  at review findings.
+- **Promote**: `lanefather promote <sha>` refuses while a review that holds for `<sha>` has an open ID or a `fixed:`
+  commit that `<sha>` does not contain, also without `[review] required`, and prints each `W*` rejected since the
+  branches it moves (`rejected_follow_ups` in `--json`). `--skip-review <reason>` promotes anyway and records the reason
+  with what it skipped. The pre-push hook does not look at review findings.
 - **Configuration**:
   ```toml
   [review]
@@ -646,8 +647,9 @@ lanefather stamp review 5d6e7f8 \
   dispositions = true              # stamp review and promote ask for a report on the reviewed tree
   ticket_repos = ["acme/ui-kit"]   # further repositories a ticket: may name
   ```
-  `dispositions` needs `required`. Unset, `stamp review` without `--report` works as it did. An engine without the
-  capability refuses the two keys as unknown.
+  A report covers the tree it was passed for and, once stamped, the commit a `fixed:<sha>` of it names: that one needs
+  no report of its own, and a later commit does. `dispositions` needs `required`. Unset, `stamp review` without
+  `--report` works as it did. An engine without the capability refuses the two keys as unknown.
 
 ### Verify history and flakes
 

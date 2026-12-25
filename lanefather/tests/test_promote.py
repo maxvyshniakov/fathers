@@ -232,6 +232,49 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(json.loads(again.stdout)["rejected_follow_ups"], [])
 
+    def test_promote_takes_the_fix_commit_and_refuses_one_without_the_fix(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = ('project = "demo"\n[review]\nrequired = true\ndispositions = true\n'
+               '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "print(1)"]\n')
+        reviewed = self._commit({".lanefather.toml": cfg, "app.py": "x = 1\n"}, "feat")
+        clean, wave = self.tmp / "clean.md", self.tmp / "wave1.md"
+        clean.write_text("approve: nothing found\n", encoding="utf-8")
+        wave.write_text("F1: wrong total\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("stamp", "review", reviewed, "--report", str(clean)).returncode, 0)
+        self.assertEqual(self.run_cli("stamp", "review", reviewed, "--report", str(wave)).returncode, 1)
+        fix = self._commit({"app.py": "x = 2\n"}, "fix")
+        stamped = self.run_cli("stamp", "review", fix, "--disposition", f"F1=fixed:{fix}")
+        self.assertEqual(stamped.returncode, 0, stamped.stderr)
+
+        # The reviewed commit has a stamp and a clean report, but not the fix.
+        before = self._remote_dev()
+        refused = self.run_cli("promote", reviewed)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn(f"wave1/F1 (fixed:{fix[:10]} is not in {reviewed[:10]})", refused.stderr)
+        self.assertEqual(self._remote_dev(), before)
+
+        ok = self.run_cli("promote", fix)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self._remote_dev(), fix)
+
+    def test_a_fix_on_another_branch_does_not_settle_a_published_finding(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = 'project = "demo"\n[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "print(1)"]\n'
+        reviewed = self._commit({".lanefather.toml": cfg}, "feat")
+        self.assertEqual(self.run_cli("promote", reviewed).returncode, 0)
+        report = self.tmp / "r.md"
+        report.write_text("F1\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("stamp", "review", reviewed, "--report", str(report)).returncode, 1)
+        _git(self.repo, "checkout", "-b", "fix")
+        fix = self._commit({"app.py": "x = 2\n"}, "fix")
+        self.assertEqual(self.run_cli("stamp", "review", fix, "--disposition", f"F1=fixed:{fix}").returncode, 0)
+        _git(self.repo, "checkout", "dev")
+        other = self._commit({"other.py": "1\n"}, "other")
+        refused = self.run_cli("promote", other)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("r/F1", refused.stderr)
+        self.assertEqual(self._remote_dev(), reviewed)
+
     def test_open_findings_hold_a_promote_without_a_required_review_unless_skipped(self) -> None:
         _git(self.repo, "checkout", "dev")
         cfg = 'project = "demo"\n[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "print(1)"]\n'

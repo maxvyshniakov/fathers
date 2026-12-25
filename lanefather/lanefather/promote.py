@@ -302,36 +302,37 @@ def _check_review_stamp(run: PromoteRun) -> None:
     )
 
 
-def _new_reviews(run: PromoteRun) -> list[dispositions.Review]:
-    """The reviews that hold for the promoted commit and not yet for every branch it moves."""
-    held = dispositions.reviews_of(run.cwd, dispositions.read_reviews(run.common), run.sha)
+def _new_reviews(run: PromoteRun, held: list[dispositions.Review]) -> list[dispositions.Review]:
+    """The reviews among `held`, the promoted commit's, that do not hold yet for every branch it moves."""
     tips = [tracking(run.cwd, run.remote, branch)[1] for branch in run.branches]
     if not held or not all(tips):
         return held
     published = [dispositions.reviews_of(run.cwd, held, tip) for tip in tips if tip]
-    return [review for review in held
-            if review.open or not all(any(review is old for old in there) for there in published)]
+    return [review for review in held if not all(any(review is old for old in there) for there in published)]
 
 
 def _check_dispositions(run: PromoteRun) -> None:
-    """Refuse while a recorded review finding of this commit is open; print the follow-ups its reviews rejected."""
+    """Refuse while a recorded review finding of this commit is open or its fix is missing; print the follow-ups its
+    reviews rejected."""
     cfg = run.store.project
     try:
-        reviews = _new_reviews(run)
+        recorded = dispositions.read_reviews(run.common)
     except LaneError as error:
         problem = str(error)
     else:
-        run.rejected_follow_ups = [item for review in reviews for item in review.rejected_follow_ups]
+        held = dispositions.reviews_of(run.cwd, recorded, run.sha)
+        run.rejected_follow_ups = [item for review in _new_reviews(run, held) for item in review.rejected_follow_ups]
         for item in run.rejected_follow_ups:
             print(f"lane: rejected follow-up {item['label']}/{item['id']}: {item['reason']}")
-        still_open = [name for review in reviews for name in review.open]
-        reported = not cfg.review_dispositions or _has_report(run)
-        if not still_open and reported:
+        unsettled = [f"{name} ({why})" if why else name
+                     for review in held for name, why in dispositions.unsatisfied(run.cwd, review, run.sha)]
+        reported = not cfg.review_dispositions or _has_report(run, recorded)
+        if not unsettled and reported:
             return
-        problem = (f"review findings without a disposition: {', '.join(still_open)}" if still_open
+        problem = (f"review findings without a valid disposition: {', '.join(unsettled)}" if unsettled
                    else f"no reviewer's report is recorded for {run.sha[:10]}")
         problem += (f"; run `{cfg.command} stamp review {run.sha[:10]} "
-                    + ("--disposition LABEL/ID=..." if still_open else "--report <file>") + "`")
+                    + ("--disposition LABEL/ID=..." if unsettled else "--report <file>") + "`")
     if not run.skip_review:
         raise LaneError(f"promote refused: {problem}, or pass `--skip-review <reason>`")
     journal.ledger(
@@ -345,14 +346,13 @@ def _check_dispositions(run: PromoteRun) -> None:
     print(f"lane: review dispositions skipped ({run.skip_review}): {problem}")
 
 
-def _has_report(run: PromoteRun) -> bool:
-    """Whether a report was recorded for the reviewed tree this commit is stamped by."""
+def _has_report(run: PromoteRun, recorded: list[dispositions.Review]) -> bool:
+    """Whether a report covers the reviewed tree this commit is stamped by."""
     cfg = run.store.project
     checked = stamp.check_review(
         run.cwd, run.common, run.sha, stamp_file=cfg.review_stamp_file, md_source=cfg.md_source
     )
-    return any(tree in review.trees for review in dispositions.read_reviews(run.common)
-               for tree in (checked.tree, checked.matched_tree))
+    return dispositions.has_report(recorded, {checked.tree, checked.matched_tree})
 
 
 def _tree_flakes(run: PromoteRun) -> list[dict[str, Any]]:

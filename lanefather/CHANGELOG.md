@@ -25,9 +25,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   records every `F*` and `W*` ID the reviewer's report names and stamps the tree only when each has a disposition,
   `fixed:<sha>` (a commit the stamped one contains), `ticket:<url>` (a GitHub issue of this repository or of one in
   `[review] ticket_repos`; the form only, no network) or `rejected:<reason>`. The IDs stay recorded after a refusal, so
-  a later command cannot leave one out. `lanefather promote` refuses while one is open (`--skip-review <reason>`
-  records the exception) and prints the `W*` that were rejected. `[review] dispositions = true` asks for a report on
-  every reviewed tree; without it and without `--report`, stamps work as before. Capability `review.dispositions`.
+  a later command cannot leave one out. `lanefather promote` refuses while one is open or its fix is not in the promoted
+  commit (`--skip-review <reason>` records the exception) and prints the `W*` that were rejected. `[review] dispositions
+  = true` asks for a report on every reviewed tree, which also covers the commit that fixes it; without it and without
+  `--report`, stamps work as before. Capability `review.dispositions`.
 - `verify-history.jsonl` and `report.json` name the failing tests of a red check in `failed_tests`, read from its log
   (Vitest, unittest, pytest, `node:test`, `bun test`); a flake's row carries those of the red runs before it. A red
   run that timed out has `"cause": "infra"` (fathers#316).
