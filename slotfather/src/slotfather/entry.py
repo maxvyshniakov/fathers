@@ -307,8 +307,12 @@ def reservation(entry: Mapping[str, Any]) -> float | None:
 
 
 def held_for(entry: Mapping[str, Any], moment: float) -> float:
-    """How long a lease has run: since its first grant, less the time it spent yielded."""
+    """How long a lease has run: since its first grant, less the time it spent yielded. One back in the queue ran
+    until it yielded (`yielded_at`): its present wait is no run time (fathers#322)."""
     granted = _config.seconds(entry.get("granted"))
+    away = epoch(entry.get("yielded_at")) if entry.get("state") == WAITING else None
+    if away is not None:
+        moment = min(moment, away)
     return 0.0 if granted is None else max(0.0, moment - granted - yielded_of(entry))
 
 

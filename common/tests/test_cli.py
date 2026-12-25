@@ -1,9 +1,15 @@
 """Tests for fathers_common.cli: UsageParser allow_abbrev=False and suggest_word / format_did_you_mean."""
 from __future__ import annotations
 
+from pathlib import Path
+import sys
 import unittest
 
-from fathers_common.cli import SUGGEST_CUTOFF, UsageParser, format_did_you_mean, suggest_word
+COMMON = str(Path(__file__).resolve().parents[1])
+if COMMON not in sys.path:
+    sys.path.insert(0, COMMON)
+
+from fathers_common.cli import SUGGEST_CUTOFF, UsageParser, format_did_you_mean, suggest_word  # noqa: E402
 
 
 class _TestParser(UsageParser):

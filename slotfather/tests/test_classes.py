@@ -149,6 +149,33 @@ class BatchDefersTests(PlanCase):
         found = self.plan([self.measure, later], held, one=3600, check=7200, cargo2=7200)
         self.assertEqual(([], "measure"), (found.grants, found.head and found.head["label"]))
 
+    def test_its_promised_start_lapses_while_other_work_waits(self):
+        # fathers#322: a promise it got as the only waiter binds later batch work, not a request of another class
+        # that came since; aged to normal, it binds them all.
+        self.settings["aging_batch"] = 1800.0
+
+        def look(age: int, *later: dict[str, Any]) -> tuple[list[str], Any, list[str]]:
+            gate = classed(waiter("gate", 6, -age), "batch", reserved=M + 600)
+            found = sf_schedule.plan([gate, *later], [holder("one", 1, -60)], 6, M, None, settings=self.settings,
+                                     window=0.0)
+            return ([e["label"] for e in found.grants], found.head and found.head["label"],
+                    [e["label"] for e in sf_schedule.ranked([gate, *later], self.settings, M)])
+
+        test, large = classed(waiter("test", 1, -10), "interactive"), waiter("large", 6, -5)
+        self.assertEqual((["test"], "large", ["test", "large", "gate"]), look(1700, test, large))
+        self.assertEqual(([], "gate", ["gate", "test", "large"]), look(1900, test, large), "aged to normal: firm")
+        self.assertEqual(([], "gate", ["gate", "more"]), look(1700, classed(waiter("more", 1, -10), "batch")))
+
+    def test_its_promised_start_lapses_when_other_work_passes_it(self):
+        # fathers#322: `test` starts at once and runs on past the promise, which must not stay as if it still held.
+        gate, test = classed(waiter("gate", 6, -700), "batch", reserved=M + 60), classed(waiter("test", 1, -10),
+                                                                                       "interactive")
+        found = self.plan([gate, test], self.held, one=3600, test=3300)
+        sf_schedule.reservations([gate, test], found)
+        self.assertEqual((["test"], None), ([e["label"] for e in found.grants], gate.get("reserved")))
+        found = self.plan([gate], [*self.held, holder("test", 1, 0)], one=3600, test=3300)
+        self.assertEqual((gate, M + 3300), (found.head, found.reserved), "promised anew")
+
     def test_priority_decides_not_size_or_yielding(self):
         cases = {"batch for five slots": (classed(waiter("pair", 5, -7200), "batch"), [holder("one", 2, -600)]),
                  "batch -n 6 without all": (classed(waiter("measure", 6, -7200), "batch"), self.held)}
@@ -201,6 +228,61 @@ class BatchDefersTests(PlanCase):
         self.assertEqual(["check"], self.started([back, waiter("check", 1, -5)], self.held, one=3600, check=7200))
         cargo = classed(waiter("cargo", 1, -5), "batch")
         self.assertEqual([], self.started([back, cargo], self.held, one=3600, cargo=7200), "a head over batch work")
+
+
+class YieldedRunTests(PlanCase):
+    """fathers#322: a lease back in the queue after a yield has the rest of its run ahead of it, or, past its
+    estimate, a share of what it ran; the time it waits is no run time."""
+
+    def back(self, ran: int, away: int) -> dict[str, Any]:
+        return classed(waiter("back", 1, -ran - away), "normal", granted=stamp(-ran - away), yielded_at=float(M - away),
+                       rank=float(M - 100))
+
+    def test_the_time_it_waits_is_not_run_time(self):
+        back = self.back(600, 3000)
+        self.assertEqual(600, sf_entry.held_for(back, M))
+        self.assertEqual(500, sf_entry.held_for({**back, "yielded": 100.0}, M), "nor is an earlier yield")
+        self.assertEqual(3600, sf_entry.held_for({**back, "state": "held"}, M))
+
+    def passes(self, ran: int, run: float | None, p90: float | None = None, **gate: Any) -> bool:
+        """Whether it passes a head that needs every slot and can start in 3000 s."""
+        head = {**waiter("gate", 6, -700), **gate}
+        found = sf_schedule.plan(
+            [head, self.back(ran, 60)], [holder("one", 1, -600)], 6, M, None, lambda e: {
+                "one": None if gate else 3600.0, "back": run}.get(e["label"]), settings=self.settings,
+            p90=lambda e: p90 if e["label"] == "back" else None)
+        self.assertEqual("gate", found.head and found.head["label"])
+        return [e["label"] for e in found.grants] == ["back"]
+
+    def test_it_passes_the_head_by_the_rest_of_its_run(self):
+        self.assertFalse(self.passes(0, 1100.0), "3 x 1100 s ends after the head can start")
+        self.assertTrue(self.passes(200, 1100.0), "3 x 900 s does not")
+        self.assertFalse(self.passes(2100, 60.0), "past its estimate it runs on for half of the 2100 s it ran")
+        self.assertTrue(self.passes(1900, 60.0))
+        self.settings["fallback"] = 1100.0
+        self.assertEqual([False, True], [self.passes(0, None), self.passes(200, None)], "the fallback's, if unknown")
+
+    def test_it_passes_a_blocked_head_by_the_rest_of_its_p90(self):
+        late = {"reserved": float(M - 60)}
+        self.assertFalse(self.passes(0, 60.0, 3100.0, **late))
+        self.assertTrue(self.passes(200, 60.0, 3100.0, **late))
+        self.assertFalse(self.passes(6100, 60.0, 100.0, **late), "past its p90 it runs on for half of the 6100 s")
+
+    def starts(self, ran: int, run: float) -> dict[str, float]:
+        """When a forecast of one slot starts it and what waits behind it."""
+        queue = [self.back(ran, 60), waiter("next", 1, -10)]
+        found = sf_schedule.forecast(queue, [], 1, M, runs(back=run, next=60.0), settings=self.settings)
+        return {entry["label"]: found[id(entry)] - M for entry in queue}
+
+    def test_a_forecast_ends_it_after_the_rest_of_its_run(self):
+        self.assertEqual({"back": 0, "next": 400}, self.starts(500, 900.0))
+        self.assertEqual({"back": 0, "next": 250}, self.starts(500, 60.0))
+
+    def test_a_forecast_lets_it_pass_a_head_as_the_queue_does(self):
+        head, back = waiter("gate", 6, -700), self.back(2100, 60)
+        found = sf_schedule.forecast([head, back], [holder("one", 1, -600)], 6, M,
+                                     runs(one=3600.0, back=60.0, gate=60.0), settings=self.settings)
+        self.assertEqual((3000, 3060), (found[id(head)] - M, found[id(back)] - M))
 
 
 class YieldAskTests(PlanCase):

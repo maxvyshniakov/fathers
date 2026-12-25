@@ -887,6 +887,7 @@ class CommandTests(unittest.TestCase):
 
     def test_run_dispatches_in_process_without_spawning_real_suites(self) -> None:
         calls: list[tuple[list[str], Path, dict[str, str]]] = []
+        hygiene = ROOT, [[sys.executable, "tools/hygiene.py"]]
 
         def fake_run(argv: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
             calls.append((argv, cwd, env))
@@ -894,12 +895,11 @@ class CommandTests(unittest.TestCase):
 
         with mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
                 mock.patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(0, checks.run("common tests"))
+            self.assertEqual(0, checks.run("test hygiene"))
 
         self.assertEqual(1, len(calls))
         argv, cwd, env = calls[0]
-        self.assertEqual([sys.executable, "-m", "unittest", "discover", "-s", "common/tests"], argv)
-        self.assertEqual(ROOT, cwd)
+        self.assertEqual(hygiene, (cwd, [argv]))
         self.assertEqual("1", env.get("PYRIGHT_PYTHON_IGNORE_WARNINGS"))
 
         with mock.patch.object(checks, "run_unittest_parallel", return_value=0) as parallel_mock, \
@@ -909,6 +909,49 @@ class CommandTests(unittest.TestCase):
                 self.assertIn(pkg, checks.PARALLEL_TEST_PACKAGES)
                 self.assertEqual(0, checks.run(f"{pkg} tests"))
             self.assertEqual(len(checks.PACKAGES), parallel_mock.call_count)
+            parallel_mock.reset_mock()
+            self.assertEqual(0, checks.run("common tests"))
+        parallel_mock.assert_called_once()
+        self.assertEqual((ROOT, ["-s", "common/tests"]), parallel_mock.call_args.args[:2])
+        self.assertEqual("1", parallel_mock.call_args.args[2].get("PYRIGHT_PYTHON_IGNORE_WARNINGS"))
+        self.assertEqual("common", parallel_mock.call_args.kwargs["package"])
+
+    def test_a_property_test_of_common_runs_with_commons_pins_from_the_root(self) -> None:
+        """fathers#322: they run from the root, which has no requirements-dev.txt of its own."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "common" / "tests"
+            tests.mkdir(parents=True)
+            plain, properties = tests / "test_plain.py", tests / "test_plan_properties.py"
+            properties.write_text("from hypothesis import given\n")
+            through_uv = ["uv", "run", "--quiet", "--no-project", "--python", sys.executable, "--with-requirements",
+                          str(root / "common" / "requirements-dev.txt"), "python"]
+
+            def ran() -> dict[str, list[str]]:
+                """The interpreter `common tests` runs each file (or the folder) with."""
+                found: dict[str, list[str]] = {}
+
+                def fake_run(argv: list[str], *, cwd: Path, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(root, cwd)
+                    found[argv[-1]] = argv[:argv.index("-m")]
+                    self.assertEqual(["-m", "unittest", "discover", "-s", "common/tests"],
+                                     argv[argv.index("-m"):][:5])
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Ran 1 test in 0.010s\n\nOK\n")
+
+                with mock.patch.object(checks, "ROOT", root), \
+                        mock.patch.object(checks.importlib.util, "find_spec", return_value=None), \
+                        mock.patch.object(checks.shutil, "which", return_value="/bin/uv"), \
+                        mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
+                        mock.patch.object(checks, "_test_timings_path", return_value=None), \
+                        mock.patch.dict(os.environ, {"FATHERS_TEST_WORKERS": "2"}), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO):
+                    self.assertEqual(0, checks.run("common tests"))
+                return found
+
+            self.assertEqual({"common/tests": through_uv}, ran())
+            plain.write_text("import unittest\n")
+            self.assertEqual({plain.name: [sys.executable], properties.name: through_uv}, ran())
 
     def test_no_recursive_checks_run_subprocesses_in_test_checks(self) -> None:
         own_source = Path(__file__).read_text(encoding="utf-8")

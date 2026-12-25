@@ -119,8 +119,11 @@ def behind_head(waiters: list[Entry], settings: dict[str, Any], moment: float | 
     """`waiters` (in rank order) with the requests that came after the head holding a reservation moved behind it,
     in their rank order among those behind it: once a waiter is the head, a later arrival of any class starts before
     it only as backfill, ending before its reserved start, so its start never moves later for work that came after
-    it. Waiters that came before it keep their place; a lease back in the queue after a yield keeps its pin."""
-    head = next((e for e in waiters if _entry.reservation(e) is not None), None)
+    it. Waiters that came before it keep their place; a lease back in the queue after a yield keeps its pin.
+    A reservation held by a waiter served as batch (deferring()) moves nobody (#5, fathers#322): batch work that came
+    later ranks behind it anyway, and it lapses while a normal or interactive request waits. Aged to normal, it is
+    firm against every class."""
+    head = next((e for e in waiters if _entry.reservation(e) is not None and not deferring(e, settings, moment)), None)
     if head is None:
         return waiters
     arrived = _config.seconds(head.get("since"))
@@ -185,9 +188,10 @@ def _grant_size(entry: Entry, limit: int, slots: int) -> int:
 
 
 def expected_end(entry: Entry, moment: float, run: float | None, fallback: float, overrun: float) -> float:
-    """When a lease that holds slots is expected to end: its expected `run` (`fallback` when unknown) after its
-    grant; one already past it runs on for `overrun` times what it has run so far, because a run that overran its
-    kind tends to be a long one."""
+    """When a lease that holds slots, or a waiter that would start at `moment`, is expected to end: its expected
+    `run` (`fallback` when unknown) after its grant; one already past it runs on for `overrun` times what it has run
+    so far, because a run that overran its kind tends to be a long one. A lease back in the queue after a yield has
+    run until it yielded (entry.held_for())."""
     ran = _entry.held_for(entry, moment)
     expected = fallback if run is None else run
     return moment + max(expected - ran, overrun * ran)
@@ -337,20 +341,22 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
     window: in arrival order; a waiter that does not fit lets later ones that fit start first until it has waited
     `window` seconds (SLOTFATHER_OVERTAKE_WINDOW, read by the caller), then holds back everyone behind it.
 
-    backfill: waiters in their class order (ranked(): one served as interactive `interactive` seconds earlier than
-    it came, one served as batch `batch` seconds later, a class moving up as the waiter ages, a yielded lease just
-    behind the waiter it yielded to, and those that came after the head behind it); the same within the window; the
-    first waiter past it that does not fit is the head. Its start is reserved: the moment enough slots will be free,
-    from the expected ends of the held leases, and never later than an earlier look reserved it (its entry's
-    `reserved`, which grant() keeps: reservations()). A later waiter that fits starts before it when `safety` times
-    its expected run ends by that reserved start (and, with a `limit`, by the time the head has waited it; past
-    the limit nothing passes), or when it takes only slots the head will not need then (reserve()). An unknown run
-    counts `fallback` seconds; a held lease past its expected run is expected to run on for `overrun` times what it
-    has run so far. A waiter whose client gives up (its entry's `until`, from `run --wait`) before the held leases
-    are expected to free its slots, counting the overrun of those past their estimate (soonest_start(); a lease of
-    unknown run keeps it the head), is no head: it would leave without running, so it holds nobody back. Nor is a
-    batch waiter (deferring(); one that aged is normal) while a normal or interactive one waits (others_wait()),
-    and a batch one for the whole machine does not start then; once none waits it is the head as any other.
+    backfill: waiters in their class order (ranked(): one served as interactive `interactive` seconds earlier than it
+    came, one served as batch `batch` seconds later, a class moving up as the waiter ages, a yielded lease just behind
+    the waiter it yielded to, and those that came after a head served as normal or interactive behind it); the same
+    within the window; the first waiter past it that does not fit is the head. Its start is reserved: the moment
+    enough slots will be free, from the expected ends of the held leases, and never later than an earlier look
+    reserved it (its entry's `reserved`, which grant() keeps: reservations()). A later waiter that fits starts before
+    it when `safety` times its expected run (what is left of it, for a yielded lease: expected_end()) ends by that
+    reserved start (and, with a `limit`, by the time the head has waited it; past the limit nothing passes), or when
+    it takes only slots the head will not need then (reserve()). An unknown run counts `fallback` seconds; a held
+    lease past its expected run is expected to run on for `overrun` times what it has run so far. A waiter whose
+    client gives up (its entry's `until`, from `run --wait`) before the held leases are expected to free its slots,
+    counting the overrun of those past their estimate (soonest_start(); a lease of unknown run keeps it the head), is
+    no head: it would leave without running, so it holds nobody back. Nor is a batch waiter (deferring(); one that
+    aged is normal) while a normal or interactive one waits (others_wait()), and a batch one for the whole machine
+    does not start then; once none waits it is the head as any other. Its reservation binds later batch work only and
+    lapses in a look where a normal or interactive request waits or starts (fathers#322).
     A yielded lease whose command waits on a lock (entry.lock_of(), fathers#159) is left out: neither granted nor
     the head until it has the lock.
     A head whose reserved start has passed while leases whose end nobody knows (Plan.blocked: no estimate;
@@ -415,6 +421,10 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
             peak += budget.need(entry)
         return take
 
+    def lasts(entry: Entry, run: float | None) -> float:
+        """How long `entry` is expected to hold its slots from now, of an expected `run` in all."""
+        return expected_end(entry, moment, run, fallback, overrun) - moment
+
     def quiet(free: int, entry: Entry) -> str:
         return f"{free} of {slots} slots free; {entry.get('label')} is batch and lets the normal and interactive " \
                "requests that wait go first"
@@ -456,16 +466,15 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
             run = estimate(entry)
             if found.dropped and run is None:
                 continue  # a head gave way: unknown-run requests wait behind it even under a second head (fathers#228)
-            run = fallback if run is None else run
             on_spare = False
-            if moment + run * safety <= min(bound, deadline):
+            if moment + lasts(entry, run) * safety <= min(bound, deadline):
                 take = _grant_size(entry, free, slots)  # ends before the head's reserved start
             elif entry["count"] <= extra and (
                     budget is None or found.spare_mb == math.inf or budget.need(entry) <= found.spare_mb):
                 take = _grant_size(entry, min(extra, free), slots)
                 on_spare = True
             elif found.blocked and found.start is not None and moment >= bound and \
-                    moment + longest(entry, p90, run) <= min(found.start, deadline):
+                    moment + lasts(entry, longest(entry, p90, run)) <= min(found.start, deadline):
                 take = _grant_size(entry, free, slots)  # its promise broke on ends nobody knows (#160)
             else:
                 continue
@@ -490,8 +499,12 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
             }
             if group_caps else None
         )
-        defers = order == "backfill" and deferring(entry, settings, moment) and \
+        # A start it was promised lapses as well in a look that starts such work: kept, the promise would be one that
+        # work already broke, and nothing could pass it once it aged and is firm (fathers#322).
+        defers = order == "backfill" and deferring(entry, settings, moment) and (
             others_wait(waiters, entry, found.grants, settings, moment, excluded=capped_excluded)
+            or (_entry.reservation(entry) is not None
+                and any(not deferring(e, settings, moment) for e in found.grants)))
         if defers and entry["count"] <= free and _entry.whole_machine(entry, slots):
             found.reason = found.reason or quiet(free, entry)
             continue
@@ -572,8 +585,8 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
     return found
 
 
-def longest(entry: Entry, p90: Estimate | None, run: float) -> float:
-    """How long a request that passes a blocked head may run (fathers#160): its p90 where known, else `run`."""
+def longest(entry: Entry, p90: Estimate | None, run: float | None) -> float | None:
+    """How long a request that passes a blocked head may run in all (fathers#160): its p90 where known, else `run`."""
     found = p90(entry) if p90 is not None else None
     return run if found is None else found
 
@@ -1077,7 +1090,8 @@ def forecast(waiters: list[Entry], held: list[Entry], slots: int, moment: float,
              p90: Estimate | None = None, budget: Budget | None = None) -> dict[int, float]:
     """When each waiter is expected to start if nothing more comes: id(entry) -> epoch seconds, for the waiters a
     forecast reaches. It plays the queue forward as grant() would: each held lease ends when it is expected to
-    (expected_end(); an unknown run counts the fallback), each grant runs its expected run, and plan() decides at
+    (expected_end(); an unknown run counts the fallback), each grant runs its expected run (a lease that yielded,
+    what is left of it), and plan() decides at
     every end and every FORECAST_STEP seconds between them (windows end and waiters age meanwhile); the head keeps
     its reservation as grant() keeps it. Memory pressure, yields and give-ups are left out. Slots held in an earlier
     queue have no known end: then only the waiters that start now are forecast."""
@@ -1098,18 +1112,27 @@ def forecast(waiters: list[Entry], held: list[Entry], slots: int, moment: float,
         queue.append(copy)
     fixed = dict(settings, overrun=0.0)  # an end comes when it is expected: overrun 0 keeps expected_end() there
 
+    def in_all(entry: Entry, run: float | None) -> float | None:
+        """A waiter's expected `run`, with the overrun of a lease that yielded past it, which `fixed` leaves out."""
+        if run is None:
+            return None
+        return _entry.held_for(entry, at) + expected_end(entry, at, run, fallback, overrun) - at
+
     def expected(entry: Entry) -> float | None:
         if id(entry) in ends:  # running: until its end
             granted = _config.seconds(entry.get("granted"))
             return None if granted is None else ends[id(entry)] - granted - _entry.yielded_of(entry)
-        return estimate(entry)
+        return in_all(entry, estimate(entry))
+
+    def expected_p90(entry: Entry) -> float | None:
+        return in_all(entry, p90(entry)) if p90 is not None else None
 
     found: dict[int, float] = {}
     kept: list[Entry] = list(running)
     at = moment
     for _ in range(FORECAST_LOOKS):
-        step = plan(queue, running, slots, at, estimate=expected, other=other, settings=fixed, window=window, p90=p90,
-                    budget=budget)
+        step = plan(queue, running, slots, at, estimate=expected, other=other, settings=fixed, window=window,
+                    p90=expected_p90, budget=budget)
         reservations(queue, step)
         for entry in step.grants:
             found[id(originals[id(entry)])] = at
@@ -1119,8 +1142,7 @@ def forecast(waiters: list[Entry], held: list[Entry], slots: int, moment: float,
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)),
                 count=step.granted_count(entry),
             )
-            run = estimate(entry)
-            ends[id(started)] = at + (fallback if run is None else run)
+            ends[id(started)] = expected_end(entry, at, estimate(entry), fallback, overrun)
             running.append(started)
             kept.append(started)  # alive to the end, so that no later copy takes its id in `ends`
         if not queue or other:
