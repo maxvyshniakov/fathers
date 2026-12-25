@@ -914,7 +914,9 @@ class CommandTests(unittest.TestCase):
         parallel_mock.assert_called_once()
         self.assertEqual((ROOT, ["-s", "common/tests"]), parallel_mock.call_args.args[:2])
         self.assertEqual("1", parallel_mock.call_args.args[2].get("PYRIGHT_PYTHON_IGNORE_WARNINGS"))
-        self.assertEqual("common", parallel_mock.call_args.kwargs["package"])
+        common = {key: parallel_mock.call_args.kwargs[key] for key in ("package", "home", "requirements")}
+        self.assertEqual({"package": "common", "home": ROOT / "common",
+                          "requirements": ROOT / "common" / "requirements-dev.txt"}, common)
 
     def test_a_property_test_of_common_runs_with_commons_pins_from_the_root(self) -> None:
         """fathers#322: they run from the root, which has no requirements-dev.txt of its own."""
@@ -1070,12 +1072,14 @@ class ParallelRunnerTests(unittest.TestCase):
             self.assertEqual(0, code)
             self.assertEqual({"test_install.py": sys.executable, "test_plan_properties.py": "uv"}, ran)
 
-    def _run_parallel_helper(self, root: Path, workers: int) -> subprocess.CompletedProcess[str]:
+    def _run_parallel_helper(self, root: Path, workers: int,
+                             home: Path | None = None) -> subprocess.CompletedProcess[str]:
         script = (
             f"import os, pathlib, sys; sys.path.insert(0, {str(ROOT / 'tools')!r}); "
             "import checks; "
             f"sys.exit(checks.run_unittest_parallel(pathlib.Path({str(root)!r}), "
-            f"['-s', 'tests', '-p', 'test_*.py'], dict(os.environ), {workers}))"
+            f"['-s', 'tests', '-p', 'test_*.py'], dict(os.environ), {workers}, "
+            f"home={'None' if home is None else f'pathlib.Path({str(home)!r})'}))"
         )
         return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
 
@@ -1575,6 +1579,46 @@ class ParallelRunnerTests(unittest.TestCase):
             for pid in (pid_env, pid_scrub):
                 with self.subTest(pid=pid), self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+    def test_stage_b_reaps_only_under_home(self) -> None:
+        """fathers#322: `common tests` runs from the root, where a sibling package's checks run too."""
+        import contextlib
+        import signal
+
+        def kill(pid_file: Path) -> None:
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            pids = {name: root / f"{name}.pid" for name in ("common", "sibling")}
+            for name, pid_file in pids.items():
+                (root / name).mkdir()
+                (root / "tests" / f"test_{name}.py").write_text(  # env={}: no token, so only Stage B can find it
+                    "import pathlib, subprocess, sys, unittest\n"
+                    "class Leak(unittest.TestCase):\n"
+                    "    def test_leak(self):\n"
+                    "        p = subprocess.Popen(\n"
+                    "            [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+                    f"            cwd={str(root / name)!r}, env={{}}, start_new_session=True,\n"
+                    "            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                    "        )\n"
+                    f"        pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+                )
+            result = self._run_parallel_helper(root, workers=2, home=root / "common")
+            leaked, spared = (int(pids[name].read_text(encoding="utf-8")) for name in ("common", "sibling"))
+            try:
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn("suite leaked 1 orphan process(es)", result.stderr)
+                self.assertIn(f"pid={leaked} ", result.stderr)
+                self.assertNotIn(f"pid={spared} ", result.stderr)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(leaked, 0)
+                os.kill(spared, 0)  # still runs
+            finally:
+                kill(pids["common"])
+                kill(pids["sibling"])
 
     def test_stage_b_ignores_preexisting_process_reparented_mid_suite(self) -> None:
         import contextlib
