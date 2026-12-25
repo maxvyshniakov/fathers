@@ -14,7 +14,7 @@ PACKAGE = Path(__file__).resolve().parent.parent
 if str(PACKAGE) not in sys.path:
     sys.path.insert(0, str(PACKAGE))
 
-from lanefather import config, state, verify  # noqa: E402
+from lanefather import config, gitops, stamp, state, verify  # noqa: E402
 
 
 class VerifyHistoryTests(unittest.TestCase):
@@ -183,6 +183,126 @@ class VerifyHistoryTests(unittest.TestCase):
         self.assertTrue(verify.is_executed_failure({"status": "failed"}))
         self.assertTrue(verify.is_executed_failure({"status": "cancelled"}))
         self.assertTrue(verify.is_executed_failure({"status": "unknown", "timed_out": True}))
+
+    def test_non_string_status_and_id_are_not_coerced(self) -> None:
+        # is_executed_failure rejects non-string status and non-bool timed_out.
+        for bad_status in (123, True, ["failed"], {"s": "failed"}, None):
+            self.assertFalse(verify.is_executed_failure({"status": bad_status}))
+        for bad_timeout in ("true", 1, ["yes"]):
+            self.assertFalse(verify.is_executed_failure({"status": "unknown", "timed_out": bad_timeout}))
+        self.assertTrue(verify.is_executed_failure({"status": 123, "timed_out": True}))
+
+        # record_verify_history skips non-string ids and maps non-string statuses to "unknown".
+        written = verify.record_verify_history(
+            self.store,
+            "e" * 40,
+            [
+                {"id": 123, "status": "failed"},
+                {"id": ["unit"], "status": "failed"},
+                {"id": True, "status": "failed"},
+                {"id": "num-status", "status": 42},
+                {"id": "list-status", "status": ["failed"]},
+                {"id": "bool-status", "status": True},
+                {"id": "empty-status", "status": ""},
+            ],
+            ts="2026-12-20T10:00:00Z",
+        )
+        self.assertEqual(
+            [(row["check"], row["status"]) for row in written],
+            [
+                ("num-status", "unknown"),
+                ("list-status", "unknown"),
+                ("bool-status", "unknown"),
+                ("empty-status", "unknown"),
+            ],
+        )
+
+    def test_run_verify_ignores_non_string_id_and_status_in_report(self) -> None:
+        import subprocess
+
+        repo = self.tmp / "repo-non-string"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True, capture_output=True)
+
+        report_path = self.tmp / "custom-report.json"
+        report_payload = {
+            "v": 1,
+            "checks": [
+                {"id": 123, "status": "failed"},
+                {"id": ["list-id"], "status": "blocked"},
+                {"id": True, "status": "failed"},
+                {"id": "bad-status-list", "status": ["failed"]},
+                {"id": "bad-status-int", "status": 99},
+                {"id": "bad-status-blocked-list", "status": ["blocked"]},
+                {"id": "real-blocked", "status": "blocked"},
+                {"id": "real-failed", "status": "failed"},
+            ],
+        }
+        report_path.write_text(json.dumps(report_payload), encoding="utf-8")
+        verifier = repo / "verify.sh"
+        verifier.write_text(f"#!/bin/sh\necho 'Verification report: {report_path}'\nexit 1\n", encoding="utf-8")
+        verifier.chmod(0o755)
+        (repo / ".lanefather.toml").write_text('project = "non-string"\n[checks]\nverify = "verify.sh"\n', encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+        project = config.load(repo / ".lanefather.toml")
+        store = state.Store(project, directory=self.tmp / "run-state")
+        outcome = verify.run_verify(repo, label="test", phase="gate", store=store)
+
+        self.assertEqual(outcome.failed_checks, ["real-failed"])
+        self.assertEqual(outcome.blocked_checks, ["real-blocked"])
+        self.assertEqual(len(outcome.report_errors), 6)
+        self.assertFalse(outcome.stamp["stamped"])
+        history = verify.read_verify_history(store)
+        by_check = {row["check"]: row["status"] for row in history}
+        self.assertEqual(by_check, {
+            "bad-status-list": "unknown",
+            "bad-status-int": "unknown",
+            "bad-status-blocked-list": "unknown",
+            "real-blocked": "blocked",
+            "real-failed": "failed",
+        })
+
+    def test_run_verify_exit_zero_with_malformed_row_does_not_stamp(self) -> None:
+        import subprocess
+
+        cases: list[tuple[str, dict[str, object]]] = [
+            ("non-string-id", {"v": 1, "checks": [{"id": 123, "status": "blocked"}]}),
+            ("non-string-status", {"v": 1, "checks": [{"id": "unit", "status": 99}]}),
+            ("non-bool-timed-out", {"v": 1, "checks": [{"id": "unit", "status": "passed", "timed_out": "true"}]}),
+        ]
+        for name, payload in cases:
+            with self.subTest(case=name):
+                repo = self.tmp / f"repo-{name}"
+                repo.mkdir()
+                subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True, capture_output=True)
+
+                report_path = self.tmp / f"{name}-report.json"
+                report_path.write_text(json.dumps(payload), encoding="utf-8")
+                verifier = repo / "verify.sh"
+                verifier.write_text(f"#!/bin/sh\necho 'Verification report: {report_path}'\nexit 0\n", encoding="utf-8")
+                verifier.chmod(0o755)
+                (repo / ".lanefather.toml").write_text(
+                    f'project = "{name}"\n[checks]\nverify = "verify.sh"\n', encoding="utf-8"
+                )
+                subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+                project = config.load(repo / ".lanefather.toml")
+                store = state.Store(project, directory=self.tmp / f"state-{name}")
+                outcome = verify.run_verify(repo, label="test", phase="gate", store=store)
+
+                self.assertEqual(outcome.exit, 0)
+                self.assertTrue(outcome.report_errors, f"expected report_errors for {name}")
+                self.assertFalse(outcome.stamp["stamped"], f"{name} must not stamp the tree green")
+                self.assertIn("malformed verification report", str(outcome.stamp["reason"]))
+                checked = stamp.check_tree(str(repo), gitops.common_dir(repo), "HEAD", stamp_file=project.stamp_file)
+                self.assertFalse(checked.verified, f"{name} must not write a verified-tree stamp")
 
 
 if __name__ == "__main__":

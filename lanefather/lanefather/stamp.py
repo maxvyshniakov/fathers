@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 from typing import Any
 
@@ -96,6 +97,18 @@ def utc_now() -> str:
 
 def stamp_line(tree: str, kind: str = KIND_VERIFY) -> str:
     return f"{_STAMPED_LABEL[kind]} tree {tree} stamped."
+
+
+def stamp_command(kind: str, sha: str, commit_cfg: config.Config, checkout: config.Config) -> str:
+    """`stamp <kind>` writes to the checkout's ledger: the commit's is named when it is another file."""
+    if kind == KIND_REVIEW:
+        ledger, checkout_ledger = commit_cfg.review_stamp_file, checkout.review_stamp_file
+    elif kind == KIND_UI_REVIEW:
+        ledger, checkout_ledger = commit_cfg.ui_review_stamp_file, checkout.ui_review_stamp_file
+    else:
+        raise ValueError(f"unsupported stamp command kind: {kind!r}")
+    command = f"{commit_cfg.command} stamp {kind} {sha[:10]}"
+    return command if ledger == checkout_ledger else f"{command} --file {shlex.quote(ledger)}"
 
 
 def not_stamped_line(reason: str, kind: str = KIND_VERIFY) -> str:

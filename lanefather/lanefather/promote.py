@@ -268,8 +268,30 @@ class PromoteRun:
     rejected_follow_ups: list[dict[str, str]] = field(default_factory=lambda: [])
 
 
+def _commit_config(run: PromoteRun) -> config.Config:
+    """`.lanefather.toml` as `run.sha` commits it, falling back to the checkout's config when absent."""
+    # Git lists a tree from the folder it runs in: read the commit's config from the top.
+    top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
+    return hooks.commit_config(Path(top), run.sha, run.store.project, os.environ)
+
+
 def _check_review_stamp(run: PromoteRun) -> None:
-    cfg = run.store.project
+    try:
+        cfg = _commit_config(run)
+    except LaneError as error:
+        problem = str(error)
+        if not run.skip_review:
+            raise LaneError(f"promote refused: {problem}; fix that, or pass `--skip-review <reason>`") from None
+        journal.ledger(
+            f"promote {run.sha[:10]} skipped review stamp: {run.skip_review}",
+            kind="override",
+            level="warn",
+            subject={"type": "commit", "id": run.sha},
+            details={"command": "promote", "reason": run.skip_review, "flag": "--skip-review", "skipped": problem},
+            store=run.store,
+        )
+        print(f"lane: review stamp skipped ({run.skip_review}): {problem}")
+        return
     if not cfg.review_required:
         return
     if run.skip_review:
@@ -296,9 +318,10 @@ def _check_review_stamp(run: PromoteRun) -> None:
         else:
             print(f"lane: review stamp ok (tree {checked.tree[:10]})")
         return
+    cmd = stamp.stamp_command(stamp.KIND_REVIEW, run.sha, cfg, run.store.project)
     raise LaneError(
         f"promote refused: {run.sha[:10]} has no review stamp in {cfg.review_stamp_file}; "
-        f"run `{cfg.command} stamp review {run.sha[:10]}` after review, or pass `--skip-review <reason>`"
+        f"run `{cmd}` after review, or pass `--skip-review <reason>`"
     )
 
 
@@ -314,8 +337,8 @@ def _new_reviews(run: PromoteRun, held: list[dispositions.Review]) -> list[dispo
 def _check_dispositions(run: PromoteRun) -> None:
     """Refuse while a recorded review finding of this commit is open or its fix is missing; print the follow-ups its
     reviews rejected."""
-    cfg = run.store.project
     try:
+        cfg = _commit_config(run)
         recorded = dispositions.read_reviews(run.common)
     except LaneError as error:
         problem = str(error)
@@ -326,12 +349,13 @@ def _check_dispositions(run: PromoteRun) -> None:
             print(f"lane: rejected follow-up {item['label']}/{item['id']}: {item['reason']}")
         unsettled = [f"{name} ({why})" if why else name
                      for review in held for name, why in dispositions.unsatisfied(run.cwd, review, run.sha)]
-        reported = not cfg.review_dispositions or _has_report(run, recorded)
+        reported = not cfg.review_dispositions or _has_report(run, recorded, cfg)
         if not unsettled and reported:
             return
+        cmd = stamp.stamp_command(stamp.KIND_REVIEW, run.sha, cfg, run.store.project)
         problem = (f"review findings without a valid disposition: {', '.join(unsettled)}" if unsettled
                    else f"no reviewer's report is recorded for {run.sha[:10]}")
-        problem += (f"; run `{cfg.command} stamp review {run.sha[:10]} "
+        problem += (f"; run `{cmd} "
                     + ("--disposition LABEL/ID=..." if unsettled else "--report <file>") + "`")
     if not run.skip_review:
         raise LaneError(f"promote refused: {problem}, or pass `--skip-review <reason>`")
@@ -346,9 +370,8 @@ def _check_dispositions(run: PromoteRun) -> None:
     print(f"lane: review dispositions skipped ({run.skip_review}): {problem}")
 
 
-def _has_report(run: PromoteRun, recorded: list[dispositions.Review]) -> bool:
+def _has_report(run: PromoteRun, recorded: list[dispositions.Review], cfg: config.Config) -> bool:
     """Whether a report covers the reviewed tree this commit is stamped by."""
-    cfg = run.store.project
     checked = stamp.check_review(
         run.cwd, run.common, run.sha, stamp_file=cfg.review_stamp_file, md_source=cfg.md_source
     )

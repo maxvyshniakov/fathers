@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -371,6 +373,132 @@ class PromoteAndSyncTests(unittest.TestCase):
         refused = self.run_cli("promote", screen)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("apps/web/page.tsx", refused.stderr)
+
+    def test_promoted_commit_brings_its_own_review_policy(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        loose_cfg = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        base = self._commit({".lanefather.toml": loose_cfg, "sub/keep.txt": "1\n"}, "base")
+        _git(self.repo, "push", "origin", "dev")
+
+        # Feature commit enables [review] required = true and dispositions = true, while checkout HEAD on dev does not.
+        _git(self.repo, "checkout", "-b", "strict-review")
+        strict_cfg = (
+            'project = "demo"\n'
+            '[review]\n'
+            'required = true\n'
+            'dispositions = true\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        sha = self._commit({".lanefather.toml": strict_cfg, "app.py": "x = 1\n"}, "enable review gate")
+        _git(self.repo, "checkout", "dev")
+
+        # 1. Without a review stamp, promote refuses (even from a subdirectory).
+        refused = self.run_cli("promote", sha, cwd=self.repo / "sub")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no review stamp", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # 2. A bare review stamp (no report) satisfies review.required, but dispositions = true still refuses.
+        self.assertEqual(self.run_cli("stamp", "review", sha).returncode, 0)
+        no_report = self.run_cli("promote", sha)
+        self.assertNotEqual(no_report.returncode, 0)
+        self.assertIn("no reviewer's report is recorded", no_report.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # 3. Recording a clean report satisfies both and promotes sha.
+        report = self.tmp / "clean.md"
+        report.write_text("approve: nothing found\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("stamp", "review", sha, "--report", str(report)).returncode, 0)
+        ok = self.run_cli("promote", sha)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self._remote_dev(), sha)
+
+    def test_promote_unreadable_commit_config_fails_closed_and_allows_skip_review(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        valid_cfg = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        base = self._commit({".lanefather.toml": valid_cfg, "app.py": "x = 1\n"}, "base")
+        _git(self.repo, "push", "origin", "dev")
+
+        # Commit an unreadable .lanefather.toml on a feature branch, pre-stamp its tree, and switch back to dev.
+        _git(self.repo, "checkout", "-b", "bad-cfg")
+        bad_sha = self._commit({".lanefather.toml": "[review\nbroken = true\n", "app.py": "x = 2\n"}, "bad config")
+        _git(self.repo, "checkout", "dev")
+        self.assertEqual(self.run_cli("stamp", "record", bad_sha).returncode, 0)
+
+        # Without --skip-review, promote fails closed with the `promote refused:` prefix.
+        refused = self.run_cli("promote", bad_sha)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("promote refused: cannot read .lanefather.toml", refused.stderr)
+        self.assertIn("--skip-review", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # With --skip-review (and --skip-ui-review for the UI gate reading the same unreadable config), promote succeeds
+        # and logs audited overrides.
+        skipped = self.run_cli(
+            "promote", bad_sha, "--skip-review", "broken config hotfix", "--skip-ui-review", "broken config hotfix"
+        )
+        self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+        self.assertEqual(self._remote_dev(), bad_sha)
+        overrides = self._overrides()
+        review_overrides = [row for row in overrides if '"--skip-review"' in json.dumps(row)]
+        self.assertGreaterEqual(len(review_overrides), 2, overrides)
+        self.assertIn("broken config hotfix", json.dumps(review_overrides))
+        self.assertIn("cannot read .lanefather.toml", json.dumps(review_overrides))
+
+    def test_promote_review_remedy_names_commit_ledger_and_runs_verbatim(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        base_cfg = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        base = self._commit({".lanefather.toml": base_cfg, "app.py": "x = 1\n"}, "base")
+        _git(self.repo, "push", "origin", "dev")
+
+        # Feature commit requires review in a custom ledger while checkout HEAD keeps the default ledger.
+        _git(self.repo, "checkout", "-b", "alt-ledger")
+        alt_cfg = (
+            'project = "demo"\n'
+            '[gate]\n'
+            'review_stamp_file = "alt-reviewed-trees"\n'
+            '[review]\n'
+            'required = true\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        sha = self._commit({".lanefather.toml": alt_cfg, "app.py": "x = 2\n"}, "custom review ledger")
+        _git(self.repo, "checkout", "dev")
+
+        refused = self.run_cli("promote", sha)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--file alt-reviewed-trees", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # Extract the printed `run `...`` command and execute it verbatim, then promote again.
+        match = re.search(r"run `([^`]+)`", refused.stderr)
+        assert match is not None, refused.stderr
+        argv = shlex.split(match.group(1))
+        self.assertEqual(argv[0], "lanefather")
+        stamped = self.run_cli(*argv[1:])
+        self.assertEqual(stamped.returncode, 0, stamped.stdout + stamped.stderr)
+
+        ok = self.run_cli("promote", sha)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self._remote_dev(), sha)
 
     def test_promote_runs_install_and_deploy_steps(self) -> None:
         _git(self.repo, "checkout", "dev")

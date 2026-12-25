@@ -51,10 +51,11 @@ def report_of(output: str) -> tuple[list[Path], dict[str, Any] | None]:
 
 def is_executed_failure(row: dict[str, Any]) -> bool:
     """Whether a check row in `report.json` represents a failed/cancelled/errored execution."""
-    status = str(row.get("status") or "").lower()
+    raw_status = row.get("status")
+    status = raw_status.lower() if isinstance(raw_status, str) else ""
     if status in ("passed", "skipped", "blocked"):
         return False
-    return status in ("failed", "cancelled", "canceled", "error", "timed_out") or bool(row.get("timed_out"))
+    return status in ("failed", "cancelled", "canceled", "error", "timed_out") or row.get("timed_out") is True
 
 
 def stamp_of(output: str) -> dict[str, Any]:
@@ -172,7 +173,8 @@ def record_verify_history(
             check_id = row.get("id")
             if not isinstance(check_id, str) or not check_id:
                 continue
-            status = str(row.get("status") or "unknown")
+            raw_status = row.get("status")
+            status = raw_status if isinstance(raw_status, str) and raw_status else "unknown"
             raw_sec = row.get("seconds", 0.0)
             is_num = isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool)
             seconds = round(float(raw_sec), 3) if is_num else 0.0
@@ -214,6 +216,48 @@ class Outcome:
     failed_checks: list[str]
     blocked_checks: list[str]
     started: str
+    report_errors: list[str] = field(default_factory=lambda: [])
+
+
+def _parse_report_checks(
+    report: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
+    """Parse and validate `report["checks"]` into `(rows, failed, blocked, errors)` without coercing bad types."""
+    if not report or "checks" not in report or report["checks"] is None:
+        return [], [], [], []
+    raw_checks = report["checks"]
+    if not isinstance(raw_checks, list):
+        return [], [], [], ["report 'checks' is not a list"]
+    checks_rows: list[dict[str, Any]] = []
+    failed_checks: list[str] = []
+    blocked_checks: list[str] = []
+    errors: list[str] = []
+    for index, raw_row in enumerate(cast(list[Any], raw_checks)):
+        if not isinstance(raw_row, dict):
+            errors.append(f"check[{index}]: row is not an object")
+            continue
+        row = cast(dict[str, Any], raw_row)
+        checks_rows.append(row)
+        row_id = row.get("id")
+        raw_status = row.get("status")
+        raw_timed_out = row.get("timed_out")
+        row_errors: list[str] = []
+        if not isinstance(row_id, str) or not row_id:
+            row_errors.append("id must be a non-empty string")
+        if not isinstance(raw_status, str) or not raw_status:
+            row_errors.append("status must be a non-empty string")
+        if raw_timed_out is not None and not isinstance(raw_timed_out, bool):
+            row_errors.append("timed_out must be a boolean")
+        if row_errors:
+            label = repr(row_id) if isinstance(row_id, str) and row_id else f"check[{index}]"
+            errors.append(f"{label}: {', '.join(row_errors)}")
+            continue
+        assert isinstance(row_id, str) and isinstance(raw_status, str)
+        if raw_status.lower() == "blocked":
+            blocked_checks.append(row_id)
+        elif is_executed_failure(row):
+            failed_checks.append(row_id)
+    return checks_rows, failed_checks, blocked_checks, errors
 
 
 def run_verify(
@@ -275,22 +319,7 @@ def run_verify(
 
     _, report = report_of(combined)
     stamp_info = stamp_of(combined)
-    checks_rows: list[dict[str, Any]] = []
-    failed_checks: list[str] = []
-    blocked_checks: list[str] = []
-    if report and isinstance(report.get("checks"), list):
-        for raw_row in cast(list[Any], report["checks"]):
-            if not isinstance(raw_row, dict):
-                continue
-            row = cast(dict[str, Any], raw_row)
-            checks_rows.append(row)
-            row_id = str(row.get("id") or "")
-            if not row_id:
-                continue
-            if str(row.get("status") or "").lower() == "blocked":
-                blocked_checks.append(row_id)
-            elif is_executed_failure(row):
-                failed_checks.append(row_id)
+    checks_rows, failed_checks, blocked_checks, report_errors = _parse_report_checks(report)
 
     end_tree, end_state = stamp.snapshot(str(root))
     is_clean_unchanged = (
@@ -301,7 +330,13 @@ def run_verify(
     )
 
     is_full = not suites
-    if (
+    if report_errors:
+        stamp_info = {
+            "stamped": False,
+            "tree": None,
+            "reason": f"malformed verification report ({'; '.join(report_errors)})",
+        }
+    elif (
         is_full
         and not project.uses_builtin_verify
         and project.stamp_tool in ("", stamp.BUILTIN)
@@ -331,4 +366,5 @@ def run_verify(
         failed_checks=failed_checks,
         blocked_checks=blocked_checks,
         started=started,
+        report_errors=report_errors,
     )

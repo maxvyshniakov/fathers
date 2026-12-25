@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import stat
@@ -292,7 +291,7 @@ def _git_paths(root: Path, env: Mapping[str, str], *args: str) -> list[str] | No
     return [path for path in proc.stdout.split("\0") if path]
 
 
-def _commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[str, str]) -> config.Config:
+def commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[str, str]) -> config.Config:
     """`.lanefather.toml` as `sha` commits it, or `fallback` when the commit has none.
 
     The pushed tree's own rules decide: the checkout may be on another branch, or hold an edited file. A config that
@@ -384,9 +383,7 @@ class UiReview:
 
     def stamp_command(self, checkout: config.Config) -> str:
         """`stamp ui-review` writes to the checkout's ledger: the commit's is named when it is another file."""
-        ledger = self.project.ui_review_stamp_file
-        command = f"{self.project.command} stamp ui-review {self.sha[:10]}"
-        return command if ledger == checkout.ui_review_stamp_file else f"{command} --file {shlex.quote(ledger)}"
+        return stamp.stamp_command(stamp.KIND_UI_REVIEW, self.sha, self.project, checkout)
 
 
 def ui_reviews(
@@ -407,7 +404,7 @@ def ui_reviews(
     ui_paths: dict[str, list[str]] = {}
     for sha, remote_sha in ranges:
         if sha not in configs:
-            configs[sha] = _commit_config(root, sha, checkout, env)
+            configs[sha] = commit_config(root, sha, checkout, env)
         project = configs[sha]
         if not project.ui_review_paths:
             continue
