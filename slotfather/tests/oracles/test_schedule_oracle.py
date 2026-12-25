@@ -94,8 +94,8 @@ class Scheduler(RuleBasedStateMachine):
             1000 + len(self.facts), "", count, label, "work", "/", stamp(self.now), priority, label, whole=whole,
             meta={"group": "browser"} if group else {}, yieldable=yieldable, max_count=most))
         self.facts[label] = {"count": count, "most": most or count, "priority": priority, "since": self.now,
-                             "run": run, "known": known, "mb": mb, "group": group, "yieldable": yieldable,
-                             "whole": whole, "granted": None, "pressed": False}
+                             "ageing": self.now, "run": run, "known": known, "mb": mb, "group": group,
+                             "yieldable": yieldable, "whole": whole, "granted": None, "pressed": False}
         return label
 
     def remove(self, entry: Entry) -> None:
@@ -127,7 +127,8 @@ class Scheduler(RuleBasedStateMachine):
                              count=item.count)
             self.taken[label] = item.count
             self.facts[label].update(granted=self.now, pressed=self.memory != "normal")
-            if self.served(label) > LEVEL[self.facts[label]["priority"]]:
+            assert LEVEL[item.served] == self.served(label), f"{label} was served as {item.served}"
+            if self.served(label) > LEVEL[self.facts[label]["priority"]] and not self.draining:
                 self.reached["an aged request started"] += 1
         self.gated = bool(outcome.gated)
         for _, block in (*outcome.gated, *outcome.capped) if not self.draining else ():
@@ -140,9 +141,9 @@ class Scheduler(RuleBasedStateMachine):
     # ---- the laws --------------------------------------------------------------------------------------------------
 
     def served(self, label: str) -> int:
-        """The class a request that never yielded is served in: one up for each ageing step it waited through."""
+        """The class a waiter is served in: one up for each ageing step it waited through since it came or yielded."""
         fact = self.facts[label]
-        cls, waited = fact["priority"], self.now - fact["since"]
+        cls, waited = fact["priority"], self.now - fact["ageing"]
         while cls in AGEING and waited >= AGEING[cls]:
             waited -= AGEING[cls]
             cls = "normal" if cls == "batch" else "interactive"
@@ -322,7 +323,7 @@ class Scheduler(RuleBasedStateMachine):
             rank = sf_schedule.rank_time(asker, self.order, self.now) + sf_config.YIELD_BEHIND
             sf_entry.to_yielded(holder, self.now, rank)
             del self.taken[holder["label"]]
-            self.facts[holder["label"]]["pressed"] = False
+            self.facts[holder["label"]].update(pressed=False, ageing=self.now)
             self.asked[holder["label"]] += 1
         started = self.look()
         if asks and not self.gated:
