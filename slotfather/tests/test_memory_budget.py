@@ -13,7 +13,7 @@ _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 import json
 import os
 import time
-from typing import Any
+from typing import Any, ClassVar
 import unittest
 from unittest import mock
 
@@ -123,6 +123,77 @@ class AdmissionBudgetTests(unittest.TestCase):
         self.assertEqual(
             1, self.adm([], HELD, peaks={"running": 1000.0}, memory=warn).dashboard_room().admission
         )
+
+
+class BudgetTurnTests(unittest.TestCase):
+    """fathers#323: a waiter the budget holds back gets its turn, though smaller requests that fit it keep coming."""
+
+    PEAKS: ClassVar[dict[str, float]] = {"big": 3900.0, "whole": 6000.0}  # every other request: 256 MB
+
+    def stream(self, waiter: str, *, run: float | None, order: str = "backfill", hours: int = 3) -> float | None:
+        """Seconds until `waiter` starts on 4 slots and 4096 MB while a 256 MB request that runs two minutes comes
+        every minute; None when it does not within `hours`."""
+        settings = {**DEFAULTS, "memory_share": 0.0, "memory_budget_mb": 4096.0, "order": order}
+        held = [self.request("s0", 0, state="held")]
+        waiters = [self.request(waiter, 0)]
+        for at in range(0, hours * 3600, 60):
+            held = [e for e in held if M + at - (sf_config.seconds(e["granted"]) or 0) < 120]
+            if at:
+                waiters.append(self.request(f"s{at}", at))
+            outcome = sf_schedule.Admission(
+                waiters, held, 4, M + at, settings=settings, estimate=lambda _entry: run,
+                memory_estimate=lambda e: self.PEAKS.get(e["label"], 256.0),
+            ).plan_grants()
+            sf_schedule.reservations(waiters, outcome.keeper)
+            sf_schedule.head_drops(waiters, outcome.keeper, M + at)
+            for item in outcome.started:
+                if item.entry["label"] == waiter:
+                    return float(at)
+                waiters = [e for e in waiters if e is not item.entry]
+                held.append({**item.entry, "state": "held", "granted": self.stamp(at)})
+        return None
+
+    def stamp(self, at: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(M + at))
+
+    def request(self, label: str, at: float, state: str = "waiting") -> dict[str, Any]:
+        return {"count": 1, "label": label, "since": self.stamp(at), "state": state,
+                **({"granted": self.stamp(at)} if state == "held" else {})}
+
+    def test_a_stream_of_small_requests_does_not_starve_a_large_one(self) -> None:
+        for waiter, run, order in (("big", 120.0, "backfill"), ("big", None, "backfill"), ("big", 120.0, "window"),
+                                   ("whole", 120.0, "backfill")):  # over the budget: it runs alone
+            with self.subTest(waiter=waiter, run=run, order=order):
+                started = self.stream(waiter, run=run, order=order)
+                assert started is not None, f"{waiter} starved"
+                self.assertGreaterEqual(started, sf_config.OVERTAKE_WINDOW, "small ones pass within the window")
+                self.assertLessEqual(started, sf_config.OVERTAKE_WINDOW + 300)
+
+    def blocked(self, small_mb: float, small_run: float) -> sf_schedule.Admission:
+        """`big` (3500 of 4096 MB) waits past its window for a 3000 MB lease with 1000 s left; `small` came after."""
+        peaks = {"running": 3000.0, "big": 3500.0, "small": small_mb}
+        runs = {"running": 2000.0, "big": 100.0, "small": small_run}
+        return sf_schedule.Admission(
+            [self.request("big", 0), self.request("small", 900)], [self.request("running", 0, state="held")], 4,
+            M + 1000, settings={**DEFAULTS, "memory_share": 0.0, "memory_budget_mb": 4096.0},
+            estimate=lambda e: runs[e["label"]], memory_estimate=lambda e: peaks.get(e["label"], 256.0))
+
+    def test_what_passes_the_waiter_ends_before_its_start_or_leaves_it_its_memory(self) -> None:
+        for small_mb, small_run, passes in ((1000.0, 300.0, True), (596.0, 9000.0, True), (597.0, 9000.0, False)):
+            with self.subTest(small_mb=small_mb, small_run=small_run):
+                outcome = self.blocked(small_mb, small_run).plan_grants()
+                self.assertEqual(["small"] if passes else [], [item.entry["label"] for item in outcome.started])
+                assert outcome.plan.head is not None
+                self.assertEqual(("big", M + 2000), (outcome.plan.head["label"], outcome.plan.reserved))
+                self.assertEqual(["budget"], [block.kind for _, block in outcome.gated])
+
+    def test_the_readers_tell_what_the_waiter_holds_back(self) -> None:
+        adm = self.blocked(597.0, 9000.0)
+        big, small = adm.forecast().values()
+        self.assertEqual((True, M + 2000, None), (big["head"], big["reserved"], big["est_start"]))
+        self.assertIn("expected memory 6500 MB exceeds 4096 MB", big["memory_wait"])
+        self.assertEqual((M + 2100, None), (small["est_start"], small["memory_wait"]), "it starts once big has run")
+        self.assertEqual((0, 0), (adm.room("small"), adm.room("small", gated=True)))
 
 
 class ReaderTests(SlotCase):

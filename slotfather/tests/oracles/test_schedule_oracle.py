@@ -203,7 +203,7 @@ class Scheduler(RuleBasedStateMachine):
 
     @precondition(lambda self: len(self.requests) < 10)
     @rule(count=st.integers(1, 8), priority=PRIORITIES, run=RUNS, known=st.booleans(),
-          mb=st.sampled_from((256, 2048, 6000)), group=st.booleans(), yieldable=st.booleans(),
+          mb=st.sampled_from((256, 2048, 3900, 6000)), group=st.booleans(), yieldable=st.booleans(),
           most=st.none() | st.integers(1, 8), whole=st.sampled_from((False, False, False, True)))
     def acquire(self, **wanted: Any) -> None:
         self.add(**wanted)
@@ -267,6 +267,21 @@ class Scheduler(RuleBasedStateMachine):
         for priority in priorities:
             self.add(1, priority, run=600, mb=256 if group else 2048, group=group)
             self.look()
+
+    @precondition(lambda self: self.memory == "normal" and bool(self.budget) and self.slots > 1
+                  and len(self.requests) < 9)
+    @rule(mb=st.sampled_from((3900, 6000)), priority=PRIORITIES, run=RUNS, known=st.booleans())
+    def wait_for_the_budget(self, mb: int, priority: str, run: int, known: bool) -> None:
+        """One slot is enough for a large request and its memory is not free: new small ones fit beside what runs."""
+        self.add(1, "interactive", run=run, known=known)
+        self.look()
+        large = self.add(1, priority, run=600, mb=mb)
+        self.look()
+        if large in self.taken or sum(self.taken.values()) == self.slots:
+            return
+        self.drain()
+        assert self.facts[large]["granted"] is not None, f"{large} never started"
+        self.reached["a request the budget held back started beside new ones"] += 1
 
     @precondition(lambda self: self.memory == "normal" and bool(self.taken) and len(self.requests) < 9)
     @rule(memory=st.sampled_from(("warning", "short")), counts=st.lists(st.integers(1, 2), min_size=1, max_size=2))
@@ -337,9 +352,8 @@ class Scheduler(RuleBasedStateMachine):
     @rule()
     def drain(self) -> None:
         """No starvation: from wherever the history is, everything that waits starts, though a short interactive
-        request keeps coming. Under a memory budget nothing more comes: it promises a request it holds back no turn
-        before later ones that fit it. A rule, not teardown(), which also runs while a failure unwinds and would
-        replace it with its own."""
+        request keeps coming, small enough for a memory budget that holds back a larger one. A rule, not teardown(),
+        which also runs while a failure unwinds and would replace it with its own."""
         self.memory, self.draining = "normal", True
         old = set(self.facts)
         ends = {label: self.now + self.facts[label]["run"] for label in self.taken}
@@ -348,7 +362,7 @@ class Scheduler(RuleBasedStateMachine):
         limit = self.now + sum(AGEING.values()) + 600 + 2 * runs + 600 * len(self.requests)
         self.look()
         while waits := {entry["label"] for entry in self.split()[0]} & old:
-            self.reached["a wait under a budget drained" if self.budget else
+            self.reached["a wait under a budget and beside new requests drained" if self.budget else
                          "a wait beside new requests drained"] += 1
             assert self.now < limit, f"{sorted(waits)} starved"
             self.now += 60
@@ -357,7 +371,7 @@ class Scheduler(RuleBasedStateMachine):
                                       + self.facts[entry["label"]]["run"])
                 if end <= self.now:
                     self.remove(entry)
-            if not self.budget and len(self.split()[0]) < len(waits) + 3:
+            if len(self.split()[0]) < len(waits) + 3:
                 self.add(1, "interactive", run=120)
             self.look()
         self.draining = False
@@ -371,8 +385,9 @@ class ScheduleOracleTests(unittest.TestCase):
         for effect in ("a head kept its promise over looks", "an aged request started", "a yield started its asker",
                        "a lease yielded for the last time",
                        "like requests kept their order", "a wait beside new requests drained",
-                       "a wait under a budget drained", "held back: memory", "held back: budget",
-                       "held back: group_cap"):
+                       "a wait under a budget and beside new requests drained",
+                       "a request the budget held back started beside new ones", "held back: memory",
+                       "held back: budget", "held back: group_cap"):
             self.assertGreater(Scheduler.reached[effect], 0, f"no history reached: {effect}")
 
 
