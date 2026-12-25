@@ -377,6 +377,59 @@ class OrphanBranchTests(SweepCase):
         assert found_detached is not None
         self.assertEqual(["trunk"], [item["branch"] for item in found_detached])
 
+    def test_a_bare_repositorys_head_branch_stays_when_its_linked_worktree_is_removed(self):
+        self.push_main("one.txt")
+        bare = (self.tmp / "bare-wt.git").resolve()
+        self.git(self.tmp, "init", "-q", "--bare", str(bare))
+        self.git(bare, "remote", "add", "origin", str(self.origin))
+        self.git(bare, "fetch", "-q", "origin")
+        self.git(bare, "branch", "trunk", "origin/main~1")
+        self.git(bare, "branch", "feat/other", "origin/main~1")
+        self.git(bare, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        trunk_sha = self.git(bare, "rev-parse", "refs/heads/trunk").strip()
+        other_sha = self.git(bare, "rev-parse", "refs/heads/feat/other").strip()
+        trunk_wt = (self.tmp / "wt-trunk").resolve()
+        other_wt = (self.tmp / "wt-other").resolve()
+        self.git(bare, "worktree", "add", "-q", str(trunk_wt), "trunk")
+        self.git(bare, "worktree", "add", "-q", str(other_wt), "feat/other")
+        items = worktrees.listing(str(bare))
+        assert items is not None
+        self.assertIsNone(worktrees.branch_tip(str(bare), "trunk", items, str(trunk_wt)))
+        self.assertEqual(("feat/other", other_sha),
+                         worktrees.branch_tip(str(bare), "feat/other", items, str(other_wt)))
+        with mock.patch.object(worktrees, "_head_branch", return_value=(False, None)):
+            self.assertIsNone(worktrees.branch_tip(str(bare), "feat/other", items, str(other_wt)))
+        steps = worktrees.plan({"kind": "worktree", "id": str(trunk_wt), "repo": str(bare)})
+        self.assertFalse(worktrees.deletes_branch(steps))
+        for path in (trunk_wt, other_wt):
+            self.make_idle(path)
+        os.environ["SPAWNFATHER_REPOS"] = str(bare)
+        report = self.run_sweep()
+        by_id = {row["id"]: row for row in report["worktrees"]["removed"]}
+        self.assertEqual({str(trunk_wt), str(other_wt)}, set(by_id))
+        self.assertIsNone(by_id[str(trunk_wt)]["delete_branch"])
+        self.assertEqual("feat/other", by_id[str(other_wt)]["delete_branch"])
+        self.assertFalse(trunk_wt.exists() or other_wt.exists())
+        self.assertEqual(trunk_sha, self.git(bare, "rev-parse", "--verify", "refs/heads/trunk").strip())
+        self.assertEqual(trunk_sha, self.git(bare, "rev-parse", "--verify", "HEAD").strip())
+        self.assertNotEqual(0, subprocess.run(
+            ["git", "-C", str(bare), "rev-parse", "--verify", "-q", "refs/heads/feat/other"],
+            env={**os.environ, **GIT_ENV}, check=False).returncode)
+
+    def test_unreadable_head_fails_closed(self):
+        not_a_repo = self.tmp / "not-a-repo"
+        not_a_repo.mkdir()
+        self.assertEqual((False, None), worktrees._head_branch(str(not_a_repo)))  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(worktrees, "git", return_value=(None, "timed out")):
+            self.assertEqual((False, None), worktrees._head_branch(str(self.repo)))  # pyright: ignore[reportPrivateUsage]
+        sha = self.merged_branch("feat/unreadable-head")
+        common = worktrees.common_dir(str(self.repo)) or ""
+        with mock.patch.object(worktrees, "_head_branch", return_value=(False, None)):
+            self.assertIsNone(worktrees.orphan_branches(str(self.repo), common, DAY, time.time() + 2 * DAY))
+            _, why = worktrees.delete_branch(str(self.repo), common, "feat/unreadable-head", sha)
+        self.assertEqual("its repository's HEAD cannot be read", why)
+        self.assertEqual(sha, self.git(self.repo, "rev-parse", "--verify", "refs/heads/feat/unreadable-head").strip())
+
 
 class IntegrationWorktreeTests(SweepCase):
     def integration(self, name: str = "integrate/batch") -> Path:

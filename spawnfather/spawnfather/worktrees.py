@@ -606,11 +606,16 @@ def refusal(item: Mapping[str, Any], repo: str, table: _procs.Table | None, cwds
 
 def branch_tip(repo: str, branch: str | None, entries: Sequence[Mapping[str, Any]], path: str,
                extra: Sequence[str] = ()) -> tuple[str, str] | None:
-    """(the branch, its tip) when it may go with the worktree: not protected, no other worktree on it, and that tip
-    merged into the base. The deletion names that tip, so a branch that moved since is left alone."""
+    """(the branch, its tip) when it may go with the worktree: not protected, not the repository's HEAD, no other
+    worktree on it, and that tip merged into the base. The deletion names that tip, so a branch that moved since is
+    left alone."""
     if not branch or branch in PROTECTED or branch.startswith("integrate/"):
         return None
     if any(e.get("branch") == branch and e.get("path") != path for e in entries):
+        return None
+    main = next((e for e in entries if e.get("main") or e.get("bare")), None)
+    head_ok, head = _head_branch(str(main["path"]) if main and main.get("path") else repo)
+    if not head_ok or branch == head:
         return None
     code, out = git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
     sha = out.strip() if code == 0 else ""
@@ -804,8 +809,10 @@ def delete_branch(repo: str, common: str, branch: str, sha: str) -> tuple[list[s
     items = listing(repo)
     busy = operating(common)
     head_ok, head = _head_branch(repo)
-    if items is None or busy is None or not head_ok:
+    if items is None or busy is None:
         return argv, "its repository's worktrees cannot be listed"
+    if not head_ok:
+        return argv, "its repository's HEAD cannot be read"
     if branch in busy or any(item.get("branch") == branch for item in items):
         return argv, "a worktree has it checked out"
     if branch == head:
