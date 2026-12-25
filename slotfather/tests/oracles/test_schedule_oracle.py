@@ -319,6 +319,9 @@ class Scheduler(RuleBasedStateMachine):
             assert LEVEL[fact["priority"]] < LEVEL["interactive"], f"{label} is of the asker's class"
             assert self.now - fact["granted"] >= YIELD_AFTER, f"{label} was asked just after its grant"
             assert self.asked[label] < MOST_YIELDS, f"{label} was asked too often"
+            name = asker["label"]
+            assert self.served(name) == LEVEL["interactive"], f"{name} asked, though not served as interactive"
+            assert self.now - self.facts[name]["since"] >= YIELD_AFTER, f"{name} asked as soon as it came"
         for holder, asker in asks:
             rank = sf_schedule.rank_time(asker, self.order, self.now) + sf_config.YIELD_BEHIND
             sf_entry.to_yielded(holder, self.now, rank)
