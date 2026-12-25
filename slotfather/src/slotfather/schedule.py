@@ -636,15 +636,16 @@ def head_drops(waiters: list[Entry], found: Plan, moment: float) -> tuple[list[E
 
 def yield_asks(waiters: list[Entry], held: list[Entry], slots: int, moment: float, estimate: Estimate | None = None,
                other: int = 0, settings: dict[str, Any] | None = None,
-               asked: list[Entry] | tuple[Entry, ...] = (), window: float = WINDOW) -> list[tuple[Entry, Entry]]:
+               asked: list[Entry] | tuple[Entry, ...] = (), window: float = WINDOW,
+               budget: Budget | None = None) -> list[tuple[Entry, Entry]]:
     """Polite preemption (#643): (holder, waiter) pairs, the holders of `held` (entries, after this look's grants)
     that a waiter asks to yield now. Only an interactive waiter asks, once it has waited `yield_after` seconds, does
     not fit, and would not get its slots within `yield_after` by the held leases' expected ends; it asks only
     holders that opted in (`yieldable`), are of a lower class, have held their slots `yield_after` seconds since
     their last grant and were asked fewer than YIELDS_MAX times, and only as many as it needs (holders in `asked`,
     their ids, first; then the lowest class; then the one expected to run longest), and only when grant() would
-    then start it, with the asked holders back among the waiters at their own rank. Nobody is ever stopped: a
-    holder yields when its client gets round to it, or not at all."""
+    then start it, with the asked holders back among the waiters at their own rank and within the memory
+    `budget`. Nobody is ever stopped: a holder yields when its client gets round to it, or not at all."""
     settings = settings or DEFAULTS
     after = settings.get("yield_after") or 0
     if not after or settings["order"] != "backfill":
@@ -696,7 +697,7 @@ def yield_asks(waiters: list[Entry], held: list[Entry], slots: int, moment: floa
         back = [_entry.trial_yielded(h, behind) for h in chosen]
         rest = [w for w in waiters if not any(w is g for g in granted)] + back
         trial = plan(rest, [h for h in holding if not any(h is c for c in chosen)], slots, moment, estimate=estimate,
-                     other=other, settings=settings, window=window)
+                     other=other, settings=settings, window=window, budget=budget)
         if not any(g is entry for g in trial.grants):
             continue
         found += [(h, entry) for h in chosen]
@@ -707,11 +708,13 @@ def yield_asks(waiters: list[Entry], held: list[Entry], slots: int, moment: floa
 
 def idle_asks(waiters: list[Entry], held: list[Entry], idle: list[Entry], slots: int, moment: float,
               estimate: Estimate | None = None, other: int = 0,
-              settings: dict[str, Any] | None = None, window: float = WINDOW) -> list[tuple[Entry, Entry]]:
+              settings: dict[str, Any] | None = None, window: float = WINDOW,
+              budget: Budget | None = None) -> list[tuple[Entry, Entry]]:
     """Idle leases asked to yield (#12): (holder, waiter) pairs for the `idle` holders (idle.idle_since()) that opted
-    in (`yieldable`), were asked fewer than YIELDS_MAX times, and whose slots would start a waiting request that would
-    not start otherwise; that waiter is the one the request names. Nobody is asked while nobody waits, a lease that
-    cannot yield is only marked, and nobody is ever stopped: the holder yields when its client gets round to it."""
+    in (`yieldable`), were asked fewer than YIELDS_MAX times, and whose slots (and memory, under a `budget`)
+    would start a waiting request that would not start otherwise; that waiter is the one the request names. Nobody is
+    asked while nobody waits, a lease that cannot yield is only marked, and nobody is ever stopped: the holder yields
+    when its client gets round to it."""
     settings = settings or DEFAULTS
     if not waiters or settings["order"] != "backfill":
         return []
@@ -726,9 +729,9 @@ def idle_asks(waiters: list[Entry], held: list[Entry], idle: list[Entry], slots:
         ):
             continue
         before = plan(waiters, holding, slots, moment, estimate=estimate, other=other, settings=settings,
-                      window=window).grants
+                      window=window, budget=budget).grants
         after = plan(waiters, [h for h in holding if h is not lease], slots, moment, estimate=estimate, other=other,
-                     settings=settings, window=window).grants
+                     settings=settings, window=window, budget=budget).grants
         started = [w for w in after if not any(w is b for b in before)
                    and not any(w is asked for _, asked in found)]
         if started:
@@ -1219,6 +1222,11 @@ class Admission:
         self._shared_pressure = Pressure(self._shared_settings, self._host, self._held, self._used, slots)
         self._reserved_plan: Plan | None = None
         self._forecast_cache: dict[int, dict[str, Any]] | None = None
+
+    @property
+    def shared_budget(self) -> Budget:
+        """The memory budget of the shared settings, by which every client's look asks for yields."""
+        return self._shared_budget
 
     def _original(self, entry: Entry) -> Entry:
         return self._originals.get(id(entry), entry)

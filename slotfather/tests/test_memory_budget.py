@@ -25,6 +25,7 @@ from slotfather import leases as sf_leases
 from slotfather import process as sf_process
 from slotfather import query as sf_query
 from slotfather import schedule as sf_schedule
+from slotfather import state as sf_state
 
 DEFAULTS: dict[str, Any] = dict(sf_config.ORDER_DEFAULTS)
 M = 1_800_000_000.0
@@ -247,6 +248,27 @@ class UnstartedGrantTests(unittest.TestCase):
         self.assertEqual([], sf_schedule.reservations(waiters, keeper))
 
 
+class YieldBudgetTests(unittest.TestCase):
+    """fathers#323: no lease is asked to yield for a waiter that the memory budget would still hold back."""
+
+    def test_a_holder_is_asked_only_for_a_waiter_its_yield_starts(self) -> None:
+        since = {"since": SINCE, "granted": SINCE, "state": "held"}
+        lease = {"count": 2, "label": "lease", "priority": "batch", "yieldable": True, **since}
+        held = [{"count": 2, "label": "other", **since}, lease]
+        settings = {**DEFAULTS, "memory_share": 0.0, "memory_budget_mb": 4096.0}
+        big, small = ({"count": 1, "label": label, "priority": "interactive", "since": SINCE, "state": "waiting"}
+                      for label in ("big", "small"))
+        for big_mb, asker in ((3500.0, None), (3000.0, big)):
+            peaks = {"other": 1000.0, "big": big_mb}
+            budget = sf_schedule.Budget(settings, sf_schedule.Host(), lambda e, p=peaks: p.get(e["label"], 700.0))
+            expected = [] if asker is None else [(lease, asker)]
+            with self.subTest(big_mb=big_mb):
+                self.assertEqual(expected, sf_schedule.yield_asks(
+                    [big, small], held, 4, M + 1000, settings=settings, budget=budget))
+                self.assertEqual(expected, sf_schedule.idle_asks(
+                    [big, small], held, [lease], 4, M + 1000, settings=settings, budget=budget))
+
+
 class ReaderTests(SlotCase):
     """grant(), the dashboard block and `advise` on an injected queue of 4 slots, 12 cores and 64 GiB (budget
     55705.6 MB); SLOTFATHER_MEMORY_DEFAULT_MB raises every unknown peak to fill it."""
@@ -257,13 +279,13 @@ class ReaderTests(SlotCase):
         self.queue.mkdir(parents=True)
         self.sequence = 0
 
-    def entry(self, label: str, count: int, state: str = "waiting") -> _Path:
+    def entry(self, label: str, count: int, state: str = "waiting", **extra: Any) -> _Path:
         pid, start = self.holder()
         self.sequence += 1
         path = self.queue / f"{self.sequence:010d}-{pid}.json"
         path.write_text(json.dumps({"pid": pid, "start": start, "count": count, "label": label, "cmd": "fake",
                                     "since": "2026-11-12T00:00:00Z", "state": state,
-                                    **({"granted": "2026-11-12T00:00:00Z"} if state == "held" else {})}))
+                                    **({"granted": "2026-11-12T00:00:00Z"} if state == "held" else {}), **extra}))
         return path
 
     def look(self, default_mb: str) -> tuple[dict[str, Any], dict[str, Any], str | None]:
@@ -306,6 +328,40 @@ class ReaderTests(SlotCase):
         block, advice, _ = self.look("99999")
         self.assertEqual((4, None, None), (block["admission"], block["memory_budget_block"],
                                            advice["memory_budget_block"]))
+
+    def full_queue(self) -> tuple[_Path, _Path]:
+        """Every slot held, half of them by a lease that would yield, and an interactive request for one."""
+        self.entry("other", 2, "held")
+        return (self.entry("lease", 2, "held", priority="batch", yieldable=True),
+                self.entry("asker", 1, priority="interactive"))
+
+    def test_a_yield_is_asked_and_taken_only_when_the_budget_lets_the_asker_start(self) -> None:
+        def look(lease: _Path, _asker: _Path) -> bool:
+            sf_leases.grant(self.state, sf_process.processes())
+            return sf_state.marker(lease).exists()
+
+        def by_hand(lease: _Path, _asker: _Path) -> bool:
+            found = json.loads(lease.read_text())
+            try:
+                sf_leases.ask_yield(found["pid"], found["start"], self.state)
+            except sf_config.SlotError as error:
+                self.assertIn("would start in its slots", str(error))
+            return sf_state.marker(lease).exists()
+
+        def taken(lease: _Path, asker: _Path) -> bool:
+            sf_state.write(sf_state.marker(lease), {"by": asker.stem, "label": "asker", "priority": "interactive",
+                                                    "count": 1, "at": "2026-11-12T00:00:00Z"})
+            return sf_leases.yield_lease(lease) is not None
+
+        for name, act in (("look", look), ("by hand", by_hand), ("taken", taken)):
+            for default_mb, starts in (("30000", False), ("2048", True)):
+                with self.subTest(name=name, default_mb=default_mb):
+                    for path in self.queue.iterdir():
+                        path.unlink()
+                    # saved, not this client's environment: every client's look asks alike
+                    self.assertEqual(0, self.tool("order", "--memory-default-mb", default_mb).returncode)
+                    with mock.patch.dict(os.environ, self.env, clear=True):
+                        self.assertEqual(starts, act(*self.full_queue()))
 
 
 if __name__ == "__main__":

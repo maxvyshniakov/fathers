@@ -355,7 +355,9 @@ class Scheduler(RuleBasedStateMachine):
         if self.gated:
             return  # leases.grant() asks nobody then: the slots might not start the waiter
         waiting, held = self.split()
-        asks = sf_schedule.yield_asks(waiting, held, self.slots, self.now, estimate=self.run_of, settings=self.order)
+        budget = sf_schedule.Budget(self.order, sf_schedule.Host(), self.peak_of)
+        asks = sf_schedule.yield_asks(waiting, held, self.slots, self.now, estimate=self.run_of, settings=self.order,
+                                      budget=budget)
         assert len({id(holder) for holder, _ in asks}) == len(asks), "one lease was asked twice"
         for holder, asker in asks:
             label, fact = holder["label"], self.facts[holder["label"]]
@@ -374,7 +376,7 @@ class Scheduler(RuleBasedStateMachine):
             self.facts[holder["label"]].update(pressed=False, ageing=self.now)
             self.asked[holder["label"]] += 1
         started = self.look()
-        if asks and not self.gated:
+        if asks:
             self.reached["a yield started its asker"] += 1
             assert {asker["label"] for _, asker in asks} <= set(started), f"{asks} yielded for nothing"
 
