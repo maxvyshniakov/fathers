@@ -203,14 +203,32 @@ class ReducerProperties(unittest.TestCase):
         else:
             self.assertIsNone(state.selection.key)
 
+    def check_actions(self, state: Any, event: Any, after: Any, effects: list[Any]) -> None:
+        """An action starts only from its menu or its confirmation, with the reason it asks for, and not while the
+        same one runs; one stops running only by its own ActionDone."""
+        started = [effect.item for effect in effects if effect.kind == "action"]
+        self.assertEqual([self.tool.action_key(action) for action, _ in started], list(after.acting - state.acting))
+        ended = {event.key} if isinstance(event, self.tool.ActionDone) else set[Any]()
+        self.assertEqual(state.acting & ended, state.acting - after.acting)
+        modal = state.ui.modal
+        for action, reason in started:
+            if action.confirm:
+                self.assertIsInstance(modal, self.tool.Confirm, "run without being confirmed")
+                self.assertEqual((action, reason), (modal.action, modal.reason))
+            else:
+                self.assertIsInstance(modal, self.tool.ActionMenu)
+            self.assertEqual(action.reason, bool(reason.strip()))
+
     def reduce(self, state: Any, event: Any, now: float) -> tuple[Any, list[Any]]:
-        """One event, with what holds for any: the old state unchanged, only effects the app knows, a valid state."""
+        """One event, with what holds for any: the old state unchanged, only effects the app knows, a valid state, and
+        an action run once and only after what it asks."""
         parts = ("scroll", "glow", "details", "colours", "read", "picked", "tools")
         before = {name: dict(getattr(state, name)) for name in parts}
         after, effects = self.tool.reduce(state, event, now)
         self.assertEqual(before, {name: getattr(state, name) for name in parts}, "the old state was changed")
         self.assertLessEqual({effect.kind for effect in effects}, EFFECTS)
         self.check_state(after)
+        self.check_actions(state, event, after, effects)
         by_hand = isinstance(event, (self.tool.Key, self.tool.Mouse))
         if not by_hand and state.selection.key in self.tool.entries(after)[1]:
             self.assertEqual(state.selection.key, after.selection.key, "a refresh moved the selection")
@@ -251,21 +269,11 @@ class ReducerProperties(unittest.TestCase):
     @given(steps=st.lists(ACTING | st.tuples(st.just("click"), st.tuples(st.just(0), st.integers(0, 200))),
                           min_size=1, max_size=10))
     def test_an_action_runs_once_and_only_after_what_it_asks(self, steps: list[Step]) -> None:
+        """check_actions(), over the keys and clicks that take an action to its run: rare among STEPS."""
         for start in self.starts.values():
             state = start
             for step in steps:
-                modal = state.ui.modal
-                after, effects = self.reduce(state, self.build(state, step), 0.0)
-                started = [effect.item for effect in effects if effect.kind == "action"]
-                self.assertEqual({self.tool.action_key(action) for action, _ in started}, after.acting - state.acting)
-                for action, reason in started:
-                    if action.confirm:
-                        self.assertIsInstance(modal, self.tool.Confirm, "run without being confirmed")
-                        self.assertEqual((action, reason), (modal.action, modal.reason))
-                    else:
-                        self.assertIsInstance(modal, self.tool.ActionMenu)
-                    self.assertEqual(action.reason, bool(reason.strip()))
-                state = after
+                state, _ = self.reduce(state, self.build(state, step), 0.0)
 
 
 if __name__ == "__main__":
