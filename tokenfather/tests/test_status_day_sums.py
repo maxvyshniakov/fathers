@@ -229,6 +229,7 @@ class StatusDaySumsTests(unittest.TestCase):
             "newer version": broken(v=2),
             "boolean version": broken(v=True),
             "no source": broken(source=None),
+            "float size": broken(source={**good["source"], "size": float(good["source"]["size"])}),
             "rows not a list": broken(rows={}),
             "short row": broken(rows=[row[:-1]]),
             "row not a list": broken(rows=["x"]),

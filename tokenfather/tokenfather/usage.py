@@ -132,7 +132,10 @@ def load_sums(text: str, source: dict[str, int]) -> list[UsageSum] | None:
         data = as_dict(json.loads(text))
     except ValueError:
         return None
-    if data is None or nonneg_int(data.get("v")) != SUMS_VERSION or data.get("source") != source:
+    if data is None or nonneg_int(data.get("v")) != SUMS_VERSION:
+        return None
+    found = as_dict(data.get("source"))
+    if found is None or found != source or any(type(value) is not int for value in found.values()):
         return None
     rows = as_list(data.get("rows"))
     if rows is None:
