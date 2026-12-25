@@ -70,6 +70,10 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Fixed
 
+- `tokenfather status` no longer reads every request ever collected on each call. `collect` now keeps token sums per day
+  in `sums/YYYY-MM-DD.json`, and `status` reads those, with late lane attribution and price changes still applied; on
+  121 days of history a call went from 59 to about 1 CPU-second. The first `collect` after the update sums the existing
+  history once; until then `status` reads the daily files (`fathers#324`).
 - Role attribution, coordinator/worktree lane attribution, and cache-miss classification (`fathers#305`):
   - `extract_task_role` now recognizes `Act as the <role> sub-agent` / `You are [running as] a <role> sub-agent`
     openers (below explicit `Role:` headers), adapters fall back to delegated T3 thread titles and native subagent

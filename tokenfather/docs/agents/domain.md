@@ -9,6 +9,11 @@
   - `daily/*.jsonl` (`v: 1`): normalized `RequestRecord` rows keyed by `(provider, request_id)` and written atomically.
     `collect --rebuild` rewrites rebuilt days atomically while preserving rows whose source transcripts no longer exist
     on disk.
+  - `sums/*.json` (`v: 1`): each day file's token sums, written by `collect` and read by `status`. Derived, so never the
+    only copy of anything: `source` names the day file's `inode`, `size` and `mtime_ns`, and a sum that is missing,
+    malformed, of another `v` or of another `source` is ignored and the day file read instead. Sums keep raw token
+    counts, not weighted units, and rows without a settled lane keep their identity, because prices and lane
+    attribution are applied at read time. Bump `v` when what `status` needs from a row changes.
   - `status --json` (`v: 1`): read-only dashboard snapshot (`today` summary and `lanes` list) polled by Godfather
     ([godfather/SPEC.md](../../../godfather/SPEC.md)). `status` must never scan transcripts or mutate state.
   - `events.jsonl` (`v: 1`): shared fathers event schema (`usage.collected`, `usage.daily`), backed by
