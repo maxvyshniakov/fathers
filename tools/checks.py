@@ -788,8 +788,10 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
     """Run independent unittest files across a bounded subprocess pool with deterministic output and exit code."""
     files, top_level = discover_test_files(directory, discover_args)
     ceiling = min(max(workers, max_workers or workers), len(files)) if files else 0
-    if ceiling <= 1 or len(files) <= 1:
-        argv = [*test_python(directory, files), "-m", "unittest", "discover", *discover_args]
+    python = test_python(directory, files)
+    # One process for all, unless uv would run it: its virtual environment is for the property tests alone.
+    if len(files) <= 1 or (ceiling <= 1 and python == [sys.executable]):
+        argv = [*python, "-m", "unittest", "discover", *discover_args]
         print("+", " ".join(argv), flush=True)
         return subprocess.run(argv, cwd=directory, env=environment).returncode
 

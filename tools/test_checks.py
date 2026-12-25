@@ -991,6 +991,28 @@ class ParallelRunnerTests(unittest.TestCase):
                     self.assertEqual([*expected, "-m", "unittest", "discover", "-s", "tests", "-p", properties.name],
                                      argv)
 
+    def test_one_worker_runs_only_the_property_tests_through_uv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_install.py").write_text("import unittest\n")
+            (root / "tests" / "test_plan_properties.py").write_text("from hypothesis import given\n")
+            ran: dict[str, str] = {}
+
+            def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                ran[argv[-1]] = argv[0]
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Ran 1 test in 0.010s\n\nOK\n")
+
+            with mock.patch.object(checks.importlib.util, "find_spec", return_value=None), \
+                    mock.patch.object(checks.shutil, "which", return_value="/bin/uv"), \
+                    mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                code = checks.run_unittest_parallel(root, ["-s", "tests", "-p", "test_*.py"], {}, workers=1,
+                                                    max_workers=1, timings_path=root / checks.TEST_TIMINGS_RECORD)
+            self.assertEqual(0, code)
+            self.assertEqual({"test_install.py": sys.executable, "test_plan_properties.py": "uv"}, ran)
+
     def _run_parallel_helper(self, root: Path, workers: int) -> subprocess.CompletedProcess[str]:
         script = (
             f"import os, pathlib, sys; sys.path.insert(0, {str(ROOT / 'tools')!r}); "
