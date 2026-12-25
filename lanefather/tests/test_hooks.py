@@ -15,7 +15,7 @@ import textwrap
 import unittest
 from unittest import mock
 
-from support import run_in_process_streams
+from support import path_without_slotfather, run_in_process_streams
 
 from lanefather import config, hooks, slots, stamp
 
@@ -26,11 +26,7 @@ def _hermetic_env(tmp: Path, state_dir: Path) -> dict[str, str]:
         for k, v in os.environ.items()
         if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_", "GIT_"))
     }
-    path_dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d and not (Path(d) / "slotfather").is_file()]
-    py_dir = str(Path(sys.executable).parent)
-    if py_dir not in path_dirs:
-        path_dirs.insert(0, py_dir)
-    env["PATH"] = os.pathsep.join(path_dirs)
+    env["PATH"] = path_without_slotfather(tmp, env.get("PATH", ""))
     env.update(
         LANEFATHER_STATE=str(state_dir),
         LANEFATHER_REGISTRY=str(tmp / "projects.json"),
@@ -71,6 +67,28 @@ class HooksTestCase(unittest.TestCase):
         _git(self.repo, self.env, "add", "-A")
         _git(self.repo, self.env, "commit", "-q", "-m", message)
         return _git(self.repo, self.env, "rev-parse", "HEAD")
+
+
+class HermeticPathTests(unittest.TestCase):
+    def test_python_installed_beside_slotfather_does_not_bring_it_back(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lanefather-hooks-path-") as raw:
+            tmp = Path(raw)
+            shared = tmp / "local-bin"
+            shared.mkdir()
+            python = shared / "python3"
+            python.symlink_to(sys.executable)
+            live = shared / "slotfather"
+            live.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            live.chmod(0o755)
+            with (
+                mock.patch.object(sys, "executable", str(python)),
+                mock.patch.dict(os.environ, {"PATH": os.pathsep.join([str(shared), "/usr/bin", "/bin"])}),
+            ):
+                path = _hermetic_env(tmp, tmp / "state")["PATH"]
+            self.assertIsNone(shutil.which("slotfather", path=path))
+            found = shutil.which("python3", path=path)
+            assert found is not None
+            self.assertEqual(os.path.realpath(found), os.path.realpath(sys.executable))
 
 
 class HooksTests(HooksTestCase):

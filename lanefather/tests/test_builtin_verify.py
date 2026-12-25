@@ -13,28 +13,20 @@ import time
 import unittest
 from unittest import mock
 
-from support import run_in_process_streams
+from support import path_without_slotfather, run_in_process_streams
 
 from lanefather import builtin_verify, config, slots, stamp, state
 
 
 def _hermetic_env(tmp: Path, state_dir: Path) -> dict[str, str]:
-    """Hermetic environment: strips LANEFATHER_*, STRAYLIGHT_*, SLOTFATHER_*, GIT_* and shadows slotfather."""
-    stub_bin = tmp / "stub-bin"
-    stub_bin.mkdir(exist_ok=True)
-    # Shadow any real slotfather on PATH with a non-executable sentinel so shutil.which("slotfather") returns None
-    # even inside child `python -P -m lanefather verify` subprocesses.
+    """Hermetic environment: strips LANEFATHER_*, STRAYLIGHT_*, SLOTFATHER_* and GIT_*, and leaves no slotfather on PATH,
+    also for child `python -P -m lanefather verify` subprocesses."""
     env = {
         k: v
         for k, v in os.environ.items()
         if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_", "GIT_"))
     }
-    # Filter out any PATH directory that contains a real slotfather binary (keep /usr/bin, /bin, python's dir).
-    path_dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d and not (Path(d) / "slotfather").is_file()]
-    py_dir = str(Path(sys.executable).parent)
-    if py_dir not in path_dirs:
-        path_dirs.insert(0, py_dir)
-    env["PATH"] = os.pathsep.join(path_dirs)
+    env["PATH"] = path_without_slotfather(tmp, env.get("PATH", ""))
     env.update(
         LANEFATHER_STATE=str(state_dir),
         LANEFATHER_REGISTRY=str(tmp / "projects.json"),
