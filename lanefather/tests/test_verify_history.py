@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from support import path_without_slotfather
+
 PACKAGE = Path(__file__).resolve().parent.parent
 if str(PACKAGE) not in sys.path:
     sys.path.insert(0, str(PACKAGE))
@@ -102,6 +104,7 @@ class VerifyHistoryTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LANEFATHER_", "SLOTFATHER_"))}
+        env["PATH"] = path_without_slotfather(self.tmp, env.get("PATH", ""))
         env["PYTHONPATH"] = str(PACKAGE)
         env["LANEFATHER_STATE"] = str(self.store.directory)
         env["LANEFATHER_REGISTRY"] = str(self.tmp / "projects.json")

@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+from support import path_without_slotfather
+
 PACKAGE = Path(__file__).resolve().parent.parent
 
 
@@ -48,6 +50,7 @@ class PromoteAndSyncTests(unittest.TestCase):
             k: v for k, v in os.environ.items()
             if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_", "LANDING_"))
         }
+        self.env["PATH"] = path_without_slotfather(self.tmp, self.env.get("PATH", ""))
         self.env["PYTHONPATH"] = str(PACKAGE)
         self.env["LANEFATHER_STATE"] = str(self.state)
         self.env["LANEFATHER_EVENTS"] = str(self.tmp / "events.jsonl")
@@ -130,6 +133,87 @@ class PromoteAndSyncTests(unittest.TestCase):
         ok = self.run_cli("promote", sha2)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertEqual(_git(self.bare, "rev-parse", "refs/heads/dev"), sha2)
+
+    UI_CONFIG = (
+        'project = "demo"\n'
+        '[gate]\n'
+        'ui_review_paths = ["apps/web/**"]\n'
+        '[[checks.steps]]\n'
+        'name = "ok"\n'
+        'command = ["python3", "-c", "print(1)"]\n'
+    )
+
+    def _remote_dev(self) -> str:
+        return _git(self.bare, "rev-parse", "refs/heads/dev")
+
+    def _overrides(self) -> list[dict[str, object]]:
+        path = self.tmp / "events.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+        return [row for row in rows if row.get("kind") == "override"]
+
+    def test_promote_holds_a_ui_change_until_its_screens_were_looked_at(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        base = self._commit({".lanefather.toml": self.UI_CONFIG, "server.py": "x = 1\n"}, "server only")
+        plain = self.run_cli("promote", base)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+
+        screen = self._commit({"apps/web/page.tsx": "a\n"}, "screen")
+        below = self.repo / "apps"  # the gate reads the repository's top, wherever promote is started
+        for args, cwd in ((("promote", screen), self.repo), (("promote", screen, "--ship"), below),
+                          (("promote", screen, "--no-push"), self.repo)):
+            with self.subTest(args=args):
+                refused = self.run_cli(*args, cwd=cwd)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("apps/web/page.tsx", refused.stderr)
+                self.assertIn(f"lanefather stamp ui-review {screen[:10]}", refused.stderr)
+                self.assertIn("--skip-ui-review", refused.stderr)
+                self.assertEqual(self._remote_dev(), base)
+
+        # Neither another kind of stamp nor the blind review's escape hatch answers for the screens.
+        self.assertEqual(self.run_cli("stamp", "review", screen).returncode, 0)
+        self.assertNotEqual(self.run_cli("promote", screen, "--skip-review", "docs").returncode, 0)
+        self.assertEqual(self._remote_dev(), base)
+
+        self.assertEqual(self.run_cli("stamp", "ui-review", screen).returncode, 0)
+        ok = self.run_cli("promote", screen)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self._remote_dev(), screen)
+        self.assertEqual(self._overrides(), [])
+
+    def test_ship_measures_ui_changes_against_main_too(self) -> None:
+        """dev already has the screen (pushed without the gate), main does not: shipping still publishes it."""
+        _git(self.repo, "checkout", "dev")
+        screen = self._commit({".lanefather.toml": self.UI_CONFIG, "apps/web/page.tsx": "a\n"}, "screen")
+        _git(self.repo, "push", "--no-verify", "origin", "dev")
+        self.assertEqual(self.run_cli("promote", screen).returncode, 0)
+        refused = self.run_cli("promote", screen, "--ship")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ui-review", refused.stderr)
+        self.assertNotEqual(_git(self.bare, "rev-parse", "refs/heads/main"), screen)
+
+    def test_skip_ui_review_promotes_and_records_the_reason_only_when_it_overrode_the_gate(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        screen = self._commit({".lanefather.toml": self.UI_CONFIG, "apps/web/page.tsx": "a\n"}, "screen")
+        skipped = self.run_cli("promote", screen, "--skip-ui-review", "copy fix, no layout")
+        self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+        self.assertEqual(self._remote_dev(), screen)
+        overrides = self._overrides()
+        self.assertEqual(len(overrides), 1, overrides)
+        self.assertIn("copy fix, no layout", json.dumps(overrides[0]))
+        self.assertIn("--skip-ui-review", json.dumps(overrides[0]))
+
+        server = self._commit({"server.py": "x = 2\n"}, "server")
+        self.assertEqual(self.run_cli("promote", server, "--skip-ui-review", "not needed").returncode, 0)
+        self.assertEqual(len(self._overrides()), 1)
+
+    def test_promoted_commit_brings_its_own_ui_rules(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        screen = self._commit({".lanefather.toml": self.UI_CONFIG, "apps/web/page.tsx": "a\n"}, "screen")
+        # The checkout's edited file names no UI path; the commit's does.
+        (self.repo / ".lanefather.toml").write_text(self.UI_CONFIG.replace("apps/web/**", "none/**"), encoding="utf-8")
+        refused = self.run_cli("promote", screen)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("apps/web/page.tsx", refused.stderr)
 
     def test_promote_runs_install_and_deploy_steps(self) -> None:
         _git(self.repo, "checkout", "dev")

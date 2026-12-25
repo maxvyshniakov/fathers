@@ -44,7 +44,7 @@ admission, slot, lease) are in the [fathers glossary](../GLOSSARY.md).
 | Fix lane | A follow-up lane that addresses findings from another lane's review. |
 | Batch gate | Full verification of a candidate for promotion. |
 | Verified-tree stamp | Evidence that a tree passed the full verification required for promotion. _Avoid_: gate stamp. |
-| UI review stamp | Evidence that somebody looked at the screens of a tree; pre-push asks for it when a push changes `[gate] ui_review_paths`. Not a verified-tree stamp and not a review. |
+| UI review stamp | Evidence that somebody looked at the screens of a tree; pre-push and promote ask for it when a push changes `[gate] ui_review_paths`. Not a verified-tree stamp and not a review. |
 | Ledger | The append-only log of every lane action and override (`ledger.log`, implemented in `lanefather/journal.py`). |
 | Lifetime admission | The decision whether to register one more lane under the lane cap, claims, dependencies and disk floor. Machine load is advisory. Registration reserves no execution slots. |
 | Unchecked path | A changed path no check claims to read, which makes the plan the full gate. Wire: `unowned`. |
