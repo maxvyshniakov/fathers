@@ -162,6 +162,9 @@ class Plan:
         self.group_capped: dict[int, str] = {}
         # fathers#323: waiters whose slots are free now but not their expected peak memory (id(entry) -> reason)
         self.budget_blocked: dict[int, str] = {}
+        # fathers#323: waiters that fit, which memory pressure or CPU load holds back (id(entry) -> why): they take
+        # nothing from those behind them, and are not the head
+        self.gated: dict[int, GateBlock] = {}
         self.spare_mb = math.inf  # expected peak memory the head will not need at its start, as reserve() says of slots
 
     def granted_count(self, entry: Entry) -> int:
@@ -327,7 +330,7 @@ def fit(waiters: list[Entry], slots: int) -> list[Entry]:
 def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, order: str | None = None,
          estimate: Estimate | None = None, other: int = 0, reserve_head: bool = False,
          settings: dict[str, Any] | None = None, window: float = WINDOW, p90: Estimate | None = None,
-         budget: Budget | None = None) -> Plan:
+         budget: Budget | None = None, pressure: Pressure | None = None) -> Plan:
     """Which of `waiters` (queue order) start now beside `held` (entries; `other` slots more held without one) on
     `slots` slots at epoch `moment`. `estimate(entry)` is its expected run in seconds or None (unknown).
 
@@ -361,6 +364,8 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
     With a memory `budget` a waiter fits when its expected peak does too (fathers#323): one whose slots are free but
     not its memory (Plan.budget_blocked) is passed within the window and is the head after it, as one short of slots,
     and what passes a head on spare slots takes only memory it will not need. Without one, slots alone decide.
+    With `pressure` a waiter that fits starts only if memory pressure and CPU load let it, with the slots they leave it
+    (Pressure.admit()); one they hold back (Plan.gated) is passed over and counts for nothing in this plan.
     `settings` are the caller's settings.order_settings() (DEFAULTS where not given); `order` overrides theirs. The
     head's start is worked out when it holds no reservation yet, when a request behind it fits, or with
     `reserve_head`."""
@@ -393,8 +398,14 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
             peak = sum(budget.need(e) for e in held + found.grants)
         return budget.wait(peak, entry)
 
-    def start(entry: Entry, take: int) -> None:
+    def start(entry: Entry, take: int) -> int:
+        """Starts `entry` on `take` slots, or fewer under pressure, or not at all; returns the slots it took."""
         nonlocal used, peak
+        if pressure is not None:
+            take, block = pressure.admit(entry, take, used, bool(found.grants))
+            if block is not None:
+                found.gated[id(entry)] = block
+                return 0
         found.grants.append(entry)
         found.granted_counts[id(entry)] = take
         if group_caps:
@@ -402,6 +413,7 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
         used += take
         if budget is not None and peak is not None:
             peak += budget.need(entry)
+        return take
 
     def quiet(free: int, entry: Entry) -> str:
         return f"{free} of {slots} slots free; {entry.get('label')} is batch and lets the normal and interactive " \
@@ -461,11 +473,11 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
             if short is not None:
                 found.budget_blocked[id(entry)] = short
                 continue
-            if on_spare:
-                extra -= take
+            taken = start(entry, take)
+            if on_spare and taken:
+                extra -= taken
                 if budget is not None and found.spare_mb != math.inf:
                     found.spare_mb -= budget.need(entry)
-            start(entry, take)
             continue
         # A batch waiter defers while normal or interactive work waits (#5): it is no head then, and one for the
         # whole machine does not take it either, since that would shut the waiting work out for its whole run.
@@ -568,17 +580,19 @@ def longest(entry: Entry, p90: Estimate | None, run: float) -> float:
 
 def shared_plan(found: Plan, waiters: list[Entry], held: list[Entry], slots: int, moment: float, estimate: Estimate,
                 other: int, settings: dict[str, Any], shared: dict[str, Any], window: float = WINDOW,
-                p90: Estimate | None = None, budget: Budget | None = None) -> Plan:
+                p90: Estimate | None = None, budget: Budget | None = None,
+                pressure: Pressure | None = None) -> Plan:
     """The plan whose head keeps the reservations (reservations()): `found`, a plan by `settings`, when they are the
     shared ones (settings.order_settings(environment=False)), else a plan by the shared settings, so that a client whose
     environment tightens the order (SLOTFATHER_QUEUE=window, an ageing step it lengthens) neither drops nor resets
-    the reservation every client's looks keep; a shared window order keeps none. `budget` is the shared settings'."""
+    the reservation every client's looks keep; a shared window order keeps none. `budget` and `pressure` are the
+    shared settings'."""
     if all(settings.get(key) == shared.get(key) for key in _config.ORDER_DEFAULTS):
         return found
     if shared["order"] != "backfill":
         return Plan()
     return plan(waiters, held, slots, moment, estimate=estimate, other=other, settings=shared, window=window,
-                p90=p90, budget=budget)
+                p90=p90, budget=budget, pressure=pressure)
 
 
 def reservations(waiters: list[Entry], found: Plan) -> list[Entry]:
@@ -925,7 +939,7 @@ def _load_wait(averages: tuple[float, float, float] | None, cores: int, slots: i
     measured unleased process CPU (`unleased_cpu`, in cores, read lazily only when the loadavg estimate crosses the
     gate) so runnable/I/O-wait threads of leased processes on Linux are not misattributed as unleased load. It holds
     at an unleased load of G x cores, or at a load of LOAD_PEAK x G x cores, whatever the leases themselves run.
-    _gate() applies it beside running leases only: an idle machine always starts its first request."""
+    Pressure applies it beside running leases only: an idle machine always starts its first request."""
     gate = float(settings.get("load_gate", _config.ORDER_DEFAULTS["load_gate"]))
     if averages is None or not gate > 0 or cores < 1 or slots < 1:
         return None
@@ -969,7 +983,7 @@ def _budget_wait(
 ) -> str | None:
     """Why expected peak memory holds a request back beside running leases (fathers#9, fathers#251), or None: when
     the held leases' expected peak (`held_mb`) and the request's (`need_mb`) exceed the effective memory budget.
-    _gate() applies it beside running leases only, and the dashboard's admission and `advise` read the same rule
+    plan() applies it beside running leases only, and the dashboard's admission and `advise` read the same rule
     through Admission (fathers#206, fathers#214)."""
     limit_mb, detail = _effective_memory_budget_mb(ram_mb, share, budget_mb)
     if limit_mb is None:
@@ -980,7 +994,7 @@ def _budget_wait(
 
 
 class Budget:
-    """The expected-peak memory budget by one set of order settings, for plan() and _gate(): `limit_mb` (None: no
+    """The expected-peak memory budget by one set of order settings, for plan(): `limit_mb` (None: no
     budget), what an entry is expected to need, and why it waits. RAM is read at the first use of the limit."""
 
     def __init__(self, settings: dict[str, Any], host: Host, memory_estimate: Estimate | None = None) -> None:
@@ -1006,87 +1020,49 @@ class Budget:
         return _budget_wait(held_mb, self.need(entry), self._ram_mb, self._share, self._cap_mb)
 
 
-def _gate(
-    grants: list[Entry],
-    held: list[Entry],
-    used: int,
-    slots: int,
-    host: Host,
-    settings: dict[str, Any],
-    *,
-    memory_estimate: Estimate | None = None,
-    granted_counts: dict[int, int] | None = None,
-) -> list[tuple[Entry, int, GateBlock | None]]:
-    """Which of plan()'s `grants` memory, expected-peak budget and CPU load let start now beside `held` (`used` slots
-    held in all), in their order: (entry, grant_count, None) starts (clamping a `-n 1-MAX` range grant to 1 under
-    warning), (entry, grant_count, GateBlock) waits. Normal memory starts them all unless expected peak memory exceeds
-    `memory_share` of `host.ram_mb` (fathers#9). While memory is short nothing starts beside a running lease. Under
-    warning, with `warning_admits` on, a 1-slot request (or a `-n 1-MAX` range request, clamped to 1 slot) starts
-    when no running lease was granted while memory was not normal (entry.PRESSED), so one such lease runs at a time;
-    others wait. While sustained CPU load holds grants (_load_wait(), fathers#184) nothing starts beside a running
-    lease either. An idle machine (nothing used) always starts its first request, and checks budget/load/memory on
-    any 2nd+ grant."""
-    if not grants:
-        return []
-    kind, why = host.memory
-    allowance = kind == "warning" and float(settings.get("warning_admits", 1)) >= 1
-    pressed = any(e.get(_entry.PRESSED) for e in held)
-    budget = Budget(settings, host, memory_estimate)
-    load_gate = float(settings.get("load_gate", _config.ORDER_DEFAULTS["load_gate"]))
-    initial_used = used
+class Pressure:
+    """What memory pressure and CPU load let start beside running leases by one set of order settings, for plan():
+    `held` leases run and `used` slots of `slots` are held in all. The host is read when a waiter first fits."""
 
-    held_mb: float | None = None  # expected peak of what runs and starts, once a request beside it needs it
-    load_ready = False
-    load_why: str | None = None
-    admitted: list[Entry] = []
-    found: list[tuple[Entry, int, GateBlock | None]] = []
-    for entry in grants:
-        grant_count = (granted_counts or {}).get(id(entry), int(entry["count"]))
-        block: GateBlock | None = None
-        if not used and kind != "normal":
-            min_count = entry.get("min_count")
-            base = min_count if type(min_count) is int else int(entry["count"])
-            upper = entry.get("max_count")
-            if type(upper) is int and upper > base:
-                if kind == "short":
-                    grant_count = max(base, 1)
-                elif kind == "warning":
-                    grant_count = max(base, min(grant_count, 2))
-        elif used and kind != "normal":
-            if not allowance:
-                block = GateBlock("memory", why or WARNING_WAIT)
-            elif entry.get("all") or pressed:
-                block = GateBlock("memory", WARNING_WAIT)
-            elif grant_count != 1:
-                min_count = entry.get("min_count")
-                base = min_count if type(min_count) is int else int(entry["count"])
-                upper = entry.get("max_count")
-                if base == 1 and int(entry["count"]) == 1 and type(upper) is int and upper > 1:
-                    grant_count = 1
-                else:
-                    block = GateBlock("memory", WARNING_WAIT)
-        if block is None and used and budget.limit_mb is not None:
-            if held_mb is None:
-                held_mb = sum(budget.need(e) for e in held + admitted)
-            budget_reason = budget.wait(held_mb, entry)
-            if budget_reason is not None:
-                block = GateBlock("budget", budget_reason)
-        if block is None and used and load_gate > 0:
-            if not load_ready:
-                load_ready = True
-                load_why = _load_wait(
-                    host.averages, host.cores, slots, initial_used, settings, lambda: host.unleased_cpu
-                )
-            if load_why is not None:
-                block = GateBlock("load", load_why)
-        if block is None:
-            used += max(1, grant_count)
-            admitted.append(entry)
-            if held_mb is not None:
-                held_mb += budget.need(entry)
-            pressed = pressed or kind != "normal"
-        found.append((entry, grant_count, block))
-    return found
+    def __init__(self, settings: dict[str, Any], host: Host, held: list[Entry], used: int, slots: int) -> None:
+        self._settings, self._host, self._used, self._slots = settings, host, used, slots
+        self._pressed = any(e.get(_entry.PRESSED) for e in held)
+        self._load: str | None | _Unset = _UNSET
+
+    def admit(self, entry: Entry, take: int, used: int, started: bool) -> tuple[int, GateBlock | None]:
+        """The slots of `take` that `entry` starts on beside `used` slots, and why it waits instead, or None. `started`:
+        the same look already started a lease. While memory is short nothing starts beside a running lease. Under
+        warning, with `warning_admits` on, a 1-slot request (or a `-n 1-MAX` range request, clamped to 1 slot) starts
+        when no running lease was granted while memory was not normal (entry.PRESSED), so one such lease runs at a
+        time; others wait. While sustained CPU load holds grants (_load_wait(), fathers#184) nothing starts beside a
+        running lease either. An idle machine (nothing used) always starts its first request, a range request on
+        fewer slots while memory is not normal."""
+        kind, why = self._host.memory
+        minimum = entry.get("min_count")
+        base = minimum if type(minimum) is int else int(entry["count"])
+        upper = entry.get("max_count")
+        if not used:
+            if kind != "normal" and type(upper) is int and upper > base:
+                take = max(base, 1) if kind == "short" else max(base, min(take, 2))
+            return take, None
+        if kind != "normal":
+            if kind != "warning" or float(self._settings.get("warning_admits", 1)) < 1:
+                return take, GateBlock("memory", why or WARNING_WAIT)
+            if entry.get("all") or self._pressed or started:
+                return take, GateBlock("memory", WARNING_WAIT)
+            if take != 1:
+                if not (base == 1 and int(entry["count"]) == 1 and type(upper) is int and upper > 1):
+                    return take, GateBlock("memory", WARNING_WAIT)
+                take = 1
+        load = self._load_block()
+        return take, None if load is None else GateBlock("load", load)
+
+    def _load_block(self) -> str | None:
+        if isinstance(self._load, _Unset):
+            gate = float(self._settings.get("load_gate", _config.ORDER_DEFAULTS["load_gate"]))
+            self._load = _load_wait(self._host.averages, self._host.cores, self._slots, self._used, self._settings,
+                                    lambda: self._host.unleased_cpu) if gate > 0 else None
+        return self._load
 
 
 FORECAST_STEP = 300.0  # seconds between a forecast's looks when no lease is expected to end sooner
@@ -1199,7 +1175,7 @@ def _room(
 
 class Admission:
     """The single admission & resource-gate seam across grant(), status/forecast, dashboard, advise and replay
-    (fathers#214). Enforces fit(), p90, plan(), and _gate() (memory pressure, memory_share budget, CPU load) on
+    (fathers#214). Enforces fit(), p90 and plan() (with memory pressure, memory_share budget, CPU load) on
     private copies of `waiters` without mutating caller dicts, keeping host/estimator reads strictly lazy."""
 
     def __init__(
@@ -1239,6 +1215,8 @@ class Admission:
         self._used: int = sum(_entry.holds(e, slots) for e in self._held) + other
         self._budget = Budget(self._settings, self._host, memory_estimate)
         self._shared_budget = Budget(self._shared_settings, self._host, memory_estimate)
+        self._pressure = Pressure(self._settings, self._host, self._held, self._used, slots)
+        self._shared_pressure = Pressure(self._shared_settings, self._host, self._held, self._used, slots)
         self._reserved_plan: Plan | None = None
         self._forecast_cache: dict[int, dict[str, Any]] | None = None
 
@@ -1273,9 +1251,15 @@ class Admission:
             for e in self._waiters
             if id(e) in found.budget_blocked
         }
+        mapped.gated = {
+            id(self._original(e)): found.gated[id(e)]
+            for e in self._waiters
+            if id(e) in found.gated
+        }
         return mapped
 
     def _plan_with_head(self) -> Plan:
+        """This look's plan with the head's start worked out, held to the shared settings' budget and pressure."""
         if self._reserved_plan is None:
             self._reserved_plan = plan(
                 self._waiters,
@@ -1289,6 +1273,7 @@ class Admission:
                 window=self._window,
                 p90=self._p90,
                 budget=self._shared_budget,
+                pressure=self._shared_pressure,
             )
         return self._reserved_plan
 
@@ -1304,7 +1289,6 @@ class Admission:
 
     def plan_grants(self, *, gate_by_shared: bool = False) -> GrantOutcome:
         """Plan grants and apply resource gates, returning original waiter references and gate blocks."""
-        gate_settings = self._shared_settings if gate_by_shared else self._settings
         budget = self._shared_budget if gate_by_shared else self._budget
         found = plan(
             self._waiters,
@@ -1317,6 +1301,7 @@ class Admission:
             window=self._window,
             p90=self._p90,
             budget=budget,
+            pressure=self._shared_pressure if gate_by_shared else self._pressure,
         )
         keeper = shared_plan(
             found,
@@ -1331,27 +1316,20 @@ class Admission:
             self._window,
             self._p90,
             self._shared_budget,
+            self._shared_pressure,
         )
-        started: list[StartedGrant] = []
-        gated: list[tuple[Entry, GateBlock]] = []
-        if found.grants:
-            found, keeper, checked = self._gate_with_clamp(found, keeper, gate_settings, budget, reserve_head=False)
-            pressed = self._host.memory[0] != "normal"
-            for copy, count, block in checked:
-                orig = self._original(copy)
-                if block is None:
-                    started.append(
-                        StartedGrant(
-                            orig,
-                            count,
-                            effective_priority(copy, self._settings, self._moment),
-                            pressed,
-                        )
-                    )
-                else:
-                    gated.append((orig, block))
+        started = [
+            StartedGrant(
+                self._original(copy),
+                found.granted_count(copy),
+                effective_priority(copy, self._settings, self._moment),
+                self._host.memory[0] != "normal",
+            )
+            for copy in found.grants
+        ]
         capped: list[tuple[Entry, GateBlock]] = []
         by_id = {id(copy): copy for copy in self._waiters}
+        gated = [(self._original(by_id[eid]), block) for eid, block in found.gated.items()]
         gated += [(self._original(by_id[eid]), GateBlock("budget", why)) for eid, why in found.budget_blocked.items()]
         for copy in self._waiters:
             cap_reason = found.group_capped.get(id(copy))
@@ -1361,106 +1339,6 @@ class Admission:
         mapped_plan = self._remap_plan(found)
         mapped_keeper = mapped_plan if keeper is found else self._remap_plan(keeper)
         return GrantOutcome(mapped_plan, mapped_keeper, started, gated, reason, capped)
-
-    def _gate_with_clamp(
-        self,
-        found: Plan,
-        keeper: Plan,
-        gate_settings: dict[str, Any],
-        budget: Budget,
-        *,
-        reserve_head: bool,
-    ) -> tuple[Plan, Plan, list[tuple[Entry, int, GateBlock | None]]]:
-        """Run `_gate` and, if any `-n 1-MAX` grant clamped down to 1 under warning, re-plan with clamped bounds so
-        `grants`, `granted_counts`, `head`, `reserved`, `gated`, and `reason` stay consistent when `MAX >= free`."""
-        checked = _gate(
-            found.grants,
-            self._held,
-            self._used,
-            self._slots,
-            self._host,
-            gate_settings,
-            memory_estimate=self._memory_estimate,
-            granted_counts=found.granted_counts,
-        )
-        clamped = {
-            id(copy): count
-            for copy, count, block in checked
-            if block is None and count < found.granted_count(copy)
-        }
-        if not clamped:
-            return found, keeper, checked
-        clamped_waiters: list[Entry] = []
-        back: dict[int, Entry] = {}
-        for copy in self._waiters:
-            if id(copy) in clamped:
-                adj = dict(copy)
-                adj["count"] = clamped[id(copy)]
-                adj["max_count"] = clamped[id(copy)]
-            else:
-                adj = dict(copy)
-            back[id(adj)] = copy
-            clamped_waiters.append(adj)
-
-        def remap_to_waiters(p: Plan) -> Plan:
-            mapped = Plan()
-            mapped.grants = [back[id(e)] for e in p.grants]
-            mapped.granted_counts = {id(back[eid]): cnt for eid, cnt in p.granted_counts.items()}
-            mapped.reason = p.reason
-            mapped.head = back[id(p.head)] if p.head is not None else None
-            mapped.start = p.start
-            mapped.reserved = p.reserved
-            mapped.blocked = list(p.blocked)
-            mapped.dropped = [(back[id(e)], list(blockers)) for e, blockers in p.dropped]
-            mapped.group_capped = {id(back[eid]): r for eid, r in p.group_capped.items()}
-            mapped.budget_blocked = {id(back[eid]): r for eid, r in p.budget_blocked.items()}
-            mapped.known = p.known
-            return mapped
-
-        replanned = plan(
-            clamped_waiters,
-            self._held,
-            self._slots,
-            self._moment,
-            estimate=self._estimate,
-            other=self._other,
-            reserve_head=reserve_head,
-            settings=self._settings,
-            window=self._window,
-            p90=self._p90,
-            budget=budget,
-        )
-        replanned_keeper = (
-            replanned
-            if keeper is found
-            else shared_plan(
-                replanned,
-                clamped_waiters,
-                self._held,
-                self._slots,
-                self._moment,
-                self._estimate,
-                self._other,
-                self._settings,
-                self._shared_settings,
-                self._window,
-                self._p90,
-                self._shared_budget,
-            )
-        )
-        mapped_found = remap_to_waiters(replanned)
-        mapped_keeper = mapped_found if replanned_keeper is replanned else remap_to_waiters(replanned_keeper)
-        rechecked = _gate(
-            mapped_found.grants,
-            self._held,
-            self._used,
-            self._slots,
-            self._host,
-            gate_settings,
-            memory_estimate=self._memory_estimate,
-            granted_counts=mapped_found.granted_counts,
-        )
-        return mapped_found, mapped_keeper, rechecked
 
     def forecast(self) -> dict[int, dict[str, Any]]:
         """Expected outlook for each waiter keyed by id(original waiter), gating immediate grants by shared_settings."""
@@ -1486,13 +1364,7 @@ class Admission:
             else {}
         )
         found = self._plan_with_head()
-        if found.grants:
-            found, _, checked = self._gate_with_clamp(
-                found, found, self._shared_settings, self._shared_budget, reserve_head=True
-            )
-        else:
-            checked = []
-        blocks = {id(entry): block for entry, _count, block in checked if block is not None}
+        blocks = dict(found.gated)
         blocks.update((eid, GateBlock("budget", why)) for eid, why in found.budget_blocked.items())
         warn = float(self._settings.get("warn_wait") or 0)
         granted_slots = sum(_holds(e, self._slots, found.granted_counts) for e in found.grants)
@@ -1531,7 +1403,8 @@ class Admission:
         return result
 
     def room(self, label: str = "", command: str = "", *, gated: bool = False) -> int:
-        """Largest request size admitted now: by queue order alone (`gated=False`) or through _gate() (`gated=True`).
+        """Largest request size admitted now: by queue order alone (`gated=False`) or with memory pressure and CPU load
+        (`gated=True`).
         Probes by `label` and `command` only (without `--meta`)."""
         free = max(0, self._slots - self._used)
         if free <= 0:
@@ -1609,20 +1482,9 @@ class Admission:
                 window=self._window,
                 p90=self._p90,
                 budget=self._budget,
+                pressure=self._pressure,
             )
-            if not any(entry is probe for entry in found.grants):
-                continue
-            checked = _gate(
-                found.grants,
-                self._held,
-                self._used,
-                self._slots,
-                self._host,
-                self._settings,
-                memory_estimate=self._memory_estimate,
-                granted_counts=found.granted_counts,
-            )
-            if any(entry is probe and block is None for entry, _count, block in checked):
+            if any(entry is probe for entry in found.grants):
                 return count
         return 0
 

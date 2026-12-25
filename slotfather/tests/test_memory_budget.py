@@ -196,6 +196,57 @@ class BudgetTurnTests(unittest.TestCase):
         self.assertEqual((0, 0), (adm.room("small"), adm.room("small", gated=True)))
 
 
+class UnstartedGrantTests(unittest.TestCase):
+    """fathers#323: a waiter that memory pressure or CPU load holds back takes neither memory nor slots from those
+    behind it, so it neither keeps them waiting nor makes one of them the head."""
+
+    PEAKS: ClassVar[dict[str, float]] = {"running": 1000.0, "first": 2000.0, "second": 1500.0}
+
+    def look(self, host: sf_schedule.Host, first: int = 1, second: int = 1) -> tuple[
+            list[dict[str, Any]], sf_schedule.Admission]:
+        """4 slots and 4096 MB, one lease running: `first` and `second` each fit beside it, not both."""
+        waiters: list[dict[str, Any]] = [
+            {"count": count, "label": label, "since": SINCE, "state": "waiting"}
+            for label, count in (("first", first), ("second", second))]
+        return waiters, sf_schedule.Admission(
+            waiters, HELD, 4, M + 1000, settings={**DEFAULTS, "memory_share": 0.0, "memory_budget_mb": 4096.0},
+            host=host, memory_estimate=lambda e: self.PEAKS.get(e["label"], 256.0))
+
+    def test_a_larger_request_a_warning_refuses_leaves_its_memory_to_a_one_slot_request(self) -> None:
+        (first, second), adm = self.look(sf_schedule.Host(("warning", "level 2")), first=2)
+        outcome = adm.plan_grants()
+        self.assertEqual([second], [item.entry for item in outcome.started])
+        self.assertEqual([(first, sf_schedule.GateBlock("memory", sf_schedule.WARNING_WAIT))], outcome.gated)
+
+    def test_a_request_behind_an_unstarted_one_is_promised_no_start(self) -> None:
+        hosts = {"memory": sf_schedule.Host(("short", "swap high")),
+                 "load": sf_schedule.Host(averages=(40.0, 40.0, 40.0), cores=4)}
+        for kind, host in hosts.items():
+            for second in (1, 3):  # beside `first` it is short of memory, or of slots as well
+                with self.subTest(kind=kind, second=second):
+                    waiters, adm = self.look(host, second=second)
+                    outcome = adm.plan_grants()
+                    self.assertEqual([], outcome.started)
+                    self.assertEqual([kind, kind], [block.kind for _, block in outcome.gated])
+                    self.assertEqual([], sf_schedule.reservations(waiters, outcome.keeper))
+                    self.assertEqual([False, False], [found["head"] for found in adm.forecast().values()])
+                    self.assertIsNone(adm.dashboard_room().reserved)
+
+    def test_what_runs_still_makes_a_waiter_the_head_under_pressure(self) -> None:
+        waiters, adm = self.look(sf_schedule.Host(("short", "swap high")), second=4)
+        sf_schedule.reservations(waiters, adm.plan_grants().keeper)
+        self.assertEqual([False, True], ["reserved" in entry for entry in waiters])
+
+    def test_a_shared_order_that_differs_keeps_no_phantom_reservation_either(self) -> None:
+        waiters, _ = self.look(sf_schedule.Host())
+        shared = {**DEFAULTS, "memory_share": 0.0, "memory_budget_mb": 4096.0}
+        keeper = sf_schedule.Admission(
+            waiters, HELD, 4, M + 1000, settings={**shared, "warning_admits": 0.0}, shared_settings=shared,
+            host=sf_schedule.Host(("short", "swap high")), memory_estimate=lambda e: self.PEAKS[e["label"]],
+        ).plan_grants().keeper
+        self.assertEqual([], sf_schedule.reservations(waiters, keeper))
+
+
 class ReaderTests(SlotCase):
     """grant(), the dashboard block and `advise` on an injected queue of 4 slots, 12 cores and 64 GiB (budget
     55705.6 MB); SLOTFATHER_MEMORY_DEFAULT_MB raises every unknown peak to fill it."""

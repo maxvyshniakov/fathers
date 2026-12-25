@@ -130,6 +130,7 @@ class Scheduler(RuleBasedStateMachine):
             assert LEVEL[item.served] == self.served(label), f"{label} was served as {item.served}"
             if self.served(label) > LEVEL[self.facts[label]["priority"]] and not self.draining:
                 self.reached["an aged request started"] += 1
+        self.what_waits_has_a_reason(waiting, [(entry["label"], block.kind) for entry, block in outcome.gated])
         self.gated = bool(outcome.gated)
         for _, block in (*outcome.gated, *outcome.capped) if not self.draining else ():
             self.reached[f"held back: {block.kind}"] += 1
@@ -180,6 +181,35 @@ class Scheduler(RuleBasedStateMachine):
                 if second in names and kind(first) == kind(second) and self.served(first) >= self.served(second):
                     self.reached["like requests kept their order"] += 1
                     assert first in names, f"{second} started before {first}"
+
+    def fits(self, label: str) -> bool:
+        """Whether a waiter's slots, and its peak under the budget, are free beside what runs now."""
+        fact = self.facts[label]
+        peak = sum(self.facts[other]["mb"] for other in (*self.taken, label))
+        return sum(self.taken.values()) + fact["count"] <= self.slots and (
+            not self.budget or not self.taken or peak <= self.budget)
+
+    def what_waits_has_a_reason(self, waiting: list[Entry], gated: list[tuple[str, str]]) -> None:
+        """Only what runs, not a request that did not start either, holds a waiter back (fathers#323)."""
+        left = [entry for entry in waiting if entry["label"] not in self.taken]
+        for label, kind in gated:
+            if kind == "budget":
+                assert not self.fits(label), f"{label} waits for a budget that has room for it"
+        promised = [entry["label"] for entry in left if "reserved" in entry]
+        for label in promised:
+            assert not self.fits(label), f"{label} is promised a later start, though it fits now"
+        if promised or self.memory == "short" or (
+                self.memory == "warning" and any(self.facts[label]["pressed"] for label in self.taken)):
+            return
+        for entry in left:
+            label, fact = entry["label"], self.facts[entry["label"]]
+            if fact["count"] == self.slots or (self.memory == "warning" and fact["count"] > 1):
+                continue
+            if fact["group"] and self.cap and sum(self.facts[other]["group"] for other in self.taken) >= self.cap:
+                continue
+            assert not self.fits(label), f"{label} fits beside {list(self.taken)} and nobody is ahead, yet it waits"
+        if self.memory == "warning" and any(self.fits(entry["label"]) for entry in left):
+            self.reached["a warning held back only larger requests"] += 1
 
     @invariant()
     def slots_are_conserved(self) -> None:
@@ -387,6 +417,7 @@ class ScheduleOracleTests(unittest.TestCase):
                        "like requests kept their order", "a wait beside new requests drained",
                        "a wait under a budget and beside new requests drained",
                        "a request the budget held back started beside new ones", "held back: memory",
+                       "a warning held back only larger requests",
                        "held back: budget", "held back: group_cap"):
             self.assertGreater(Scheduler.reached[effect], 0, f"no history reached: {effect}")
 

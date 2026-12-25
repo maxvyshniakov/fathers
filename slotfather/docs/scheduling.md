@@ -96,6 +96,8 @@ A waiting request whose slots are free but whose expected peak is not takes its 
 (fathers#323): smaller requests pass it within the overtaking window; after it, it is the head, its start is reserved for
 when the running leases' expected ends free its memory, and a later request passes only if it ends before then or takes
 slots and memory the head will not need. A request above the whole budget is promised an idle machine the same way.
+A request that memory pressure or CPU load holds back takes no slots or memory from those behind it and is not the head,
+so under a warning a 1-slot request starts past a larger one that must wait.
 `SLOTFATHER_LOADAVG` replaces the host's load averages for tests. A Slotfather before this rule grants regardless
 of the load, so until every client is updated an older client's look may start a request the newer ones hold back.
 

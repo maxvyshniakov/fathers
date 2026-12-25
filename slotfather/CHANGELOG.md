@@ -291,6 +291,7 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
   a stream of smaller requests that fit it (fathers#323): past the overtaking window it becomes the head with a reserved
   start, and a later request passes only if it ends before that start or leaves the memory and slots it needs. `status`
   shows it as the head, and expected starts and `advise` count the turn it holds.
+  A request that memory pressure or CPU load holds back keeps no memory or slots from those behind it.
 - `slotfather sweep` (`sweep_os.table()` / `sweep_os.identities()`) and `outside` sampling (`process.outside_snapshot()`)
   now read `ps -o lstart` in UTC (`TZ=UTC`), eliminating the 3600 s mismatch during DST fall-back repeated hours when
   comparing process start epochs against Spawnfather's UTC `started` timestamps while keeping `queue/*.json` local
