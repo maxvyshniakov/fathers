@@ -1,7 +1,8 @@
 # Checks
 
-Installed commands use only Python's standard library. Ruff and Pyright are development
-checks, pinned in `requirements-dev.txt`; they are not installed on runner hosts.
+Installed commands use only Python's standard library. Ruff, Pyright and Hypothesis
+([property tests](../../../docs/agents/checks.md#property-tests)) are development tools, pinned in
+`requirements-dev.txt`; they are not installed on runner hosts.
 
 ## Gate
 
@@ -10,7 +11,7 @@ touches `slotfather/` (`python3 tools/checks.py verify`, the pre-push hook, a la
 
 ```sh
 slotfather run -n 1 --label "<task> slotfather lint" -- python3 tools/check.py
-slotfather run -n 1 --label "<task> slotfather tests" -- python3 -m unittest discover -s tests
+slotfather run -n 1 --label "<task> slotfather tests" -- python3 ../tools/checks.py run "slotfather tests"
 ```
 
 `tools/type-baseline.json` is the lint gate's budget of legacy debt, by relative file, tool, rule and message: an

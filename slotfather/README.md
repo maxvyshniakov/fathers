@@ -143,7 +143,7 @@ uses the same verified source snapshot.
 ## Development
 
 ```sh
-slotfather run -n 1 -- python3 -m unittest discover -s tests -v
+slotfather run -n 1 --label "slotfather tests" -- python3 ../tools/checks.py run "slotfather tests"
 ```
 
 [Lint and strict type checks](docs/agents/checks.md) use a baseline that can only shrink.

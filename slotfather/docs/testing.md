@@ -1,7 +1,7 @@
 # Verification
 
 ```sh
-slotfather run -n 1 -- python3 -m unittest discover -s tests -v
+slotfather run -n 1 --label "slotfather tests" -- python3 ../tools/checks.py run "slotfather tests"
 ```
 
 Tests use isolated state directories and real child processes. The suite covers
@@ -17,7 +17,7 @@ container and `SLOTFATHER_TEST_USERADD=1`.
 ```sh
 slotfather run -n 1 -- docker run --rm --user 1000:1000 -e HOME=/tmp/h \
   -v "${PWD}:${PWD}:ro" -w "$PWD/tests" python:3.12 \
-  sh -c 'mkdir -p "$HOME" && git config --global --add safe.directory "*" && python3 -m unittest discover -s .'
+  sh -c 'mkdir -p "$HOME" && git config --global --add safe.directory "*" && python3 -m pip install -q --user -r ../requirements-dev.txt && python3 -m unittest discover -s .'
 ```
 
 The dashboard's rendering, demo and media live in

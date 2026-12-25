@@ -1,7 +1,8 @@
 # Checks
 
-The installed command uses only Python's standard library (3.11+). Ruff and Pyright are
-development tools, pinned in `requirements-dev.txt`.
+The installed command uses only Python's standard library (3.11+). Ruff, Pyright and Hypothesis
+([property tests](../../../docs/agents/checks.md#property-tests)) are development tools, pinned in
+`requirements-dev.txt`.
 
 ## Gate
 
@@ -11,7 +12,7 @@ The repository's [checks](../../../docs/agents/checks.md) run Godfather's lint g
 ```sh
 python3 -m unittest discover -s tests -t tests -p 'test_<area>.py'     # one file, while working
 python3 tools/check.py                                                 # Ruff and Pyright, about 10 s
-slotfather run -n 1 --priority batch --label "<task> godfather tests" -- python3 -m unittest discover -s tests -t tests
+slotfather run -n 1 --priority batch --label "<task> godfather tests" -- python3 ../tools/checks.py run "godfather tests"
 ```
 
 `tools/check.py` holds Pyright to `tools/type-baseline.json`, which only shrinks (`--shrink-baseline` after fixing

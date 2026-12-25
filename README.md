@@ -69,8 +69,8 @@ and the newest Python on ubuntu-latest. The [local gate](docs/agents/checks.md#f
 
 ## Develop
 
-The checks are standard-library Python too; Ruff and Pyright come from `requirements-dev.txt` (on PATH or through
-uv).
+The checks are standard-library Python too; Ruff, Pyright and Hypothesis come from `requirements-dev.txt` (installed or
+through uv).
 
 ```sh
 git config core.hooksPath .githooks   # once per clone: the pre-push gate

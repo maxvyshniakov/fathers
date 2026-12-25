@@ -29,6 +29,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import contextlib
 from dataclasses import dataclass, field
 import fnmatch
+import importlib.util
 import json
 import math
 import os
@@ -62,6 +63,7 @@ _REAL_SUBPROCESS_RUN = subprocess.run
 TEST_TIMINGS_RECORD = "fathers-test-timings.json"
 RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
 SKIPPED_TESTS_RE = re.compile(r"\bskipped=(\d+)\b")
+PROPERTY_TEST_RE = re.compile(r"^(?:from|import) hypothesis\b", re.M)  # a test file that needs Hypothesis
 DEFAULT_BASE = "origin/main"
 # Paths that no check reads: they select only the root checks every selection runs.
 DOCUMENTATION = ("LICENSE", ".gitignore", ".github/dependabot.yml")
@@ -489,9 +491,20 @@ def discover_test_files(directory: Path, discover_args: list[str]) -> tuple[list
     return sorted(found), top_level
 
 
+def test_python(directory: Path, files: Iterable[Path]) -> list[str]:
+    """The interpreter command that runs `files`: this Python, or, where one is a property test (it imports
+    Hypothesis, fathers#302) and this Python has no Hypothesis, the same Python through uv with the pins of the
+    package's requirements-dev.txt. Without uv the file fails on its import: a property test is never skipped."""
+    if (importlib.util.find_spec("hypothesis") is not None or shutil.which("uv") is None
+            or not any(PROPERTY_TEST_RE.search(file.read_text(encoding="utf-8")) for file in files)):
+        return [sys.executable]
+    return ["uv", "run", "--quiet", "--no-project", "--python", sys.executable,
+            "--with-requirements", str(directory / "requirements-dev.txt"), "python"]
+
+
 def _file_unittest_argv(directory: Path, file: Path, top_level: str | None) -> list[str]:
     start_dir = file.parent.relative_to(directory).as_posix()
-    argv = [sys.executable, "-m", "unittest", "discover", "-s", start_dir]
+    argv = [*test_python(directory, [file]), "-m", "unittest", "discover", "-s", start_dir]
     if top_level is not None:
         argv.extend(["-t", top_level])
     argv.extend(["-p", file.name])
@@ -775,8 +788,10 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
     """Run independent unittest files across a bounded subprocess pool with deterministic output and exit code."""
     files, top_level = discover_test_files(directory, discover_args)
     ceiling = min(max(workers, max_workers or workers), len(files)) if files else 0
-    if ceiling <= 1 or len(files) <= 1:
-        argv = [sys.executable, "-m", "unittest", "discover", *discover_args]
+    python = test_python(directory, files)
+    # One process for all, unless uv would run it: its virtual environment is for the property tests alone.
+    if len(files) <= 1 or (ceiling <= 1 and python == [sys.executable]):
+        argv = [*python, "-m", "unittest", "discover", *discover_args]
         print("+", " ".join(argv), flush=True)
         return subprocess.run(argv, cwd=directory, env=environment).returncode
 
@@ -941,10 +956,9 @@ def run(name: str) -> int:
             ceiling = (max_test_workers(environment)
                        if environment.get("FATHERS_VERIFY_RUNNING_DIR") or _leased_slots(environment) is None
                        else workers)
-        if max(workers, ceiling) > 1:
-            return run_unittest_parallel(
-                ROOT / owner, TESTS[owner], environment, workers, max_workers=ceiling, ceiling_fn=ceiling_fn,
-            )
+        return run_unittest_parallel(
+            ROOT / owner, TESTS[owner], environment, workers, max_workers=ceiling, ceiling_fn=ceiling_fn,
+        )
     directory, argvs = commands(name)
     for argv in argvs:
         print("+", " ".join(argv), flush=True)
