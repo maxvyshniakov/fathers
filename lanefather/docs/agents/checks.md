@@ -9,7 +9,9 @@ touches `lanefather/` (`python3 tools/checks.py verify`, the pre-push hook, a la
   root hygiene check (`python3 tools/hygiene.py`, or `python3 tools/checks.py run "test hygiene"`).
 - Focused single-file tests (run directly): `PYTHONPATH=tests python3 -m unittest tests/test_<area>.py`.
 - Whole test suite (under a slot):
-  `slotfather run -n 2 --label "<task> lanefather tests" -- python3 -m unittest discover -s tests -p 'test_*.py'`.
+  `slotfather run -n 2 --label "<task> lanefather tests" -- python3 ../tools/checks.py run "lanefather tests"`, which
+  runs the review gate's oracle through uv when this Python has no Hypothesis
+  ([property tests](../../../docs/agents/checks.md#property-tests)).
 - Compatibility fixtures in `tests/fixtures/` preserve the older tool's behavior;
   update current expectations without rewriting that historical reference.
 

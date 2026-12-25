@@ -200,7 +200,10 @@ class SelectionTests(unittest.TestCase):
         missing: list[str] = []
         for pkg in checks.PACKAGES:
             declared = checks.CHECKS_BY_NAME[f"{pkg} tests"].inputs
-            for path in sorted((ROOT / pkg / "tests").glob("*.py")):
+            tests = ROOT / pkg / "tests"
+            for path in sorted(tests.rglob("*.py")):
+                if "fixtures" in path.relative_to(tests).parts:
+                    continue
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
                 for node in ast.walk(tree):
                     if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)):
@@ -970,6 +973,17 @@ class ParallelRunnerTests(unittest.TestCase):
             self.assertEqual(["tests/pkg/test_nested.py", "tests/test_a.py", "tests/test_b.py"],
                              [path.relative_to(root).as_posix() for path in found])
 
+    def test_every_test_file_of_a_package_is_discovered(self) -> None:
+        """fathers#314: discovery passes over a folder without `__init__.py` in silence, and an oracle in it would
+        never run. Fixtures are no tests of ours, and `perf/` suites are run by hand."""
+        for name in checks.PACKAGES:
+            tests = checks.ROOT / name / "tests"
+            found, _ = checks.discover_test_files(checks.ROOT / name, checks.TESTS[name])
+            written = {path for path in tests.rglob("test_*.py")
+                       if not {"fixtures", "perf"} & set(path.relative_to(tests).parts)}
+            with self.subTest(package=name):
+                self.assertEqual(set(), written - set(found), "add an __init__.py to its folder")
+
     def test_a_property_test_runs_with_the_packages_pins_and_other_files_with_this_python(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1662,7 +1676,7 @@ class RepositoryRuleTests(unittest.TestCase):
                 self.assertRegex(source, r'(?m)^settings\.load_profile\("ci"\)$')
                 with_properties.add(relative.parts[0])
         self.assertEqual(set(pins), with_properties)
-        self.assertLessEqual({"slotfather", "godfather"}, with_properties)
+        self.assertLessEqual({"slotfather", "godfather", "lanefather"}, with_properties)
 
     def test_every_package_extends_the_shared_ruff_rules_without_its_own_selection(self) -> None:
         for name in checks.PACKAGES:
