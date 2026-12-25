@@ -202,6 +202,9 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Changed
 
+- `slotfather sweep` only reports stale dev servers and never stops them for being stale (fathers#31): Spawnfather ends
+  the ones started through it with their owner. The class goes in a later release. `sweep.jsonl` and `--json` keep
+  `dev_servers`, now always `false`. A dev server of a removed worktree is still stopped (`removed`).
 - `slotfather reprioritize <unknown-id>` now exits 6 (`SlotNotFound`, single-line stderr without `--help` pointer)
   instead of exit 2, matching `docs/cli.md`.
 - `slotfather --help` now uses the shared compact, grouped layout (`leases`, `inspect`, `configure & maintain`,
@@ -273,12 +276,18 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Deprecated
 
+- `slotfather sweep --dev-servers` is accepted but stops nothing, and says so on stderr and in `deprecated`
+  (fathers#31). `sweep --plist` no longer writes it into the agent; an agent that has it keeps working.
 - A live sweep without Spawnfather (or with one too old to stop a process by its identity) still stops processes
   itself in this release, with a warning on stderr and a note in its output and in `sweep.jsonl` (`deprecated`).
   The next release drops this: install Spawnfather with `python3 install.py spawnfather`.
 
 ### Removed
 
+- `slotfather sweep` no longer takes adopted browsers (agent-browser, headless Chromium, Playwright, Puppeteer) as
+  orphans, and so no longer spares those in a live session's checkout (fathers#31): Spawnfather owns browsers and
+  reports the unowned ones in agent directories. A browser left by a removed worktree is still stopped (`removed`);
+  test runners such as vitest stay orphans.
 - The in-tree dashboard and the `slotfather-dashboard` command: the dashboard is part of
   [Godfather](https://github.com/maxvyshniakov/fathers/tree/main/godfather) now. `slotfather dashboard [ARGS]`, and `slotfather`
   alone in a terminal, run `godfather ARGS` (its arguments and exit code), or say where to get it and exit 2 when

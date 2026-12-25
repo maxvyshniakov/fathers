@@ -49,4 +49,4 @@ Terms shared with the other tools (owner, reap, orphan, session, process identit
 | Process identity | A PID together with its process start time, so reuse of a PID does not imply the same process. |
 | Session process | A process that marks interactive work for the sweep: a terminal, an agent CLI, tmux, sshd or a CI runner. A session alone is an agent session ([fathers glossary](../GLOSSARY.md)). |
 | Sweep | Slotfather's inspection of leftover processes and containers, optionally stopping only those eligible under the cleanup policy. |
-| Orphan class | A sweep class: a process adopted by launchd or init, of a known development kind and older than the orphan age. The settings key stays `orphan`. |
+| Orphan class | A sweep class: a process adopted by launchd or init, of a known development kind (not a browser) and older than the orphan age. The settings key stays `orphan`. |

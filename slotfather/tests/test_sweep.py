@@ -198,7 +198,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn("a session (pid 106) in its tree", found[105]["reason"])
         self.assertNotIn(100, asked[0], "the tree's members need no environment check")
 
-    def test_a_dev_server_without_a_live_session_is_reported_and_stopped_only_with_dev_servers(self):
+    def test_a_dev_server_without_a_live_session_is_only_reported(self):
         procs = [proc(100, 1, "bun run storybook dev --port 6012", age=27 * 3600),
                  proc(101, 100, "node /w/node_modules/.bin/storybook dev --port 6012", age=27 * 3600),
                  proc(110, 1, "/bin/zsh", tty="ttys002"),
@@ -219,19 +219,37 @@ class PlanTests(unittest.TestCase):
                          (found[100]["class"], found[100]["kind"], found[100]["action"], found[100]["tree"]))
         self.assertEqual("report", plan(snap(procs, cwds), live=True)[121]["action"],
                          "the agents' desktop apps are no live session for the servers they started")
-        self.assertEqual("stop", plan(snap(procs, cwds), live=True, dev_servers=True)[100]["action"])
-        self.assertEqual("would-stop", plan(snap(procs, cwds), dev_servers=True)[100]["action"])
+        self.assertEqual("report", plan(snap(procs, cwds), live=True)[100]["action"])
 
-    def test_a_browser_daemon_is_spared_while_a_session_works_in_its_checkout(self):
-        procs = [proc(100, 1, "/Users/m/.agent-browser/bin/agent-browser daemon"),
-                 proc(101, 1, "/Users/m/.local/share/claude/versions/2.1.293"),
-                 proc(102, 1, "/Users/m/.agent-browser/bin/agent-browser daemon")]
-        cwds = {100: sweep_plan.Cwd("/kit/wt-a", False), 101: sweep_plan.Cwd("/kit/wt-a", False),
-                102: sweep_plan.Cwd("/kit/wt-b", False)}
-        found = plan(snap(procs, cwds), live=True)
-        self.assertEqual("spared", found[100]["action"])
-        self.assertIn("a session works in its checkout /kit/wt-a", found[100]["reason"])
-        self.assertEqual("stop", found[102]["action"])
+    BROWSER_COMMANDS = (
+        "/Users/m/.agent-browser/bin/agent-browser daemon",
+        "/usr/lib/chromium/chromium --headless=new --remote-debugging-pipe",
+        "/Users/m/Library/Caches/ms-playwright/chromium-1248/chrome-mac-arm64/Google Chrome for Testing.app/"
+        "Contents/MacOS/Google Chrome for Testing --headless",
+        "node /w/node_modules/puppeteer/server.js",
+    )
+
+    def test_an_adopted_browser_is_no_orphan_but_a_test_runner_is(self):
+        """Spawnfather reports the browsers nobody owns (fathers#31)."""
+        procs = [proc(100 + n, 1, cmd) for n, cmd in enumerate(self.BROWSER_COMMANDS)]
+        procs += [proc(200, 1, "node /w/node_modules/vitest/vitest.mjs run --browser=playwright"),
+                  proc(201, 1, "/Users/m/.local/share/claude/versions/2.1.293")]
+        cwds = {p.pid: sweep_plan.Cwd("/kit/wt-a", False) for p in procs}
+        for live, stop in ((False, "would-stop"), (True, "stop")):
+            found = plan(snap(procs, cwds), live=live)
+            self.assertEqual({200: ("orphan", "vitest", stop)},
+                             {pid: (i["class"], i["kind"], i["action"]) for pid, i in found.items()},
+                             "a session in the checkout spares no test runner")
+
+    def test_the_browsers_and_dev_servers_of_a_removed_worktree_still_stop(self):
+        gone = f"{HOME}/sweep-fixture-gone"
+        commands = (*self.BROWSER_COMMANDS, "node /w/node_modules/.bin/vite --port 5173")
+        by_cwd = [proc(100 + n, 1, cmd) for n, cmd in enumerate(commands)]
+        by_path = [proc(200 + n, 1, f"{cmd} --user-data-dir={gone}/a/profile") for n, cmd in enumerate(commands)]
+        cwds = {p.pid: sweep_plan.Cwd(gone, True) for p in by_cwd}
+        found = plan(snap([*by_cwd, *by_path], cwds, gone=(gone,)), live=True)
+        self.assertEqual({p.pid: ("removed", "stop") for p in [*by_cwd, *by_path]},
+                         {pid: (i["class"], i["action"]) for pid, i in found.items()})
 
     def test_a_candidate_inside_one_that_stops_goes_with_it_and_settings_limit_the_classes(self):
         gone = f"{HOME}/sweep-fixture-gone"
@@ -293,7 +311,7 @@ class PlanTests(unittest.TestCase):
         s = snap(procs, cwds=cwds, gone=(gone,))
         for live, stop_action in ((False, "would-stop"), (True, "stop")):
             with self.subTest(live=live):
-                found = plan(s, live=live, dev_servers=True, spawned=spawned)
+                found = plan(s, live=live, spawned=spawned)
                 for pid, expected_id in ((200, "sf-removed"), (301, "sf-orphan-pgid"),
                                          (400, "sf-dev"), (500, "sf-starting")):
                     self.assertEqual("spared", found[pid]["action"], (pid, found[pid]))
@@ -412,8 +430,10 @@ class PlanTests(unittest.TestCase):
              "pid": 810, "pgid": 810, "started": None, "group": True, "processes": None,
              "daemons": [{"pid": 811, "started": NOW - 19999.0}]},
         ]
+        # A browser daemon is a candidate only once its worktree is gone.
+        cwds = {pid: sweep_plan.Cwd("/w/gone", True) for pid in (801, 811, 821)}
         with unittest.mock.patch.object(sweep_plan, "LINUX", True):
-            s = snap(procs)
+            s = snap(procs, cwds)
             for live, stop_action in ((False, "would-stop"), (True, "stop")):
                 with self.subTest(live=live):
                     found = plan(s, live=live, spawned=spawned)
@@ -509,7 +529,8 @@ class PlanTests(unittest.TestCase):
             sweep_plan.Proc(922, 1, uid, 1024, "", lstart_recycled, t_recycled, "/opt/bin/agent-browser-darwin-arm64",
                             pgid=922),
         ]
-        s = sweep_plan.Snapshot({p.pid: p for p in sf_procs}, moment=now, uid=uid, me=(99999,))
+        cwds = {pid: sweep_plan.Cwd("/w/gone", True) for pid in (921, 922)}  # browser daemons of a removed worktree
+        s = sweep_plan.Snapshot({p.pid: p for p in sf_procs}, cwds, moment=now, uid=uid, me=(99999,))
         found = {i["pid"]: i for i in sweep_plan.plan(s, SETTINGS, live=True, spawned=spawned)}
         self.assertEqual("stop", found[900]["action"], "recycled leader rejected by exact started")
         self.assertEqual(("spared", "j000910"), (found[910]["action"], found[910]["spawnfather_entry"]))
@@ -1107,11 +1128,12 @@ class SweepCase(SlotCase):
             time.sleep(0.05)
         self.fail(f"no pid in {path}")
 
-    def orphan(self, name: str, extra_env: dict[str, str] | None = None, wrap: Iterable[str] = ()) -> int:
-        """A python `verify.py` that sleeps, double-forked so that launchd/init adopts it; returns its pid."""
+    def orphan(self, name: str, extra_env: dict[str, str] | None = None, wrap: Iterable[str] = (),
+               script: str = "verify.py") -> int:
+        """A python `script` that sleeps, double-forked so that launchd/init adopts it; returns its pid."""
         work = self.tmp / name
         work.mkdir()
-        (work / "verify.py").write_text("import time\ntime.sleep(120)\n")
+        (work / script).write_text("import time\ntime.sleep(120)\n")
         pid_path = work / "pid"
         launcher = textwrap.dedent(f"""
             import os, sys
@@ -1121,7 +1143,7 @@ class SweepCase(SlotCase):
                     with open({str(pid_path)!r} + ".tmp", "w") as f:
                         f.write(str(os.getpid()))
                     os.replace({str(pid_path)!r} + ".tmp", {str(pid_path)!r})
-                    os.execv(sys.executable, [sys.executable, {str(work / 'verify.py')!r}])
+                    os.execv(sys.executable, [sys.executable, {str(work / script)!r}])
                 os._exit(0)
             os.wait()
         """)
@@ -1168,6 +1190,21 @@ class LiveTests(SweepCase):
         self.assertRegex(log, rf"sweep stopped orphan pid {pid} \(runner, age \d+s, 1 process\(es\)\)")
         lines = [json.loads(line) for line in (self.state / "sweep.jsonl").read_text().splitlines()]
         self.assertEqual([False, True], [line["live"] for line in lines])
+
+    def test_dev_servers_is_accepted_warns_and_stops_no_dev_server(self):
+        self.configure("dev_server_age", "0")
+        pid = self.orphan("server", script="vite")
+        for flags in ((), ("--dev-servers",), ("--live",), ("--live", "--dev-servers")):
+            with self.subTest(flags=flags):
+                result = self.sweep("--json", "--pid", str(pid), *flags)
+                report = json.loads(result.stdout)
+                self.assertEqual([(pid, "dev-server", "vite-dev", "report")],
+                                 [(i["pid"], i["class"], i["kind"], i["action"]) for i in report["items"]], report)
+                self.assertEqual((0, 0, None, False), (report["would_stop"], report["stopped"]["dev-server"],
+                                                       report["stops_by"], report["dev_servers"]))
+                self.assertEqual("--dev-servers" in flags, "--dev-servers is deprecated" in result.stderr)
+                self.assertEqual("--dev-servers" in flags, bool(report["deprecated"]))
+        self.assertTrue(self.alive(pid))
 
     def test_a_process_in_a_removed_directory_is_stopped_and_one_ignoring_term_is_killed(self):
         plain = self.in_removed_directory("wt-656")
@@ -1551,10 +1588,11 @@ class CommandTests(SweepCase):
         self.assertEqual(["sweep", "--quiet"], found["ProgramArguments"][2:])
         self.assertTrue(found["ProgramArguments"][1].endswith("__main__.py"))
         self.assertEqual(str(self.state), found["EnvironmentVariables"]["SLOTFATHER_DIR"])
-        live = plistlib.loads(self.tool("sweep", "--plist", "--live", "--dev-servers", "--interval", "1800")
-                              .stdout.encode())
-        self.assertEqual((["sweep", "--quiet", "--live", "--dev-servers"], 1800),
-                         (live["ProgramArguments"][2:], live["StartInterval"]))
+        printed = self.tool("sweep", "--plist", "--live", "--dev-servers", "--interval", "1800")
+        live = plistlib.loads(printed.stdout.encode())
+        self.assertEqual((["sweep", "--quiet", "--live"], 1800),
+                         (live["ProgramArguments"][2:], live["StartInterval"]), "a new agent gets no deprecated flag")
+        self.assertIn("--dev-servers is deprecated", printed.stderr)
 
     def test_stats_count_the_sweeps(self):
         self.state.mkdir(parents=True, exist_ok=True)

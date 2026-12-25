@@ -20,7 +20,7 @@ from . import lineage as _lineage
 from .lineage import program
 
 LINUX = sys.platform.startswith("linux")
-STOPPING = ("removed", "orphan")  # what --live stops; dev-server only with --dev-servers
+STOPPING = ("removed", "orphan")  # what --live stops; dev-server is only reported (fathers#31)
 
 Item = dict[str, Any]  # one process (or container) the sweep found, with its class and action
 Carriers = Callable[[list[int]], Mapping[int, "str | None"]]  # pid -> the lease it carries; None: unknown
@@ -40,7 +40,8 @@ class Proc(NamedTuple):
     pgid: int = 0
 
 
-# (kind, pattern on the command line) for the orphan class; the first that matches names it.
+# (kind, pattern on the command line) of the dev kinds; the first that matches names it. The orphan class takes them
+# all but BROWSERS; `removed` takes every one.
 ORPHAN_KINDS = (
     ("vitest", re.compile(r"(^|[\s/])vitest(\.m?js)?(\s|$)")),
     ("jest", re.compile(r"(^|[\s/])jest(\.js)?(\s|$)")),
@@ -67,7 +68,9 @@ DEV_SERVERS = (
     ("astro-dev", re.compile(r"(^|[\s/])astro\s+dev(\s|$)")),
     ("webpack-serve", re.compile(r"webpack-dev-server|(^|[\s/])webpack\s+serve(\s|$)")),
 )
-BROWSERS = ("agent-browser", "chromium", "playwright", "puppeteer")  # daemons a live session may still drive
+# No orphans of the sweep: Spawnfather owns browsers and reports those nobody owns (fathers#31). They stay kinds, so
+# that `removed` still finds the browser of a removed worktree by a path in its command.
+BROWSERS = ("agent-browser", "chromium", "playwright", "puppeteer")
 # GUI apps whose children outlive the conversation that started them: they are not a live session (#661's preview
 # server ran 27 h under the desktop app).
 AGENT_APPS = re.compile(r"/(Claude|ChatGPT|Codex)\.app/")
@@ -527,7 +530,7 @@ def spawnfather_owned(snap: Snapshot, spawned: Sequence[Mapping[str, Any]]) -> d
 
 def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, str] | None = None,
          carriers: Carriers | None = None, only: set[int] | None = None, live: bool = False,
-         dev_servers: bool = False, gone_since: Mapping[str, float] | None = None,
+         gone_since: Mapping[str, float] | None = None,
          spawned: Sequence[Mapping[str, Any]] | None = None) -> list[Item]:
     """The sweep's items: each candidate process with its class, kind, tree and action (would-stop or stop, report,
     spared). `protected` maps pids in a live lease's tree to its label; `carriers(pids)` gives those of pids that
@@ -566,12 +569,8 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
                     item = {"class": "removed", "reason": f"{gone[0]} is in a directory that is gone"}
         if item is None and "orphan" in enabled and snap.adopted(proc) and age >= settings["orphan_age"]:
             kind = orphan_kind(proc.cmd)
-            if kind and not dev_server_kind(proc.cmd):
+            if kind and kind not in BROWSERS and not dev_server_kind(proc.cmd):
                 item = {"class": "orphan", "kind": kind, "reason": f"{kind} adopted by pid {proc.ppid}"}
-                if kind in BROWSERS and cwd and not cwd.removed:
-                    session_dirs = session_roots(snap) if session_dirs is None else session_dirs
-                    if project_root(cwd.path) in session_dirs:  # its browser may be in use
-                        item.update(spare=f"a session works in its checkout {project_root(cwd.path)}")
         if item is None and "dev-server" in enabled and age >= settings["dev_server_age"]:
             kind = dev_server_kind(proc.cmd)
             if (
@@ -623,11 +622,9 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
             item.update(action="spared", lease_unknown=hidden,
                         reason=f"{item['reason']}; lease unknown: the environment of pid "
                                f"{', '.join(map(str, hidden))} cannot be read while leases are live")
-        elif item.get("spare"):
-            item.update(action="spared", reason=f"{item['reason']}; {item.pop('spare')}")
         elif session is not None:
             item.update(action="spared", reason=f"{item['reason']}; a session (pid {session}) in its tree")
-        elif item["class"] in STOPPING or (item["class"] == "dev-server" and dev_servers):
+        elif item["class"] in STOPPING:
             beside = above is not None and same_gone_dir(snap, above, item)
             if above is not None and (beside or not (
                     item.get("cwd_gone") and item.get("gone_for", 0) >= settings["session_removed_age"])):
