@@ -21,6 +21,7 @@ CAPABILITIES = (
     "dashboard.settings",
     "verified-tree.stamp",
     "review-tree.stamp",
+    "ui-review-tree.stamp",
     "verify.history",
 )
 DASHBOARD = 1
@@ -86,6 +87,7 @@ def policy_summary(project: config.Config | None = None) -> dict[str, Any]:
     return {
         "promoted": list(cfg.promoted),
         "review_required": cfg.review_required,
+        "ui_review_paths": list(cfg.ui_review_paths),
         "min_slots": dict(cfg.min_slots),
         "pre_push_slots": cfg.pre_push_slots,
     }

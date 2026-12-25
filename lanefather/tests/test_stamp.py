@@ -242,6 +242,72 @@ class StampUnitTests(unittest.TestCase):
             with self.subTest(md_source=bad), self.assertRaisesRegex(LaneError, r"\[gate\] md_source "):
                 config.parse({"gate": {"md_source": bad}})
 
+    def test_config_reads_ui_review_paths_and_keeps_the_ui_review_ledger_apart(self) -> None:
+        default = config.parse({})
+        self.assertEqual(default.ui_review_paths, ())
+        self.assertEqual(default.ui_review_stamp_file, "ui-reviewed-trees")
+        named = config.parse({"gate": {"ui_review_paths": ["apps/web/**", "packages/ui"],
+                                       "ui_review_stamp_file": "screens-seen"}})
+        self.assertEqual(named.ui_review_paths, ("apps/web/**", "packages/ui"))
+        self.assertEqual(named.ui_review_stamp_file, "screens-seen")
+        self.assertEqual(config.parse({"gate": {"ui_review_paths": "apps/web/**"}}).ui_review_paths, ("apps/web/**",))
+        for bad in (True, 3, ["apps/**", 3], "", ["/"], ["./apps/**"], ["../apps/**"], ["!apps/**"], [r"apps\**"],
+                    ["{apps/**"]):
+            with self.subTest(ui_review_paths=bad), self.assertRaisesRegex(LaneError, r"\[gate\] ui_review_paths "):
+                config.parse({"gate": {"ui_review_paths": bad}})
+        for bad_file in ("../escaped", ".hidden", ""):
+            with self.subTest(ui_review_stamp_file=bad_file), self.assertRaisesRegex(LaneError, "ui_review_stamp_file"):
+                config.parse({"gate": {"ui_review_stamp_file": bad_file}})
+        # A verification or blind-review ledger never doubles as the UI review ledger.
+        for shared in ({"ui_review_stamp_file": "verified-trees"}, {"ui_review_stamp_file": "reviewed-trees"},
+                       {"review_stamp_file": "seen", "ui_review_stamp_file": "seen"},
+                       {"stamp_file": "ui-reviewed-trees"}):
+            with self.subTest(gate=shared), self.assertRaisesRegex(LaneError, "ui_review_stamp_file"):
+                config.parse({"gate": shared})
+
+    def test_ui_review_stamp_covers_trees_whose_ui_paths_are_unchanged(self) -> None:
+        ui = ("apps/web/**", "packages/ui")
+        sha1, tree1 = _commit_files(self.repo, {"apps/web/page.tsx": "a\n", "server/api.py": "x = 1\n"}, "screen")
+
+        def check(rev: str = "HEAD", paths: tuple[str, ...] = ui) -> stamp.CheckResult:
+            return stamp.check_ui_review(str(self.repo), self.common, rev, ui_paths=paths)
+
+        self.assertFalse(check().verified)
+        entry = stamp.record_ui_review(str(self.repo), self.common, sha1)
+        self.assertEqual((entry.tree, entry.commit), (tree1, sha1))
+        self.assertEqual([e.tree for e in stamp.read_entries(self.common, stamp_file="ui-reviewed-trees")], [tree1])
+        # The other ledgers stay empty: a UI review is neither a verification nor a blind review.
+        self.assertEqual(stamp.read_entries(self.common), [])
+        self.assertEqual(stamp.read_entries(self.common, stamp_file=stamp.REVIEW_STAMP_FILE), [])
+        exact = check()
+        self.assertEqual((exact.verified, exact.match, exact.matched_tree), (True, "exact", tree1))
+
+        # A change outside the UI paths leaves the reviewed screens as they were.
+        _commit_files(self.repo, {"server/api.py": "x = 2\n", "docs/notes.md": "n\n"}, "server")
+        same_ui = check()
+        self.assertEqual((same_ui.verified, same_ui.match, same_ui.matched_tree), (True, "ui-unchanged", tree1))
+
+        # Any UI path that differs needs its own look: an edit, a new file, Markdown below a UI path, a removal.
+        cases: tuple[tuple[dict[str, str | None], str], ...] = (
+            ({"apps/web/page.tsx": "b\n"}, "edit"),
+            ({"packages/ui/button.css": "c\n"}, "new file"),
+            ({"apps/web/content/intro.md": "d\n"}, "Markdown below a UI path"),
+            ({"apps/web/page.tsx": None}, "removal"),
+        )
+        for files, why in cases:
+            with self.subTest(why=why):
+                _commit_files(self.repo, files, why)
+                changed = check()
+                self.assertFalse(changed.verified)
+                self.assertIsNone(changed.match)
+                _run_git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+
+        # Without UI paths the ledger reads like the others: exact, or `.md`-only.
+        self.assertFalse(check(paths=()).verified)
+        _run_git(self.repo, "reset", "-q", "--hard", sha1)
+        _commit_files(self.repo, {"docs/notes.md": "n\n"}, "docs")
+        self.assertEqual(check(paths=()).match, "md-only")
+
     def test_differential_parity_with_fixture_ledger(self) -> None:
         shipped_dir = self.tmp / "shipped"
         fixture_dir = self.tmp / "fixture"
@@ -449,6 +515,79 @@ class StampCLITests(unittest.TestCase):
         listed = self.run_cli("stamp", "list", "--review", "--json")
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertEqual(len(json.loads(listed.stdout)["entries"]), 1)
+
+    def test_cli_ui_review_stamp_kind_keeps_the_other_kinds_as_they_were(self) -> None:
+        (self.repo / ".lanefather.toml").write_text('[gate]\nui_review_paths = ["web/**"]\n', encoding="utf-8")
+        sha1, tree1 = _commit_files(self.repo, {"web/page.tsx": "a\n", "app.py": "x = 1\n"}, "screen")
+
+        miss = self.run_cli("stamp", "check", "--kind", "ui-review", "--json")
+        self.assertEqual(miss.returncode, 1)
+        miss_data = json.loads(miss.stdout)
+        self.assertEqual((miss_data["kind"], miss_data["verified"], miss_data["reviewed"]), ("ui-review", False, False))
+        self.assertIn("is not UI-reviewed", self.run_cli("stamp", "check", "--kind", "ui-review").stdout)
+
+        rec = self.run_cli("stamp", "ui-review", sha1, "--json")
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+        rec_data = json.loads(rec.stdout)
+        self.assertEqual((rec_data["kind"], rec_data["tree"]), ("ui-review", tree1))
+        self.assertTrue(rec_data["ledger"].endswith("/ui-reviewed-trees"))
+        self.assertEqual(rec_data["line"], f"UI-reviewed tree {tree1} stamped.")
+
+        # The three ledgers stay apart: a UI review is no verification and no blind review, nor the reverse.
+        self.assertEqual(self.run_cli("stamp", "check").returncode, 1)
+        self.assertEqual(self.run_cli("stamp", "check", "--review").returncode, 1)
+        self.assertEqual(self.run_cli("stamp", "check", "--kind", "review").returncode, 1)
+        hit = self.run_cli("stamp", "check", "--kind", "ui-review", "--json")
+        self.assertEqual(hit.returncode, 0, hit.stderr)
+        self.assertEqual(json.loads(hit.stdout)["match"], "exact")
+
+        # A tree that differs outside `[gate] ui_review_paths` keeps the stamp; one that differs inside loses it.
+        _commit_files(self.repo, {"app.py": "x = 2\n"}, "server")
+        kept = self.run_cli("stamp", "check", "--kind", "ui-review", "--json")
+        self.assertEqual(kept.returncode, 0, kept.stderr)
+        kept_data = json.loads(kept.stdout)
+        self.assertEqual((kept_data["match"], kept_data["matched_tree"]), ("ui-unchanged", tree1))
+        self.assertIn("no UI path differs", self.run_cli("stamp", "check", "--kind", "ui-review").stdout)
+        sha3, tree3 = _commit_files(self.repo, {"web/page.tsx": "b\n"}, "screen again")
+        self.assertEqual(self.run_cli("stamp", "check", "--kind", "ui-review").returncode, 1)
+
+        # `record --kind` is the long form of the `review` and `ui-review` actions.
+        long_ui = self.run_cli("stamp", "record", sha3, "--kind", "ui-review", "--json")
+        self.assertEqual(long_ui.returncode, 0, long_ui.stderr)
+        self.assertEqual((json.loads(long_ui.stdout)["kind"], json.loads(long_ui.stdout)["tree"]), ("ui-review", tree3))
+        long_review = self.run_cli("stamp", "record", "--kind", "review", "--json")
+        self.assertEqual(long_review.returncode, 0, long_review.stderr)
+        self.assertEqual(json.loads(long_review.stdout)["line"], f"Reviewed tree {tree3} stamped.")
+        self.assertEqual(self.run_cli("stamp", "check", "--review").returncode, 0)
+        self.assertEqual(self.run_cli("stamp", "check").returncode, 1)
+
+        listed = json.loads(self.run_cli("stamp", "list", "--kind", "ui-review", "--json").stdout)
+        self.assertEqual((listed["kind"], [e["tree"] for e in listed["entries"]]), ("ui-review", [tree1, tree3]))
+        self.assertEqual(json.loads(self.run_cli("stamp", "list", "--json").stdout)["entries"], [])
+
+        # Two kinds in one command, or a token on the review actions, are usage errors.
+        for argv in (
+            ("stamp", "review", "--kind", "ui-review"),
+            ("stamp", "ui-review", "--kind", "review"),
+            ("stamp", "ui-review", "--review"),
+            ("stamp", "check", "--review", "--kind", "ui-review"),
+            ("stamp", "check", "--kind", "screens"),
+            ("stamp", "ui-review", "--token", "0123456789abcdef0123456789abcdef"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cli(*argv).returncode, 2)
+
+    def test_cli_record_with_the_review_flag_reads_as_before(self) -> None:
+        """`record --review` only ever chose the ledger file: its line and kind stay the verification ones."""
+        _sha, tree = _commit_files(self.repo, {"app.py": "x = 1\n"}, "feat")
+        rec = self.run_cli("stamp", "record", "--review", "--json")
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+        data = json.loads(rec.stdout)
+        self.assertEqual((data["kind"], data["line"]), ("verify", f"Verified tree {tree} stamped."))
+        self.assertTrue(data["ledger"].endswith("/reviewed-trees"))
+        verify_kind = self.run_cli("stamp", "record", "--kind", "verify", "--json")
+        self.assertEqual(verify_kind.returncode, 0, verify_kind.stderr)
+        self.assertTrue(json.loads(verify_kind.stdout)["ledger"].endswith("/verified-trees"))
 
 
 if __name__ == "__main__":

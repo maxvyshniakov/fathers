@@ -18,6 +18,14 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- UI review stamp in the managed pre-push hook: with `[gate] ui_review_paths = [...]` in `.lanefather.toml`,
+  `lanefather hooks pre-push` refuses a push that changes one of those paths until the pushed tree has a `ui-review`
+  stamp, and prints the command to run after looking at the screens (`lanefather stamp ui-review <sha>`). The stamp
+  lives in its own ledger (`<git common dir>/ui-reviewed-trees`, `[gate] ui_review_stamp_file`) and covers every tree
+  that differs from the stamped one in no UI path. Unset, pre-push is unchanged.
+- Stamp kinds: `lanefather stamp ui-review [REV]`, and `--kind verify|review|ui-review` on `record`, `check` and
+  `list`. `stamp review` and `--review` work as before. Capability `ui-review-tree.stamp`; `capabilities --json`
+  reports `policy.ui_review_paths`.
 - Dead-simple review tree stamping (`lanefather stamp review [REF]` / `lanefather stamp check --review [REF]`) stored
   in `<git common dir>/reviewed-trees` with `.md`-only equivalence, enforced by `lanefather promote` when
   `[review] required = true` (with `--skip-review <reason>` as an audited escape hatch).

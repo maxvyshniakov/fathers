@@ -8,10 +8,11 @@ barrier + `pre-push` gate), and atomic branch promotion (`dev` / `main`). Standa
 - `lanefather verify [--changed [--base REF] | --smoke | --checks A,B | --suites S,T] [--plan] [--keep-going] [--jobs N] [--json]`
   Run declarative `[[checks.steps]]` verification, print a changed-path plan, stamp clean full runs, and append check
   outcomes (with same-tree red→green flake flagging) to `<state>/verify-history.jsonl`.
-- `lanefather stamp record|review|check [REV] [--review] [--file NAME] [--json]`
-  Manage `<git common dir>/verified-trees` and `<git common dir>/reviewed-trees` with `.md`-only equivalence.
+- `lanefather stamp record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--file NAME] [--json]`
+  Manage `<git common dir>/verified-trees`, `reviewed-trees` and `ui-reviewed-trees` with `.md`-only equivalence.
 - `lanefather hooks sync [--check] [--force] [--json] | install [--force] [--json] | pre-push`
-  Install and sync the canonical `reference-transaction` one-writer hook and clean-worktree `pre-push` gate.
+  Install and sync the canonical `reference-transaction` one-writer hook and clean-worktree `pre-push` gate. With
+  `[gate] ui_review_paths`, a push that changes one of those paths needs `lanefather stamp ui-review` first.
 - `lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--skip-review REASON] [--json]`
   Run the batch gate (if `<sha>` is not stamped), check the review stamp when `[review] required = true`, atomically
   push `dev` (and `main` with `--ship`) under the landing lock (`LANDING_TOKEN`), fast-forward local branches, and run

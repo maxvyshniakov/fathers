@@ -1,7 +1,11 @@
-"""Verified-tree and reviewed-tree stamp ledgers with `.md`-only equivalence.
+"""Verified-tree, reviewed-tree and UI-reviewed-tree stamp ledgers with `.md`-only equivalence.
 
-- Verified trees: `<git common dir>/<stamp_file>` (default `verified-trees`)
-- Reviewed trees: `<git common dir>/<review_stamp_file>` (default `reviewed-trees`)
+One ledger per stamp kind (`KINDS`), so a stamp of one kind never stands in for another:
+
+- `verify`, verified trees: `<git common dir>/<stamp_file>` (default `verified-trees`)
+- `review`, reviewed trees: `<git common dir>/<review_stamp_file>` (default `reviewed-trees`)
+- `ui-review`, UI-reviewed trees: `<git common dir>/<ui_review_stamp_file>` (default `ui-reviewed-trees`); with
+  `[gate] ui_review_paths` a stamp covers every tree that differs from the stamped one in none of those paths
 
 Row format (at most 50 entries retained, oldest evicted first):
   <tree> <commit> <timestamp>[ <token>]
@@ -33,6 +37,13 @@ VERSION = 1
 BUILTIN = "builtin"
 DEFAULT_STAMP_FILE = "verified-trees"
 REVIEW_STAMP_FILE = "reviewed-trees"
+UI_REVIEW_STAMP_FILE = "ui-reviewed-trees"
+KIND_VERIFY = "verify"
+KIND_REVIEW = "review"
+KIND_UI_REVIEW = "ui-review"
+KINDS = (KIND_VERIFY, KIND_REVIEW, KIND_UI_REVIEW)
+_STAMPED_LABEL = {KIND_VERIFY: "Verified", KIND_REVIEW: "Reviewed", KIND_UI_REVIEW: "UI-reviewed"}
+_NOT_STAMPED = {KIND_VERIFY: "stamped", KIND_REVIEW: "reviewed", KIND_UI_REVIEW: "UI-reviewed"}
 MAX_ENTRIES = 50
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TREE_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -66,7 +77,7 @@ class Entry:
 
 @dataclass(frozen=True)
 class CheckResult:
-    """Whether a target tree is stamped in the ledger (exact or `.md`-only equivalent)."""
+    """Whether a target tree is stamped in the ledger: `match` is `exact`, `md-only` or `ui-unchanged`."""
 
     verified: bool
     tree: str
@@ -80,8 +91,8 @@ def utc_now() -> str:
     return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def stamp_line(tree: str) -> str:
-    return f"Verified tree {tree} stamped."
+def stamp_line(tree: str, kind: str = KIND_VERIFY) -> str:
+    return f"{_STAMPED_LABEL[kind]} tree {tree} stamped."
 
 
 def not_stamped_line(reason: str) -> str:
@@ -298,6 +309,11 @@ def _names_source(glob: str, path: str) -> bool:
     )
 
 
+def named_paths(paths: Sequence[str], globs: Sequence[str]) -> list[str]:
+    """The `paths` that one of the repository-top `globs` names (the grammar of `[gate] md_source`)."""
+    return [path for path in paths if any(_names_source(glob, path) for glob in globs)]
+
+
 def is_md_path(path: str, md_source: Sequence[str] = ()) -> bool:
     return path.endswith(".md") and not any(_names_source(glob, path) for glob in md_source)
 
@@ -323,7 +339,13 @@ def check_tree(
     *,
     stamp_file: str = DEFAULT_STAMP_FILE,
     md_source: Sequence[str] = (),
+    ui_paths: Sequence[str] = (),
 ) -> CheckResult:
+    """Whether `rev`'s tree is in the ledger, or equivalent to a tree that is.
+
+    Equivalent is `.md`-only: every differing path is Markdown that `md_source` does not name. With `ui_paths` (the
+    UI review ledger) it is `ui-unchanged` instead: no differing path is one `ui_paths` names, Markdown included.
+    """
     tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
     if not tree:
         raise LaneUsageError(f"stamp: {rev} names no tree here")
@@ -337,6 +359,12 @@ def check_tree(
             continue
         paths = _diff_paths(cwd, candidate, tree)
         if not paths:
+            continue
+        if ui_paths:
+            if not named_paths(paths, ui_paths):
+                return CheckResult(
+                    verified=True, tree=tree, match="ui-unchanged", matched_tree=candidate, ledger=ledger,
+                )
             continue
         if all(is_md_path(path, md_source) for path in paths):
             return CheckResult(
@@ -377,6 +405,34 @@ def check_review(
     return check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=md_source)
 
 
+def record_ui_review(
+    cwd: str,
+    common: Path | str,
+    rev: str = "HEAD",
+    *,
+    stamp_file: str = UI_REVIEW_STAMP_FILE,
+) -> Entry:
+    """Record `rev`'s tree in `<common>/<stamp_file>` (default `ui-reviewed-trees`)."""
+    return record_review(cwd, common, rev, stamp_file=stamp_file)
+
+
+def check_ui_review(
+    cwd: str,
+    common: Path | str,
+    rev: str = "HEAD",
+    *,
+    stamp_file: str = UI_REVIEW_STAMP_FILE,
+    ui_paths: Sequence[str] = (),
+    md_source: Sequence[str] = (),
+) -> CheckResult:
+    """Check whether the screens of `rev`'s tree were looked at.
+
+    True when the tree is recorded in `ui-reviewed-trees`, or differs from a recorded tree in no path `ui_paths`
+    names (`[gate] ui_review_paths`). Without `ui_paths` the ledger reads like the others: exact, or `.md`-only.
+    """
+    return check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=md_source, ui_paths=ui_paths)
+
+
 def _require_common_dir(cwd: str) -> Path:
     try:
         return Path(common_dir(cwd))
@@ -390,11 +446,22 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     target: str | None = args.target
     token: str | None = args.token
     as_json: bool = bool(args.json)
-    is_review: bool = bool(getattr(args, "review", False)) or action == "review"
+    review_flag: bool = bool(getattr(args, "review", False))
+    flag_kind: str | None = getattr(args, "kind", None)
+    action_kind = action if action in (KIND_REVIEW, KIND_UI_REVIEW) else None
+    if action_kind and flag_kind not in (None, action_kind):
+        raise LaneUsageError(f"--kind {flag_kind} does not go with {action}")
+    # The kind the command names; a bare `--review` only ever chose the ledger file.
+    named_kind = action_kind or flag_kind
+    if review_flag and named_kind not in (None, KIND_REVIEW):
+        raise LaneUsageError(f"--review does not go with {'--kind ' if flag_kind else ''}{named_kind}")
+    kind = named_kind or (KIND_REVIEW if review_flag else KIND_VERIFY)
     if args.file is not None:
         raw_file = args.file
-    elif is_review:
+    elif kind == KIND_REVIEW:
         raw_file = project.review_stamp_file or REVIEW_STAMP_FILE
+    elif kind == KIND_UI_REVIEW:
+        raw_file = project.ui_review_stamp_file or UI_REVIEW_STAMP_FILE
     else:
         raw_file = project.stamp_file or DEFAULT_STAMP_FILE
     try:
@@ -403,7 +470,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         raise LaneUsageError(str(error)) from None
     cwd = os.getcwd()
 
-    if action in ("check", "list", "start", "review") and token is not None:
+    if action in ("check", "list", "start", KIND_REVIEW, KIND_UI_REVIEW) and token is not None:
         raise LaneUsageError(f"--token does not go with {action}")
     if action in ("list", "start") and target is not None:
         raise LaneUsageError(f"{action} takes no positional argument")
@@ -418,7 +485,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
 
     common = _require_common_dir(cwd)
 
-    if action in ("record", "review"):
+    if action in ("record", KIND_REVIEW, KIND_UI_REVIEW):
         rev = target or "HEAD"
         tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
         if not tree:
@@ -430,12 +497,13 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
             raise LaneError(str(error)) from None
         except ValueError as error:
             raise LaneUsageError(str(error)) from None
-        line = f"Reviewed tree {entry.tree} stamped." if action == "review" else stamp_line(entry.tree)
+        recorded_kind = named_kind or KIND_VERIFY
+        line = stamp_line(entry.tree, recorded_kind)
         if as_json:
             print(json.dumps({
                 "v": VERSION,
                 "stamped": True,
-                "kind": "review" if action == "review" else "verify",
+                "kind": recorded_kind,
                 "tree": entry.tree,
                 "commit": entry.commit,
                 "timestamp": entry.timestamp,
@@ -474,14 +542,17 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
 
     if action == "check":
         rev = target or "HEAD"
-        result = check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=project.md_source)
-        label = "Reviewed" if is_review else "Verified"
+        result = check_tree(
+            cwd, common, rev, stamp_file=stamp_file, md_source=project.md_source,
+            ui_paths=project.ui_review_paths if kind == KIND_UI_REVIEW else (),
+        )
+        label = _STAMPED_LABEL[kind]
         if as_json:
             print(json.dumps({
                 "v": VERSION,
                 "verified": result.verified,
-                "reviewed": result.verified if is_review else None,
-                "kind": "review" if is_review else "verify",
+                "reviewed": result.verified if kind != KIND_VERIFY else None,
+                "kind": kind,
                 "rev": rev,
                 "tree": result.tree,
                 "match": result.match,
@@ -493,10 +564,12 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
             if result.match == "md-only" and result.matched_tree is not None:
                 shown = ", ".join(result.md_paths[:5]) + (", ..." if len(result.md_paths) > 5 else "")
                 print(f"{label} tree {result.tree} matches stamped tree {result.matched_tree} (.md-only: {shown}).")
+            elif result.match == "ui-unchanged" and result.matched_tree is not None:
+                print(f"{label} tree {result.tree} matches stamped tree {result.matched_tree} (no UI path differs).")
             else:
                 print(f"{label} tree {result.tree} is stamped.")
         else:
-            print(f"Tree {result.tree} is not {'reviewed' if is_review else 'stamped'}.")
+            print(f"Tree {result.tree} is not {_NOT_STAMPED[kind]}.")
         return 0 if result.verified else 1
 
     if action == "list":
@@ -504,7 +577,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         if as_json:
             print(json.dumps({
                 "v": VERSION,
-                "kind": "review" if is_review else "verify",
+                "kind": kind,
                 "ledger": str(ledger_path(common, stamp_file)),
                 "entries": [entry.to_dict() for entry in entries],
             }))

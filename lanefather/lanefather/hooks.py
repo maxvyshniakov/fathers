@@ -5,7 +5,8 @@ Generates and maintains:
 - `<project.pre_push_hook>` (default `.githooks/pre-push`): POSIX shell wrapper invoking `lanefather hooks pre-push`
 
 `lanefather hooks pre-push` executes each pushed branch commit's verification in a clean detached worktree, with a
-zero-lease fast path for already-stamped trees.
+zero-lease fast path for already-stamped trees. With `[gate] ui_review_paths` it first refuses a push that changes
+one of those paths while the pushed tree has no `ui-review` stamp.
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ PACKAGE_KIT_MARKER = "# Managed by @maxvyshniakov/package-kit"
 
 _BARE_COMMAND_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _ZERO_SHA_RE = re.compile(r"^0+$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_UI_PATHS_SHOWN = 5
 _GIT_ENV_DROP = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -230,20 +233,29 @@ def install_hooks(
     return result
 
 
-def parse_pushed_refs(stdin_text: str) -> list[tuple[str, set[str]]]:
-    """Parse Git pre-push stdin into unique `(sha, remote_refs)` pairs, skipping deletions and tags."""
-    order: list[str] = []
-    refs_by_sha: dict[str, set[str]] = {}
+def _pushed_lines(stdin_text: str) -> list[tuple[str, str, str]]:
+    """Git pre-push stdin as `(local_sha, remote_ref, remote_sha)` per line, skipping deletions and tags."""
+    lines: list[tuple[str, str, str]] = []
     for line in stdin_text.splitlines():
         fields = line.split()
         if len(fields) < 2:
             continue
         local_ref, local_sha = fields[0], fields[1]
         remote_ref = fields[2] if len(fields) > 2 else ""
+        remote_sha = fields[3] if len(fields) > 3 else ""
         if _ZERO_SHA_RE.fullmatch(local_sha):
             continue
         if local_ref.startswith("refs/tags/") or remote_ref.startswith("refs/tags/"):
             continue
+        lines.append((local_sha, remote_ref, remote_sha))
+    return lines
+
+
+def parse_pushed_refs(stdin_text: str) -> list[tuple[str, set[str]]]:
+    """Parse Git pre-push stdin into unique `(sha, remote_refs)` pairs, skipping deletions and tags."""
+    order: list[str] = []
+    refs_by_sha: dict[str, set[str]] = {}
+    for local_sha, remote_ref, _remote_sha in _pushed_lines(stdin_text):
         if local_sha not in refs_by_sha:
             order.append(local_sha)
             refs_by_sha[local_sha] = set()
@@ -252,9 +264,106 @@ def parse_pushed_refs(stdin_text: str) -> list[tuple[str, set[str]]]:
     return [(sha, refs_by_sha[sha]) for sha in order]
 
 
+def parse_pushed_ranges(stdin_text: str) -> list[tuple[str, str]]:
+    """Parse Git pre-push stdin into unique `(sha, remote_sha)` pairs: what is pushed, and what the remote ref has.
+
+    `remote_sha` is empty for a ref the remote does not have yet. Deletions and tags are skipped.
+    """
+    ranges: list[tuple[str, str]] = []
+    for local_sha, _remote_ref, remote_sha in _pushed_lines(stdin_text):
+        pair = (local_sha, "" if _ZERO_SHA_RE.fullmatch(remote_sha) else remote_sha)
+        if pair not in ranges:
+            ranges.append(pair)
+    return ranges
+
+
 def _git_clean(root: Path, env: Mapping[str, str], *args: str) -> str | None:
     proc = subprocess.run(["git", *args], cwd=root, env=dict(env), capture_output=True, text=True)
     return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _git_paths(root: Path, env: Mapping[str, str], *args: str) -> list[str] | None:
+    """The NUL-separated paths a `git ... -z` listing prints, or None when Git refuses."""
+    proc = subprocess.run(["git", *args], cwd=root, env=dict(env), capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None
+    return [path for path in proc.stdout.split("\0") if path]
+
+
+def _pushed_paths(
+    root: Path,
+    project: config.Config,
+    sha: str,
+    remote_sha: str,
+    remote: str,
+    env: Mapping[str, str],
+) -> list[str] | None:
+    """The paths a push of `sha` changes on the remote ref, or None when Git cannot tell.
+
+    Measured against what the remote ref has. A new ref, or one whose remote commit this clone lacks, is measured
+    from its fork point off a promoted branch of `remote` (then of `origin`), and without one every path of the tree
+    counts: nothing shows the remote has any of it.
+    """
+    if not _SHA_RE.fullmatch(sha):
+        return None
+    base: str | None = None
+    remote_has = f"{remote_sha}^{{commit}}"
+    if _SHA_RE.fullmatch(remote_sha) and _git_clean(root, env, "cat-file", "-e", remote_has) is not None:
+        base = remote_sha
+    else:
+        tracking = [f"refs/remotes/{name}/{branch}"
+                    for name in dict.fromkeys((remote, "origin")) for branch in project.promoted]
+        base = next((found for ref in tracking if (found := _git_clean(root, env, "merge-base", sha, ref))), None)
+    if base:
+        return _git_paths(root, env, "diff-tree", "-r", "--name-only", "-z", "--end-of-options", base, sha)
+    return _git_paths(root, env, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", sha)
+
+
+def _check_ui_review(
+    root: Path,
+    common: str,
+    project: config.Config,
+    stdin_text: str,
+    remote_args: Sequence[str],
+    env: Mapping[str, str],
+) -> int:
+    """Refuse (1) a push that changes `[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp."""
+    remote = remote_args[0] if remote_args else "origin"
+    ui_paths: dict[str, list[str]] = {}
+    for sha, remote_sha in parse_pushed_ranges(stdin_text):
+        changed = _pushed_paths(root, project, sha, remote_sha, remote, env)
+        if changed is None:
+            print(f"pre-push: cannot list the paths {sha[:10]} changes; nothing was pushed.", file=sys.stderr)
+            return 1
+        found = stamp.named_paths(changed, project.ui_review_paths)
+        if found:
+            seen = ui_paths.setdefault(sha, [])
+            seen.extend(path for path in found if path not in seen)
+    refused = False
+    for sha, paths in ui_paths.items():
+        checked = stamp.check_ui_review(
+            str(root), common, sha, stamp_file=project.ui_review_stamp_file,
+            ui_paths=project.ui_review_paths, md_source=project.md_source,
+        )
+        if checked.verified:
+            if checked.match == "ui-unchanged" and checked.matched_tree is not None:
+                how = f"tree {checked.tree[:10]} matches {checked.matched_tree[:10]}, no UI path differs"
+            else:
+                how = f"tree {checked.tree[:10]}"
+            print(f"pre-push: {sha[:10]} UI review stamped ({how})", flush=True)
+            continue
+        refused = True
+        shown = ", ".join(paths[:_UI_PATHS_SHOWN])
+        if len(paths) > _UI_PATHS_SHOWN:
+            shown += f", ... {len(paths) - _UI_PATHS_SHOWN} more"
+        print(
+            f"pre-push: {sha[:10]} changes UI paths ({shown}) and tree {checked.tree[:10]} has no ui-review stamp "
+            f"in {project.ui_review_stamp_file}; nothing was pushed.\n"
+            f"pre-push: look at the changed screens, then run `{project.command} stamp ui-review {sha[:10]}` "
+            "and push again.",
+            file=sys.stderr,
+        )
+    return 1 if refused else 0
 
 
 def _prune_prepush_admin(common: str, *, target: Path | None = None) -> None:
@@ -474,6 +583,11 @@ def run_pre_push(
     pushed = parse_pushed_refs(stdin_text)
     if not pushed:
         return 0
+
+    if local_project.ui_review_paths:
+        ui_rc = _check_ui_review(root, common, local_project, stdin_text, remote_args, cleaned)
+        if ui_rc != 0:
+            return ui_rc
 
     remaining: list[tuple[str, set[str]]] = []
     for sha, target_refs in pushed:

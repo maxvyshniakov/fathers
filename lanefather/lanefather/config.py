@@ -89,6 +89,8 @@ class Config:
     stamp_tool: str = "builtin"
     stamp_file: str = "verified-trees"
     review_stamp_file: str = "reviewed-trees"
+    ui_review_stamp_file: str = "ui-reviewed-trees"
+    ui_review_paths: tuple[str, ...] = ()
     md_source: tuple[str, ...] = ()
     pre_push_hook: str = ".githooks/pre-push"
     promoted: tuple[str, ...] = ("dev", "main")
@@ -245,7 +247,8 @@ _STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout"
 TABLE_KEYS = {
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
                "slot_env", "gate_only", "min_slots", *DECLARATIVE_CHECK_KEYS),
-    "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "md_source", "pre_push_hook"),
+    "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "ui_review_stamp_file", "ui_review_paths",
+             "md_source", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "tickets": ("integrated_label", "land_comment", "fixes_trailer", "release_comment", "preview", "repo", "umbrella"),
     "slots": ("priority",),
@@ -415,18 +418,28 @@ def _stamp_file(gate: dict[str, Any], key: str, default: str) -> str:
     return value
 
 
-def _md_source(gate: dict[str, Any]) -> tuple[str, ...]:
-    raw: Any = gate.get("md_source", [])
+def _path_globs(gate: dict[str, Any], key: str, example: str) -> tuple[str, ...]:
+    raw: Any = gate.get(key, [])
     items = cast(list[Any], raw) if isinstance(raw, list) else [raw]
     for item in items:
         if not isinstance(item, str):
-            raise LaneError(f"{CONFIG_NAME}: [gate] md_source must be a string or a list of strings")
+            raise LaneError(f"{CONFIG_NAME}: [gate] {key} must be a string or a list of strings")
         segments = [part for part in item.split("/") if part]
         if (not segments or item != item.strip() or item.startswith("!") or "\\" in item
                 or any(part in (".", "..") for part in segments) or item.count("{") != item.count("}")):
-            raise LaneError(f"{CONFIG_NAME}: [gate] md_source takes path globs relative to the repository top, such as "
-                            f"\"release-notes/**\", not {item!r}")
+            raise LaneError(f"{CONFIG_NAME}: [gate] {key} takes path globs relative to the repository top, such as "
+                            f"\"{example}\", not {item!r}")
     return tuple(str(item) for item in items)
+
+
+def _ui_review_stamp_file(gate: dict[str, Any], default: str, others: tuple[str, ...]) -> str:
+    value = _stamp_file(gate, "ui_review_stamp_file", default)
+    if value in others:
+        raise LaneError(
+            f"{CONFIG_NAME}: [gate] ui_review_stamp_file ({value!r}) must differ from stamp_file and "
+            "review_stamp_file: a verification or review stamp is not a UI review"
+        )
+    return value
 
 
 def _promoted(table: dict[str, Any], default: tuple[str, ...]) -> tuple[str, ...]:
@@ -554,6 +567,8 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
             )
     check_worker_memory = _positive_float(checks, "worker_memory", "checks")
     check_prepare = _argv(checks, "prepare", "checks", allow_empty=True) if "prepare" in checks else ()
+    stamp_file = _stamp_file(gate, "stamp_file", default.stamp_file)
+    review_stamp_file = _stamp_file(gate, "review_stamp_file", default.review_stamp_file)
     return Config(
         path=path,
         project=_string(data, "project", default.project),
@@ -577,9 +592,13 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         review_required=review_required,
         slot_priority=_slot_priority(slot_table),
         stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
-        stamp_file=_stamp_file(gate, "stamp_file", default.stamp_file),
-        review_stamp_file=_stamp_file(gate, "review_stamp_file", default.review_stamp_file),
-        md_source=_md_source(gate),
+        stamp_file=stamp_file,
+        review_stamp_file=review_stamp_file,
+        ui_review_stamp_file=_ui_review_stamp_file(
+            gate, default.ui_review_stamp_file, (stamp_file, review_stamp_file)
+        ),
+        ui_review_paths=_path_globs(gate, "ui_review_paths", "apps/web/**"),
+        md_source=_path_globs(gate, "md_source", "release-notes/**"),
         pre_push_hook=_string(gate, "pre_push_hook", default.pre_push_hook),
         promoted=_promoted(promote, default.promoted),
         ship_refuses=_string(promote, "ship_refuses", default.ship_refuses),

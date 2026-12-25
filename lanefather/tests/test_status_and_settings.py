@@ -48,6 +48,8 @@ class StatusAndSettingsTests(unittest.TestCase):
         cap_data = json.loads(cap.stdout)
         self.assertEqual(cap_data["v"], 1)
         self.assertIn("review-tree.stamp", cap_data["capabilities"])
+        self.assertIn("ui-review-tree.stamp", cap_data["capabilities"])
+        self.assertEqual(cap_data["policy"]["ui_review_paths"], [])
         self.assertIn("verify.history", cap_data["capabilities"])
 
         ver = self.run_cli("version", "--json")

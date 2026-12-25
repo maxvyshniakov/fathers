@@ -34,7 +34,7 @@ lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy H
 lanefather sync [--drop-local]
 lanefather perf <sha>
 lanefather shipped <version> --since REF [--head REF]    comment a published version on the issues it fixes
-lanefather stamp record|check [REV] [--token HEX32] [--json] | list [--json] | start | finish STATE | abort|complete TOKEN
+lanefather stamp record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--token HEX32] [--json] | list [--kind KIND] [--json] | start | finish STATE | abort|complete TOKEN
 lanefather list [--all] [--all-projects] [--json]   this repository's lanes
 lanefather show <id> [--state-dir DIR] [--project-dir DIR] [--json]   read-only lane context
 lanefather status [--json]                every registered project's lanes on this machine, read-only
@@ -447,6 +447,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
 | `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"required"` by default, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`, or `"optional"` to opt out; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
 | `[gate]` `stamp_tool`, `stamp_file`, `md_source`, `pre_push_hook` | the verified-tree stamp of the full gate (`stamp_tool = "builtin"` uses Lanefather's built-in `lanefather stamp`, fathers#48; a script path keeps custom adapter compatibility); `md_source` names Markdown that counts as source in the `.md`-only match (fathers#308, [below](#verified-tree-stamp)) |
+| `[gate]` `ui_review_paths`, `ui_review_stamp_file` | the path globs whose change makes `lanefather hooks pre-push` ask for a `ui-review` stamp of the pushed tree, and that stamp's ledger (default `ui-reviewed-trees`); unset, pre-push asks for none ([below](#ui-review-stamp)) |
 | `[promote]` `branches`, `install`, `deploy`, `after`, `ship_refuses` | promoted branches (default `["dev", "main"]`; fathers#131) and what promote runs after moving them |
 | `[gc]` `roots`, `dirs`, `branches`, `collect_uncommitted_sessions`, `disposable` | what `gc` collects (fnmatch patterns, fathers#44, fathers#278). `gc` discovers linked worktrees under the project's `worktrees_root`, `<main>/.claude/worktrees`, `~/.t3/worktrees` (or `$T3_HOME/worktrees`), and any extra paths in `[gc] roots` (`~` expanded, `{repo}` replaced with the main checkout's basename, relative paths anchored at the main checkout; roots resolving to `/`, containing the main checkout, or overlapping the state directory are refused). A linked worktree under those roots is a candidate when a `dirs` pattern matches its name (a pattern without `/`), its resolved path (a `~/` or `/` pattern), or its path from the main checkout (`.claude/worktrees/*`), or (when `dirs` is the default) its structure is a multi-repo T3 Code thread worktree `<T3 root>/<project>/t3-<id>/<repo>` (fathers#310), or a `branches` pattern matches its branch; manual checkouts outside those roots and their branches are spared. Every candidate must be clean, idle for 2 h, unused by any process, owned by no open lane, unlocked (a `claude agent` lock counts only while its pid is dead), not a symbolic link, and hold no other worktree or Git repository anywhere below it; multi-repo T3 Code worktrees are additionally kept as a unit unless every sibling Git repo in `t3-<id>/` is readable, unlocked (dead agent locks excepted), clean, merged by ancestry into its own bases, and idle, with no process anywhere under `t3-<id>/` (requiring a Spawnfather that advertises `t3-thread-guard` in `lifetimes.reap`). An agent or lane worktree (`agent-*`, `lane-*`, `worktree-agent-*`, `lane/*`) must be merged into origin/dev, origin/main or a local `integrate/*`. Any other candidate is a session worktree (including T3 Code `t3-*` worktrees on `t3/*` or detached HEAD): its HEAD must be in origin/dev or origin/main, it must have a commit of its own in its HEAD reflog unless `collect_uncommitted_sessions = true`, and every ignored path in it must have a component that `disposable` names (default `node_modules`, `__pycache__`, `target`, `.build`, `dist`, `build`, `.venv`, `.turbo`, `.next`, `storybook-static`, `coverage`, `.pytest_cache`, `.ruff_cache`, `.DS_Store`, `artifacts`). A merged branch is deleted only when `branches` names it, no worktree or lane uses it and it is merged as its family requires; any other branch outlives its worktree. Unlocked `prunable` worktree admin entries under those roots that match `[gc] dirs`/`[gc] branches`, are not on a promoted or `integrate/*` branch, are not owned by an open lane, and whose directories are already absent (never locked entries or symlinks) have their admin entries removed individually before branch collection so merged branches are not pinned (fathers#284). Defaults: `roots = []`, `dirs = ["agent-*", "lane-*", "t3-*", ".claude/worktrees/*"]`, `branches = ["worktree-agent-*", "lane/*", "claude/*", "codex/*", "t3/*"]`; `dev`, `main` and `integrate/*` are never collected. |
 | `[gc]` `after_remove`, `after_remove_report` | project cache cleanup after removal (`{worktree}`, `{name}`, `{project}`). Stdout is ignored by default, preserving existing hooks. With `after_remove_report = true`, a successful hook must emit `{"v":1,"freed":123}` to add its actually removed bytes; diagnostics go to stderr. Invalid reports add zero bytes and a report error. |
@@ -549,6 +550,49 @@ commit-message edits, amends, or rebases that leave the tree identical stay veri
   (or `lanefather stamp record`) on green completion, emitting the standard stamp line for `lanefather.verify`. A
   repository's `.githooks/pre-push` hook enforces the rule by running `lanefather stamp check "$local_sha"` for each
   pushed ref. Projects that configure a custom script path in `[gate] stamp_tool` keep full backwards compatibility.
+
+### UI review stamp
+
+A stamp has a kind, and each kind its own ledger in the Git common directory, so one never stands in for another:
+`verify` (`verified-trees`, above), `review` (`reviewed-trees`, the blind review `lanefather promote` asks for with
+`[review] required = true`) and `ui-review` (`ui-reviewed-trees`, capability `ui-review-tree.stamp`): somebody looked
+at the screens of that tree. The rows and the 50-row limit are the same for all three.
+
+A project names the paths that draw its screens, and the managed pre-push hook then holds a push that changes one of
+them until the pushed tree has that stamp:
+
+```toml
+[gate]
+ui_review_paths = ["apps/web/**", "packages/ui"]
+```
+
+- **What a push changes**: `lanefather hooks pre-push` compares the pushed commit with what the remote ref has
+  (`git diff-tree` of the two, so a file removed or renamed counts and a change undone within the push does not). A
+  new ref, or one whose remote commit this clone does not have, is measured from its fork point off the first
+  promoted branch known for that remote (`refs/remotes/<remote>/<branch>`, then `origin`'s); without one every path
+  of the tree counts. Tags and deletions are not looked at, as for verification.
+- **The refusal** comes before any verification run and before a slot is leased, also for a tree that is already
+  verified. It names the changed UI paths and the command to run once the screens were looked at:
+  ```text
+  pre-push: 1a2b3c4d5e changes UI paths (apps/web/page.tsx) and tree 9f8e7d6c5b has no ui-review stamp in ui-reviewed-trees; nothing was pushed.
+  pre-push: look at the changed screens, then run `lanefather stamp ui-review 1a2b3c4d5e` and push again.
+  ```
+- **What a stamp covers**: the stamped tree, and every tree that differs from it in no path `ui_review_paths` names
+  (`match = "ui-unchanged"`): a server fix on top of reviewed screens needs no second look, and any later change to a
+  UI path does, Markdown below a UI path included. The `.md`-only rule is not used here. `lanefather stamp check
+  --kind ui-review` answers with the same rule; without `ui_review_paths` it reads the ledger like the other kinds
+  (exact or `.md`-only).
+- **Unset** (the default), or a push that changes no named path: pre-push behaves as it did, and reads no
+  `ui-review` ledger.
+- **CLI**: `lanefather stamp ui-review [REV] [--json]` records `REV`'s tree (default `HEAD`) and prints `UI-reviewed
+  tree <tree> stamped.`; `lanefather stamp record [REV] --kind ui-review` is the same with `record`'s `--token`.
+  `--kind verify|review|ui-review` chooses the ledger for `record`, `check`, `list`, `finish`, `abort` and
+  `complete`; `review` and `--review` stay as they were (`--kind review`). Naming two kinds in one command exits 2.
+  `check --kind ui-review --json` adds `"kind": "ui-review"` and `"reviewed"` to the fields of `check`.
+- The globs follow `md_source`'s grammar ([above](#verified-tree-stamp)). `ui_review_stamp_file` is a plain file
+  name that differs from `stamp_file` and `review_stamp_file`. `capabilities --json` reports the globs as
+  `policy.ui_review_paths`; an engine without the capability refuses the two keys as unknown.
+- `lanefather promote` pushes without the hooks and does not read this stamp.
 
 ### Recorded promote runs
 

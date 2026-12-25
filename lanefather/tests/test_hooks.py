@@ -1,6 +1,8 @@
 """Tests for managed Git hooks (`lanefather.hooks`, fathers#303)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -43,7 +45,9 @@ def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
     return proc.stdout.strip()
 
 
-class HooksTests(unittest.TestCase):
+class HooksTestCase(unittest.TestCase):
+    """A hermetic repository on `dev`; the test classes below share it."""
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="lanefather-hooks-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -68,6 +72,8 @@ class HooksTests(unittest.TestCase):
         _git(self.repo, self.env, "commit", "-q", "-m", message)
         return _git(self.repo, self.env, "rev-parse", "HEAD")
 
+
+class HooksTests(HooksTestCase):
     def test_sync_check_install_unmanaged_refusal_and_path_confinement(self) -> None:
         self.write_files(
             {
@@ -308,6 +314,222 @@ class HooksTests(unittest.TestCase):
             rc_clamped = hooks._lease_pre_push(self.repo, sid_cfg, "", ["origin", "url"], self.env)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(rc_clamped, 0)
         self.assertEqual(captured[-1], (3, {"phase": "pre-push", "min_slots": 4}))
+
+
+ZERO = "0" * 40
+
+
+class UiReviewPrePushTests(HooksTestCase):
+    """`[gate] ui_review_paths`: a push that changes a UI path needs a `ui-review` stamp for the pushed tree."""
+
+    UI_CONFIG = """\
+        project = "ui-demo"
+        [gate]
+        ui_review_paths = ["apps/web/**", "packages/ui"]
+
+        [[checks.steps]]
+        name = "ok"
+        command = ["python3", "-c", "pass"]
+        """
+    PLAIN_CONFIG = """\
+        project = "plain-demo"
+
+        [[checks.steps]]
+        name = "ok"
+        command = ["python3", "-c", "pass"]
+        """
+
+    def common(self) -> str:
+        return _git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+    def tree(self, sha: str) -> str:
+        return _git(self.repo, self.env, "rev-parse", f"{sha}^{{tree}}")
+
+    def verified(self, sha: str) -> str:
+        """Record `sha` as verified, so a push of it reaches no verification run: only the UI gate decides."""
+        stamp.add(self.common(), self.tree(sha), sha)
+        return sha
+
+    def push(self, sha: str, remote_sha: str = ZERO, ref: str = "refs/heads/dev",
+             remote_args: tuple[str, ...] = ("origin", "file:///remote")) -> tuple[int, str, str]:
+        cfg = config.load(self.repo / ".lanefather.toml")
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(slots, "command", return_value=None),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = hooks.run_pre_push(f"{ref} {sha} {ref} {remote_sha}\n", list(remote_args), cfg,
+                                    cwd=self.repo, env=self.env)
+        return rc, out.getvalue(), err.getvalue()
+
+    def ui_stamp(self, sha: str) -> None:
+        stamp.record_ui_review(str(self.repo), self.common(), sha)
+
+    def test_repository_without_ui_review_paths_pushes_ui_files_as_before(self) -> None:
+        base = self.verified(self.write_files({".lanefather.toml": self.PLAIN_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        tip = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
+        rc, out, err = self.push(tip, base)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out, f"pre-push: {tip[:10]} already verified (stamped)\n")
+        self.assertFalse((Path(self.common()) / "ui-reviewed-trees").exists())
+
+    def test_push_that_changes_no_ui_path_needs_no_stamp(self) -> None:
+        base = self.verified(self.write_files(
+            {".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n", "server/api.py": "x = 1\n"}, "base"))
+        tip = self.verified(self.write_files({"server/api.py": "x = 2\n", "apps/webhooks/h.py": "y\n"}, "server"))
+        rc, out, err = self.push(tip, base)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out, f"pre-push: {tip[:10]} already verified (stamped)\n")
+
+    def test_ui_change_without_a_stamp_is_refused_before_any_verification_and_names_the_command(self) -> None:
+        base = self.write_files(
+            {".lanefather.toml": self.UI_CONFIG.replace('project = "ui-demo"', 'command = "tools/lane"'),
+             "apps/web/a.tsx": "a\n"},
+            "base",
+        )
+        tip = self.write_files({"apps/web/a.tsx": "b\n", "packages/ui/button.css": "c\n", "server/api.py": "x\n"},
+                               "screen")
+        with mock.patch.object(hooks, "_verify_sha_in_worktree", return_value=0) as verify_run:
+            rc, _out, err = self.push(tip, base)
+            self.assertEqual(rc, 1)
+            verify_run.assert_not_called()  # the refusal comes before the verification run
+            self.assertIn(f"pre-push: {tip[:10]} changes UI paths (apps/web/a.tsx, packages/ui/button.css)", err)
+            self.assertIn("no ui-review stamp", err)
+            self.assertIn("nothing was pushed", err)
+            self.assertIn(f"`tools/lane stamp ui-review {tip[:10]}`", err)
+            self.assertNotIn("server/api.py", err)
+
+            # The command the refusal names lets the same push through, and only then is the tree verified.
+            self.ui_stamp(tip)
+            rc_ok, out_ok, err_ok = self.push(tip, base)
+            self.assertEqual((rc_ok, err_ok), (0, ""))
+            self.assertIn(f"pre-push: {tip[:10]} UI review stamped", out_ok)
+            verify_run.assert_called_once()
+
+    def test_verified_tree_still_needs_its_ui_review_and_other_stamp_kinds_do_not_count(self) -> None:
+        base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        tip = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
+        # A verified-tree stamp and a blind-review stamp are there; neither is a look at the screens.
+        stamp.record_review(str(self.repo), self.common(), tip)
+        self.assertTrue(stamp.check_review(str(self.repo), self.common(), tip).verified)
+        rc, _out, err = self.push(tip, base)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"stamp ui-review {tip[:10]}", err)
+
+        self.ui_stamp(tip)
+        self.assertEqual(self.push(tip, base)[0], 0)
+        # The UI review ledger says nothing about the other two kinds.
+        self.assertEqual([e.tree for e in stamp.read_entries(self.common())], [self.tree(base), self.tree(tip)])
+        self.assertEqual([e.tree for e in stamp.read_entries(self.common(), stamp_file="reviewed-trees")],
+                         [self.tree(tip)])
+
+    def test_stamp_of_another_tree_counts_only_while_no_ui_path_differs(self) -> None:
+        base = self.verified(self.write_files(
+            {".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n", "server/api.py": "x = 1\n"}, "base"))
+        seen = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
+        self.ui_stamp(seen)
+
+        # A later commit outside the UI paths: the screens are the ones that were looked at.
+        server = self.verified(self.write_files({"server/api.py": "x = 2\n"}, "server fix"))
+        rc, out, err = self.push(server, base)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn(f"{self.tree(seen)[:10]}, no UI path differs", out)
+
+        # A later UI change makes that stamp stale: it is of another tree with other screens.
+        stale = self.verified(self.write_files({"apps/web/a.tsx": "c\n"}, "screen again"))
+        rc_stale, _out, err_stale = self.push(stale, base)
+        self.assertEqual(rc_stale, 1)
+        self.assertIn(f"stamp ui-review {stale[:10]}", err_stale)
+        # Also when the push itself only carries that one commit.
+        self.assertEqual(self.push(stale, server)[0], 1)
+
+    def test_range_is_what_the_remote_lacks_not_the_last_commit(self) -> None:
+        base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        screen = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
+        tip = self.verified(self.write_files({"server/api.py": "x\n"}, "server"))
+        # The tip commit is server-only, but the remote lacks the screen commit below it too.
+        rc, _out, err = self.push(tip, base)
+        self.assertEqual(rc, 1)
+        self.assertIn("apps/web/a.tsx", err)
+        # Once the remote has the screen commit, the same tip carries no UI change.
+        self.assertEqual(self.push(tip, screen)[0], 0)
+        # A removed UI file is a UI change; a change undone within the range is none.
+        removed = self.verified(self.write_files({"server/api.py": "y\n"}, "more"))
+        (self.repo / "apps/web/a.tsx").unlink()
+        _git(self.repo, self.env, "commit", "-q", "-am", "remove screen")
+        gone = self.verified(_git(self.repo, self.env, "rev-parse", "HEAD"))
+        self.assertEqual(self.push(gone, removed)[0], 1)
+        back = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen back"))
+        self.assertEqual(self.push(back, removed)[0], 0)
+
+    def test_new_branch_is_measured_from_its_fork_point_and_from_nothing_without_one(self) -> None:
+        base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        _git(self.repo, self.env, "checkout", "-q", "-b", "feat/server")
+        server = self.verified(self.write_files({"server/api.py": "x\n"}, "server"))
+
+        # No remote-tracking branch to measure from: the whole tree is new to the remote, UI files included.
+        rc_all, _out, err_all = self.push(server, ref="refs/heads/feat/server")
+        self.assertEqual(rc_all, 1)
+        self.assertIn("apps/web/a.tsx", err_all)
+
+        # With the promoted branch known for the remote, only what the branch adds since the fork point counts.
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", base)
+        self.assertEqual(self.push(server, ref="refs/heads/feat/server")[0], 0)
+        screen = self.verified(self.write_files({"packages/ui/button.css": "c\n"}, "button"))
+        rc_ui, _out, err_ui = self.push(screen, ref="refs/heads/feat/server")
+        self.assertEqual(rc_ui, 1)
+        self.assertIn("(packages/ui/button.css)", err_ui)
+        # A remote commit this clone does not have is measured the same way.
+        self.assertEqual(self.push(screen, "1" * 40, ref="refs/heads/feat/server")[0], 1)
+        self.assertEqual(self.push(server, "1" * 40, ref="refs/heads/feat/server")[0], 0)
+        # Another remote has no branch of that name here: its push falls back to origin's.
+        self.assertEqual(self.push(server, ref="refs/heads/feat/server", remote_args=("backup", "file:///b"))[0], 0)
+
+    def test_tags_and_deletions_are_left_alone_and_every_refused_ref_is_named(self) -> None:
+        base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        one = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "one"))
+        two = self.verified(self.write_files({"apps/web/b.tsx": "b\n"}, "two"))
+        cfg = config.load(self.repo / ".lanefather.toml")
+
+        def run(stdin: str) -> tuple[int, str]:
+            err = io.StringIO()
+            with (mock.patch.object(slots, "command", return_value=None), contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(err)):
+                rc = hooks.run_pre_push(stdin, ["origin", "file:///remote"], cfg, cwd=self.repo, env=self.env)
+            return rc, err.getvalue()
+
+        self.assertEqual(run(f"refs/tags/v1 {two} refs/tags/v1 {ZERO}\n(delete) {ZERO} refs/heads/old {one}\n"),
+                         (0, ""))
+        rc, err = run(f"refs/heads/a {one} refs/heads/a {base}\nrefs/heads/b {two} refs/heads/b {base}\n")
+        self.assertEqual(rc, 1)
+        self.assertIn(f"stamp ui-review {one[:10]}", err)
+        self.assertIn(f"stamp ui-review {two[:10]}", err)
+        # Long lists of changed paths are cut short.
+        many = self.verified(self.write_files({f"apps/web/p{i}.tsx": "x\n" for i in range(9)}, "many"))
+        rc_many, err_many = run(f"refs/heads/dev {many} refs/heads/dev {two}\n")
+        self.assertEqual(rc_many, 1)
+        self.assertIn("apps/web/p4.tsx, ... 4 more)", err_many)
+
+    def test_cli_pre_push_refuses_on_stdin_like_git_calls_it(self) -> None:
+        base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        tip = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
+        env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
+
+        def hook() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-m", "lanefather", "hooks", "pre-push", "origin", "file:///remote"],
+                cwd=self.repo, env=env, capture_output=True, text=True,
+                input=f"refs/heads/dev {tip} refs/heads/dev {base}\n",
+            )
+
+        refused = hook()
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn(f"`lanefather stamp ui-review {tip[:10]}`", refused.stderr)
+        stamped = subprocess.run([sys.executable, "-m", "lanefather", "stamp", "ui-review", tip[:10]],
+                                 cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(stamped.returncode, 0, stamped.stderr)
+        self.assertEqual(hook().returncode, 0)
 
 
 if __name__ == "__main__":

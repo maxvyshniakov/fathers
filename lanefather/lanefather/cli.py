@@ -59,9 +59,11 @@ COMMANDS: dict[str, Command] = {
                       "[--changed [--base REF] | --smoke | --checks A,B [--base REF] | --suites S,T] "
                       "[--plan] [--keep-going] [--jobs N] [--json]",
                       "--changed --plan --json"),
-    "stamp": Command("verified-tree and review-tree stamp ledgers: record, review, check, list, lifecycle",
-                     "record|review|check [REV] [--review] [--token HEX32] [--file NAME] [--json] | "
-                     "list [--review] [--file NAME] [--json] | "
+    "stamp": Command("verified-tree, review-tree and UI-review-tree stamp ledgers: record, review, ui-review, "
+                     "check, list, lifecycle",
+                     "record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--review] "
+                     "[--token HEX32] [--file NAME] [--json] | "
+                     "list [--kind KIND] [--review] [--file NAME] [--json] | "
                      "start | finish STATE [--token HEX32] | abort|complete TOKEN",
                      "check HEAD --json"),
     "hooks": Command("sync or install managed Git hooks, or run the pre-push gate",
@@ -174,9 +176,10 @@ def build_parser() -> _Parser:
     p.add_argument(
         "action",
         nargs="?",
-        choices=("record", "review", "check", "list", "start", "finish", "abort", "complete"),
+        choices=("record", "review", "ui-review", "check", "list", "start", "finish", "abort", "complete"),
     )
     p.add_argument("target", nargs="?")
+    p.add_argument("--kind", choices=stamp.KINDS)
     p.add_argument("--review", action="store_true")
     p.add_argument("--token")
     p.add_argument("--file")
@@ -353,7 +356,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "stamp":
             if not args.action:
                 raise LaneUsageError(
-                    "stamp requires an action (record, review, check, list, start, finish, abort, complete)"
+                    "stamp requires an action (record, review, ui-review, check, list, start, finish, abort, "
+                    "complete)"
                 )
             return stamp.command(args, project)
         if cmd == "hooks":
