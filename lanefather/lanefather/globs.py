@@ -3,7 +3,7 @@
 Patterns and paths are relative to the repository top:
 
 - `*` and `?` stay within a path segment, `**` spans segments; `**/` and a final `/**` also match nothing
-- `{a,b}` is expanded, nested braces too; braces around one name also stand for themselves
+- `{a,b}` is expanded, nested braces too; braces without a comma of their own, such as `{a}`, are literal
 - a pattern without `*` and `?` is that file or everything below that directory; a final `/` names what is below
 
 Square brackets differ by key. In `[checks]` globs (`char_classes=True`) `[ab]` and `[!a]` are character classes. In
@@ -16,8 +16,6 @@ from collections.abc import Sequence
 import functools
 import re
 
-_BRACES_RE = re.compile(r"\{([^{}]+)\}")
-
 
 def normalize_relpath(raw: str, *, convert_backslash: bool = False) -> str:
     text = raw.replace("\\", "/") if convert_backslash else raw
@@ -26,18 +24,36 @@ def normalize_relpath(raw: str, *, convert_backslash: bool = False) -> str:
     return text.lstrip("/")
 
 
-def _expand_braces(pattern: str, start: int = 0) -> list[str]:
-    match = _BRACES_RE.search(pattern, start)
-    if not match:
-        return [pattern]
-    prefix, suffix = pattern[:match.start()], pattern[match.end():]
-    options = match.group(1).split(",")
-    out: list[str] = []
-    for option in options:
-        out.extend(_expand_braces(prefix + option + suffix))
-    if len(options) == 1:
-        out.extend(_expand_braces(pattern, match.end()))
-    return out
+def _brace_group(pattern: str, opening: int) -> tuple[list[str], int] | None:
+    """The options of the brace opened at `opening` and the index after its closing one, or None when it stays open."""
+    options: list[str] = []
+    depth = 0
+    option_start = opening + 1
+    for i in range(opening, len(pattern)):
+        char = pattern[i]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return [*options, pattern[option_start:i]], i + 1
+        elif char == "," and depth == 1:
+            options.append(pattern[option_start:i])
+            option_start = i + 1
+    return None
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    opening = pattern.find("{")
+    while opening >= 0:
+        group = _brace_group(pattern, opening)
+        if group is not None and len(group[0]) > 1:
+            options, end = group
+            heads = [head for option in options for head in _expand_braces(option)]
+            tails = _expand_braces(pattern[end:])
+            return [pattern[:opening] + head + tail for head in heads for tail in tails]
+        opening = pattern.find("{", opening + 1)  # this brace is literal; one inside or after it may still be a group
+    return [pattern]
 
 
 def _class_end(text: str, start: int) -> int | None:

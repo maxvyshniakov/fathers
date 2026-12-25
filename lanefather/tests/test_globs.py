@@ -27,8 +27,14 @@ class GlobTests(unittest.TestCase):
             "release-*/": (["release-notes/a/1.md"], ["docs/release-notes/1.md"]),
             "{app,packages/{ui,web}}/**": (["app/a", "packages/ui/a", "packages/web/a"], ["packages/api/a"]),
             "{a,b}.md": (["a.md", "b.md"], ["c.md"]),
-            # Braces around one name are literal too: a template directory really is called that.
-            "{{cookiecutter.slug}}/**": (["{{cookiecutter.slug}}/setup.py"], ["slug/setup.py"]),
+            "{a,}b": (["ab", "b"], ["{a,}b"]),
+            # Braces without a comma of their own are literal: a template directory really is called that.
+            "{{cookiecutter.slug}}/**": (["{{cookiecutter.slug}}/setup.py"],
+                                         ["cookiecutter.slug/setup.py", "{cookiecutter.slug}/setup.py"]),
+            "{a}/{b,c}": (["{a}/b", "{a}/c"], ["a/b", "{a}/{b,c}"]),
+            "{a,{b}}": (["a", "{b}"], ["b", "{a}"]),
+            "{{a,b}}": (["{a}", "{b}"], ["a", "{a,b}"]),
+            "{a,{b,c}": (["{a,b", "{a,c"], ["a", "b"]),  # the first brace is never closed
         }
         for pattern, (named, other) in cases.items():
             for char_classes in (False, True):
@@ -41,6 +47,12 @@ class GlobTests(unittest.TestCase):
         self.assert_matches("a[!x]b", [], ["a/b"], char_classes=True)
         self.assert_matches("app/[id]", ["app/[id]/page.tsx", "app/[id]"], ["app/i/page.tsx", "app/[idx]/page.tsx"])
         self.assert_matches("app/[id]/*.tsx", ["app/[id]/page.tsx"], ["app/[id]/a/page.tsx", "app/d/page.tsx"])
+
+    def test_literal_braces_do_not_multiply_the_alternatives(self) -> None:
+        pattern = "/".join(f"{{{name}}}" for name in "abcdefghijkl") + "/{x,y}"
+        started = globs._expand_braces("{a}/{b}/{c}/{d}/{e}/{x,y}")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(started, ["{a}/{b}/{c}/{d}/{e}/x", "{a}/{b}/{c}/{d}/{e}/y"])
+        self.assertTrue(globs.match_glob(pattern, pattern.replace("{x,y}", "y")))
 
 
 if __name__ == "__main__":
