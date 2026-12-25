@@ -486,6 +486,62 @@ class UiReviewPrePushTests(HooksTestCase):
         # Another remote has no branch of that name here: its push falls back to origin's.
         self.assertEqual(self.push(server, ref="refs/heads/feat/server", remote_args=("backup", "file:///b"))[0], 0)
 
+    def test_rules_come_from_the_pushed_commit_not_from_the_checkout(self) -> None:
+        # Checked out: an older commit whose `.lanefather.toml` names no UI paths. Pushed: a branch that does.
+        base = self.verified(self.write_files({".lanefather.toml": self.PLAIN_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", base)
+        _git(self.repo, self.env, "checkout", "-q", "-b", "feat/ui")
+        ui_config = """\
+            command = "tools/lane"
+            [gate]
+            ui_review_paths = ["apps/web/**"]
+            ui_review_stamp_file = "screens-seen"
+
+            [[checks.steps]]
+            name = "ok"
+            command = ["python3", "-c", "pass"]
+            """
+        feat = self.verified(self.write_files({".lanefather.toml": ui_config, "apps/web/a.tsx": "b\n"}, "screen"))
+        self.assertEqual(config.load(self.repo / ".lanefather.toml").ui_review_stamp_file, "screens-seen")
+        _git(self.repo, self.env, "checkout", "-q", "dev")
+        self.assertEqual(config.load(self.repo / ".lanefather.toml").ui_review_paths, ())
+
+        rc, _out, err = self.push(feat, ref="refs/heads/feat/ui")
+        self.assertEqual(rc, 1)
+        self.assertIn("changes UI paths (apps/web/a.tsx)", err)
+        self.assertIn("no ui-review stamp in screens-seen", err)
+        # The checkout's own ledger is another file, so the command names the pushed commit's.
+        self.assertIn(f"`tools/lane stamp ui-review {feat[:10]} --file screens-seen`", err)
+        # A stamp in the checkout's ledger is not the one the pushed commit asks for.
+        self.ui_stamp(feat)
+        self.assertEqual(self.push(feat, ref="refs/heads/feat/ui")[0], 1)
+        stamp.record_ui_review(str(self.repo), self.common(), feat, stamp_file="screens-seen")
+        self.assertEqual(self.push(feat, ref="refs/heads/feat/ui")[0], 0)
+
+        # The reverse: the checkout names UI paths (uncommitted), the pushed commit does not.
+        plain = self.verified(self.write_files({"apps/web/a.tsx": "c\n"}, "screen without rules"))
+        (self.repo / ".lanefather.toml").write_text(textwrap.dedent(self.UI_CONFIG), encoding="utf-8")
+        self.assertEqual(self.push(plain, base), (0, f"pre-push: {plain[:10]} already verified (stamped)\n", ""))
+
+    def test_commit_without_a_config_follows_the_checkout_and_an_unreadable_one_is_refused(self) -> None:
+        base = self.verified(self.write_files({"apps/web/a.tsx": "a\n"}, "base without a config"))
+        tip = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
+        (self.repo / ".lanefather.toml").write_text(textwrap.dedent(self.UI_CONFIG), encoding="utf-8")
+        rc, _out, err = self.push(tip, base)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"`lanefather stamp ui-review {tip[:10]}`", err)
+
+        for broken, why in (("[gate\n", "not TOML"), ("[gate]\nui_review_paths = 3\n", "a refused value")):
+            with self.subTest(why=why):
+                bad = self.verified(self.write_files({".lanefather.toml": broken, "apps/web/a.tsx": why}, why))
+                (self.repo / ".lanefather.toml").write_text(textwrap.dedent(self.UI_CONFIG), encoding="utf-8")
+                rc_bad, _out, err_bad = self.push(bad, tip)
+                self.assertEqual(rc_bad, 1)
+                self.assertIn(f"pre-push: cannot read .lanefather.toml of {bad[:10]}", err_bad)
+                self.assertIn("nothing was pushed", err_bad)
+                _git(self.repo, self.env, "checkout", "-q", "--", ".lanefather.toml")
+                _git(self.repo, self.env, "reset", "-q", "--hard", tip)
+
     def test_tags_and_deletions_are_left_alone_and_every_refused_ref_is_named(self) -> None:
         base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
         one = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "one"))

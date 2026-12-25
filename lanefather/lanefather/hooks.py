@@ -5,8 +5,8 @@ Generates and maintains:
 - `<project.pre_push_hook>` (default `.githooks/pre-push`): POSIX shell wrapper invoking `lanefather hooks pre-push`
 
 `lanefather hooks pre-push` executes each pushed branch commit's verification in a clean detached worktree, with a
-zero-lease fast path for already-stamped trees. With `[gate] ui_review_paths` it first refuses a push that changes
-one of those paths while the pushed tree has no `ui-review` stamp.
+zero-lease fast path for already-stamped trees. It first refuses a push that changes one of the pushed commit's
+`[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -290,6 +291,28 @@ def _git_paths(root: Path, env: Mapping[str, str], *args: str) -> list[str] | No
     return [path for path in proc.stdout.split("\0") if path]
 
 
+def _commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[str, str]) -> config.Config:
+    """`.lanefather.toml` as `sha` commits it, or `fallback` when the commit has none.
+
+    The pushed tree's own rules decide: the checkout may be on another branch, or hold an edited file. A config that
+    cannot be read raises `LaneError`, since nothing then says which paths the commit names.
+    """
+    name = config.CONFIG_NAME
+    listed = _git_paths(root, env, "ls-tree", "--name-only", "-z", "--end-of-options", sha, name) \
+        if _SHA_RE.fullmatch(sha) else None
+    if listed is None:
+        raise LaneError(f"cannot read {name} of {sha[:10]}: Git does not list that commit's tree")
+    if not listed:
+        return fallback
+    blob = subprocess.run(["git", "cat-file", "blob", f"{sha}:{name}"], cwd=root, env=dict(env), capture_output=True)
+    try:
+        if blob.returncode != 0:
+            raise LaneError(f"{name} is not a file there")
+        return config.loads(blob.stdout.decode("utf-8"))
+    except (LaneError, UnicodeDecodeError) as error:
+        raise LaneError(f"cannot read {name} of {sha[:10]}: {error}") from None
+
+
 def _pushed_paths(
     root: Path,
     project: config.Config,
@@ -322,15 +345,29 @@ def _pushed_paths(
 def _check_ui_review(
     root: Path,
     common: str,
-    project: config.Config,
+    checkout: config.Config,
     stdin_text: str,
     remote_args: Sequence[str],
     env: Mapping[str, str],
 ) -> int:
-    """Refuse (1) a push that changes `[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp."""
+    """Refuse (1) a push that changes `[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp.
+
+    Each pushed commit is held to the `.lanefather.toml` it commits; `checkout` (the config of the checkout the push
+    runs in) stands in for a commit without one.
+    """
     remote = remote_args[0] if remote_args else "origin"
+    configs: dict[str, config.Config] = {}
     ui_paths: dict[str, list[str]] = {}
     for sha, remote_sha in parse_pushed_ranges(stdin_text):
+        if sha not in configs:
+            try:
+                configs[sha] = _commit_config(root, sha, checkout, env)
+            except LaneError as error:
+                print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
+                return 1
+        project = configs[sha]
+        if not project.ui_review_paths:
+            continue
         changed = _pushed_paths(root, project, sha, remote_sha, remote, env)
         if changed is None:
             print(f"pre-push: cannot list the paths {sha[:10]} changes; nothing was pushed.", file=sys.stderr)
@@ -341,6 +378,7 @@ def _check_ui_review(
             seen.extend(path for path in found if path not in seen)
     refused = False
     for sha, paths in ui_paths.items():
+        project = configs[sha]
         checked = stamp.check_ui_review(
             str(root), common, sha, stamp_file=project.ui_review_stamp_file,
             ui_paths=project.ui_review_paths, md_source=project.md_source,
@@ -356,11 +394,15 @@ def _check_ui_review(
         shown = ", ".join(paths[:_UI_PATHS_SHOWN])
         if len(paths) > _UI_PATHS_SHOWN:
             shown += f", ... {len(paths) - _UI_PATHS_SHOWN} more"
+        # `stamp ui-review` writes to the checkout's ledger: name the commit's when it is another file.
+        ledger = project.ui_review_stamp_file
+        stamp_command = f"{project.command} stamp ui-review {sha[:10]}"
+        if ledger != checkout.ui_review_stamp_file:
+            stamp_command += f" --file {shlex.quote(ledger)}"
         print(
             f"pre-push: {sha[:10]} changes UI paths ({shown}) and tree {checked.tree[:10]} has no ui-review stamp "
-            f"in {project.ui_review_stamp_file}; nothing was pushed.\n"
-            f"pre-push: look at the changed screens, then run `{project.command} stamp ui-review {sha[:10]}` "
-            "and push again.",
+            f"in {ledger}; nothing was pushed.\n"
+            f"pre-push: look at the changed screens, then run `{stamp_command}` and push again.",
             file=sys.stderr,
         )
     return 1 if refused else 0
@@ -584,10 +626,9 @@ def run_pre_push(
     if not pushed:
         return 0
 
-    if local_project.ui_review_paths:
-        ui_rc = _check_ui_review(root, common, local_project, stdin_text, remote_args, cleaned)
-        if ui_rc != 0:
-            return ui_rc
+    ui_rc = _check_ui_review(root, common, local_project, stdin_text, remote_args, cleaned)
+    if ui_rc != 0:
+        return ui_rc
 
     remaining: list[tuple[str, set[str]]] = []
     for sha, target_refs in pushed:

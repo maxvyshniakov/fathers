@@ -582,6 +582,10 @@ ui_review_paths = ["apps/web/**", "packages/ui"]
   UI path does, Markdown below a UI path included. The `.md`-only rule is not used here. `lanefather stamp check
   --kind ui-review` answers with the same rule; without `ui_review_paths` it reads the ledger like the other kinds
   (exact or `.md`-only).
+- **Whose rules**: each pushed commit is held to the `.lanefather.toml` it commits (`ui_review_paths`,
+  `ui_review_stamp_file`, `[promote] branches`), not to the checkout's, which may be on another branch or edited. A
+  commit without the file follows the checkout's config; one whose file cannot be read is refused. When the commit
+  names another ledger than the checkout, the refusal adds `--file <ledger>` to the command.
 - **Unset** (the default), or a push that changes no named path: pre-push behaves as it did, and reads no
   `ui-review` ledger.
 - **CLI**: `lanefather stamp ui-review [REV] [--json]` records `REV`'s tree (default `HEAD`) and prints `UI-reviewed

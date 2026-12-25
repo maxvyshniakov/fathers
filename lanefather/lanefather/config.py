@@ -638,4 +638,12 @@ def load(path: Path | None) -> Config:
     return parse(data, path.resolve())
 
 
+def loads(text: str) -> Config:
+    """The config of `.lanefather.toml` text that is no file here, such as the one a commit holds."""
+    try:
+        return parse(tomllib.loads(text))
+    except tomllib.TOMLDecodeError as error:
+        raise LaneError(f"{CONFIG_NAME}: {error}") from None
+
+
 DEFAULT = Config()
