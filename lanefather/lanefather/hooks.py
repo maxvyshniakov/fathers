@@ -292,7 +292,7 @@ def _git_paths(root: Path, env: Mapping[str, str], *args: str) -> list[str] | No
     return [path for path in proc.stdout.split("\0") if path]
 
 
-def _commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[str, str]) -> config.Config:
+def commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[str, str]) -> config.Config:
     """`.lanefather.toml` as `sha` commits it, or `fallback` when the commit has none.
 
     The pushed tree's own rules decide: the checkout may be on another branch, or hold an edited file. A config that
@@ -407,7 +407,7 @@ def ui_reviews(
     ui_paths: dict[str, list[str]] = {}
     for sha, remote_sha in ranges:
         if sha not in configs:
-            configs[sha] = _commit_config(root, sha, checkout, env)
+            configs[sha] = commit_config(root, sha, checkout, env)
         project = configs[sha]
         if not project.ui_review_paths:
             continue

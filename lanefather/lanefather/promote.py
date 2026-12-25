@@ -268,8 +268,15 @@ class PromoteRun:
     rejected_follow_ups: list[dict[str, str]] = field(default_factory=lambda: [])
 
 
+def _commit_config(run: PromoteRun) -> config.Config:
+    """`.lanefather.toml` as `run.sha` commits it, falling back to the checkout's config when absent."""
+    # Git lists a tree from the folder it runs in: read the commit's config from the top.
+    top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
+    return hooks.commit_config(Path(top), run.sha, run.store.project, os.environ)
+
+
 def _check_review_stamp(run: PromoteRun) -> None:
-    cfg = run.store.project
+    cfg = _commit_config(run)
     if not cfg.review_required:
         return
     if run.skip_review:
@@ -314,7 +321,7 @@ def _new_reviews(run: PromoteRun, held: list[dispositions.Review]) -> list[dispo
 def _check_dispositions(run: PromoteRun) -> None:
     """Refuse while a recorded review finding of this commit is open or its fix is missing; print the follow-ups its
     reviews rejected."""
-    cfg = run.store.project
+    cfg = _commit_config(run)
     try:
         recorded = dispositions.read_reviews(run.common)
     except LaneError as error:
@@ -326,7 +333,7 @@ def _check_dispositions(run: PromoteRun) -> None:
             print(f"lane: rejected follow-up {item['label']}/{item['id']}: {item['reason']}")
         unsettled = [f"{name} ({why})" if why else name
                      for review in held for name, why in dispositions.unsatisfied(run.cwd, review, run.sha)]
-        reported = not cfg.review_dispositions or _has_report(run, recorded)
+        reported = not cfg.review_dispositions or _has_report(run, recorded, cfg)
         if not unsettled and reported:
             return
         problem = (f"review findings without a valid disposition: {', '.join(unsettled)}" if unsettled
@@ -346,9 +353,8 @@ def _check_dispositions(run: PromoteRun) -> None:
     print(f"lane: review dispositions skipped ({run.skip_review}): {problem}")
 
 
-def _has_report(run: PromoteRun, recorded: list[dispositions.Review]) -> bool:
+def _has_report(run: PromoteRun, recorded: list[dispositions.Review], cfg: config.Config) -> bool:
     """Whether a report covers the reviewed tree this commit is stamped by."""
-    cfg = run.store.project
     checked = stamp.check_review(
         run.cwd, run.common, run.sha, stamp_file=cfg.review_stamp_file, md_source=cfg.md_source
     )

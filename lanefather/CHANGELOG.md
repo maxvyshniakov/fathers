@@ -698,6 +698,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather promote` now reads `[review]` policy (`required`, `dispositions`, and review stamp settings) from the
+  promoted commit's `.lanefather.toml` rather than the current checkout's, matching `[gate] ui_review_paths`; and
+  `lanefather.verify` checks `status`, `id`, and `timed_out` types strictly instead of coercing non-strings
+  (fathers#321).
 - A `[gate] md_source` glob with square brackets and no wildcard, such as `notes/[draft]`, named only a file of
   that exact name; it now names everything below that directory, as any other name does. Brackets are literal.
 - `lanefather hooks pre-push` looked up the pushed commit's stamp with Git's hook variables still set, so with

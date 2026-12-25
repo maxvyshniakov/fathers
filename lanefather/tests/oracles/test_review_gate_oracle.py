@@ -138,10 +138,15 @@ class ReviewGate(RuleBasedStateMachine):
                         mock.patch.object(promote, "verified", return_value=True),
                         mock.patch.object(promote, "verified_why", return_value="stamped"),
                         mock.patch.object(promote, "ahead_lines", return_value=[]),
+                        mock.patch.object(promote, "_commit_config", side_effect=self._commit_config),
                         mock.patch.object(promote, "_check_ui_review_stamp", return_value=None),
                         mock.patch.object(promote.journal, "ledger", return_value=None)]
         for patch in self.patches:
             patch.start()
+
+    @staticmethod
+    def _commit_config(run: promote.PromoteRun) -> config.Config:
+        return run.store.project
 
     def teardown(self) -> None:
         for patch in self.patches:

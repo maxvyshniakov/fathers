@@ -51,10 +51,11 @@ def report_of(output: str) -> tuple[list[Path], dict[str, Any] | None]:
 
 def is_executed_failure(row: dict[str, Any]) -> bool:
     """Whether a check row in `report.json` represents a failed/cancelled/errored execution."""
-    status = str(row.get("status") or "").lower()
+    raw_status = row.get("status")
+    status = raw_status.lower() if isinstance(raw_status, str) else ""
     if status in ("passed", "skipped", "blocked"):
         return False
-    return status in ("failed", "cancelled", "canceled", "error", "timed_out") or bool(row.get("timed_out"))
+    return status in ("failed", "cancelled", "canceled", "error", "timed_out") or row.get("timed_out") is True
 
 
 def stamp_of(output: str) -> dict[str, Any]:
@@ -172,7 +173,8 @@ def record_verify_history(
             check_id = row.get("id")
             if not isinstance(check_id, str) or not check_id:
                 continue
-            status = str(row.get("status") or "unknown")
+            raw_status = row.get("status")
+            status = raw_status if isinstance(raw_status, str) and raw_status else "unknown"
             raw_sec = row.get("seconds", 0.0)
             is_num = isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool)
             seconds = round(float(raw_sec), 3) if is_num else 0.0
@@ -284,10 +286,11 @@ def run_verify(
                 continue
             row = cast(dict[str, Any], raw_row)
             checks_rows.append(row)
-            row_id = str(row.get("id") or "")
-            if not row_id:
+            row_id = row.get("id")
+            if not isinstance(row_id, str) or not row_id:
                 continue
-            if str(row.get("status") or "").lower() == "blocked":
+            raw_status = row.get("status")
+            if isinstance(raw_status, str) and raw_status.lower() == "blocked":
                 blocked_checks.append(row_id)
             elif is_executed_failure(row):
                 failed_checks.append(row_id)

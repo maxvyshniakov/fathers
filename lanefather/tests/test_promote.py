@@ -372,6 +372,52 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("apps/web/page.tsx", refused.stderr)
 
+    def test_promoted_commit_brings_its_own_review_policy(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        loose_cfg = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        base = self._commit({".lanefather.toml": loose_cfg, "sub/keep.txt": "1\n"}, "base")
+        _git(self.repo, "push", "origin", "dev")
+
+        # Feature commit enables [review] required = true and dispositions = true, while checkout HEAD on dev does not.
+        _git(self.repo, "checkout", "-b", "strict-review")
+        strict_cfg = (
+            'project = "demo"\n'
+            '[review]\n'
+            'required = true\n'
+            'dispositions = true\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        sha = self._commit({".lanefather.toml": strict_cfg, "app.py": "x = 1\n"}, "enable review gate")
+        _git(self.repo, "checkout", "dev")
+
+        # 1. Without a review stamp, promote refuses (even from a subdirectory).
+        refused = self.run_cli("promote", sha, cwd=self.repo / "sub")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no review stamp", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # 2. A bare review stamp (no report) satisfies review.required, but dispositions = true still refuses.
+        self.assertEqual(self.run_cli("stamp", "review", sha).returncode, 0)
+        no_report = self.run_cli("promote", sha)
+        self.assertNotEqual(no_report.returncode, 0)
+        self.assertIn("no reviewer's report is recorded", no_report.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # 3. Recording a clean report satisfies both and promotes sha.
+        report = self.tmp / "clean.md"
+        report.write_text("approve: nothing found\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("stamp", "review", sha, "--report", str(report)).returncode, 0)
+        ok = self.run_cli("promote", sha)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self._remote_dev(), sha)
+
     def test_promote_runs_install_and_deploy_steps(self) -> None:
         _git(self.repo, "checkout", "dev")
         marker = self.tmp / "steps.log"
