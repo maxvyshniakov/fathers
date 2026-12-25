@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .ruff_cache/
+.hypothesis/
 .venv/
 node_modules/
 .claude/worktrees/

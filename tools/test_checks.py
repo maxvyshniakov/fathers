@@ -505,7 +505,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(["ubuntu-24.04", "ubuntu-latest"], re.findall(r"^\s*- os: (\S+)$", text, re.M))
         self.assertEqual([("ubuntu-24.04", "floor", ""), ("ubuntu-latest", "newest", "\n            lint: true")], legs)
         steps = re.findall(r"^      - name: .+\n(?:        if: (.+)\n)?        run: (.+)$", text, re.M)
-        self.assertEqual([("matrix.lint", 'python -m pip install -r "$PACKAGE/requirements-dev.txt"'),
+        self.assertEqual([("", 'python -m pip install -r "$PACKAGE/requirements-dev.txt"'),
                           ("matrix.lint", 'python tools/checks.py run "$PACKAGE lint"'),
                           ("", 'python tools/checks.py run "$PACKAGE tests"')], steps)
         for name in CALLERS:
@@ -969,6 +969,27 @@ class ParallelRunnerTests(unittest.TestCase):
             self.assertIsNone(top)
             self.assertEqual(["tests/pkg/test_nested.py", "tests/test_a.py", "tests/test_b.py"],
                              [path.relative_to(root).as_posix() for path in found])
+
+    def test_a_property_test_runs_with_the_packages_pins_and_other_files_with_this_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            plain, properties = tests / "test_plain.py", tests / "test_plan_properties.py"
+            plain.write_text('NOTE = "from hypothesis import given"\n')
+            properties.write_text("import unittest\n\nfrom hypothesis import given\n")
+            through_uv = ["uv", "run", "--quiet", "--no-project", "--python", sys.executable, "--with-requirements",
+                          str(root / "requirements-dev.txt"), "python"]
+            for installed, uv, expected in ((None, "/bin/uv", through_uv), (object(), "/bin/uv", [sys.executable]),
+                                            (None, None, [sys.executable])):
+                with self.subTest(installed=installed is not None, uv=uv), \
+                        mock.patch.object(checks.importlib.util, "find_spec", return_value=installed), \
+                        mock.patch.object(checks.shutil, "which", return_value=uv):
+                    self.assertEqual([sys.executable], checks.test_python(root, [plain]))
+                    self.assertEqual(expected, checks.test_python(root, [plain, properties]))
+                    argv = checks._file_unittest_argv(root, properties, None)
+                    self.assertEqual([*expected, "-m", "unittest", "discover", "-s", "tests", "-p", properties.name],
+                                     argv)
 
     def _run_parallel_helper(self, root: Path, workers: int) -> subprocess.CompletedProcess[str]:
         script = (
@@ -1597,6 +1618,29 @@ class RepositoryRuleTests(unittest.TestCase):
                 assert found
                 versions.add(found[1])
         self.assertEqual({"ruff": 1, "pyright": 1}, {tool: len(versions) for tool, versions in pins.items()}, pins)
+
+    def test_property_tests_run_one_pinned_hypothesis_on_the_fixed_profile(self) -> None:
+        """fathers#302: a package with property tests pins Hypothesis, all of them the same; each such file loads the
+        derandomized `ci` profile; nothing outside a tests directory imports it."""
+        pins: dict[str, str] = {}
+        for name in (*checks.PACKAGES, "common"):
+            found = re.search(r"^hypothesis==(\S+)$", (ROOT / name / "requirements-dev.txt").read_text(), re.M)
+            if found:
+                pins[name] = found[1]
+        self.assertLessEqual(len(set(pins.values())), 1, pins)
+        with_properties: set[str] = set()
+        for path in sorted(path for name in (*checks.PACKAGES, "common") for path in (ROOT / name).rglob("*.py")):
+            relative = path.relative_to(ROOT)
+            source = path.read_text(encoding="utf-8")
+            if ".venv" in relative.parts or not re.search(r"^\s*(?:from|import) hypothesis\b", source, re.M):
+                continue
+            with self.subTest(file=relative.as_posix()):
+                self.assertEqual("tests", relative.parts[1], "only a test may import Hypothesis")
+                self.assertRegex(source, checks.PROPERTY_TEST_RE, "the runner looks for a top-level import")
+                self.assertRegex(source, r'(?m)^settings\.load_profile\("ci"\)$')
+                with_properties.add(relative.parts[0])
+        self.assertEqual(set(pins), with_properties)
+        self.assertLessEqual({"slotfather", "godfather"}, with_properties)
 
     def test_every_package_extends_the_shared_ruff_rules_without_its_own_selection(self) -> None:
         for name in checks.PACKAGES:

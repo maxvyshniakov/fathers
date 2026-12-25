@@ -55,8 +55,7 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
-      - name: Install the pinned development tools
-        if: matrix.lint
+      - name: Install the pinned development tools (Hypothesis for the property tests on both Pythons)
         run: python -m pip install -r "$PACKAGE/requirements-dev.txt"
       - name: Lint gate (Ruff and Pyright, on the newest Python)
         if: matrix.lint

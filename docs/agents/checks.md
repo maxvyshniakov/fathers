@@ -1,7 +1,8 @@
 # Checks
 
 The installed commands use only Python's standard library (3.11+: each package's
-`requires-python`), and so do the repository's checks in `tools/`. Ruff and Pyright are development tools only.
+`requires-python`), and so do the repository's checks in `tools/`. Ruff, Pyright and Hypothesis are development tools
+only.
 
 ## Focused
 
@@ -45,6 +46,20 @@ The installed commands use only Python's standard library (3.11+: each package's
 - `tools/test_checks.py` (in the `tools` check) holds the five `check.py` copies identical and their pins equal:
   change them together.
 
+## Property tests
+
+- [Hypothesis](https://hypothesis.readthedocs.io) properties live beside the package's other tests, in
+  `tests/test_*_properties.py` (`slotfather/tests/test_schedule_properties.py`,
+  `godfather/tests/test_reducer_properties.py`).
+- Adding the first one to a package: pin the same `hypothesis==` version in its `requirements-dev.txt` and call
+  `settings.load_profile("ci")` below the imports, Hypothesis's own fixed profile: derandomized, no example database, no
+  deadline. `tools/test_checks.py` holds every property test to both, and installed code to importing none of it.
+- `python3 tools/checks.py run "<package> tests"` runs a file that imports Hypothesis through uv with the package's
+  pins when this Python has none; CI installs them on both Pythons. Without either the file fails on its import: never
+  skip it. One file by hand, from the package's directory: `uv run --no-project --with-requirements
+  requirements-dev.txt python -m unittest tests/test_schedule_properties.py`.
+- Searching deeper after a change: raise `max_examples` locally, do not commit it.
+
 ## Heavy checks
 
 - Whole test suites and anything else that takes more than a few seconds run under a slot:
@@ -66,6 +81,7 @@ The installed commands use only Python's standard library (3.11+: each package's
 - Ruff 0.14.3 and Pyright 1.1.407 in each package's and `common/`'s `requirements-dev.txt`: every package's
   type-baseline budget is now retired (removed in Slotfather in fathers#264; empty or absent elsewhere). Move all six
   pins together.
+- Hypothesis 6.179.0 in the `requirements-dev.txt` of each package with property tests: move those together.
 - uv 0.13.5 in the Lanefather and Spawnfather workflows, which run the pinned tools through uv.
 
 ## Review

@@ -70,7 +70,7 @@ so an installed command validates logs with no dependency on the repository.
 ## Develop
 
 ```sh
-python3 -m unittest discover -s tests -t tests     # unit, golden, fixture and live PTY tests
+python3 ../tools/checks.py run "godfather tests"   # unit, property, golden, fixture and live PTY tests
 python3 tools/check.py                              # Ruff and strict Pyright against tools/type-baseline.json
 python3 tools/goldens.py                            # rewrite tests/goldens/ after a deliberate visible change
 python3 tools/dashboard-demo.py                     # the README scene, live
