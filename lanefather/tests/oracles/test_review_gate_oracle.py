@@ -178,7 +178,7 @@ class ReviewGate(RuleBasedStateMachine):
         if self.project.review_required and not same:
             return False, "no stamp"
         if open_ones := self.unsettled(sha):
-            missing = any(report.findings[name] is not None for report, name in open_ones)
+            missing = all(report.findings[name] is not None for report, name in open_ones)
             return False, "a fix that is not in it" if missing else "an open finding"
         by = tree if tree in self.stamped or not same else same[0]  # its own stamp, else the newest that covers it
         if self.project.review_dispositions and not (self.reported(tree) or self.reported(by)):
@@ -208,7 +208,7 @@ class ReviewGate(RuleBasedStateMachine):
         settled = valid and not self.unsettled(sha)
         if settled:
             for held in self.holding(sha):
-                if f"fixed:{sha}" in held.findings.values():
+                if f"fixed:{sha}" in held.findings.values() and tree not in held.trees:
                     held.trees.add(tree)
                     self.reached["a fix covered by its report"] += 1
         accepted = settled and (not self.project.review_dispositions or self.reported(tree))
@@ -357,6 +357,8 @@ class ReviewGate(RuleBasedStateMachine):
         if skip is None:
             self.reached[f"promote {'passed' if expected else 'refused'}: {why}"] += 1
         assert (refusal is None) == (expected or skip is not None), f"{sha[:7]}: {why}; got {refusal or 'a promote'}"
+        if skip is None and why == "a fix that is not in it":
+            assert "is not in" in (refusal or ""), f"{sha[:7]}: {why}; refused for {refusal}"
         if refusal is not None:
             return
         known = self.holding(self.graph.published) if self.graph.published else []
