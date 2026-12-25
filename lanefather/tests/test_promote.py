@@ -134,6 +134,163 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertEqual(_git(self.bare, "rev-parse", "refs/heads/dev"), sha2)
 
+    def test_promote_names_the_flake_a_verify_rerun_left_on_its_tree(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        vitest = PACKAGE / "tests" / "fixtures" / "failing-runs" / "vitest.txt"
+        marker = self.tmp / "ran-once"
+        script = (
+            "import pathlib, sys\n"
+            f"marker = pathlib.Path({str(marker)!r})\n"
+            "if not marker.exists():\n"
+            "    marker.touch()\n"
+            f"    sys.stdout.buffer.write(pathlib.Path({str(vitest)!r}).read_bytes())\n"
+            "    sys.exit(1)\n"
+        )
+        cfg = 'project = "demo"\n[[checks.steps]]\nname = "unit"\ncommand = ["python3", "unit.py"]\n'
+        sha = self._commit({".lanefather.toml": cfg, "unit.py": script}, "feat")
+
+        red = self.run_cli("verify")
+        self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+        self.assertNotIn("flake", red.stdout)
+        report = json.loads(Path(red.stdout.split("Verification report: ")[1].splitlines()[0]).read_text())
+        self.assertIn("src/a.test.ts > outer > each 1", report["checks"][0]["failed_tests"])
+
+        line = "lane: flake: unit failed, then passed on the same tree"
+        green = self.run_cli("verify")
+        self.assertEqual(green.returncode, 0, green.stdout + green.stderr)
+        self.assertIn(line, green.stdout)
+        self.assertIn("src/a.test.ts > outer > each 1", green.stdout)
+
+        promoted = self.run_cli("promote", sha)
+        self.assertEqual(promoted.returncode, 0, promoted.stdout + promoted.stderr)
+        self.assertIn("batch gate skipped", promoted.stdout)
+        self.assertIn(line, promoted.stdout.splitlines()[-1])
+        again = json.loads(self.run_cli("promote", sha, "--json").stdout)
+        self.assertEqual([flake["check"] for flake in again["flakes"]], ["unit"])
+
+    def test_promote_flags_a_flake_of_a_custom_verifier_from_its_logs(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        pytest_run = PACKAGE / "tests" / "fixtures" / "failing-runs" / "pytest.txt"
+        marker = self.tmp / "ran-once"
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys, tempfile\n"
+            f"marker = pathlib.Path({str(marker)!r})\n"
+            "red = not marker.exists()\n"
+            "marker.touch()\n"
+            "out = pathlib.Path(tempfile.mkdtemp())\n"
+            f"(out / 'unit.log').write_bytes(pathlib.Path({str(pytest_run)!r}).read_bytes() if red else b'')\n"
+            "row = {'id': 'unit', 'status': 'failed' if red else 'passed', 'log': str(out / 'unit.log')}\n"
+            "(out / 'report.json').write_text(json.dumps({'v': 1, 'checks': [row]}))\n"
+            "print(f\"Verification report: {out / 'report.json'}\")\n"
+            "sys.exit(red)\n"
+        )
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        sha = self._commit({".lanefather.toml": 'project = "demo"\n[checks]\nverify = "verify.sh"\n',
+                            "verify.sh": script}, "feat")
+        self.assertEqual(self.run_cli("promote", sha).returncode, 1)
+        green = self.run_cli("promote", sha)
+        self.assertEqual(green.returncode, 0, green.stdout + green.stderr)
+        self.assertIn("lane: flake: unit failed", green.stdout.splitlines()[-1])
+        self.assertIn("test_a.py::TestX::test_p[b - c]", green.stdout.splitlines()[-1])
+
+    def test_promote_refuses_open_findings_and_prints_rejected_follow_ups_once(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = ('project = "demo"\n[review]\nrequired = true\ndispositions = true\n'
+               '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "print(1)"]\n')
+        sha = self._commit({".lanefather.toml": cfg, "app.py": "x = 1\n"}, "feat")
+        report = self.tmp / "wave1.md"
+        report.write_text("F1: wrong total\nW1: same bug in the export\n", encoding="utf-8")
+
+        # A stamp from before the project asked for reports does not count for one.
+        tree = _git(self.repo, "rev-parse", "HEAD^{tree}")
+        (self.repo / ".git" / "reviewed-trees").write_text(f"{tree} {sha} 2026-12-25T00:00:00Z\n", encoding="utf-8")
+        old = self.run_cli("promote", sha)
+        self.assertEqual(old.returncode, 1)
+        self.assertIn("no reviewer's report is recorded", old.stderr)
+
+        self.assertEqual(self.run_cli("stamp", "review", sha, "--report", str(report)).returncode, 1)
+        still_open = self.run_cli("promote", sha)
+        self.assertEqual(still_open.returncode, 1)
+        self.assertIn("wave1/F1, wave1/W1", still_open.stderr)
+        self.assertNotEqual(_git(self.bare, "rev-parse", "refs/heads/dev"), sha)
+
+        done = self.run_cli("stamp", "review", sha, "--disposition", "F1=rejected:the total is net",
+                            "--disposition", "W1=rejected:export is going away")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Markdown on top of the reviewed tree is covered by its stamp, and so by its report.
+        docs = self._commit({"NOTES.md": "notes\n"}, "docs")
+        ok = self.run_cli("promote", docs)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("lane: rejected follow-up wave1/W1: export is going away", ok.stdout)
+        self.assertNotIn("wave1/F1", ok.stdout)
+
+        # The next promote does not repeat what an earlier one published, nor does it ask twice.
+        after = self._commit({"NOTES.md": "more notes\n"}, "docs 2")
+        again = self.run_cli("promote", after, "--json")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(json.loads(again.stdout)["rejected_follow_ups"], [])
+
+    def test_promote_takes_the_fix_commit_and_refuses_one_without_the_fix(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = ('project = "demo"\n[review]\nrequired = true\ndispositions = true\n'
+               '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "print(1)"]\n')
+        reviewed = self._commit({".lanefather.toml": cfg, "app.py": "x = 1\n"}, "feat")
+        clean, wave = self.tmp / "clean.md", self.tmp / "wave1.md"
+        clean.write_text("approve: nothing found\n", encoding="utf-8")
+        wave.write_text("F1: wrong total\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("stamp", "review", reviewed, "--report", str(clean)).returncode, 0)
+        self.assertEqual(self.run_cli("stamp", "review", reviewed, "--report", str(wave)).returncode, 1)
+        fix = self._commit({"app.py": "x = 2\n"}, "fix")
+        stamped = self.run_cli("stamp", "review", fix, "--disposition", f"F1=fixed:{fix}")
+        self.assertEqual(stamped.returncode, 0, stamped.stderr)
+
+        # The reviewed commit has a stamp and a clean report, but not the fix.
+        before = self._remote_dev()
+        refused = self.run_cli("promote", reviewed)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn(f"wave1/F1 (fixed:{fix[:10]} is not in {reviewed[:10]})", refused.stderr)
+        self.assertEqual(self._remote_dev(), before)
+
+        ok = self.run_cli("promote", fix)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self._remote_dev(), fix)
+
+    def test_a_fix_on_another_branch_does_not_settle_a_published_finding(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = 'project = "demo"\n[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "print(1)"]\n'
+        reviewed = self._commit({".lanefather.toml": cfg}, "feat")
+        self.assertEqual(self.run_cli("promote", reviewed).returncode, 0)
+        report = self.tmp / "r.md"
+        report.write_text("F1\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("stamp", "review", reviewed, "--report", str(report)).returncode, 1)
+        _git(self.repo, "checkout", "-b", "fix")
+        fix = self._commit({"app.py": "x = 2\n"}, "fix")
+        self.assertEqual(self.run_cli("stamp", "review", fix, "--disposition", f"F1=fixed:{fix}").returncode, 0)
+        _git(self.repo, "checkout", "dev")
+        other = self._commit({"other.py": "1\n"}, "other")
+        refused = self.run_cli("promote", other)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("r/F1", refused.stderr)
+        self.assertEqual(self._remote_dev(), reviewed)
+
+    def test_open_findings_hold_a_promote_without_a_required_review_unless_skipped(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = 'project = "demo"\n[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "print(1)"]\n'
+        reviewed = self._commit({".lanefather.toml": cfg}, "feat")
+        report = self.tmp / "r.md"
+        report.write_text("W2 is open\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("stamp", "review", reviewed, "--report", str(report)).returncode, 1)
+        later = self._commit({"app.py": "x = 2\n"}, "later")
+        refused = self.run_cli("promote", later)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("r/W2", refused.stderr)
+        skipped = self.run_cli("promote", later, "--skip-review", "owner said go")
+        self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+        self.assertIn("review dispositions skipped (owner said go)", skipped.stdout)
+        self.assertIn("r/W2", (self.tmp / "events.jsonl").read_text(encoding="utf-8"))
+
     UI_CONFIG = (
         'project = "demo"\n'
         '[gate]\n'

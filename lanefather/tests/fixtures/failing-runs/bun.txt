@@ -1,0 +1,39 @@
+bun test v1.5.0 (9749a871a)
+
+a.test.mjs:
+AssertionError: 1 == 2
+ generatedMessage: true,
+     actual: 1,
+   expected: 2,
+   operator: "==",
+       diff: "simple",
+       code: "ERR_ASSERTION"
+
+      at run (node:async_hooks:145:48)
+      at <anonymous> (node:test:1543:25)
+      at executeTestNode (node:test:1546:45)
+      at <anonymous> (node:test:1692:20)
+(fail) suite > fails here [293.00ms]
+error: 1 subtest failed
+ failureType: "subtestsFailed",
+       code: "ERR_TEST_FAILURE"
+
+      at makeTestFailure (node:test:895:20)
+      at executeTestNode (node:test:1569:34)
+
+1 | import {test,describe,it} from 'node:test'; import assert from 'node:assert';
+2 | describe('suite',()=>{ it('fails here',()=>assert.equal(1,2)); it('ok',()=>{}) });
+3 | test('parent',async t=>{ await t.test('child',()=>{throw new Error('x')}) }); test('todo one',{todo:true},()=>{throw new Error('t')})
+                                                                 ^
+error: x
+      at <anonymous> (/work/n/a.test.mjs:3:62)
+      at run (node:async_hooks:145:48)
+      at <anonymous> (node:test:1543:25)
+      at executeTestNode (node:test:1546:45)
+      at <anonymous> (node:test:1614:90)
+(fail) parent [0.69ms]
+
+ 1 pass
+ 1 todo
+ 2 fail
+Ran 4 tests across 1 file. [390.00ms]

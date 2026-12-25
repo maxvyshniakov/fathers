@@ -1,7 +1,8 @@
 """Promote and sync.
 
 `promote <sha>` runs the batch gate (if `<sha>`'s tree is not stamped), checks the review stamp when
-`[review] required = true` (unless `--skip-review <reason>` is given) and the UI review stamp when the commit changes
+`[review] required = true` and that every recorded review finding has a disposition (unless `--skip-review <reason>` is
+given), and the UI review stamp when the commit changes
 `[gate] ui_review_paths` (unless `--skip-ui-review <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
 promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps.
@@ -20,7 +21,7 @@ import subprocess
 import sys
 from typing import Any
 
-from . import config, github, hooks, journal, slots, stamp, state
+from . import config, dispositions, github, hooks, journal, slots, stamp, state, verify
 from .errors import LaneError, LaneUsageError
 from .gate import (
     batch_gate,
@@ -264,6 +265,7 @@ class PromoteRun:
     moved_local: list[str] = field(default_factory=lambda: [])
     local_errors: list[str] = field(default_factory=lambda: [])
     steps_run: list[str] = field(default_factory=lambda: [])
+    rejected_follow_ups: list[dict[str, str]] = field(default_factory=lambda: [])
 
 
 def _check_review_stamp(run: PromoteRun) -> None:
@@ -298,6 +300,73 @@ def _check_review_stamp(run: PromoteRun) -> None:
         f"promote refused: {run.sha[:10]} has no review stamp in {cfg.review_stamp_file}; "
         f"run `{cfg.command} stamp review {run.sha[:10]}` after review, or pass `--skip-review <reason>`"
     )
+
+
+def _new_reviews(run: PromoteRun, held: list[dispositions.Review]) -> list[dispositions.Review]:
+    """The reviews among `held`, the promoted commit's, that do not hold yet for every branch it moves."""
+    tips = [tracking(run.cwd, run.remote, branch)[1] for branch in run.branches]
+    if not held or not all(tips):
+        return held
+    published = [dispositions.reviews_of(run.cwd, held, tip) for tip in tips if tip]
+    return [review for review in held if not all(any(review is old for old in there) for there in published)]
+
+
+def _check_dispositions(run: PromoteRun) -> None:
+    """Refuse while a recorded review finding of this commit is open or its fix is missing; print the follow-ups its
+    reviews rejected."""
+    cfg = run.store.project
+    try:
+        recorded = dispositions.read_reviews(run.common)
+    except LaneError as error:
+        problem = str(error)
+    else:
+        held = dispositions.reviews_of(run.cwd, recorded, run.sha)
+        run.rejected_follow_ups = [item for review in _new_reviews(run, held) for item in review.rejected_follow_ups]
+        for item in run.rejected_follow_ups:
+            print(f"lane: rejected follow-up {item['label']}/{item['id']}: {item['reason']}")
+        unsettled = [f"{name} ({why})" if why else name
+                     for review in held for name, why in dispositions.unsatisfied(run.cwd, review, run.sha)]
+        reported = not cfg.review_dispositions or _has_report(run, recorded)
+        if not unsettled and reported:
+            return
+        problem = (f"review findings without a valid disposition: {', '.join(unsettled)}" if unsettled
+                   else f"no reviewer's report is recorded for {run.sha[:10]}")
+        problem += (f"; run `{cfg.command} stamp review {run.sha[:10]} "
+                    + ("--disposition LABEL/ID=..." if unsettled else "--report <file>") + "`")
+    if not run.skip_review:
+        raise LaneError(f"promote refused: {problem}, or pass `--skip-review <reason>`")
+    journal.ledger(
+        f"promote {run.sha[:10]} skipped review dispositions: {run.skip_review}",
+        kind="override",
+        level="warn",
+        subject={"type": "commit", "id": run.sha},
+        details={"command": "promote", "reason": run.skip_review, "flag": "--skip-review", "skipped": problem},
+        store=run.store,
+    )
+    print(f"lane: review dispositions skipped ({run.skip_review}): {problem}")
+
+
+def _has_report(run: PromoteRun, recorded: list[dispositions.Review]) -> bool:
+    """Whether a report covers the reviewed tree this commit is stamped by."""
+    cfg = run.store.project
+    checked = stamp.check_review(
+        run.cwd, run.common, run.sha, stamp_file=cfg.review_stamp_file, md_source=cfg.md_source
+    )
+    return dispositions.has_report(recorded, {checked.tree, checked.matched_tree})
+
+
+def _tree_flakes(run: PromoteRun) -> list[dict[str, Any]]:
+    """The flakes recorded for the promoted tree, also by an earlier run whose stamp this promote used."""
+    cfg = run.store.project
+    checked = stamp.check_tree(run.cwd, run.common, run.sha, stamp_file=cfg.stamp_file, md_source=cfg.md_source)
+    return verify.tree_flakes(run.store, {checked.tree, checked.matched_tree or checked.tree})
+
+
+def _print_flakes(run: PromoteRun) -> list[dict[str, Any]]:
+    flakes = _tree_flakes(run)
+    for entry in flakes:
+        print(verify.flake_line(entry), flush=True)
+    return flakes
 
 
 def _check_ui_review_stamp(run: PromoteRun) -> None:
@@ -435,6 +504,7 @@ def promote_sha(run: PromoteRun) -> int:
 
     # Review stamp gate when [review] required = true.
     _check_review_stamp(run)
+    _check_dispositions(run)
 
     # UI review gate when the commit changes `[gate] ui_review_paths`.
     _check_ui_review_stamp(run)
@@ -519,7 +589,10 @@ def promote(args: Any, store: state.Store) -> int:
     )
     if run.as_json:
         with state.quiet_stdout():
-            rc = promote_sha(run)
+            try:
+                rc = promote_sha(run)
+            finally:
+                flakes = _print_flakes(run)
         print(json.dumps({
             "v": 1,
             "sha": run.sha,
@@ -529,6 +602,12 @@ def promote(args: Any, store: state.Store) -> int:
             "moved_local": run.moved_local,
             "local_errors": run.local_errors,
             "steps_run": run.steps_run,
+            "rejected_follow_ups": run.rejected_follow_ups,
+            "flakes": [{"check": entry["check"], "failed_tests": entry["failed_tests"],
+                        "cause": entry.get("cause")} for entry in flakes],
         }, sort_keys=True))
         return rc
-    return promote_sha(run)
+    try:
+        return promote_sha(run)
+    finally:
+        _print_flakes(run)

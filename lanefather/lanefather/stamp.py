@@ -31,7 +31,7 @@ from typing import Any
 
 from fathers_common.atomic import atomic_write
 
-from . import config
+from . import config, dispositions
 from .errors import LaneError, LaneUsageError
 from .gitops import common_dir, git, resolve
 from .globs import matches_any
@@ -434,6 +434,13 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     except ValueError as error:
         raise LaneUsageError(str(error)) from None
     cwd = os.getcwd()
+    report: Path | None = getattr(args, "report", None)
+    label: str | None = getattr(args, "label", None)
+    given: list[str] = getattr(args, "disposition", None) or []
+    if action != KIND_REVIEW and (report is not None or label is not None or given):
+        raise LaneUsageError("--report, --label and --disposition go with 'stamp review'")
+    if label is not None and report is None:
+        raise LaneUsageError("--label goes with --report")
 
     if action in ("check", "list", "start", KIND_REVIEW, KIND_UI_REVIEW) and token is not None:
         raise LaneUsageError(f"--token does not go with {action}")
@@ -456,6 +463,10 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         if not tree:
             raise LaneUsageError(f"stamp: {rev} names no tree here")
         commit = resolve(cwd, rev) or "-"
+        settled = (
+            dispositions.settle(cwd, common, rev, project, report=report, label=label, dispositions=given)
+            if kind == KIND_REVIEW else []
+        )
         try:
             entry = add(common, tree, commit, token=token, stamp_file=stamp_file)
         except StampStateError as error:
@@ -474,14 +485,20 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
                 "token": entry.token,
                 "ledger": str(ledger_path(common, stamp_file)),
                 "line": line,
+                **({"reviews": [{"label": r.label, "findings": r.findings} for r in settled]} if settled else {}),
             }))
         else:
             print(line)
+            for review in settled:
+                shown = ", ".join(f"{name} {value}" for name, value in review.findings.items())
+                print(f"  {review.label}: {shown or 'no findings'}")
         return 0
 
     if action == "finish":
         if not target:
             raise LaneUsageError("finish requires the snapshot printed by 'stamp start'")
+        if kind == KIND_REVIEW:
+            dispositions.settle(cwd, common, "HEAD", project)
         try:
             ok, reason, entry = finish(cwd, common, target, token=token, stamp_file=stamp_file)
         except StampStateError as error:

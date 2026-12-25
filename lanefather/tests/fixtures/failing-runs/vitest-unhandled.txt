@@ -1,0 +1,25 @@
+⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯
+
+Vitest caught 1 unhandled error during the test run.
+This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.
+
+⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯
+AbortError: The animation was canceled.
+
+This error originated in "src/dialog.test.tsx" test file. It doesn't mean the error was thrown inside the file itself, but while it was running.
+The last test to run before this error was "closes with "Escape"". This means either:
+- the error was thrown while Vitest was running this test, or
+- the error was thrown after the test completed, and this was the most recent test at that point.
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+
+
+ Test Files  266 passed (266)
+      Tests  4152 passed | 2 skipped (4154)
+     Errors  1 error
+   Start at  06:34:48
+   Duration  121.90s (tests 71%, import 22%, environment 4%, transform 3%)
+
+    Isolate  266 workers spawned · ~134ms startup each (spawn + environment, per file)
+             at least ~8.77s faster with isolate: false — reuses workers across files instead of one per file
+
+error: script "test:unit" exited with code 1

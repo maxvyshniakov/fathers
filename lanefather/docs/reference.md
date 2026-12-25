@@ -35,6 +35,7 @@ lanefather sync [--drop-local]
 lanefather perf <sha>
 lanefather shipped <version> --since REF [--head REF]    comment a published version on the issues it fixes
 lanefather stamp record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--token HEX32] [--json] | list [--kind KIND] [--json] | start | finish STATE | abort|complete TOKEN
+lanefather stamp review [REV] [--report FILE [--label NAME]] [--disposition [LABEL/]ID=fixed:SHA|ticket:URL|rejected:REASON]... [--json]
 lanefather list [--all] [--all-projects] [--json]   this repository's lanes
 lanefather show <id> [--state-dir DIR] [--project-dir DIR] [--json]   read-only lane context
 lanefather status [--json]                every registered project's lanes on this machine, read-only
@@ -605,6 +606,65 @@ ui_review_paths = ["apps/web/**", "packages/ui"]
   gate and the review stamp and before anything is pushed (also with `--no-push`): the commit is compared with
   `<remote>/dev`, and with `<remote>/main` too on `--ship`. `--skip-ui-review <reason>` promotes anyway and records
   the reason as an `override` event when there was something to override; `--skip-review` does not cover the screens.
+
+### Review findings and dispositions
+
+A reviewer's report names its findings `F1`, `F2`, ... and its follow-ups `W1`, `W2`, .... Pass the file the
+**reviewer** wrote, not a list retyped from it (capability `review.dispositions`, fathers#316):
+
+```sh
+lanefather stamp review 1a2b3c4 --report wave1.md      # records the IDs; refused while one is open
+lanefather stamp review 5d6e7f8 \
+  --disposition F1=fixed:5d6e7f8 \
+  --disposition W1=ticket:https://github.com/acme/app/issues/7 \
+  --disposition "W2=rejected:the export is going away"
+```
+
+- **IDs**: every `F<n>` and `W<n>` in the text counts, wherever it stands, and a range such as `F1-F4` counts whole. An
+  ID that is no finding of this review is closed with `rejected:`. A report without IDs has no findings; an empty or
+  unreadable file is refused.
+- **Labels** keep the `F1` of two reviews apart: the report's file name without its extension, or `--label`. Outside the
+  command that passes the report, `ID` alone means the one open finding of that name and `LABEL/ID` a certain one.
+  Another report may not take a label that still has open findings.
+- **Dispositions**: `fixed:<sha>` is a commit (7 or more hex digits, not a ref) that the stamped commit contains, and is
+  checked again at each later `stamp review` and `promote`. `ticket:<url>` is
+  `https://github.com/<owner>/<repo>/issues/<n>` in this repository (`[tickets] repo`, else `origin`) or in one
+  `[review] ticket_repos` names; nothing asks GitHub whether it exists. `rejected:<reason>` needs a reason. A later
+  disposition replaces an earlier one.
+- **The record** is `<git common dir>/review-findings.json`, shared by every worktree. The IDs and the valid
+  dispositions are written before the command refuses, so a later command cannot leave one out. A review holds for
+  every commit that contains a commit it was recorded for, and for the same tree under another commit. After a rebase
+  that changes the tree, pass the report again: its dispositions are kept, and each `fixed:` must be in the new history.
+  Reviews with an open ID are kept; of the others, the latest 50. A file that cannot be read refuses the stamp.
+- **Promote**: `lanefather promote <sha>` refuses while a review that holds for `<sha>` has an open ID or a `fixed:`
+  commit that `<sha>` does not contain, also without `[review] required`, and prints each `W*` rejected since the
+  branches it moves (`rejected_follow_ups` in `--json`). `--skip-review <reason>` promotes anyway and records the reason
+  with what it skipped. The pre-push hook does not look at review findings.
+- **Configuration**:
+  ```toml
+  [review]
+  required = true
+  dispositions = true              # stamp review and promote ask for a report on the reviewed tree
+  ticket_repos = ["acme/ui-kit"]   # further repositories a ticket: may name
+  ```
+  A report covers the tree it was passed for and, once stamped, the commit a `fixed:<sha>` of it names: that one needs
+  no report of its own, and a later commit does. `dispositions` needs `required`. Unset, `stamp review` without
+  `--report` works as it did. An engine without the capability refuses the two keys as unknown.
+
+### Verify history and flakes
+
+Each check of a `lanefather verify` or batch-gate run is a line in `<state>/verify-history.jsonl`: `{v: 1, ts, tree,
+check, status, seconds, failed_tests, flake, cause?}`.
+
+- `failed_tests` of a red check are the ones its report row gives, or else those its log names: the failure sections of
+  Vitest, unittest, pytest, `node:test` (spec and TAP) and `bun test` are read, up to 50 names. A failure of another kind
+  (a type error, a build) has none. The built-in runner writes them to `report.json` too, with `timed_out`.
+- `flake: true` marks a check that passed on a clean tree where its last result was red; the row carries the
+  `failed_tests` of the red runs since the check last passed there. A cancelled, skipped, blocked or unrun check has no
+  result: it neither makes a flake nor hides one.
+- `cause: "infra"` marks a red run that timed out, and a flake whose red runs all did.
+- `verify` and `promote` print `lane: flake: <check> failed, then passed on the same tree <tree>: <tests>` at their end;
+  `promote` reads the history, so it also names a flake of an earlier run whose stamp it used. Nothing files a ticket.
 
 ### Recorded promote runs
 

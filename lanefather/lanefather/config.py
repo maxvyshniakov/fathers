@@ -87,6 +87,8 @@ class Config:
     slot_env: str = "LANEFATHER_SLOT"
     min_slots: tuple[tuple[str, int], ...] = ()
     review_required: bool = False
+    review_dispositions: bool = False
+    review_ticket_repos: tuple[str, ...] = ()
     slot_priority: tuple[tuple[str, str], ...] = ()
     stamp_tool: str = "builtin"
     stamp_file: str = "verified-trees"
@@ -254,7 +256,7 @@ TABLE_KEYS = {
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "tickets": ("integrated_label", "land_comment", "fixes_trailer", "release_comment", "preview", "repo", "umbrella"),
     "slots": ("priority",),
-    "review": ("required", "blocks", "panel", "panel_required", "classes", "start"),
+    "review": ("required", "dispositions", "ticket_repos", "blocks", "panel", "panel_required", "classes", "start"),
 }
 
 
@@ -470,7 +472,8 @@ def _promoted(table: dict[str, Any], default: tuple[str, ...]) -> tuple[str, ...
 
 
 _UMBRELLA_OWNER = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}"
-_UMBRELLA_REPO = r"(?!\.\.?/|\.\.?#)[A-Za-z0-9_.-]{1,100}"
+_REPO_NAME = r"[A-Za-z0-9_.-]{1,100}"
+_UMBRELLA_REPO = rf"(?!\.\.?/|\.\.?#){_REPO_NAME}"
 _UMBRELLA_FOREIGN = re.compile(rf"^({_UMBRELLA_OWNER})/({_UMBRELLA_REPO})#([1-9]\d*)$")
 _UMBRELLA_URL = re.compile(rf"^https://github\.com/({_UMBRELLA_OWNER})/({_UMBRELLA_REPO})/issues/([1-9]\d*)/?$")
 _UMBRELLA_LOCAL = re.compile(r"^#?([1-9]\d*)$")
@@ -557,6 +560,15 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     review_required = review.get("required", default.review_required)
     if type(review_required) is not bool:
         raise LaneError(f"{CONFIG_NAME}: [review] required must be a boolean")
+    review_dispositions = review.get("dispositions", default.review_dispositions)
+    if type(review_dispositions) is not bool:
+        raise LaneError(f"{CONFIG_NAME}: [review] dispositions must be a boolean")
+    if review_dispositions and not review_required:
+        raise LaneError(f"{CONFIG_NAME}: [review] dispositions = true needs required = true")
+    review_ticket_repos = _strings(review, "ticket_repos", default.review_ticket_repos)
+    for repo in review_ticket_repos:
+        if not re.fullmatch(rf"{_UMBRELLA_OWNER}/(?!\.\.?$){_REPO_NAME}", repo):
+            raise LaneError(f"{CONFIG_NAME}: [review] ticket_repos takes owner/name entries, not {repo!r}")
     verify_explicit = "verify" in checks
     has_declarative = any(key in checks for key in DECLARATIVE_ONLY_KEYS)
     if verify_explicit and has_declarative:
@@ -609,6 +621,8 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         slot_env=_string(checks, "slot_env", default.slot_env),
         min_slots=min_slots,
         review_required=review_required,
+        review_dispositions=review_dispositions,
+        review_ticket_repos=review_ticket_repos,
         slot_priority=_slot_priority(slot_table),
         stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
         stamp_file=stamp_files["stamp_file"],
