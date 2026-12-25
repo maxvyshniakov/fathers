@@ -189,7 +189,7 @@ stops it with argv run without a shell, with a timeout (`STOP_TIMEOUT`, 120 s, p
 | `tailscale-serve` | `PROTO:PORT[/PATH]` (`https:6475`, `https:443/docs`, `tcp:5432`) | `tailscale serve status --json` has that route | `tailscale serve --PROTO=PORT [--set-path=PATH] off --yes`: that route only |
 | `safari-tp` | its main process's pid | that pid runs with its recorded start time | `osascript`: `tell application id "com.apple.SafariTechnologyPreview" to quit`, only while it is the only instance |
 | `command` | a name | `--alive` exits 0 (1: gone; anything else: unknown) | `--stop` |
-| `worktree` | the linked worktree's real path (`resource` also records `repo`, its main checkout, `common`, its repository's common git dir, and `branch`) | the path exists and that repository's `git -c core.quotePath=false worktree list --porcelain -z` lists it (another repository at that path: gone) | `git worktree remove PATH` (never `rm -rf`; `--force` only when an `--override` lifted a dirty tree or a lock), then `git update-ref -d refs/heads/BRANCH SHA` for the tip that was checked unless `--keep-branch` is given; refused while a guard keeps it |
+| `worktree` | the linked worktree's real path (`resource` also records `repo`, its main checkout, `common`, its repository's common git dir, and `branch`) | the path exists and that repository's `git -c core.quotePath=false worktree list --porcelain -z` lists it (another repository at that path: gone) | `git worktree remove PATH` (never `rm -rf`; `--force` only when an `--override` lifted a dirty tree or a lock), then `git update-ref --no-deref -d refs/heads/BRANCH SHA` for the tip that was checked unless `--keep-branch` is given; refused while a guard keeps it |
 | `dir` | a folder's real path; only a lane owner owns one (`own-resource --owner lane:... --kind dir`) | the folder exists and is no symbolic link | `rm -rf -- PATH`; refused while a guard keeps it |
 
 After the stop the resource must be seen gone within the grace (at least 5 s); otherwise, or when a stop command
@@ -443,7 +443,8 @@ other goes through the same guarded removal as an owned one's stop (`worktrees.p
 for 24 hours of quiet (its folder, HEAD, index and HEAD log unchanged), and a `resource.stopped` event whose subject
 has no `entry` follows. An `integrate/*` worktree goes the same way with only its checked-out-branch guard lifted:
 after 7 days of quiet instead of 24 hours, not while Lanefather's landing lock (`landing.lock` in the git common
-dir, under 2 hours old) is held, and its branch always stays (fathers#312). These, agent-browser's leftover
+dir, under 2 hours old) is held or cannot be asked, read again at the removal, and its branch always stays
+(fathers#312). These, agent-browser's leftover
 sessions, merged orphan branches and empty T3 Code thread folders (both below) are the things spawnfather deletes
 that no entry owns (owner-approved). The rest are reported in `unowned_resources` (`kind: "worktree"`, `repo`, `branch`,
 `age`, `size` in bytes, measured when first reported, and `why`; `status --json` shows them too), once each in
@@ -456,7 +457,7 @@ or linked, has it checked out, and no rebase or bisect in one will return to it;
 its tip is a strict ancestor of `origin/dev`, `origin/main` or `origin/master` as last fetched (a branch at the
 base's tip may be new and empty; a squash or a rebase is not proof, since nothing else holds those commits; a
 repository without those refs loses no branch); and it has not moved for 24 hours (its reflog, else its ref file).
-The worktrees are read again right before, and the deletion is `git update-ref -d refs/heads/BRANCH SHA` with the
+The worktrees are read again right before, and the deletion is `git update-ref --no-deref -d refs/heads/BRANCH SHA` with the
 tip that was checked, so a branch that got a commit meanwhile stays. `branches: [{repo, branch, sha, base, result:
 deleted | would-delete | kept, why}]` lists only those that qualified, and a `resource.stopped` event (`kind:
 "branch"`, subject id `branch:REPO:BRANCH`, `resource: {kind, id, repo, common, sha, base}`) follows each deletion.

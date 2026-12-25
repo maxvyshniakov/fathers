@@ -46,8 +46,8 @@ event names the reason and what it lifted:
   registered lane's worktree is an owned entry, which the sweep leaves alone.
 
 Its branch goes after it only when its tip, as checked, is merged the same way and no other worktree has it, and
-only that tip: `git update-ref -d refs/heads/BRANCH SHA` fails when the branch moved meanwhile, and the worktree is
-then removed with a warning.
+only that tip: `git update-ref --no-deref -d refs/heads/BRANCH SHA` fails when the branch moved meanwhile, and the
+worktree is then removed with a warning.
 
 The sweep also deletes a branch no worktree has (`orphan_branches`, `delete_branch`): only one whose tip is a strict
 ancestor of an origin base, by the same compare-and-swap; and a T3 Code thread folder left empty
@@ -641,6 +641,12 @@ def plan(resource: Mapping[str, Any], idle: float | None = None, now: float | No
                   lanes, exclude, evidence, t3_root_dir=t3_root_dir)
     if why:
         raise Refused(f"kept: {why}")
+    # The sweep's own collection of an integration worktree (`idle` set) asks Lanefather's landing lock here, at
+    # the removal, not only at its first look; a requester's `reap --worktree --allow-integration` may hold it.
+    if idle is not None and evidence.allow_integration and str(item.get("branch") or "").startswith("integrate/"):
+        held = landing_lock(common_dir(repo), now)
+        if held:
+            raise Refused(f"kept: {held}")
     steps: list[list[str]] = []
     locked = item.get("locked")
     if locked and dead_agent_lock(str(locked)):
@@ -654,15 +660,21 @@ def plan(resource: Mapping[str, Any], idle: float | None = None, now: float | No
     if not evidence.keep_branch:
         tip = branch_tip(repo, item.get("branch"), items, path, evidence.bases)
         if tip:
-            steps.append(["git", "-C", repo, "update-ref", "-d", f"refs/heads/{tip[0]}", tip[1]])
+            steps.append(["git", "-C", repo, "update-ref", "--no-deref", "-d", f"refs/heads/{tip[0]}", tip[1]])
     return steps
+
+
+def deletes_branch(steps: Sequence[Sequence[str]]) -> bool:
+    """Whether a plan's steps delete the worktree's branch (a dead lock's unlock is a step too)."""
+    return any("update-ref" in step for step in steps)
 
 
 def landing_lock(common: str | None, now: float | None = None) -> str | None:
     """What Lanefather's landing lock says while a landing may be moving refs: `<git common dir>/landing.lock`,
-    written less than LANDING_LOCK_TTL ago (Lanefather itself takes an older one over)."""
+    written less than LANDING_LOCK_TTL ago (Lanefather itself takes an older one over). A common dir that cannot be
+    told keeps the worktree: the lock cannot be asked."""
     if not common:
-        return None
+        return "its repository's git common dir cannot be read, so neither can Lanefather's landing lock"
     try:
         taken = os.lstat(os.path.join(common, "landing.lock")).st_mtime
     except FileNotFoundError:
@@ -767,9 +779,12 @@ def orphan_branches(repo: str, common: str, idle: float, now: float | None = Non
 
 def delete_branch(repo: str, common: str, branch: str, sha: str) -> tuple[list[str], str | None]:
     """Delete an orphan branch at the tip `orphan_branches` checked: (the command, why it stays or None). The
-    worktrees and operations are read again right before, and `git update-ref -d refs/heads/BRANCH SHA` compares
-    and swaps, so a commit made on the branch meanwhile keeps it."""
-    argv = ["git", "-C", repo, "update-ref", "-d", f"refs/heads/{branch}", sha]
+    worktrees and operations are read again right before, and `git update-ref --no-deref -d refs/heads/BRANCH SHA`
+    compares and swaps, so a commit made on the branch meanwhile keeps it; `--no-deref` so that a symbolic ref's
+    target is never what goes. A protected branch is refused here too, whoever asks."""
+    argv = ["git", "-C", repo, "update-ref", "--no-deref", "-d", f"refs/heads/{branch}", sha]
+    if branch in PROTECTED or branch.startswith("integrate/"):
+        return argv, "a protected branch"
     items = listing(repo)
     busy = operating(common)
     if items is None or busy is None:
@@ -783,24 +798,32 @@ def delete_branch(repo: str, common: str, branch: str, sha: str) -> tuple[list[s
 def remove_empty_dir(path: str, dry_run: bool = False) -> bool:
     """Remove a folder that holds nothing, or nothing but Finder's `.DS_Store` (a regular file, unlinked first):
     True when it went (a dry run: when it would). Only `os.rmdir`, never a recursive removal, so a folder that
-    holds, or just got, anything else stays as it is."""
-    if os.path.islink(path):
+    holds, or just got, anything else stays as it is. A symbolic link is never followed, with a trailing slash or
+    swapped in meanwhile: the folder is opened once without following one, and read and emptied through that."""
+    cleaned = path.rstrip("/")
+    if not cleaned:
         return False
-    litter: list[str] = []
     try:
-        with os.scandir(path) as entries:
+        dfd = os.open(cleaned, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        litter: list[str] = []
+        with os.scandir(dfd) as entries:
             for entry in entries:
                 if entry.name not in LITTER or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                     return False
-                litter.append(entry.path)
+                litter.append(entry.name)
+        if dry_run:
+            return True
+        for name in litter:
+            os.unlink(name, dir_fd=dfd)
     except OSError:
         return False
-    if dry_run:
-        return True
+    finally:
+        os.close(dfd)
     try:
-        for name in litter:
-            os.unlink(name)
-        os.rmdir(path)
+        os.rmdir(cleaned)
     except OSError:
         return False
     return True

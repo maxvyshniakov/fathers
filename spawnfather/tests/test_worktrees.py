@@ -1192,11 +1192,13 @@ class SweepTests(WorktreeCase):
             parsed_unset = plistlib.loads(sweep.plist(["spawnfather", "sweep"], 3600, self.tmp).encode())
             self.assertNotIn("T3_HOME", parsed_unset["EnvironmentVariables"])
 
-    def test_allow_integration_flag_works_only_for_reap_worktree_and_sweep_spares_integrate(self) -> None:
+    def test_allow_integration_flag_works_only_for_reap_worktree_and_sweep_spares_integrate_idle_under_7_days(
+            self) -> None:
         integ = self.worktree("integrate-old", "integrate/old-wave")
-        self.make_idle(integ)
+        self.make_idle(integ)  # 2 days
 
-        # 1. Sweep NEVER removes an integrate/* worktree, even when clean, merged, and idle.
+        # 1. Sweep keeps an integrate/* worktree idle for under 7 days (2 days here, past the 24 h a plain
+        # worktree needs), even when clean and merged; one idle for a week goes (test_sweep_gaps.py).
         report = self.run_sweep(dry_run=False)
         self.assertEqual([], [r for r in report["worktrees"]["removed"] if r["id"] == str(integ)])
         self.assertTrue(integ.is_dir())

@@ -38,7 +38,7 @@ a running instance, a person's or another suite's, never makes their quit refuse
   of `worktrees.plan` (read again right before) and was idle for a day (fathers#112; an `integrate/*` one for 7
   days, its branch kept, fathers#312); an agent-browser session's files whose daemon and starting pid are gone and
   that did not change for a day, checked again right before each removal (fathers#115); a local branch no worktree
-  has whose tip is a strict ancestor of an origin base, by `git update-ref -d` on that tip
+  has whose tip is a strict ancestor of an origin base, by `git update-ref --no-deref -d` on that tip
   (`worktrees.orphan_branches`); and an empty T3 Code thread folder, by `rmdir` (`worktrees.remove_empty_dir`). Any
   other deletion surface, a recursive removal, or a branch deleted on weaker proof than ancestry is a review
   finding.

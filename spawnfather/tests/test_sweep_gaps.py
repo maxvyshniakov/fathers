@@ -13,7 +13,7 @@ from unittest import mock
 from support import eventcheck
 from test_worktrees import DAY, GIT_ENV, WorktreeCase
 
-from spawnfather import sweep, worktrees
+from spawnfather import resources, sweep, worktrees
 
 HOUR = 3600.0
 
@@ -175,6 +175,25 @@ class ThreadDirTests(SweepCase):
         self.assertEqual("mine", (thread / "late.txt").read_text())
 
 
+    def test_a_symbolic_link_with_a_trailing_slash_is_not_followed(self):
+        target = self.tmp / "target"
+        target.mkdir()
+        (target / ".DS_Store").write_bytes(b"\0")
+        link = self.t3 / "proj" / "t3-link"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        for dry_run in (True, False):
+            self.assertFalse(worktrees.remove_empty_dir(f"{link}/", dry_run=dry_run))
+            self.assertFalse(worktrees.remove_empty_dir(str(link), dry_run=dry_run))
+        self.assertTrue((target / ".DS_Store").is_file())
+        self.assertTrue(link.is_symlink())
+        real = self.thread("t3-real")
+        (real / ".DS_Store").write_bytes(b"\0")
+        self.assertTrue(worktrees.remove_empty_dir(f"{real}/"), "a real folder goes, trailing slash or not")
+        self.assertFalse(real.exists())
+        self.assertFalse(worktrees.remove_empty_dir("/"))
+
+
 class OrphanBranchTests(SweepCase):
     def orphans(self, later: float = 2 * DAY) -> list[str]:
         found = worktrees.orphan_branches(str(self.repo), worktrees.common_dir(str(self.repo)) or "", DAY,
@@ -202,7 +221,7 @@ class OrphanBranchTests(SweepCase):
                           "label": "feat/done"}, event["subject"])
         self.assertEqual("stopped", event["details"]["result"])
         self.assertEqual(sha, event["details"]["resource"]["sha"])
-        self.assertIn(f"update-ref -d refs/heads/feat/done {sha}", event["details"]["steps"][0])
+        self.assertIn(f"update-ref --no-deref -d refs/heads/feat/done {sha}", event["details"]["steps"][0])
         for line in (self.state / "events.jsonl").read_text().splitlines():
             self.assertEqual([], eventcheck.validate_line(line, strict=True), line)
         self.assertEqual([], self.run_sweep(later=2 * DAY)["worktrees"]["branches"])
@@ -306,9 +325,28 @@ class OrphanBranchTests(SweepCase):
         self.git(self.repo, "switch", "-q", "main")
         common = worktrees.common_dir(str(self.repo)) or ""
         argv, why = worktrees.delete_branch(str(self.repo), common, "feat/cas", sha)  # the tip an earlier look saw
-        self.assertEqual(["update-ref", "-d", "refs/heads/feat/cas", sha], argv[3:])
+        self.assertEqual(["update-ref", "--no-deref", "-d", "refs/heads/feat/cas", sha], argv[3:])
         self.assertIn("it moved meanwhile", why or "")
         self.assertEqual(newer, self.git(self.repo, "rev-parse", "refs/heads/feat/cas").strip())
+
+
+    def test_the_deletion_never_follows_a_symbolic_ref_or_takes_a_protected_branch(self):
+        self.git(self.repo, "switch", "-q", "--detach")  # so that no worktree has main
+        sha = self.git(self.repo, "rev-parse", "refs/heads/main").strip()
+        self.git(self.repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+        common = worktrees.common_dir(str(self.repo)) or ""
+        worktrees.delete_branch(str(self.repo), common, "alias", sha)
+        self.assertEqual(sha, self.git(self.repo, "rev-parse", "--verify", "refs/heads/main").strip())
+        self.git(self.repo, "branch", "integrate/batch", sha)
+        for name in ("main", "integrate/batch"):
+            _, why = worktrees.delete_branch(str(self.repo), common, name, sha)
+            self.assertEqual("a protected branch", why)
+            self.assertEqual(sha, self.git(self.repo, "rev-parse", "--verify", f"refs/heads/{name}").strip())
+
+    def test_a_worktrees_branch_is_deleted_without_following_a_symbolic_ref(self):
+        path = self.worktree("wt", "feat/x")
+        steps = worktrees.plan({"kind": "worktree", "id": str(path), "repo": str(self.repo)})
+        self.assertEqual(["update-ref", "--no-deref", "-d", "refs/heads/feat/x"], steps[-1][3:7])
 
 
 class IntegrationWorktreeTests(SweepCase):
@@ -394,3 +432,64 @@ class IntegrationWorktreeTests(SweepCase):
         report = self.run_sweep()
         self.assertEqual([], report["worktrees"]["removed"])
         self.assertIn("it has dev checked out", self.why(report, path.resolve()))
+
+    def test_one_stays_when_its_git_common_dir_cannot_be_read(self):
+        path = self.integration()
+        self.idle_for(path, 8 * DAY)
+        self.assertEqual("its repository's git common dir cannot be read, so neither can Lanefather's landing lock",
+                         worktrees.landing_lock(None))
+        with mock.patch.object(worktrees, "common_dir", return_value=None):
+            for dry_run in (True, False):
+                report = self.run_sweep(dry_run=dry_run)
+                self.assertEqual([], report["worktrees"]["removed"])
+                self.assertIn("git common dir cannot be read", self.why(report, path))
+        self.assertTrue(path.is_dir())
+
+    def test_a_landing_lock_taken_after_the_first_look_keeps_it(self):
+        path = self.integration()
+        self.idle_for(path, 8 * DAY)
+        lock = Path(worktrees.common_dir(str(self.repo)) or "") / "landing.lock"
+        real = worktrees.size
+
+        def size_then_lock(given: str) -> Any:
+            found = real(given)  # the slow step: a landing starts while du runs
+            lock.write_text("token 0\nholder lanefather promote\n")
+            return found
+
+        with mock.patch.object(worktrees, "size", size_then_lock):
+            report = self.run_sweep()
+        self.assertEqual([], report["worktrees"]["removed"])
+        self.assertIn("Lanefather's landing lock is held", self.why(report, path))
+        self.assertTrue(path.is_dir())
+
+    def test_plan_asks_the_landing_lock_for_the_sweep_only(self):
+        path = self.integration()
+        self.idle_for(path, 8 * DAY)
+        resource = {"kind": "worktree", "id": str(path), "repo": str(self.repo)}
+        lock = Path(worktrees.common_dir(str(self.repo)) or "") / "landing.lock"
+        lock.write_text("token 0\nholder lanefather promote\n")
+        evidence = worktrees.Evidence(keep_branch=True, allow_integration=True)
+        with self.assertRaisesRegex(resources.Refused, "landing lock is held"):
+            worktrees.plan(resource, idle=7 * DAY, evidence=evidence)
+        # `reap --worktree --allow-integration` comes from the one that holds the lock: it is not asked.
+        self.assertEqual(1, len(worktrees.plan(resource, evidence=evidence)))
+
+    def test_a_dead_agents_lock_is_not_reported_as_a_branch_deletion(self):
+        path = self.integration()
+        self.git(self.repo, "worktree", "lock", "--reason", "claude agent test (pid 999999)", str(path))
+        self.idle_for(path, 8 * DAY)
+        for dry_run in (True, False):
+            (row,) = self.run_sweep(dry_run=dry_run)["worktrees"]["removed"]
+            self.assertIsNone(row["delete_branch"])
+        self.assertFalse(path.exists())
+        self.assertIn("integrate/batch", self.branches())
+        plain = self.worktree("plain", "feat/plain")
+        self.git(self.repo, "worktree", "lock", "--reason", "claude agent test (pid 999999)", str(plain))
+        self.make_idle(plain)
+        (row,) = self.run_sweep(dry_run=True)["worktrees"]["removed"]
+        self.assertEqual("feat/plain", row["delete_branch"])
+        os.environ["T3_WORKTREES_DIR"] = ""
+        os.environ["SPAWNFATHER_REPOS"] = ""
+        (row,) = sweep.gc_worktrees(self.store, dry_run=True, repos=[str(self.repo)], t3_root_dir=str(self.tmp),
+                                    idle=0)["removed"]
+        self.assertEqual((str(plain), "feat/plain"), (row["id"], row["delete_branch"]))

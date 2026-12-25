@@ -387,18 +387,23 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | No
                 why = _worktrees.refusal(item, main, table, cwds, items, idle=idle, now=now, lanes=lanes,
                                          evidence=evidence)
             steps: list[list[str]] = []
+            measured: int | None = None
             if why is None:
+                # du is slow: it runs before the plan, so that nothing stands between the plan's fresh read of
+                # every guard (a landing lock taken meanwhile among them) and the removal.
+                measured = _worktrees.size(path)
                 try:
                     steps = _worktrees.plan(resource, idle=idle, now=now, lanes=lanes, evidence=evidence)
                 except _resources.Refused as refused:
                     why = str(refused).removeprefix("kept: ")
             if why is not None:
                 found["kept"].append({**resource, "name": branch, "age": max(0.0, now - _worktrees.activity(path)),
-                                      "size": sizes[key] if key in sizes else _worktrees.size(path), "key": key,
+                                      "size": sizes[key] if key in sizes
+                                      else measured if measured is not None else _worktrees.size(path), "key": key,
                                       "why": f"an unowned worktree, kept: {why}"})
                 continue
-            removed: dict[str, Any] = {**resource, "size": _worktrees.size(path),
-                                       "delete_branch": branch if len(steps) > 1 else None,
+            removed: dict[str, Any] = {**resource, "size": measured,
+                                       "delete_branch": branch if _worktrees.deletes_branch(steps) else None,
                                        "result": "would-remove" if dry_run else "removed"}
             if not dry_run:
                 outcome = _resources.stop(resource, grace, _resources.Snapshot(None).bound(resource), commands=steps)
@@ -646,7 +651,7 @@ def gc_worktrees(store: Store, *, dry_run: bool = False, repos: Sequence[str] | 
             continue
         removed: dict[str, Any] = {
             **resource, "size": _worktrees.size(path),
-            "delete_branch": branch if len(steps) > 1 else None,
+            "delete_branch": branch if _worktrees.deletes_branch(steps) else None,
             "result": "would-remove" if dry_run else "removed",
         }
         if not dry_run:

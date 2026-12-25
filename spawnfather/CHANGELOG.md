@@ -27,7 +27,7 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
   `origin/main` or `origin/master` as fetched and it has not moved for 24 hours (`worktrees.branches` in the report,
   a `resource.stopped` event with `kind: "branch"`). Never `dev`, `main`, `master`, an `integrate/*` branch, a branch
   that origin still has, one a rebase or bisect will return to, or one merged only by a squash or a rebase; the
-  deletion is `git update-ref -d refs/heads/BRANCH SHA`, so a branch that moved meanwhile stays.
+  deletion is `git update-ref --no-deref -d refs/heads/BRANCH SHA`, so a branch that moved meanwhile stays.
 - `spawnfather sweep` and `spawnfather gc` remove a T3 Code thread folder (`<T3 root>/<project>/t3-<id>/`) once it is
   empty: right after its last worktree went, and any that held nothing but at most a `.DS_Store` for an hour
   (`worktrees.thread_dirs` in the sweep's report, `thread_dirs` in gc's). Only `rmdir`: a folder holding anything else
