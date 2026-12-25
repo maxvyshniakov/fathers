@@ -18,8 +18,20 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
   `t3-<id>/` sibling unit safety and respecting active Lanefather lanes whenever present.
 - `spawnfather reap --worktree` now accepts `--allow-integration` (advertised as `"allow-integration"` under
   `lifetimes.reap` in `capabilities --json`), lifting only the checked-out `integrate/*` integrity guard for an
-  explicit `--worktree` reap while keeping the `integrate/*` branch ref intact (fathers#312). `spawnfather sweep`
-  never uses `--allow-integration`, and `--allow-integration` is refused with any selector other than `--worktree`.
+  explicit `--worktree` reap while keeping the `integrate/*` branch ref intact (fathers#312).
+  `--allow-integration` is refused with any selector other than `--worktree`.
+- `spawnfather sweep` collects an unowned `integrate/*` worktree again: clean, merged, quiet for 7 days and with
+  Lanefather's landing lock free, through the same guarded removal, always leaving the `integrate/*` branch in place
+  (fathers#312).
+- `spawnfather sweep` deletes a local branch that no worktree has once its tip is a strict ancestor of `origin/dev`,
+  `origin/main` or `origin/master` as fetched and it has not moved for 24 hours (`worktrees.branches` in the report,
+  a `resource.stopped` event with `kind: "branch"`). Never `dev`, `main`, `master`, an `integrate/*` branch, a branch
+  that origin still has, one a rebase or bisect will return to, or one merged only by a squash or a rebase; the
+  deletion is `git update-ref -d refs/heads/BRANCH SHA`, so a branch that moved meanwhile stays.
+- `spawnfather sweep` and `spawnfather gc` remove a T3 Code thread folder (`<T3 root>/<project>/t3-<id>/`) once it is
+  empty: right after its last worktree went, and any that held nothing but at most a `.DS_Store` for an hour
+  (`worktrees.thread_dirs` in the sweep's report, `thread_dirs` in gc's). Only `rmdir`: a folder holding anything else
+  stays.
 - `list --json` and `status --json` rows now include `started` (leader UTC epoch seconds, or `null` for `starting` /
   `resource` entries), `group` (whether the entry owns its process group), and `daemons` (`[{"pid", "started"}]` for
   verified detached `agent-browser` daemons, including `.pid`-backed daemons discovered in memory via cached session

@@ -55,9 +55,11 @@
    "unowned_resources": [],
    "v": 1,
    "worktrees": {
+    "branches": [],
     "notes": [],
     "pruned": [],
-    "removed": []
+    "removed": [],
+    "thread_dirs": []
    }
   },
   "sweep": "dry"
@@ -118,9 +120,11 @@
    "unowned_resources": [],
    "v": 1,
    "worktrees": {
+    "branches": [],
     "notes": [],
     "pruned": [],
-    "removed": []
+    "removed": [],
+    "thread_dirs": []
    }
   },
   "sweep": "done",

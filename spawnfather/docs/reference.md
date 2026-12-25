@@ -52,7 +52,7 @@ characters. An event follows the change it describes; one that cannot be written
 | `entry.reaped` | entry | `reason`, `result`, `how`, `signals` (`TERM`, `KILL`), `pids` |
 | `entry.reap_failed` (error) | entry | processes outlived SIGKILL; the entry keeps running; `left` |
 | `resource.owned` | resource | `own --kind` or `own-resource`; `resource`, `argv`, `cwd`, `ttl`, `keep`; a lane owner's also `owner` (`lane:<project>/<id>`) and `no_ttl` |
-| `resource.stopped` | resource | its stop ran and it is gone (or was gone already); `reason`, `result`, `resource`, `steps`; a lane owner's `owner`; `override: {reason, lifted}` when an override lifted a guard; `stopped` when --stop-inside stopped processes first; also the sweep's and `reap --worktree`'s removal of an unowned worktree (no `entry` in the subject) |
+| `resource.stopped` | resource | its stop ran and it is gone (or was gone already); `reason`, `result`, `resource`, `steps`; a lane owner's `owner`; `override: {reason, lifted}` when an override lifted a guard; `stopped` when --stop-inside stopped processes first; also the sweep's and `reap --worktree`'s removal of an unowned worktree, and the sweep's deletion of a merged orphan branch (`kind: "branch"`) (no `entry` in the subject) |
 | `resource.stop_failed` (error) | resource | a stop command failed or timed out, or it still runs; the entry keeps running; `error`, `steps` |
 | `unowned.reported` (warn) | process or resource | a sweep listed it for the first time; a process: `cmd`, `cwd`, `root`, `why`, `start`, `age`, and `session` when its environment names a Claude Code session (Sweep, A gone session's leftovers); a resource: `kind`, `id`, `name`, `why` |
 | `unowned.reaped` | process | `reap --pid --force`, `reap --pid --started --cmd`, or the sweep stopping a gone session's leftover (actor via `sweep`); `cmd`, `start`, `result`, `pids`, `reason`; by identity also `started` (epoch seconds); from the sweep also `session`, `cwd`, `left` (error level when the stop failed) |
@@ -203,7 +203,7 @@ it too); it reads everything again right before (the git listing, the repository
 table, the working directories) and runs only when every guard passes (`spawnfather/worktrees.py`). Integrity
 guards, which nothing lifts: listed by the recorded repository, not the main worktree, not a symbolic link as git
 lists it, spawnfather not running inside it, not dev, main or master checked out (nor integrate/* unless
-`reap --worktree --allow-integration` is passed, fathers#312), no Git repository or
+`reap --worktree --allow-integration` is passed or the sweep collects one quiet for 7 days, fathers#312), no Git repository or
 other worktree inside, no submodule in its index (`git worktree remove` refuses one, and forcing it would lose its
 checkout), and every process's working directory readable (none of this user's still running whose working directory
 cannot be read). Work guards, where the requester's evidence counts: not locked (a `claude agent ... (pid N)` lock
@@ -242,7 +242,7 @@ above one), and that run below no live agent session (pid, start time and comman
 `unowned.reaped` with `working inside PATH`); a dry run lists them as `stops`. `reap --worktree PATH` is a
 requester's one-shot removal of a worktree no entry owns (one an entry owns is refused, 3), through the same guards;
 `--allow-integration` (advertised as `allow-integration` in `lifetimes.reap`, accepted only with `--worktree`, exit 2
-on other selectors, never used by `sweep`) lifts only the checked-out `integrate/*` guard while always preserving the
+on other selectors; the sweep uses the same for an `integrate/*` worktree quiet for 7 days) lifts only the checked-out `integrate/*` guard while always preserving the
 `integrate/*` branch ref.
 `hand --owner lane:... [--kind KIND] --to lane:...` moves a lane's entries to another lane (a fix lane taking its
 parent's worktree). `capabilities --json` names the contract: `lifetimes: {v: 1, owners: ["lane"], kinds:
@@ -441,11 +441,32 @@ left to its owner: the lanes are read from the state directories Lanefather's pr
 (`projects.json`), and while that registry cannot be read no worktree under `.claude/worktrees/` is removed. Any
 other goes through the same guarded removal as an owned one's stop (`worktrees.plan`, Resources), which also asks
 for 24 hours of quiet (its folder, HEAD, index and HEAD log unchanged), and a `resource.stopped` event whose subject
-has no `entry` follows. This and agent-browser's leftover sessions are the two things spawnfather deletes that no
-entry owns (owner-approved). The rest are reported in `unowned_resources` (`kind: "worktree"`, `repo`, `branch`,
+has no `entry` follows. An `integrate/*` worktree goes the same way with only its checked-out-branch guard lifted:
+after 7 days of quiet instead of 24 hours, not while Lanefather's landing lock (`landing.lock` in the git common
+dir, under 2 hours old) is held, and its branch always stays (fathers#312). These, agent-browser's leftover
+sessions, merged orphan branches and empty T3 Code thread folders (both below) are the things spawnfather deletes
+that no entry owns (owner-approved). The rest are reported in `unowned_resources` (`kind: "worktree"`, `repo`, `branch`,
 `age`, `size` in bytes, measured when first reported, and `why`; `status --json` shows them too), once each in
 `unowned.reported`. Stale `.git/worktrees/*` admin entries for unowned, unlocked, missing worktrees under `.claude/worktrees/` and `.codex/worktrees/` are then removed individually (without running repo-wide `git worktree prune`). `removed: [{kind, id, repo,
 common, branch, size, delete_branch, result}]`, `pruned`, `notes`; `sweep --dry-run` prints the plan (`would remove worktree ...`, `would prune ...`) and changes nothing.
+
+**Merged orphan branches** (`worktrees.branches`). In each of those repositories a local branch is deleted only
+when all of this holds: it is not `dev`, `main`, `master` or `integrate/*`, and neither a symbolic ref nor the target of one; no worktree, main
+or linked, has it checked out, and no rebase or bisect in one will return to it; origin has no branch of that name;
+its tip is a strict ancestor of `origin/dev`, `origin/main` or `origin/master` as last fetched (a branch at the
+base's tip may be new and empty; a squash or a rebase is not proof, since nothing else holds those commits; a
+repository without those refs loses no branch); and it has not moved for 24 hours (its reflog, else its ref file).
+The worktrees are read again right before, and the deletion is `git update-ref -d refs/heads/BRANCH SHA` with the
+tip that was checked, so a branch that got a commit meanwhile stays. `branches: [{repo, branch, sha, base, result:
+deleted | would-delete | kept, why}]` lists only those that qualified, and a `resource.stopped` event (`kind:
+"branch"`, subject id `branch:REPO:BRANCH`, `resource: {kind, id, repo, common, sha, base}`) follows each deletion.
+
+**Empty T3 Code thread folders** (`worktrees.thread_dirs`; `thread_dirs` in `gc --json`). Under the T3 worktrees
+root (`$T3_WORKTREES_DIR`, empty: none; else `$T3_HOME/worktrees` or `~/.t3/worktrees`) a multi-repo thread's
+folder `<project>/t3-<id>/` is removed right after the pass removed its last worktree, and so is any that held
+nothing but at most a `.DS_Store` and did not change for an hour. Only `rmdir` (after unlinking that `.DS_Store`),
+never a recursive removal: a folder that holds anything else, or a symbolic link, stays. `thread_dirs: [{path,
+result: removed | would-remove}]`.
 
 **CPU report** (report only; `cpu` in `sweep.json` and in `status --json`). The sweep's one `ps` call reads `%cpu`
 (100 = one core), and each busy process goes to the first rule, in this order, that claims it or one of its

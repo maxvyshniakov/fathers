@@ -34,7 +34,11 @@ import sys
 import time
 from typing import Any
 
-from fathers_common.worktrees import inspect_t3_multi_repo_thread, prune_worktree_admin_entries
+from fathers_common.worktrees import (
+    inspect_t3_multi_repo_thread,
+    prune_worktree_admin_entries,
+    t3_multi_repo_thread_dir,
+)
 
 from . import browser as _browser
 from . import cpu as _cpu
@@ -52,9 +56,11 @@ from .defaults import (
     GONE_LOG_BYTES,
     GONE_LOG_LINE_MAX,
     GONE_LOG_LINES,
+    INTEGRATION_IDLE,
     KEEP_FINISHED,
     REAPING_STUCK,
     STARTING_STUCK,
+    THREAD_DIR_IDLE,
     WORKTREE_IDLE,
 )
 from .entry import Entry
@@ -335,11 +341,17 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | No
                     owned: dict[str, str], grace: float) -> dict[str, Any]:
     """Every repository's linked worktrees (worktrees.repositories). One no entry and no live Lanefather lane owns
     goes through worktrees.plan, the guarded removal an owned worktree's stop uses, with 24 h of quiet required, and
-    resources.stop runs it; the others are reported. A first look with the sweep's process table picks the
-    candidates; plan reads everything again right before. Stale `.git/worktrees/*` admin entries for missing
-    managed agent worktrees are removed individually without repo-wide `git worktree prune`. A dry run removes and
-    prunes nothing."""
-    found: dict[str, Any] = {"removed": [], "pruned": [], "kept": [], "notes": []}
+    resources.stop runs it; the others are reported. A merged integrate/* worktree goes the same way after 7 days of
+    quiet while Lanefather's landing lock is free, and its branch always stays (fathers#312). A first look with the
+    sweep's process table picks the candidates; plan reads everything again right before. Stale
+    `.git/worktrees/*` admin entries for missing managed agent worktrees are removed individually without
+    repo-wide `git worktree prune`. Then a local branch that no worktree has and whose tip is a strict ancestor of
+    an origin base is deleted (`sweep_branches`), and a T3 Code thread folder left empty is removed
+    (`sweep_thread_dirs`). A dry run removes, prunes and deletes nothing."""
+    found: dict[str, Any] = {"removed": [], "pruned": [], "kept": [], "notes": [], "branches": [],
+                             "thread_dirs": []}
+    t3_root = _worktrees.t3_root()
+    emptied: set[str] = set()
     lanes = _worktrees.lane_worktrees()
     if not lanes.known:
         found["notes"].append("Lanefather's project registry cannot be read: no worktree under .claude/worktrees is "
@@ -364,11 +376,20 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | No
             resource: dict[str, Any] = {"kind": "worktree", "id": path, "repo": main, "common": common,
                                         "branch": branch}
             key = _resources.key(resource)
-            why = _worktrees.refusal(item, main, table, cwds, items, idle=WORKTREE_IDLE, now=now, lanes=lanes)
+            # An integration worktree: only its checked-out-branch guard is lifted, its branch is never deleted, and
+            # it must have been quiet for a week with no landing under way (fathers#312).
+            integration = str(branch or "").startswith("integrate/")
+            evidence = _worktrees.Evidence(keep_branch=True, allow_integration=True) if integration \
+                else _worktrees.NONE
+            idle = INTEGRATION_IDLE if integration else WORKTREE_IDLE
+            why = _worktrees.landing_lock(common, now) if integration else None
+            if why is None:
+                why = _worktrees.refusal(item, main, table, cwds, items, idle=idle, now=now, lanes=lanes,
+                                         evidence=evidence)
             steps: list[list[str]] = []
             if why is None:
                 try:
-                    steps = _worktrees.plan(resource, idle=WORKTREE_IDLE, now=now, lanes=lanes)
+                    steps = _worktrees.plan(resource, idle=idle, now=now, lanes=lanes, evidence=evidence)
                 except _resources.Refused as refused:
                     why = str(refused).removeprefix("kept: ")
             if why is not None:
@@ -392,10 +413,69 @@ def sweep_worktrees(store: Store, table: _procs.Table, cwds: dict[int, str] | No
                     continue
                 if outcome.get("warning"):
                     removed["warning"] = outcome["warning"]
+                thread_dir = _thread_dir(item, t3_root)
+                if thread_dir is not None:
+                    emptied.add(thread_dir)
             found["removed"].append(removed)
         pruned, prune_notes = _prune_stale_worktrees(main, common, owned, lanes, dry_run)
         found["pruned"] += pruned
         found["notes"] += prune_notes
+        if common:
+            branches, branch_notes = sweep_branches(store, main, common, now, dry_run)
+            found["branches"] += branches
+            found["notes"] += branch_notes
+    found["thread_dirs"] = sweep_thread_dirs(t3_root, emptied, now, dry_run)
+    return found
+
+
+def _thread_dir(item: dict[str, Any], t3_root: Path | None) -> str | None:
+    """The multi-repo T3 Code thread folder (`<T3 root>/<project>/t3-<id>`) a listed worktree is in, or None."""
+    if t3_root is None:
+        return None
+    path = str(item["path"])
+    listed = str(item.get("listed") or path)
+    return t3_multi_repo_thread_dir(listed, t3_root=t3_root) or (
+        t3_multi_repo_thread_dir(path, t3_root=t3_root) if listed != path else None)
+
+
+def sweep_branches(store: Store, main: str, common: str, now: float, dry_run: bool
+                   ) -> tuple[list[dict[str, Any]], list[str]]:
+    """Delete the repository's merged orphan branches (worktrees.orphan_branches: no worktree, not protected, not
+    on origin, the tip a strict ancestor of an origin base, quiet for 24 h), each by a compare-and-swap on the tip
+    that was checked, with a `resource.stopped` event (`kind: "branch"`). Returns (`[{repo, branch, sha, base,
+    result: deleted | would-delete | kept, why}]`, notes); one that moved or was checked out meanwhile is kept."""
+    candidates = _worktrees.orphan_branches(main, common, WORKTREE_IDLE, now)
+    if candidates is None:
+        return [], [f"{main}: git cannot list its branches; none was deleted"]
+    found: list[dict[str, Any]] = []
+    for candidate in candidates:
+        branch, sha = candidate["branch"], candidate["sha"]
+        row: dict[str, Any] = {"repo": main, **candidate, "result": "would-delete" if dry_run else "deleted"}
+        if not dry_run:
+            argv, why = _worktrees.delete_branch(main, common, branch, sha)
+            if why is not None:
+                found.append({**row, "result": "kept", "why": why})
+                continue
+            resource = {"kind": "branch", "id": branch, "repo": main, "common": common, "sha": sha,
+                        "base": candidate["base"]}
+            _resources.stopped_event(
+                store, {"type": "resource", "id": f"branch:{main}:{branch}", "kind": "branch", "label": branch},
+                _events.tool("sweep"), f"no worktree, merged into {candidate['base']} and idle", resource,
+                {"result": "stopped", "steps": [{"argv": argv, "exit": 0}]}, True)
+        found.append(row)
+    return found, []
+
+
+def sweep_thread_dirs(t3_root: Path | None, emptied: set[str], now: float, dry_run: bool) -> list[dict[str, Any]]:
+    """Remove the T3 Code thread folders (`<T3 root>/<project>/t3-<id>`) left empty: those in `emptied`, whose last
+    worktree this pass just removed, at once, and any other that held nothing but at most a `.DS_Store` for an hour
+    (THREAD_DIR_IDLE). `os.rmdir` only (worktrees.remove_empty_dir): a folder that holds anything else stays.
+    `[{path, result: removed | would-remove}]`."""
+    found: list[dict[str, Any]] = []
+    old = _worktrees.empty_thread_dirs(t3_root, THREAD_DIR_IDLE, now)
+    for path in sorted({*emptied, *old}):
+        if _worktrees.remove_empty_dir(path, dry_run):
+            found.append({"path": path, "result": "would-remove" if dry_run else "removed"})
     return found
 
 
@@ -420,6 +500,7 @@ def gc_worktrees(store: Store, *, dry_run: bool = False, repos: Sequence[str] | 
         "kept": [],
         "pruned": [],
         "notes": [],
+        "thread_dirs": [],
     }
     try:
         table = table or _procs.Table.read()
@@ -598,11 +679,7 @@ def gc_worktrees(store: Store, *, dry_run: bool = False, repos: Sequence[str] | 
         report["pruned"] += pruned
         report["notes"] += prune_notes
 
-    if not dry_run:
-        for thread_dir in sorted(removed_thread_dirs):
-            with contextlib.suppress(OSError):
-                os.rmdir(thread_dir)
-
+    report["thread_dirs"] = sweep_thread_dirs(resolved_t3_root, removed_thread_dirs, now, dry_run)
     return report
 
 
@@ -783,6 +860,14 @@ def worktrees_text(found: dict[str, Any], dry_run: bool) -> list[str]:
         branch = f" and its branch {item['delete_branch']}" if item.get("delete_branch") else ""
         lines.append(f"{'would remove' if dry_run else 'removed'} worktree {item.get('id')}{branch}")
     lines += [f"{'would prune' if dry_run else 'pruned'} {line}" for line in as_list(found.get("pruned"))]
+    for item in map(as_dict, as_list(found.get("branches"))):
+        if item.get("result") == "kept":
+            lines.append(f"kept branch {item.get('branch')} in {item.get('repo')}: {item.get('why')}")
+        else:
+            lines.append(f"{'would delete' if dry_run else 'deleted'} branch {item.get('branch')} in "
+                         f"{item.get('repo')} (no worktree, merged into {item.get('base')})")
+    lines += [f"{'would remove' if dry_run else 'removed'} empty folder {item.get('path')}"
+              for item in map(as_dict, as_list(found.get("thread_dirs")))]
     lines += [f"note: {note}" for note in as_list(found.get("notes"))]
     return lines
 

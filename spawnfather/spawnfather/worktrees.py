@@ -11,8 +11,8 @@ command). The guards come in two tiers. Integrity guards are never lifted:
   repository replaced at the same path owns nothing of the old one);
 - not the main worktree, not bare, not missing or a symbolic link (as git lists it);
 - spawnfather itself is not running inside it;
-- not dev, main, master or (unless `--allow-integration` is passed to `reap --worktree`) an integrate/* branch
-  checked out;
+- not dev, main, master or an integrate/* branch checked out; `reap --worktree --allow-integration` and the sweep
+  lift the last for an integrate/* worktree, whose branch always stays;
 - no other worktree and no Git repository inside it, and no submodule in its index (`git worktree remove` refuses
   those without --force, which would lose their work);
 - the process table and the working directories can be read, and no process of this user's has a working directory
@@ -39,7 +39,8 @@ event names the reason and what it lifted:
   repository in the same `t3-<id>/` folder must be readable, unlocked (dead agent locks excepted), free of `.keep`,
   clean, merged into its own bases, and (when `idle` is set) idle, and no process may work anywhere under `t3-<id>/`;
 - for the sweep's unowned worktrees only: idle for WORKTREE_IDLE, 24 h (its folder, HEAD, index and HEAD log
-  unchanged), and no Lanefather lane that is not done names it (lanes from Lanefather's project registry; when that
+  unchanged; an integrate/* worktree for INTEGRATION_IDLE, 7 days, and not while Lanefather's landing lock is
+  held), and no Lanefather lane that is not done names it (lanes from Lanefather's project registry; when that
   cannot be read, no worktree under a `.claude/worktrees/` folder is removed). That read of Lanefather's files stays
   one release for lanes started before Lanefather registered its worktrees with Spawnfather (fathers#171); a
   registered lane's worktree is an owned entry, which the sweep leaves alone.
@@ -47,6 +48,10 @@ event names the reason and what it lifted:
 Its branch goes after it only when its tip, as checked, is merged the same way and no other worktree has it, and
 only that tip: `git update-ref -d refs/heads/BRANCH SHA` fails when the branch moved meanwhile, and the worktree is
 then removed with a warning.
+
+The sweep also deletes a branch no worktree has (`orphan_branches`, `delete_branch`): only one whose tip is a strict
+ancestor of an origin base, by the same compare-and-swap; and a T3 Code thread folder left empty
+(`empty_thread_dirs`, `remove_empty_dir`), by `os.rmdir`.
 """
 from __future__ import annotations
 
@@ -84,6 +89,10 @@ PROTECTED = ("dev", "main", "master")
 BASES = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
          "refs/remotes/origin/dev")
 LOCAL_BASES = ("refs/heads/main", "refs/heads/master", "refs/heads/dev")
+ORIGIN_BASES = ("refs/remotes/origin/dev", "refs/remotes/origin/main", "refs/remotes/origin/master")
+LITTER = (".DS_Store",)  # what Finder leaves in a folder: a folder that holds only this is empty
+LANDING_LOCK_TTL = 2 * 3600.0  # Lanefather's landing lock (<git common dir>/landing.lock) holds this long
+OPERATIONS = ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START")
 
 
 class Evidence:
@@ -647,6 +656,180 @@ def plan(resource: Mapping[str, Any], idle: float | None = None, now: float | No
         if tip:
             steps.append(["git", "-C", repo, "update-ref", "-d", f"refs/heads/{tip[0]}", tip[1]])
     return steps
+
+
+def landing_lock(common: str | None, now: float | None = None) -> str | None:
+    """What Lanefather's landing lock says while a landing may be moving refs: `<git common dir>/landing.lock`,
+    written less than LANDING_LOCK_TTL ago (Lanefather itself takes an older one over)."""
+    if not common:
+        return None
+    try:
+        taken = os.lstat(os.path.join(common, "landing.lock")).st_mtime
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "Lanefather's landing lock cannot be read"
+    if (time.time() if now is None else now) - taken < LANDING_LOCK_TTL:
+        return "Lanefather's landing lock is held"
+    return None
+
+
+def operating(common: str) -> set[str] | None:
+    """The branches a rebase or a bisect in any of the repository's worktrees will come back to (`git worktree
+    list` shows such a worktree as detached); None when one of them cannot be read."""
+    found: set[str] = set()
+    gitdirs = [common]
+    try:
+        with os.scandir(os.path.join(common, "worktrees")) as entries:
+            gitdirs += [entry.path for entry in entries]
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    for gitdir in gitdirs:
+        for name in OPERATIONS:
+            try:
+                words = Path(gitdir, name).read_text(errors="replace").split()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return None
+            if words:
+                found.add(words[0].removeprefix("refs/heads/"))
+    return found
+
+
+def branch_touched(repo: str, common: str, branch: str) -> float | None:
+    """When the branch last moved: its reflog's newest entry, else (a reflog that expired or was never kept) the
+    change of its loose ref or of packed-refs, which is not older than the branch's last move; None when nothing
+    says."""
+    code, out = git(repo, "log", "-g", "-1", "--date=unix", "--format=%gd", f"refs/heads/{branch}", "--")
+    stamp = re.search(r"@\{(\d+)\}\s*$", out.strip()) if code == 0 else None
+    if stamp:
+        return float(stamp.group(1))
+    for candidate in (os.path.join(common, "refs", "heads", *branch.split("/")), os.path.join(common, "packed-refs")):
+        with contextlib.suppress(OSError):
+            return os.lstat(candidate).st_mtime
+    return None
+
+
+def orphan_branches(repo: str, common: str, idle: float, now: float | None = None) -> list[dict[str, str]] | None:
+    """Local branches that are provably finished and that nothing uses, each {branch, sha, base}; None when git
+    cannot list the repository's refs, worktrees or operations. One qualifies only when all of these hold:
+
+    - not dev, main, master or integrate/*, and neither a symbolic ref nor what one points to;
+    - no worktree (main or linked, missing ones included) has it checked out, and no rebase or bisect in one will
+      come back to it;
+    - origin has no branch of that name (a long-lived branch that trails the base is not finished work);
+    - its tip is a strict ancestor of origin/dev, origin/main or origin/master as fetched: a branch at the base's
+      tip may be new and empty, and a squash or a rebase is not proof here, since nothing else holds its commits;
+    - it has not moved for `idle` seconds.
+
+    `sha` is the tip all of that was checked for: `delete_branch` deletes only that."""
+    code, out = git(repo, "for-each-ref", "--format=%(objectname) %(refname) %(symref)", "refs/heads/",
+                    "refs/remotes/origin/")
+    items = listing(repo)
+    busy = operating(common)
+    if code != 0 or items is None or busy is None:
+        return None
+    heads: list[tuple[str, str, bool]] = []
+    origin: dict[str, str] = {}
+    aliased: set[str] = set()
+    for line in out.splitlines():
+        words = line.split(" ")
+        if len(words) < 2:
+            continue
+        symref = words[2] if len(words) > 2 else ""
+        aliased.add(symref.removeprefix("refs/heads/"))
+        if words[1].startswith("refs/heads/"):
+            heads.append((words[1].removeprefix("refs/heads/"), words[0], bool(symref)))
+        else:
+            origin[words[1]] = words[0]
+    targets = [(ref, origin[ref]) for ref in ORIGIN_BASES if ref in origin]
+    used = {str(item.get("branch")) for item in items if item.get("branch")} | busy | aliased
+    moment = time.time() if now is None else now
+    found: list[dict[str, str]] = []
+    for branch, sha, symbolic in heads:
+        if symbolic or branch in PROTECTED or branch.startswith("integrate/") or branch in used:
+            continue
+        if f"refs/remotes/origin/{branch}" in origin:
+            continue
+        base = next((ref for ref, tip in targets if tip != sha
+                     and git(repo, "merge-base", "--is-ancestor", sha, tip)[0] == 0), None)
+        if base is None:
+            continue
+        touched = branch_touched(repo, common, branch)
+        if touched is None or moment - touched < idle:
+            continue
+        found.append({"branch": branch, "sha": sha, "base": short(base)})
+    return found
+
+
+def delete_branch(repo: str, common: str, branch: str, sha: str) -> tuple[list[str], str | None]:
+    """Delete an orphan branch at the tip `orphan_branches` checked: (the command, why it stays or None). The
+    worktrees and operations are read again right before, and `git update-ref -d refs/heads/BRANCH SHA` compares
+    and swaps, so a commit made on the branch meanwhile keeps it."""
+    argv = ["git", "-C", repo, "update-ref", "-d", f"refs/heads/{branch}", sha]
+    items = listing(repo)
+    busy = operating(common)
+    if items is None or busy is None:
+        return argv, "its repository's worktrees cannot be listed"
+    if branch in busy or any(item.get("branch") == branch for item in items):
+        return argv, "a worktree has it checked out"
+    ran = run(argv, timeout=RESOURCE_TIMEOUT)
+    return argv, None if ran.code == 0 else f"it moved meanwhile, or git refused: {ran.why()}"
+
+
+def remove_empty_dir(path: str, dry_run: bool = False) -> bool:
+    """Remove a folder that holds nothing, or nothing but Finder's `.DS_Store` (a regular file, unlinked first):
+    True when it went (a dry run: when it would). Only `os.rmdir`, never a recursive removal, so a folder that
+    holds, or just got, anything else stays as it is."""
+    if os.path.islink(path):
+        return False
+    litter: list[str] = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name not in LITTER or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    return False
+                litter.append(entry.path)
+    except OSError:
+        return False
+    if dry_run:
+        return True
+    try:
+        for name in litter:
+            os.unlink(name)
+        os.rmdir(path)
+    except OSError:
+        return False
+    return True
+
+
+def empty_thread_dirs(root: Path | None, older: float, now: float | None = None) -> list[str]:
+    """T3 Code thread folders (`<root>/<project>/t3-<id>`) that hold nothing but at most a `.DS_Store` and did not
+    change for `older` seconds: what is left of a multi-repo thread whose worktrees are gone. Symbolic links are
+    never followed."""
+    if root is None or root.is_symlink() or not root.is_dir():
+        return []
+    moment = time.time() if now is None else now
+    found: list[str] = []
+    with contextlib.suppress(OSError):
+        for project in sorted(root.iterdir()):
+            if project.is_symlink() or not project.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                for thread in sorted(project.iterdir()):
+                    if not thread.name.startswith("t3-") or thread.name == "t3-" or thread.is_symlink() \
+                            or not thread.is_dir():
+                        continue
+                    try:
+                        changed = max(os.lstat(path).st_mtime for path in (thread, *thread.iterdir()))
+                    except OSError:
+                        continue
+                    if moment - changed >= older and remove_empty_dir(str(thread), dry_run=True):
+                        found.append(str(thread))
+    return found
 
 
 def size(path: str) -> int | None:

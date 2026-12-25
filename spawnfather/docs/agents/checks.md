@@ -34,10 +34,14 @@ a running instance, a person's or another suite's, never makes their quit refuse
   no entry or Slotfather lease holds (`leftovers.py`, fathers#168). Anything that loosens one of its certainties
   (an uncertain link or liveness taken as an answer, a lease list that could not be read taken as empty) is a
   review finding.
-  The sweep deletes two things no entry owns, both owner-approved: an unowned git worktree that passes every guard
-  of `worktrees.plan` (read again right before) and was idle for a day (fathers#112), and an agent-browser session's
-  files whose daemon and starting pid are gone and that did not change for a day, checked again right before each
-  removal (fathers#115). Any other deletion surface is a review finding.
+  The sweep deletes four things no entry owns, all owner-approved: an unowned git worktree that passes every guard
+  of `worktrees.plan` (read again right before) and was idle for a day (fathers#112; an `integrate/*` one for 7
+  days, its branch kept, fathers#312); an agent-browser session's files whose daemon and starting pid are gone and
+  that did not change for a day, checked again right before each removal (fathers#115); a local branch no worktree
+  has whose tip is a strict ancestor of an origin base, by `git update-ref -d` on that tip
+  (`worktrees.orphan_branches`); and an empty T3 Code thread folder, by `rmdir` (`worktrees.remove_empty_dir`). Any
+  other deletion surface, a recursive removal, or a branch deleted on weaker proof than ancestry is a review
+  finding.
 - Unknown liveness (unreadable process table, no owner process) never reaps.
 - The hook never blocks or fails, and prints only its answer to a background Bash call (docs/reference.md, Background
   Bash calls): a slow reap runs detached. That rewrite adopts only the shell that runs it; its watcher takes from
