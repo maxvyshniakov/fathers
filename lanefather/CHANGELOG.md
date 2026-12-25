@@ -533,7 +533,8 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 - `[checks]` path globs (`inert`, `runner`, a step's `inputs`) and `[gate]` ones now go through one matcher
   (fathers#318). In `[checks]`, `{a,b}` is expanded and a name without `*` or `?` also names everything below that
   directory (`inert = ["docs"]` is `docs/**`); before, it named only a file. Square brackets stay a character class in
-  `[checks]` and literal in `[gate]`.
+  `[checks]` and literal in `[gate]`; a `[checks]` glob with a backwards range, such as `[z-a]`, is refused when the
+  configuration is read. Braces without a comma, such as `{{name}}`, are literal.
 - Release worktrees for `promote --worktree` live under `<state_dir>/worktrees/` and are recorded in
   `promote-<sha>.json`, so a restart no longer loses the checkout of an unfinished promote; `gc` sweeps finished or
   orphaned ones while sparing unfinished promotes (fathers#304).

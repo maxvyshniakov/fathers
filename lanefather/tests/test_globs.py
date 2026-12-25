@@ -6,6 +6,7 @@ import unittest
 from support import ROOT  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 from lanefather import globs
+from lanefather.errors import LaneError
 
 
 class GlobTests(unittest.TestCase):
@@ -53,6 +54,11 @@ class GlobTests(unittest.TestCase):
         started = globs._expand_braces("{a}/{b}/{c}/{d}/{e}/{x,y}")  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(started, ["{a}/{b}/{c}/{d}/{e}/x", "{a}/{b}/{c}/{d}/{e}/y"])
         self.assertTrue(globs.match_glob(pattern, pattern.replace("{x,y}", "y")))
+
+    def test_a_character_range_written_backwards_is_refused_by_name(self) -> None:
+        with self.assertRaisesRegex(LaneError, r"src/\[z-a\]\.py.*bad character range"):
+            globs.match_glob("src/[z-a].py", "src/b.py", char_classes=True)
+        self.assert_matches("src/[z-a].py", ["src/[z-a].py"], ["src/b.py"])
 
 
 if __name__ == "__main__":

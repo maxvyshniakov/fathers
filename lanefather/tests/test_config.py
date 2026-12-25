@@ -136,6 +136,19 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(cfg.tickets.release_comment)
         self.assertEqual(cfg.tickets.umbrella, ("10", "other/proj#20"))
 
+    def test_a_malformed_character_range_in_a_checks_glob_is_refused_with_its_key(self) -> None:
+        step = {"name": "unit", "command": ["true"]}
+        cases: list[tuple[dict[str, object], str]] = [
+            ({"inert": ["docs/**", "src/[z-a].py"]}, r"\[checks\] inert"),
+            ({"runner": ["src/[z-a].py"]}, r"\[checks\] runner"),
+            ({"steps": [{**step, "inputs": ["src/[z-a].py"]}]}, r"\[checks\.steps:unit\] inputs"),
+        ]
+        for checks, key in cases:
+            with self.subTest(key=key), self.assertRaisesRegex(LaneError, key + r".*src/\[z-a\]\.py"):
+                config.parse({"checks": {"steps": [step], **checks}})
+        # Brackets are literal in `[gate]`, so there is no range to be wrong.
+        self.assertEqual(config.parse({"gate": {"md_source": ["notes/[z-a]"]}}).md_source, ("notes/[z-a]",))
+
     def test_load_from_file_and_env_lookup(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="lanefather-cfg-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)

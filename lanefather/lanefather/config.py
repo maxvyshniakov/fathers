@@ -17,6 +17,7 @@ from typing import Any, cast
 import unicodedata
 
 from .errors import LaneError
+from .globs import check_glob
 
 CONFIG_NAME = ".lanefather.toml"
 PRIORITIES = ("interactive", "normal", "batch")
@@ -290,6 +291,11 @@ def _patterns(table: dict[str, Any], key: str, default: tuple[str, ...], section
     found = _strings(table, key, default)
     if not all(found):
         raise LaneError(f"{CONFIG_NAME}: [{section}] {key} takes non-empty patterns")
+    for pattern in found:
+        try:
+            check_glob(pattern, char_classes=True)
+        except LaneError as exc:
+            raise LaneError(f"{CONFIG_NAME}: [{section}] {key}: {exc}") from exc
     return found
 
 

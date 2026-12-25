@@ -16,6 +16,8 @@ from collections.abc import Sequence
 import functools
 import re
 
+from .errors import LaneError
+
 
 def normalize_relpath(raw: str, *, convert_backslash: bool = False) -> str:
     text = raw.replace("\\", "/") if convert_backslash else raw
@@ -104,7 +106,15 @@ def _compile(pattern: str, char_classes: bool) -> re.Pattern[str]:
         below = expanded.endswith("/") or not any(char in expanded for char in "*?")
         whole = expanded.rstrip("/") + "/**" if below else expanded
         alternatives.append(_regex(whole, char_classes=char_classes))
-    return re.compile("|".join(f"(?:{alternative})" for alternative in alternatives), re.DOTALL)
+    try:
+        return re.compile("|".join(f"(?:{alternative})" for alternative in alternatives), re.DOTALL)
+    except re.error as exc:  # only a character class can be malformed; everything else is escaped
+        raise LaneError(f"{pattern!r} is not a valid path glob: {exc.msg}") from exc
+
+
+def check_glob(pattern: str, *, char_classes: bool = False) -> None:
+    """Refuse (`LaneError`) a pattern that no path can be matched against, such as one with the class `[z-a]`."""
+    _compile(pattern, char_classes)
 
 
 def match_glob(pattern: str, path: str, *, char_classes: bool = False) -> bool:
