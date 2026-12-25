@@ -568,9 +568,9 @@ ui_review_paths = ["apps/web/**", "packages/ui"]
 
 - **What a push changes**: `lanefather hooks pre-push` compares the pushed commit with what the remote ref has
   (`git diff-tree` of the two, so a file removed or renamed counts and a change undone within the push does not). A
-  new ref, or one whose remote commit this clone does not have, is measured from its fork point off the first
-  promoted branch known for that remote (`refs/remotes/<remote>/<branch>`, then `origin`'s); without one every path
-  of the tree counts. Tags and deletions are not looked at, as for verification.
+  new ref, or one whose remote commit this clone does not have, is measured from its nearest fork point off the
+  promoted branches known for that remote (`refs/remotes/<remote>/<branch>`, then `origin`'s); without one every
+  path of the tree counts. Tags and deletions are not looked at, as for verification.
 - **The refusal** comes before any verification run and before a slot is leased, also for a tree that is already
   verified. It names the changed UI paths and the command to run once the screens were looked at:
   ```text

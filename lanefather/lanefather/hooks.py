@@ -313,6 +313,25 @@ def _commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[s
         raise LaneError(f"cannot read {name} of {sha[:10]}: {error}") from None
 
 
+def _fork_point(root: Path, sha: str, remote: str, promoted: Sequence[str], env: Mapping[str, str]) -> str | None:
+    """The nearest commit `sha` shares with the promoted branches known for `remote`, else with `origin`'s.
+
+    Nearest across all of them, not the first branch that shares any: a branch cut from `main` while `dev` is behind
+    adds only its own commits to what the remote has.
+    """
+    for name in dict.fromkeys((remote, "origin")):
+        tracking = [f"refs/remotes/{name}/{branch}" for branch in promoted]
+        known = [ref for ref in tracking
+                 if _git_clean(root, env, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")]
+        if not known:
+            continue
+        # `merge-base A B C` is the best ancestor A shares with a merge of B and C: the nearest one of either.
+        found = _git_clean(root, env, "merge-base", sha, *known)
+        if found:
+            return found.splitlines()[0]
+    return None
+
+
 def _pushed_paths(
     root: Path,
     project: config.Config,
@@ -324,8 +343,8 @@ def _pushed_paths(
     """The paths a push of `sha` changes on the remote ref, or None when Git cannot tell.
 
     Measured against what the remote ref has. A new ref, or one whose remote commit this clone lacks, is measured
-    from its fork point off a promoted branch of `remote` (then of `origin`), and without one every path of the tree
-    counts: nothing shows the remote has any of it.
+    from its nearest fork point off the promoted branches of `remote` (then of `origin`), and without one every path
+    of the tree counts: nothing shows the remote has any of it.
     """
     if not _SHA_RE.fullmatch(sha):
         return None
@@ -334,9 +353,7 @@ def _pushed_paths(
     if _SHA_RE.fullmatch(remote_sha) and _git_clean(root, env, "cat-file", "-e", remote_has) is not None:
         base = remote_sha
     else:
-        tracking = [f"refs/remotes/{name}/{branch}"
-                    for name in dict.fromkeys((remote, "origin")) for branch in project.promoted]
-        base = next((found for ref in tracking if (found := _git_clean(root, env, "merge-base", sha, ref))), None)
+        base = _fork_point(root, sha, remote, project.promoted, env)
     if base:
         return _git_paths(root, env, "diff-tree", "-r", "--name-only", "-z", "--end-of-options", base, sha)
     return _git_paths(root, env, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", sha)

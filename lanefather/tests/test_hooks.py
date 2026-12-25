@@ -582,6 +582,39 @@ class UiReviewPrePushTests(HooksTestCase):
         docs = self.write_files({"docs/notes.md": "n\n"}, "docs")
         self.assertEqual(run(docs, server), (0, f"pre-push: {docs[:10]} already verified (stamped)\n", ""))
 
+    def test_new_branch_is_measured_from_the_nearest_promoted_branch(self) -> None:
+        promoted = self.UI_CONFIG.replace('project = "ui-demo"', 'project = "ui-demo"\n[promote]\nbranches = ["dev", "main"]')
+        base = self.verified(self.write_files({".lanefather.toml": promoted, "apps/web/a.tsx": "a\n"}, "base"))
+        screen = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen, already on one promoted branch"))
+        _git(self.repo, self.env, "checkout", "-q", "-b", "feat/server")
+        server = self.verified(self.write_files({"server/api.py": "x\n"}, "server"))
+
+        def push_new() -> tuple[int, str, str]:
+            return self.push(server, ref="refs/heads/feat/server")
+
+        # The remote's `main` already has the screen commit; `dev`, named first, is behind it. The branch adds only
+        # the server commit to what the remote has, whichever promoted branch is named first.
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", base)
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/main", screen)
+        self.assertEqual(push_new()[0], 0)
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", screen)
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/main", base)
+        self.assertEqual(push_new()[0], 0)
+        # One promoted branch missing on the remote does not hide the other.
+        _git(self.repo, self.env, "update-ref", "-d", "refs/remotes/origin/dev")
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/main", screen)
+        self.assertEqual(push_new()[0], 0)
+        # No promoted branch has the screen commit: it is part of what this push adds.
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/main", base)
+        rc, _out, err = push_new()
+        self.assertEqual(rc, 1)
+        self.assertIn("(apps/web/a.tsx)", err)
+        # The pushed remote's branches come before origin's: `backup` has less than `origin`.
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", screen)
+        _git(self.repo, self.env, "update-ref", "refs/remotes/backup/dev", base)
+        self.assertEqual(push_new()[0], 0)
+        self.assertEqual(self.push(server, ref="refs/heads/feat/server", remote_args=("backup", "file:///b"))[0], 1)
+
     def test_tags_and_deletions_are_left_alone_and_every_refused_ref_is_named(self) -> None:
         base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
         one = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "one"))
