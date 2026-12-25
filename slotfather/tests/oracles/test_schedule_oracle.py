@@ -95,7 +95,7 @@ class Scheduler(RuleBasedStateMachine):
             meta={"group": "browser"} if group else {}, yieldable=yieldable, max_count=most))
         self.facts[label] = {"count": count, "most": most or count, "priority": priority, "since": self.now,
                              "run": run, "known": known, "mb": mb, "group": group, "yieldable": yieldable,
-                             "whole": whole, "granted": None}
+                             "whole": whole, "granted": None, "pressed": False}
         return label
 
     def remove(self, entry: Entry) -> None:
@@ -126,7 +126,7 @@ class Scheduler(RuleBasedStateMachine):
             sf_entry.to_held(item.entry, stamp(self.now), self.now, pressed=item.pressed, served=item.served,
                              count=item.count)
             self.taken[label] = item.count
-            self.facts[label]["granted"] = self.now
+            self.facts[label].update(granted=self.now, pressed=self.memory != "normal")
             if self.served(label) > LEVEL[self.facts[label]["priority"]]:
                 self.reached["an aged request started"] += 1
         self.gated = bool(outcome.gated)
@@ -195,7 +195,7 @@ class Scheduler(RuleBasedStateMachine):
 
     @invariant()
     def one_lease_at_a_time_starts_under_memory_pressure(self) -> None:
-        pressed = [entry["label"] for entry in self.requests if entry.get(sf_entry.PRESSED)]
+        pressed = [label for label in self.taken if self.facts[label]["pressed"]]
         assert len(pressed) <= 1, f"{pressed} all started under pressure"
 
     # ---- what may happen -------------------------------------------------------------------------------------------
@@ -322,6 +322,7 @@ class Scheduler(RuleBasedStateMachine):
             rank = sf_schedule.rank_time(asker, self.order, self.now) + sf_config.YIELD_BEHIND
             sf_entry.to_yielded(holder, self.now, rank)
             del self.taken[holder["label"]]
+            self.facts[holder["label"]]["pressed"] = False
             self.asked[holder["label"]] += 1
         started = self.look()
         if asks and not self.gated:
