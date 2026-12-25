@@ -138,7 +138,7 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
         remove_gate_worktree(common, wt)
 
     stamped = bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project)
-    green = outcome.exit == 0 and stamped and not outcome.blocked_checks
+    green = outcome.exit == 0 and stamped and not outcome.blocked_checks and not outcome.report_errors
     journal.ledger(
         f"promote-gate {sha} {'green' if green else 'red'} jobs={job_count} seconds={outcome.seconds:.0f}"
         f"{' stamped' if green else ''}",
@@ -160,9 +160,10 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
         return
     failed = ", ".join(outcome.failed_checks) or "(see the log)"
     blocked = f"; blocked checks: {', '.join(outcome.blocked_checks)}" if outcome.blocked_checks else ""
+    malformed = f"; malformed report: {'; '.join(outcome.report_errors)}" if outcome.report_errors else ""
     print(
         f"lane: batch gate red on {sha[:10]} after {outcome.seconds:.0f} s; "
-        f"failed checks: {failed}{blocked}  {outcome.log}"
+        f"failed checks: {failed}{blocked}{malformed}  {outcome.log}"
     )
     raise LaneError(f"promote refused: the batch gate did not stamp {sha[:10]}; nothing moved")
 
@@ -219,7 +220,7 @@ def perf_suite(
             )
         finally:
             remove_gate_worktree(common, tmp)
-    perf_status = "red" if outcome.exit or outcome.blocked_checks else "green"
+    perf_status = "red" if outcome.exit or outcome.blocked_checks or outcome.report_errors else "green"
     result: dict[str, Any] = {
         "v": 1,
         "sha": sha,
