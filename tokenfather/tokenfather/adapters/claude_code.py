@@ -17,6 +17,7 @@ from ..schema import (
     extract_task_role,
     extract_task_role_from_title,
     format_timestamp,
+    nonempty_str,
     normalize_task_role,
     parse_timestamp,
 )
@@ -194,10 +195,12 @@ class ClaudeCodeAdapter:
             if obj is None:
                 continue
 
-            if isinstance(obj.get("cwd"), str) and obj["cwd"]:
-                cwd = str(obj["cwd"])
-            if isinstance(obj.get("sessionId"), str) and obj["sessionId"]:
-                session_id = str(obj["sessionId"])
+            obj_cwd = nonempty_str(obj.get("cwd"))
+            if obj_cwd is not None:
+                cwd = obj_cwd
+            obj_session_id = nonempty_str(obj.get("sessionId"))
+            if obj_session_id is not None:
+                session_id = obj_session_id
 
             rec_type = obj.get("type")
             if rec_type == "system" and obj.get("subtype") in ("compact_boundary", "microcompact_boundary"):
@@ -240,7 +243,12 @@ class ClaudeCodeAdapter:
             if usage is None:
                 continue
 
-            msg_id = str(message.get("id") or obj.get("requestId") or obj.get("uuid") or "")
+            msg_id = (
+                nonempty_str(message.get("id"))
+                or nonempty_str(obj.get("requestId"))
+                or nonempty_str(obj.get("uuid"))
+                or ""
+            )
             if not msg_id:
                 continue
             if msg_id in seen_ids:
@@ -248,27 +256,25 @@ class ClaudeCodeAdapter:
                     continue
                 if msg_id not in grouped:
                     restored_usage = as_dict(last_entry.get("usage")) or {}
+                    raw_tools = as_list(last_entry.get("tools"))
+                    raw_cmds = as_list(last_entry.get("shell_commands"))
                     grouped[msg_id] = {
                         "msg_id": msg_id,
                         "timestamp": last_entry.get("timestamp"),
-                        "cwd": str(last_entry.get("cwd") or cwd),
-                        "session_id": str(last_entry.get("session_id") or session_id),
-                        "model": str(last_entry.get("model") or ""),
-                        "effort": str(last_entry.get("effort") or ""),
+                        "cwd": nonempty_str(last_entry.get("cwd")) or cwd,
+                        "session_id": nonempty_str(last_entry.get("session_id")) or session_id,
+                        "model": nonempty_str(last_entry.get("model")) or "",
+                        "effort": nonempty_str(last_entry.get("effort")) or "",
                         "usage": dict(restored_usage),
-                        "tools": list(last_entry.get("tools") or []),
-                        "shell_commands": list(last_entry.get("shell_commands") or []),
-                        "compacted": bool(last_entry.get("compacted", False)),
+                        "tools": [t for t in raw_tools if isinstance(t, str)] if raw_tools is not None else [],
+                        "shell_commands": [c for c in raw_cmds if isinstance(c, str)] if raw_cmds is not None else [],
+                        "compacted": last_entry.get("compacted") is True,
                         "quota_limited": last_entry.get("quota_limited") is True,
                         "_from_prev": True,
                         "_updated": False,
-                        "_prev_time": last_entry.get("prev_time"),
-                        "_prev_model": last_entry.get("prev_model"),
-                        "_prev_effort": (
-                            last_entry.get("prev_effort")
-                            if isinstance(last_entry.get("prev_effort"), str) and last_entry.get("prev_effort")
-                            else None
-                        ),
+                        "_prev_time": nonempty_str(last_entry.get("prev_time")),
+                        "_prev_model": nonempty_str(last_entry.get("prev_model")),
+                        "_prev_effort": nonempty_str(last_entry.get("prev_effort")),
                         "_prev_context_tokens": _as_int(last_entry.get("prev_context_tokens")),
                     }
                     order.append(msg_id)
@@ -280,10 +286,10 @@ class ClaudeCodeAdapter:
                 new_entry: dict[str, Any] = {
                     "msg_id": msg_id,
                     "timestamp": obj.get("timestamp"),
-                    "cwd": str(obj.get("cwd") or cwd),
-                    "session_id": str(obj.get("sessionId") or session_id),
-                    "model": str(message.get("model") or meta.get("pickedEffortModel") or ""),
-                    "effort": str(obj.get("effort") or obj.get("perTurnEffort") or ""),
+                    "cwd": nonempty_str(obj.get("cwd")) or cwd,
+                    "session_id": nonempty_str(obj.get("sessionId")) or session_id,
+                    "model": nonempty_str(message.get("model")) or nonempty_str(meta.get("pickedEffortModel")) or "",
+                    "effort": nonempty_str(obj.get("effort")) or nonempty_str(obj.get("perTurnEffort")) or "",
                     "usage": usage,
                     "tools": tools_list,
                     "shell_commands": cmds_list,
@@ -296,7 +302,7 @@ class ClaudeCodeAdapter:
                 order.append(msg_id)
             else:
                 if not entry["effort"]:
-                    entry["effort"] = str(obj.get("effort") or obj.get("perTurnEffort") or "")
+                    entry["effort"] = nonempty_str(obj.get("effort")) or nonempty_str(obj.get("perTurnEffort")) or ""
                 new_out = _as_int(usage.get("output_tokens"))
                 cur_out = _as_int(entry["usage"].get("output_tokens"))
                 if new_out >= cur_out:
@@ -311,13 +317,15 @@ class ClaudeCodeAdapter:
                 for raw_block in content:
                     block = as_dict(raw_block)
                     if block is not None and block.get("type") == "tool_use":
-                        tool_name = str(block.get("name") or "")
-                        if tool_name:
+                        tool_name = nonempty_str(block.get("name"))
+                        if tool_name is not None:
                             entry_tools.append(tool_name)
                             entry["_updated"] = True
                             inp = as_dict(block.get("input"))
-                            if inp is not None and isinstance(inp.get("command"), str):
-                                entry_cmds.append(str(inp["command"]))
+                            if inp is not None:
+                                cmd = inp.get("command")
+                                if isinstance(cmd, str):
+                                    entry_cmds.append(cmd)
 
         records: list[RequestRecord] = []
         for msg_id in order:
@@ -380,13 +388,19 @@ class ClaudeCodeAdapter:
             if not task_role and meta_task_role:
                 task_role = meta_task_role
 
-            entry_cwd = str(entry["cwd"])
+            entry_cwd = nonempty_str(entry.get("cwd")) or ""
+            entry_session_id = nonempty_str(entry.get("session_id")) or ""
+            entry_model = nonempty_str(entry.get("model")) or ""
+            entry_effort = nonempty_str(entry.get("effort")) or ""
+            entry_compacted = entry.get("compacted") is True
+            entry_quota_limited = entry.get("quota_limited") is True
+            record_cwd = entry_cwd
             if (
                 explicit_cwd
                 and not (t3_info is not None and t3_info.worktree_path)
-                and can_apply_prompt_worktree(entry_cwd, explicit_cwd)
+                and can_apply_prompt_worktree(record_cwd, explicit_cwd)
             ):
-                entry_cwd = explicit_cwd
+                record_cwd = explicit_cwd
 
             context_tokens = input_tokens + cache_read + cache_write_total
             miss, reason = detect_cache_miss(
@@ -400,10 +414,10 @@ class ClaudeCodeAdapter:
                 agent_role=agent_role,
                 gap_seconds=gap_seconds,
                 prev_model=ref_prev_model,
-                model=str(entry["model"]),
-                compacted=bool(entry["compacted"]),
+                model=entry_model,
+                compacted=entry_compacted,
                 prev_effort=ref_prev_effort,
-                effort=str(entry["effort"]),
+                effort=entry_effort,
                 policy=self.cache_policy,
             )
             is_wait, is_small_read = classify_tools(entry["tools"], entry["shell_commands"])
@@ -414,14 +428,14 @@ class ClaudeCodeAdapter:
                 time=ts_str,
                 day=day,
                 host=host,
-                project=entry_cwd,
-                session_id=str(entry["session_id"]),
+                project=record_cwd,
+                session_id=entry_session_id,
                 agent_id=agent_id,
                 agent_role=agent_role,
                 agent_type=meta_agent_type or agent_role,
                 transcript_path=str(path),
-                model=str(entry["model"]),
-                effort=str(entry["effort"]),
+                model=entry_model,
+                effort=entry_effort,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 reasoning_tokens=reasoning_tokens,
@@ -435,21 +449,21 @@ class ClaudeCodeAdapter:
                 cache_miss=miss,
                 cache_miss_reason=reason,
                 task_role=task_role,
-                quota_limited=entry["quota_limited"] is True,
+                quota_limited=entry_quota_limited,
             ))
 
             last_entry = {
                 "msg_id": msg_id,
                 "timestamp": entry["timestamp"],
-                "cwd": str(entry["cwd"]),
-                "session_id": str(entry["session_id"]),
-                "model": str(entry["model"]),
-                "effort": str(entry["effort"]),
+                "cwd": entry_cwd,
+                "session_id": entry_session_id,
+                "model": entry_model,
+                "effort": entry_effort,
                 "usage": dict(usage),
                 "tools": list(entry["tools"]),
                 "shell_commands": list(entry["shell_commands"]),
-                "compacted": bool(entry["compacted"]),
-                "quota_limited": entry["quota_limited"] is True,
+                "compacted": entry_compacted,
+                "quota_limited": entry_quota_limited,
                 "prev_time": ref_prev_time_str,
                 "prev_model": ref_prev_model,
                 "prev_effort": ref_prev_effort,
@@ -457,10 +471,10 @@ class ClaudeCodeAdapter:
             }
             prev_time_str = ts_str
             prev_context_tokens = context_tokens
-            if entry["model"]:
-                prev_model = str(entry["model"])
-            if entry["effort"]:
-                prev_effort = str(entry["effort"])
+            if entry_model:
+                prev_model = entry_model
+            if entry_effort:
+                prev_effort = entry_effort
 
         cursor["seen_ids"] = seen_order[-5000:]
         cursor["last_entry"] = last_entry

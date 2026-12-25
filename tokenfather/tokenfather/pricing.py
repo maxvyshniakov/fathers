@@ -10,7 +10,7 @@ from typing import Any
 
 from fathers_common.agents import HARNESS_FAMILIES
 
-from .schema import LONG_TTL_SECONDS, SHORT_TTL_SECONDS, ProviderCachePolicy, RequestRecord, as_dict
+from .schema import LONG_TTL_SECONDS, SHORT_TTL_SECONDS, ProviderCachePolicy, RequestRecord, as_dict, nonempty_str
 
 ADAPTER_FAMILY: dict[str, str] = HARNESS_FAMILIES
 
@@ -196,8 +196,8 @@ def load_pricing(models_path: Path | None = None) -> PricingTable:
             entry = as_dict(raw_entry)
             if entry is None:
                 continue
-            model_id = str(entry.get("id") or alias)
-            tier = str(entry.get("tier") or "")
+            model_id = nonempty_str(entry.get("id")) or alias
+            tier = nonempty_str(entry.get("tier")) or ""
             raw_w: dict[str, Any] = dict(as_dict(entry.get("weights")) or {})
             if pricing_section is not None:
                 alias_override = as_dict(pricing_section.get(alias))
@@ -229,7 +229,7 @@ def load_pricing(models_path: Path | None = None) -> PricingTable:
             entry = as_dict(raw_entry)
             if entry is None:
                 continue
-            tier = str(entry.get("tier") or "")
+            tier = nonempty_str(entry.get("tier")) or ""
             by_model[key] = PriceWeights(
                 input=_float(entry, "input", default.input),
                 output=_float(entry, "output", default.output),

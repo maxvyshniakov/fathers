@@ -271,6 +271,29 @@ class RollupAndReportTests(unittest.TestCase):
             with self.subTest(model=model):
                 self.assertTrue(pricing.uses_default(model))
 
+    def test_load_pricing_ignores_non_string_id_and_tier(self) -> None:
+        models_toml = self.tmp / "models-non-str.toml"
+        models_toml.write_text(
+            '[models.bad_id]\nid = 123\ntier = true\n'
+            '[models.list_id]\nid = ["claude-opus-5-5"]\ntier = 456\n'
+            '[pricing."123"]\ninput = 9.0\ntier = ["routine"]\n'
+            '[pricing.standalone_bad_tier]\ninput = 0.5\ntier = 789\n',
+            encoding="utf-8",
+        )
+        pricing = load_pricing(models_toml)
+        # Non-string id falls back to alias and does not match [pricing."123"] or pollute aliases.
+        self.assertNotIn("bad_id", pricing.aliases)
+        self.assertEqual(1.0, pricing.for_model("bad_id").input)
+        self.assertEqual(1.0, pricing.for_model("bad_id").tier_multiplier)
+        self.assertNotIn("['claude-opus-5-5']", pricing.by_model)
+        self.assertNotIn("list_id", pricing.aliases)
+        self.assertEqual(1.0, pricing.for_model("list_id").tier_multiplier)
+        # Standalone pricing entry ignores non-string tier.
+        self.assertEqual(0.5, pricing.for_model("standalone_bad_tier").input)
+        self.assertEqual(1.0, pricing.for_model("standalone_bad_tier").tier_multiplier)
+        self.assertEqual(9.0, pricing.for_model("123").input)
+        self.assertEqual(1.0, pricing.for_model("123").tier_multiplier)
+
     def test_report_excludes_zero_token_synthetic_quota_rows_from_default_priced_models(self) -> None:
         from tokenfather.schema import RequestRecord
 
