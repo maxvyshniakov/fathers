@@ -323,6 +323,15 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertEqual([], health["warnings"])
         self.assertIn("quota limit hits: 2", format_report(rep))
 
+        # Rows stored before `quota_limited` existed, or with a non-boolean value, read as not limited.
+        legacy = recs[1].to_dict()
+        del legacy["quota_limited"]
+        self.assertIs(False, RequestRecord.from_dict(legacy).quota_limited)
+        for malformed in ("true", 1, None):
+            with self.subTest(quota_limited=malformed):
+                self.assertIs(False, RequestRecord.from_dict({**legacy, "quota_limited": malformed}).quota_limited)
+        self.assertIs(True, RequestRecord.from_dict({**legacy, "quota_limited": True}).quota_limited)
+
         # Non-zero-token <synthetic> row is NOT silently ignored.
         nonzero_rec = RequestRecord(
             provider="claude-code", request_id="r-nonzero", time="2026-12-07T01:07:00Z", day="2026-12-07",
