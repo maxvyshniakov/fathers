@@ -19,6 +19,41 @@ class AdapterFixtureTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="tokenfather-adapters-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def test_claude_code_marks_only_rate_limit_refusals_as_quota_limited(self) -> None:
+        limit = "You've hit your weekly limit \u00b7 resets 1am"
+        cases: tuple[tuple[str, dict[str, object], str, str, bool], ...] = (
+            ("rate-limit", {"error": "rate_limit", "apiErrorStatus": 429}, "<synthetic>", limit, True),
+            ("status-only", {"apiErrorStatus": 429}, "<synthetic>", "API Error", True),
+            ("old-text-only", {}, "<synthetic>", limit, True),
+            ("no-response", {}, "<synthetic>", "No response requested.", False),
+            ("auth", {"error": "authentication_failed", "apiErrorStatus": 401}, "<synthetic>", "401 expired", False),
+            ("billing", {"error": "oauth_org_not_allowed", "apiErrorStatus": 403}, "<synthetic>", "past due", False),
+            ("error-beats-text", {"error": "billing_error"}, "<synthetic>", limit, False),
+            ("unknown-429", {"error": "unknown", "apiErrorStatus": 429}, "<synthetic>", "API Error", True),
+            ("unknown-text", {"error": "unknown"}, "<synthetic>", limit, True),
+            ("unknown-500", {"error": "unknown", "apiErrorStatus": 500}, "<synthetic>", limit, False),
+            ("unknown-only", {"error": "unknown"}, "<synthetic>", "API Error", False),
+            ("overloaded", {"error": "server_error", "apiErrorStatus": 529}, "<synthetic>", "Overloaded", False),
+            ("bool-status", {"apiErrorStatus": True}, "<synthetic>", "API Error", False),
+            ("real-model-quoting", {}, "claude-opus-5-6", limit, False),
+        )
+        lines = [
+            json.dumps({
+                "type": "assistant", "sessionId": "s-quota", "timestamp": f"2026-12-20T10:00:{i:02d}Z", **extra,
+                "message": {
+                    "id": name, "model": model, "content": [{"type": "text", "text": text}],
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            })
+            for i, (name, extra, model, text, _expected) in enumerate(cases)
+        ]
+        path = Path("/nonexistent/.claude/projects/p/s-quota.jsonl")
+        records = ClaudeCodeAdapter().parse_lines(path, lines, {}, "h")
+        self.assertEqual(
+            {name: expected for name, _extra, _model, _text, expected in cases},
+            {rec.request_id: rec.quota_limited for rec in records},
+        )
+
     def test_claude_code_dedup_ttl_split_cache_miss_and_turn_patterns(self) -> None:
         sub_dir = self.tmp / ".claude" / "projects" / "-Users-test-proj" / "sess-1" / "subagents"
         sub_dir.mkdir(parents=True)

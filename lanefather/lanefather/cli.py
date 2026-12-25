@@ -63,15 +63,18 @@ COMMANDS: dict[str, Command] = {
                      "check, list, lifecycle",
                      "record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--review] "
                      "[--token HEX32] [--file NAME] [--json] | "
+                     "review [REV] [--report FILE [--label NAME]] "
+                     "[--disposition [LABEL/]ID=fixed:SHA|ticket:URL|rejected:REASON]... | "
                      "list [--kind KIND] [--review] [--file NAME] [--json] | "
                      "start | finish STATE [--token HEX32] | abort|complete TOKEN",
                      "check HEAD --json"),
     "hooks": Command("sync or install managed Git hooks, or run the pre-push gate",
                      "sync [--check] [--force] [--json] | install [--force] [--json] | pre-push [REMOTE] [URL]",
                      "install"),
-    "promote": Command("run the batch gate on a SHA, check review stamp, and move dev (and main)",
+    "promote": Command("run the batch gate on a SHA, check review and UI review stamps, and move dev (and main)",
                        "<sha> [--ship] [--no-push] [--slots N] [--remote NAME] [--wait SECONDS] "
-                       "[--install [--deploy HOST]] [--skip-review REASON] [--force-reason REASON] [--json]",
+                       "[--install [--deploy HOST]] [--skip-review REASON] [--skip-ui-review REASON] "
+                       "[--force-reason REASON] [--json]",
                        "1a2b3c4 --no-push"),
     "sync": Command("fast-forward local dev and main to the remote",
                     "[--drop-local] [--remote NAME] [--wait SECONDS]", ""),
@@ -183,6 +186,9 @@ def build_parser() -> _Parser:
     p.add_argument("--review", action="store_true")
     p.add_argument("--token")
     p.add_argument("--file")
+    p.add_argument("--report", type=Path)
+    p.add_argument("--label")
+    p.add_argument("--disposition", action="append", default=[])
     p.add_argument("--json", action="store_true")
 
     # hooks
@@ -206,6 +212,7 @@ def build_parser() -> _Parser:
     p.add_argument("--install", action="store_true")
     p.add_argument("--deploy")
     p.add_argument("--skip-review")
+    p.add_argument("--skip-ui-review")
     p.add_argument("--force-reason")
     p.add_argument("--json", action="store_true")
 

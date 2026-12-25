@@ -4,14 +4,16 @@ Appends one JSONL line per executed check to `<state>/verify-history.jsonl`:
   {"v": 1, "ts": "...", "tree": "...", "check": "...", "status": "passed|failed|...",
    "seconds": 1.23, "failed_tests": [...], "flake": false}
 
-When a check passes on a clean `tree` whose *most recent* prior executed status for the same `(tree, check)` was a
-failure, `"flake": true` is set on the new green record. Dirty trees record `tree="dirty"` and never trigger
+When a check passes on a clean `tree` whose *most recent* prior result for the same `(tree, check)` was a failure,
+`"flake": true` is set on the new green record, with the `failed_tests` of the red runs before it. A cancelled, skipped,
+blocked or unrun check has no result: it neither makes a flake nor hides one. A red run that timed out has
+`"cause": "infra"`, and so does a flake whose red runs all did. Dirty trees record `tree="dirty"` and never trigger
 false-positive same-tree flake flags.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
 import datetime
 import fcntl
 import json
@@ -23,11 +25,14 @@ import sys
 import time
 from typing import Any, cast
 
-from . import builtin_verify, config, gitops, slots, stamp, state
+from . import builtin_verify, config, failures, gitops, slots, stamp, state
 from .errors import LaneError
 
 HISTORY_VERSION = 1
 DIRTY_TREE = "dirty"
+CAUSE_INFRA = "infra"
+RED_STATUSES = ("failed", "error", "timed_out")
+_FLAKE_TESTS_SHOWN = 5
 REPORT_LINE = re.compile(r"^\s*Verification report:\s*(.+?)\s*$", re.MULTILINE)
 STAMPED = re.compile(r"Verified tree ([0-9a-f]{40,64}) stamped\.")
 NOT_STAMPED = re.compile(r"Verified tree not stamped:\s*(.+)")
@@ -69,7 +74,7 @@ def read_verify_history(store: state.Store) -> list[dict[str, Any]]:
     """Read entries from `<state>/verify-history.jsonl`, skipping malformed lines."""
     path = store.verify_history_path
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     entries: list[dict[str, Any]] = []
@@ -85,6 +90,45 @@ def read_verify_history(store: state.Store) -> list[dict[str, Any]]:
     return entries
 
 
+def tree_flakes(store: state.Store, trees: Collection[str]) -> list[dict[str, Any]]:
+    """The recorded flakes of `trees`, the newest of each check, with `failed_tests` a list of names and `cause`
+    present only when it is a known one."""
+    found: dict[str, dict[str, Any]] = {}
+    for entry in read_verify_history(store):
+        check, tree, tests = (entry.get(key) for key in ("check", "tree", "failed_tests"))
+        if entry.get("flake") is not True or not isinstance(check, str) or not isinstance(tree, str) \
+                or tree not in trees:
+            continue
+        names = failures.clean_names(cast(list[Any], tests)) if isinstance(tests, list) else []
+        flake = {**entry, "failed_tests": names}
+        if flake.get("cause") != CAUSE_INFRA:
+            flake.pop("cause", None)
+        found[check] = flake
+    return list(found.values())
+
+
+def flake_line(entry: dict[str, Any]) -> str:
+    """One line for a flake as `tree_flakes` or `record_verify_history` returns it."""
+    names: list[str] = entry["failed_tests"]
+    shown = "; ".join(names[:_FLAKE_TESTS_SHOWN])
+    if len(names) > _FLAKE_TESTS_SHOWN:
+        shown += f"; ... {len(names) - _FLAKE_TESTS_SHOWN} more"
+    how = "timed out (infra)" if entry.get("cause") == CAUSE_INFRA else "failed"
+    return (f"lane: flake: {entry['check']} {how}, then passed on the same tree {entry['tree'][:10]}: "
+            f"{shown or 'no failing test named in its log'}")
+
+
+@dataclass
+class _Red:
+    """The red runs of one check on one tree since it last passed there."""
+    tests: list[str] = field(default_factory=lambda: [])
+    infra: bool = True
+
+    def add(self, tests: Sequence[Any], infra: bool) -> None:
+        self.tests = failures.clean_names([*self.tests, *tests])
+        self.infra = self.infra and infra
+
+
 def record_verify_history(
     store: state.Store,
     tree: str,
@@ -96,7 +140,7 @@ def record_verify_history(
     """Append check outcomes to `<state>/verify-history.jsonl`, flagging same-tree red->green flakes.
 
     Flake detection only runs when `clean=True` and `tree` is a real tree hash (not `"dirty"`), and only when the
-    *most recent* prior executed status for `(tree, check)` was a failure.
+    *most recent* prior result for `(tree, check)` was a failure.
     """
     if not tree or not checks:
         return []
@@ -109,19 +153,20 @@ def record_verify_history(
     written: list[dict[str, Any]] = []
     with open(lock_path, "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        last_status: dict[tuple[str, str], str] = {}
+        reds: dict[str, _Red] = {}
+
+        def note(check: str, status: str, tests: Sequence[Any], infra: bool) -> None:
+            if status == "passed":
+                reds.pop(check, None)
+            elif status in RED_STATUSES:
+                reds.setdefault(check, _Red()).add(tests, infra)
+
         if detect_flakes:
             for existing in read_verify_history(store):
-                ex_tree = existing.get("tree")
-                ex_check = existing.get("check")
-                ex_status = existing.get("status")
-                if (
-                    isinstance(ex_tree, str)
-                    and isinstance(ex_check, str)
-                    and isinstance(ex_status, str)
-                    and ex_status not in ("skipped", "blocked")
-                ):
-                    last_status[(ex_tree, ex_check)] = ex_status
+                ex_check, ex_status, ex_tests = (existing.get(key) for key in ("check", "status", "failed_tests"))
+                if existing.get("tree") == recorded_tree and isinstance(ex_check, str) and isinstance(ex_status, str):
+                    note(ex_check, ex_status, cast(list[Any], ex_tests) if isinstance(ex_tests, list) else [],
+                         existing.get("cause") == CAUSE_INFRA)
         lines: list[str] = []
         for row in checks:
             check_id = row.get("id")
@@ -132,12 +177,13 @@ def record_verify_history(
             is_num = isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool)
             seconds = round(float(raw_sec), 3) if is_num else 0.0
             raw_failed = row.get("failed_tests")
-            failed_tests = [str(item) for item in cast(list[Any], raw_failed)] if isinstance(raw_failed, list) else []
-            prev = last_status.get((recorded_tree, check_id)) if detect_flakes else None
-            failed_statuses = ("failed", "cancelled", "canceled", "error", "timed_out")
-            flake = detect_flakes and status == "passed" and prev in failed_statuses
-            if detect_flakes and status not in ("skipped", "blocked"):
-                last_status[(recorded_tree, check_id)] = status
+            tests = failures.clean_names(cast(list[Any], raw_failed)) if isinstance(raw_failed, list) else []
+            infra = status in RED_STATUSES and (status == "timed_out" or row.get("timed_out") is True)
+            red = reds.get(check_id) if status == "passed" else None
+            if red is not None:
+                tests, infra = red.tests, red.infra
+            if detect_flakes:
+                note(check_id, status, tests, infra)
             entry: dict[str, Any] = {
                 "v": HISTORY_VERSION,
                 "ts": moment,
@@ -145,9 +191,11 @@ def record_verify_history(
                 "check": check_id,
                 "status": status,
                 "seconds": seconds,
-                "failed_tests": failed_tests,
-                "flake": flake,
+                "failed_tests": tests,
+                "flake": red is not None,
             }
+            if infra:
+                entry["cause"] = CAUSE_INFRA
             written.append(entry)
             lines.append(json.dumps(entry, sort_keys=True) + "\n")
         if lines:
@@ -270,6 +318,7 @@ def run_verify(
             stamp_info = {"stamped": False, "tree": None, "reason": reason}
 
     if checks_rows and not project.uses_builtin_verify:
+        failures.name_failed_tests(checks_rows, root)
         recorded = start_tree if is_clean_unchanged else DIRTY_TREE
         record_verify_history(store, recorded, checks_rows, clean=is_clean_unchanged)
 

@@ -32,6 +32,14 @@ Versions: `tokenfather/__init__.py` names the version, and an installed release 
 
 ### Changed
 
+- Delegated subagents without a lane marker of their own now inherit their parent session's lane, worktree or
+  `coordinator` attribution, for native Claude Code subagents and T3 delegated threads of any provider. Stored rows
+  without a lane pick it up at the next `report`/`status` (`fathers#315`).
+- `quota_limit_hits` counts only real rate-limit refusals, not `No response requested.`, authentication, billing or
+  server-error rows. Rows collected by earlier versions carry no such marker and count as zero until
+  `tokenfather collect --rebuild` (`fathers#315`).
+- A model ID missing from `models.toml` is priced as its family (`claude-opus-5-5` as `opus`) before falling back to
+  `[pricing.default]`, so a version bump no longer reprices history (`fathers#315`).
 - `tokenfather capabilities --json` advertises the 4-character dashboard tag `"tokn"` (matching Godfather's
   `[a-z][a-z0-9]{0,3}` grammar) and `dashboard.snapshot` (`status --json`, `v: 1`, `poll: 10`) (`fathers#266`).
 - `AntigravityAdapter` resolves `project`, `session_id` (using T3 `thread_id` when available from `statev2.sqlite`,

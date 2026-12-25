@@ -27,6 +27,22 @@ for _name, _file in MACHINE_FILES.items():
     os.environ[_name] = str(MACHINE / _file)
 
 
+def path_without_slotfather(tmp: pathlib.Path, path: str) -> str:
+    """`path` without the folders that hold a `slotfather`, and with this Python in front.
+
+    Python comes as a link in a folder of its own, not as the folder it is installed in: `~/.local/bin` holds both
+    `python3` and the live `slotfather`, and a test that found that one would queue for the machine's slots.
+    """
+    python_only = tmp / "python-only-bin"
+    python_only.mkdir(exist_ok=True)
+    for name in {"python3", pathlib.Path(sys.executable).name}:
+        link = python_only / name
+        if not link.is_symlink():
+            link.symlink_to(sys.executable)
+    kept = [d for d in path.split(os.pathsep) if d and not (pathlib.Path(d) / "slotfather").is_file()]
+    return os.pathsep.join([str(python_only), *kept])
+
+
 class InProcessTimeout(TimeoutError):
     """Raised when an in-process CLI invocation exceeds its timeout."""
 

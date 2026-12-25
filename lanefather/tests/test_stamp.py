@@ -265,6 +265,21 @@ class StampUnitTests(unittest.TestCase):
             with self.subTest(gate=shared), self.assertRaisesRegex(LaneError, "ui_review_stamp_file"):
                 config.parse({"gate": shared})
 
+    def test_config_refuses_stamp_ledgers_that_are_one_file_where_case_does_not_count(self) -> None:
+        """macOS opens `Seen` and `seen` as one file, and two names that differ in Unicode composition likewise."""
+        for names, keys in (
+            ({"stamp_file": "seen", "review_stamp_file": "seen"}, "review_stamp_file .* stamp_file"),
+            ({"stamp_file": "Reviewed-Trees"}, "review_stamp_file .* stamp_file"),
+            ({"review_stamp_file": "VERIFIED-trees"}, "review_stamp_file .* stamp_file"),
+            ({"ui_review_stamp_file": "Verified-Trees"}, "ui_review_stamp_file .* stamp_file"),
+            ({"review_stamp_file": "Seen", "ui_review_stamp_file": "sEEN"}, "ui_review_stamp_file .* review_stamp_file"),
+            ({"stamp_file": "caf\u00e9", "review_stamp_file": "cafe\u0301"}, "review_stamp_file .* stamp_file"),
+        ):
+            with self.subTest(gate=names), self.assertRaisesRegex(LaneError, keys):
+                config.parse({"gate": names})
+        apart = config.parse({"gate": {"stamp_file": "A", "review_stamp_file": "b", "ui_review_stamp_file": "C"}})
+        self.assertEqual((apart.stamp_file, apart.review_stamp_file, apart.ui_review_stamp_file), ("A", "b", "C"))
+
     def test_ui_review_stamp_covers_trees_whose_ui_paths_are_unchanged(self) -> None:
         ui = ("apps/web/**", "packages/ui")
         sha1, tree1 = _commit_files(self.repo, {"apps/web/page.tsx": "a\n", "server/api.py": "x = 1\n"}, "screen")

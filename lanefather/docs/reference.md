@@ -30,11 +30,12 @@ lanefather recheck <id> [--slots N]       rerun a red post-merge smoke on the in
 lanefather smoke <id> [--rerun [--slots N] | --accept REASON] [--json]   post-merge smoke status, rerun or accept
 lanefather keep <id> [--off]              auto-done and done --finished leave the lane
 lanefather gc [--dry-run] [--json]         merged idle worktrees, unused branches, gone lanes, orphan scratch and old logs
-lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--worktree] [--json]
+lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--skip-review REASON] [--skip-ui-review REASON] [--json]
 lanefather sync [--drop-local]
 lanefather perf <sha>
 lanefather shipped <version> --since REF [--head REF]    comment a published version on the issues it fixes
 lanefather stamp record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--token HEX32] [--json] | list [--kind KIND] [--json] | start | finish STATE | abort|complete TOKEN
+lanefather stamp review [REV] [--report FILE [--label NAME]] [--disposition [LABEL/]ID=fixed:SHA|ticket:URL|rejected:REASON]... [--json]
 lanefather list [--all] [--all-projects] [--json]   this repository's lanes
 lanefather show <id> [--state-dir DIR] [--project-dir DIR] [--json]   read-only lane context
 lanefather status [--json]                every registered project's lanes on this machine, read-only
@@ -447,7 +448,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
 | `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"required"` by default, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`, or `"optional"` to opt out; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
 | `[gate]` `stamp_tool`, `stamp_file`, `md_source`, `pre_push_hook` | the verified-tree stamp of the full gate (`stamp_tool = "builtin"` uses Lanefather's built-in `lanefather stamp`, fathers#48; a script path keeps custom adapter compatibility); `md_source` names Markdown that counts as source in the `.md`-only match (fathers#308, [below](#verified-tree-stamp)) |
-| `[gate]` `ui_review_paths`, `ui_review_stamp_file` | the path globs whose change makes `lanefather hooks pre-push` ask for a `ui-review` stamp of the pushed tree, and that stamp's ledger (default `ui-reviewed-trees`); unset, pre-push asks for none ([below](#ui-review-stamp)) |
+| `[gate]` `ui_review_paths`, `ui_review_stamp_file` | the path globs whose change makes `lanefather hooks pre-push` and `lanefather promote` ask for a `ui-review` stamp of the pushed tree, and that stamp's ledger (default `ui-reviewed-trees`); unset, neither asks for one ([below](#ui-review-stamp)) |
 | `[promote]` `branches`, `install`, `deploy`, `after`, `ship_refuses` | promoted branches (default `["dev", "main"]`; fathers#131) and what promote runs after moving them |
 | `[gc]` `roots`, `dirs`, `branches`, `collect_uncommitted_sessions`, `disposable` | what `gc` collects (fnmatch patterns, fathers#44, fathers#278). `gc` discovers linked worktrees under the project's `worktrees_root`, `<main>/.claude/worktrees`, `~/.t3/worktrees` (or `$T3_HOME/worktrees`), and any extra paths in `[gc] roots` (`~` expanded, `{repo}` replaced with the main checkout's basename, relative paths anchored at the main checkout; roots resolving to `/`, containing the main checkout, or overlapping the state directory are refused). A linked worktree under those roots is a candidate when a `dirs` pattern matches its name (a pattern without `/`), its resolved path (a `~/` or `/` pattern), or its path from the main checkout (`.claude/worktrees/*`), or (when `dirs` is the default) its structure is a multi-repo T3 Code thread worktree `<T3 root>/<project>/t3-<id>/<repo>` (fathers#310), or a `branches` pattern matches its branch; manual checkouts outside those roots and their branches are spared. Every candidate must be clean, idle for 2 h, unused by any process, owned by no open lane, unlocked (a `claude agent` lock counts only while its pid is dead), not a symbolic link, and hold no other worktree or Git repository anywhere below it; multi-repo T3 Code worktrees are additionally kept as a unit unless every sibling Git repo in `t3-<id>/` is readable, unlocked (dead agent locks excepted), clean, merged by ancestry into its own bases, and idle, with no process anywhere under `t3-<id>/` (requiring a Spawnfather that advertises `t3-thread-guard` in `lifetimes.reap`). An agent or lane worktree (`agent-*`, `lane-*`, `worktree-agent-*`, `lane/*`) must be merged into origin/dev, origin/main or a local `integrate/*`. Any other candidate is a session worktree (including T3 Code `t3-*` worktrees on `t3/*` or detached HEAD): its HEAD must be in origin/dev or origin/main, it must have a commit of its own in its HEAD reflog unless `collect_uncommitted_sessions = true`, and every ignored path in it must have a component that `disposable` names (default `node_modules`, `__pycache__`, `target`, `.build`, `dist`, `build`, `.venv`, `.turbo`, `.next`, `storybook-static`, `coverage`, `.pytest_cache`, `.ruff_cache`, `.DS_Store`, `artifacts`). A merged branch is deleted only when `branches` names it, no worktree or lane uses it and it is merged as its family requires; any other branch outlives its worktree. Unlocked `prunable` worktree admin entries under those roots that match `[gc] dirs`/`[gc] branches`, are not on a promoted or `integrate/*` branch, are not owned by an open lane, and whose directories are already absent (never locked entries or symlinks) have their admin entries removed individually before branch collection so merged branches are not pinned (fathers#284). Defaults: `roots = []`, `dirs = ["agent-*", "lane-*", "t3-*", ".claude/worktrees/*"]`, `branches = ["worktree-agent-*", "lane/*", "claude/*", "codex/*", "t3/*"]`; `dev`, `main` and `integrate/*` are never collected. |
 | `[gc]` `after_remove`, `after_remove_report` | project cache cleanup after removal (`{worktree}`, `{name}`, `{project}`). Stdout is ignored by default, preserving existing hooks. With `after_remove_report = true`, a successful hook must emit `{"v":1,"freed":123}` to add its actually removed bytes; diagnostics go to stderr. Invalid reports add zero bytes and a report error. |
@@ -525,7 +526,9 @@ commit-message edits, amends, or rebases that leave the tree identical stay veri
   `lanefather stamp check`, `lanefather promote` (with `stamp_tool = "builtin"`) and the managed `lanefather hooks
   pre-push` all read it, so a pre-push hook that runs `lanefather stamp check` needs no rule of its own. The globs are
   relative to the repository top: `*` and `?` stay within a path segment, `**` spans segments, `{a,b}` is expanded, and
-  a name without wildcards is that file or everything below that directory. A value that is not a string or a list of
+  a name without `*` or `?` is that file or everything below that directory. `[checks]` path globs (`inert`, `runner`,
+  a step's `inputs`) follow the same rules, with one difference: there `[ab]` and `[!a]` are character classes, while
+  here square brackets are literal, so `app/[id]` names that route directory. A value that is not a string or a list of
   strings, or a pattern that could match no path (empty, `./`, `..`, `!`, a backslash), is refused. Unset, every `.md`
   path is documentation. It decides only about verification: what is reviewed even though it is Markdown is
   `steering`.
@@ -596,9 +599,72 @@ ui_review_paths = ["apps/web/**", "packages/ui"]
   `complete`; `review` and `--review` stay as they were (`--kind review`). Naming two kinds in one command exits 2.
   `check --kind ui-review --json` adds `"kind": "ui-review"` and `"reviewed"` to the fields of `check`.
 - The globs follow `md_source`'s grammar ([above](#verified-tree-stamp)). `ui_review_stamp_file` is a plain file
-  name that differs from `stamp_file` and `review_stamp_file`. `capabilities --json` reports the globs as
+  name. The three ledgers (`stamp_file`, `review_stamp_file`, `ui_review_stamp_file`) must differ in more than case,
+  since macOS opens `Seen` and `seen` as one file. `capabilities --json` reports the globs as
   `policy.ui_review_paths`; an engine without the capability refuses the two keys as unknown.
-- `lanefather promote` pushes without the hooks and does not read this stamp.
+- **Promote**: `lanefather promote <sha>` pushes without the hooks, so it applies the same rule itself, after the batch
+  gate and the review stamp and before anything is pushed (also with `--no-push`): the commit is compared with
+  `<remote>/dev`, and with `<remote>/main` too on `--ship`. `--skip-ui-review <reason>` promotes anyway and records
+  the reason as an `override` event when there was something to override; `--skip-review` does not cover the screens.
+
+### Review findings and dispositions
+
+A reviewer's report names its findings `F1`, `F2`, ... and its follow-ups `W1`, `W2`, .... Pass the file the
+**reviewer** wrote, not a list retyped from it (capability `review.dispositions`, fathers#316):
+
+```sh
+lanefather stamp review 1a2b3c4 --report wave1.md      # records the IDs; refused while one is open
+lanefather stamp review 5d6e7f8 \
+  --disposition F1=fixed:5d6e7f8 \
+  --disposition W1=ticket:https://github.com/acme/app/issues/7 \
+  --disposition "W2=rejected:the export is going away"
+```
+
+- **IDs**: every `F<n>` and `W<n>` in the text counts, wherever it stands, and a range such as `F1-F4` counts whole. An
+  ID that is no finding of this review is closed with `rejected:`. A report without IDs has no findings; an empty or
+  unreadable file is refused.
+- **Labels** keep the `F1` of two reviews apart: the report's file name without its extension, or `--label`. Outside the
+  command that passes the report, `ID` alone means the one open finding of that name and `LABEL/ID` a certain one.
+  Another report may not take a label that still has open findings.
+- **Dispositions**: `fixed:<sha>` is a commit (7 or more hex digits, not a ref) that the stamped commit contains, and is
+  checked again at each later `stamp review` and `promote`. `ticket:<url>` is
+  `https://github.com/<owner>/<repo>/issues/<n>` in this repository (`[tickets] repo`, else `origin`) or in one
+  `[review] ticket_repos` names; nothing asks GitHub whether it exists. `rejected:<reason>` needs a reason. A later
+  disposition replaces an earlier one.
+- **The record** is `<git common dir>/review-findings.json`, shared by every worktree. The IDs and the valid
+  dispositions are written before the command refuses, so a later command cannot leave one out. A review holds for
+  every commit that contains a commit it was recorded for, and for the same tree under another commit. After a rebase
+  that changes the tree, pass the report again: its dispositions are kept, and each `fixed:` must be in the new history.
+  Reviews with an open ID are kept; of the others, the latest 50. A file that cannot be read refuses the stamp.
+- **Promote**: `lanefather promote <sha>` refuses while a review that holds for `<sha>` has an open ID or a `fixed:`
+  commit that `<sha>` does not contain, also without `[review] required`, and prints each `W*` rejected since the
+  branches it moves (`rejected_follow_ups` in `--json`). `--skip-review <reason>` promotes anyway and records the reason
+  with what it skipped. The pre-push hook does not look at review findings.
+- **Configuration**:
+  ```toml
+  [review]
+  required = true
+  dispositions = true              # stamp review and promote ask for a report on the reviewed tree
+  ticket_repos = ["acme/ui-kit"]   # further repositories a ticket: may name
+  ```
+  A report covers the tree it was passed for and, once stamped, the commit a `fixed:<sha>` of it names: that one needs
+  no report of its own, and a later commit does. `dispositions` needs `required`. Unset, `stamp review` without
+  `--report` works as it did. An engine without the capability refuses the two keys as unknown.
+
+### Verify history and flakes
+
+Each check of a `lanefather verify` or batch-gate run is a line in `<state>/verify-history.jsonl`: `{v: 1, ts, tree,
+check, status, seconds, failed_tests, flake, cause?}`.
+
+- `failed_tests` of a red check are the ones its report row gives, or else those its log names: the failure sections of
+  Vitest, unittest, pytest, `node:test` (spec and TAP) and `bun test` are read, up to 50 names. A failure of another kind
+  (a type error, a build) has none. The built-in runner writes them to `report.json` too, with `timed_out`.
+- `flake: true` marks a check that passed on a clean tree where its last result was red; the row carries the
+  `failed_tests` of the red runs since the check last passed there. A cancelled, skipped, blocked or unrun check has no
+  result: it neither makes a flake nor hides one.
+- `cause: "infra"` marks a red run that timed out, and a flake whose red runs all did.
+- `verify` and `promote` print `lane: flake: <check> failed, then passed on the same tree <tree>: <tests>` at their end;
+  `promote` reads the history, so it also names a flake of an earlier run whose stamp it used. Nothing files a ticket.
 
 ### Recorded promote runs
 

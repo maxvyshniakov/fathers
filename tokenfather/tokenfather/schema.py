@@ -401,6 +401,7 @@ class RequestRecord:
     same_path_rewrites: int = 0
     failed_command_streaks: int = 0
     headless_ui_calls: int = 0
+    quota_limited: bool = False  # provider refused the request with a rate-limit/quota error
 
     @property
     def context_tokens(self) -> int:
@@ -442,6 +443,7 @@ class RequestRecord:
             "same_path_rewrites": self.same_path_rewrites,
             "failed_command_streaks": self.failed_command_streaks,
             "headless_ui_calls": self.headless_ui_calls,
+            "quota_limited": self.quota_limited,
         }
 
     @classmethod
@@ -497,4 +499,5 @@ class RequestRecord:
             same_path_rewrites=_opt_nonneg_int(data, "same_path_rewrites"),
             failed_command_streaks=_opt_nonneg_int(data, "failed_command_streaks"),
             headless_ui_calls=_opt_nonneg_int(data, "headless_ui_calls"),
+            quota_limited=_opt_bool(data, "quota_limited"),
         )

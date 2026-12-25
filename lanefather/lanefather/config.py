@@ -14,8 +14,10 @@ import re
 import subprocess
 import tomllib
 from typing import Any, cast
+import unicodedata
 
 from .errors import LaneError
+from .globs import check_glob
 
 CONFIG_NAME = ".lanefather.toml"
 PRIORITIES = ("interactive", "normal", "batch")
@@ -85,6 +87,8 @@ class Config:
     slot_env: str = "LANEFATHER_SLOT"
     min_slots: tuple[tuple[str, int], ...] = ()
     review_required: bool = False
+    review_dispositions: bool = False
+    review_ticket_repos: tuple[str, ...] = ()
     slot_priority: tuple[tuple[str, str], ...] = ()
     stamp_tool: str = "builtin"
     stamp_file: str = "verified-trees"
@@ -252,7 +256,7 @@ TABLE_KEYS = {
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "tickets": ("integrated_label", "land_comment", "fixes_trailer", "release_comment", "preview", "repo", "umbrella"),
     "slots": ("priority",),
-    "review": ("required", "blocks", "panel", "panel_required", "classes", "start"),
+    "review": ("required", "dispositions", "ticket_repos", "blocks", "panel", "panel_required", "classes", "start"),
 }
 
 
@@ -289,6 +293,11 @@ def _patterns(table: dict[str, Any], key: str, default: tuple[str, ...], section
     found = _strings(table, key, default)
     if not all(found):
         raise LaneError(f"{CONFIG_NAME}: [{section}] {key} takes non-empty patterns")
+    for pattern in found:
+        try:
+            check_glob(pattern, char_classes=True)
+        except LaneError as exc:
+            raise LaneError(f"{CONFIG_NAME}: [{section}] {key}: {exc}") from exc
     return found
 
 
@@ -432,14 +441,27 @@ def _path_globs(gate: dict[str, Any], key: str, example: str) -> tuple[str, ...]
     return tuple(str(item) for item in items)
 
 
-def _ui_review_stamp_file(gate: dict[str, Any], default: str, others: tuple[str, ...]) -> str:
-    value = _stamp_file(gate, "ui_review_stamp_file", default)
-    if value in others:
-        raise LaneError(
-            f"{CONFIG_NAME}: [gate] ui_review_stamp_file ({value!r}) must differ from stamp_file and "
-            "review_stamp_file: a verification or review stamp is not a UI review"
-        )
-    return value
+def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
+    """The ledger file of each stamp kind, all three different files: a stamp of one kind is never another's.
+
+    Compared as macOS compares file names (APFS): neither case nor Unicode composition tells two files apart.
+    """
+    files = {
+        "stamp_file": _stamp_file(gate, "stamp_file", default.stamp_file),
+        "review_stamp_file": _stamp_file(gate, "review_stamp_file", default.review_stamp_file),
+        "ui_review_stamp_file": _stamp_file(gate, "ui_review_stamp_file", default.ui_review_stamp_file),
+    }
+    seen: dict[str, str] = {}
+    for key, value in files.items():
+        folded = unicodedata.normalize("NFD", unicodedata.normalize("NFD", value).casefold())
+        if folded in seen:
+            other = seen[folded]
+            raise LaneError(
+                f"{CONFIG_NAME}: [gate] {key} ({value!r}) must differ from {other} ({files[other]!r}) in more than "
+                "case: each kind of stamp has its own ledger, and one never stands in for another"
+            )
+        seen[folded] = key
+    return files
 
 
 def _promoted(table: dict[str, Any], default: tuple[str, ...]) -> tuple[str, ...]:
@@ -450,7 +472,8 @@ def _promoted(table: dict[str, Any], default: tuple[str, ...]) -> tuple[str, ...
 
 
 _UMBRELLA_OWNER = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}"
-_UMBRELLA_REPO = r"(?!\.\.?/|\.\.?#)[A-Za-z0-9_.-]{1,100}"
+_REPO_NAME = r"[A-Za-z0-9_.-]{1,100}"
+_UMBRELLA_REPO = rf"(?!\.\.?/|\.\.?#){_REPO_NAME}"
 _UMBRELLA_FOREIGN = re.compile(rf"^({_UMBRELLA_OWNER})/({_UMBRELLA_REPO})#([1-9]\d*)$")
 _UMBRELLA_URL = re.compile(rf"^https://github\.com/({_UMBRELLA_OWNER})/({_UMBRELLA_REPO})/issues/([1-9]\d*)/?$")
 _UMBRELLA_LOCAL = re.compile(r"^#?([1-9]\d*)$")
@@ -537,6 +560,15 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     review_required = review.get("required", default.review_required)
     if type(review_required) is not bool:
         raise LaneError(f"{CONFIG_NAME}: [review] required must be a boolean")
+    review_dispositions = review.get("dispositions", default.review_dispositions)
+    if type(review_dispositions) is not bool:
+        raise LaneError(f"{CONFIG_NAME}: [review] dispositions must be a boolean")
+    if review_dispositions and not review_required:
+        raise LaneError(f"{CONFIG_NAME}: [review] dispositions = true needs required = true")
+    review_ticket_repos = _strings(review, "ticket_repos", default.review_ticket_repos)
+    for repo in review_ticket_repos:
+        if not re.fullmatch(rf"{_UMBRELLA_OWNER}/(?!\.\.?$){_REPO_NAME}", repo):
+            raise LaneError(f"{CONFIG_NAME}: [review] ticket_repos takes owner/name entries, not {repo!r}")
     verify_explicit = "verify" in checks
     has_declarative = any(key in checks for key in DECLARATIVE_ONLY_KEYS)
     if verify_explicit and has_declarative:
@@ -567,8 +599,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
             )
     check_worker_memory = _positive_float(checks, "worker_memory", "checks")
     check_prepare = _argv(checks, "prepare", "checks", allow_empty=True) if "prepare" in checks else ()
-    stamp_file = _stamp_file(gate, "stamp_file", default.stamp_file)
-    review_stamp_file = _stamp_file(gate, "review_stamp_file", default.review_stamp_file)
+    stamp_files = _stamp_files(gate, default)
     return Config(
         path=path,
         project=_string(data, "project", default.project),
@@ -590,13 +621,13 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         slot_env=_string(checks, "slot_env", default.slot_env),
         min_slots=min_slots,
         review_required=review_required,
+        review_dispositions=review_dispositions,
+        review_ticket_repos=review_ticket_repos,
         slot_priority=_slot_priority(slot_table),
         stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
-        stamp_file=stamp_file,
-        review_stamp_file=review_stamp_file,
-        ui_review_stamp_file=_ui_review_stamp_file(
-            gate, default.ui_review_stamp_file, (stamp_file, review_stamp_file)
-        ),
+        stamp_file=stamp_files["stamp_file"],
+        review_stamp_file=stamp_files["review_stamp_file"],
+        ui_review_stamp_file=stamp_files["ui_review_stamp_file"],
         ui_review_paths=_path_globs(gate, "ui_review_paths", "apps/web/**"),
         md_source=_path_globs(gate, "md_source", "release-notes/**"),
         pre_push_hook=_string(gate, "pre_push_hook", default.pre_push_hook),

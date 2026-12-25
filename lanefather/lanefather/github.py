@@ -14,6 +14,10 @@ _FIXES_RE = re.compile(
     r"(?im)\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+"
     r"(?:([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100})?#([1-9]\d*))"
 )
+# `<scheme>://[user@]github.com/<owner>/<repo>` or `[user@]github.com:<owner>/<repo>`, also on a subdomain.
+_ORIGIN_RE = re.compile(
+    r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[^/@]+@)?(?:[^/@:]+\.)?github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?"
+)
 
 
 def gh_command(project: config.Config | None = None) -> str:
@@ -22,7 +26,7 @@ def gh_command(project: config.Config | None = None) -> str:
 
 def origin_repo(common: str) -> str | None:
     origin = git(main_checkout(common), "remote", "get-url", "origin", check=False)
-    found = re.search(r"github\.com[:/]([^/]+/[^/.]+)", origin)
+    found = _ORIGIN_RE.fullmatch(origin.strip())
     return found.group(1) if found else None
 
 

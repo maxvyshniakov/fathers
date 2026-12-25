@@ -31,9 +31,10 @@ from typing import Any
 
 from fathers_common.atomic import atomic_write
 
-from . import config
+from . import config, dispositions
 from .errors import LaneError, LaneUsageError
 from .gitops import common_dir, git, resolve
+from .globs import matches_any
 
 VERSION = 1
 BUILTIN = "builtin"
@@ -266,58 +267,13 @@ def finish(
     return True, "", entry
 
 
-def _expand_braces(pattern: str) -> list[str]:
-    match = re.search(r"\{([^{}]+)\}", pattern)
-    if not match:
-        return [pattern]
-    prefix, suffix = pattern[:match.start()], pattern[match.end():]
-    out: list[str] = []
-    for option in match.group(1).split(","):
-        out.extend(_expand_braces(prefix + option + suffix))
-    return out
-
-
-def _glob_matches(pattern: str, path: str) -> bool:
-    norm_path = path.lstrip("/")
-    norm_pat = pattern.lstrip("/")
-    if norm_pat.endswith("/**"):
-        prefix_re = (
-            re.escape(norm_pat[:-3].rstrip("/"))
-            .replace(r"\*\*/", "(?:.+/)?")
-            .replace(r"\*\*", ".*")
-            .replace(r"\*", "[^/]*")
-            .replace(r"\?", "[^/]")
-        )
-        return bool(re.match(f"^{prefix_re}(?:/.*)?$", norm_path))
-    regex = (
-        "^"
-        + re.escape(norm_pat)
-        .replace(r"\*\*/", "(?:.+/)?")
-        .replace(r"\*\*", ".*")
-        .replace(r"\*", "[^/]*")
-        .replace(r"\?", "[^/]")
-        + "$"
-    )
-    return bool(re.match(regex, norm_path))
-
-
-def _names_source(glob: str, path: str) -> bool:
-    return any(
-        _glob_matches(
-            pattern if any(c in pattern for c in "*?") and not pattern.endswith("/") else pattern.rstrip("/") + "/**",
-            path,
-        )
-        for pattern in _expand_braces(glob)
-    )
-
-
 def named_paths(paths: Sequence[str], globs: Sequence[str]) -> list[str]:
     """The `paths` that one of the repository-top `globs` names (the grammar of `[gate] md_source`)."""
-    return [path for path in paths if any(_names_source(glob, path) for glob in globs)]
+    return [path for path in paths if matches_any(globs, path)]
 
 
 def is_md_path(path: str, md_source: Sequence[str] = ()) -> bool:
-    return path.endswith(".md") and not any(_names_source(glob, path) for glob in md_source)
+    return path.endswith(".md") and not matches_any(md_source, path)
 
 
 def _diff_paths(cwd: str, tree_a: str, tree_b: str, env: Mapping[str, str] | None = None) -> list[str] | None:
@@ -478,6 +434,13 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     except ValueError as error:
         raise LaneUsageError(str(error)) from None
     cwd = os.getcwd()
+    report: Path | None = getattr(args, "report", None)
+    label: str | None = getattr(args, "label", None)
+    given: list[str] = getattr(args, "disposition", None) or []
+    if action != KIND_REVIEW and (report is not None or label is not None or given):
+        raise LaneUsageError("--report, --label and --disposition go with 'stamp review'")
+    if label is not None and report is None:
+        raise LaneUsageError("--label goes with --report")
 
     if action in ("check", "list", "start", KIND_REVIEW, KIND_UI_REVIEW) and token is not None:
         raise LaneUsageError(f"--token does not go with {action}")
@@ -500,6 +463,10 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         if not tree:
             raise LaneUsageError(f"stamp: {rev} names no tree here")
         commit = resolve(cwd, rev) or "-"
+        settled = (
+            dispositions.settle(cwd, common, rev, project, report=report, label=label, dispositions=given)
+            if kind == KIND_REVIEW else []
+        )
         try:
             entry = add(common, tree, commit, token=token, stamp_file=stamp_file)
         except StampStateError as error:
@@ -518,14 +485,20 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
                 "token": entry.token,
                 "ledger": str(ledger_path(common, stamp_file)),
                 "line": line,
+                **({"reviews": [{"label": r.label, "findings": r.findings} for r in settled]} if settled else {}),
             }))
         else:
             print(line)
+            for review in settled:
+                shown = ", ".join(f"{name} {value}" for name, value in review.findings.items())
+                print(f"  {review.label}: {shown or 'no findings'}")
         return 0
 
     if action == "finish":
         if not target:
             raise LaneUsageError("finish requires the snapshot printed by 'stamp start'")
+        if kind == KIND_REVIEW:
+            dispositions.settle(cwd, common, "HEAD", project)
         try:
             ok, reason, entry = finish(cwd, common, target, token=token, stamp_file=stamp_file)
         except StampStateError as error:

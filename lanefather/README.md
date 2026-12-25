@@ -11,11 +11,12 @@ barrier + `pre-push` gate), and atomic branch promotion (`dev` / `main`). Standa
 - `lanefather stamp record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--file NAME] [--json]`
   Manage the tree stamp ledgers in the Git common directory: `verified-trees` and `reviewed-trees` (the stamped
   tree, or one that differs only in `.md` files) and `ui-reviewed-trees` (the stamped tree, or one that differs in
-  no `[gate] ui_review_paths` path).
+  no `[gate] ui_review_paths` path). `stamp review --report FILE` also records the reviewer's `F*` and `W*` IDs and
+  stamps only when each has a disposition ([reference](docs/reference.md#review-findings-and-dispositions)).
 - `lanefather hooks sync [--check] [--force] [--json] | install [--force] [--json] | pre-push`
   Install and sync the canonical `reference-transaction` one-writer hook and clean-worktree `pre-push` gate. With
   `[gate] ui_review_paths`, a push that changes one of those paths needs `lanefather stamp ui-review` first.
-- `lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--skip-review REASON] [--json]`
+- `lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--skip-review REASON] [--skip-ui-review REASON] [--json]`
   Run the batch gate (if `<sha>` is not stamped), check the review stamp when `[review] required = true`, atomically
   push `dev` (and `main` with `--ship`) under the landing lock (`LANDING_TOKEN`), fast-forward local branches, and run
   configured `[[promote.install]]` / `[[promote.deploy]]` steps.

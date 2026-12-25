@@ -13,28 +13,20 @@ import time
 import unittest
 from unittest import mock
 
-from support import run_in_process_streams
+from support import path_without_slotfather, run_in_process_streams
 
 from lanefather import builtin_verify, config, slots, stamp, state
 
 
 def _hermetic_env(tmp: Path, state_dir: Path) -> dict[str, str]:
-    """Hermetic environment: strips LANEFATHER_*, STRAYLIGHT_*, SLOTFATHER_*, GIT_* and shadows slotfather."""
-    stub_bin = tmp / "stub-bin"
-    stub_bin.mkdir(exist_ok=True)
-    # Shadow any real slotfather on PATH with a non-executable sentinel so shutil.which("slotfather") returns None
-    # even inside child `python -P -m lanefather verify` subprocesses.
+    """Hermetic environment: strips LANEFATHER_*, STRAYLIGHT_*, SLOTFATHER_* and GIT_*, and leaves no slotfather on PATH,
+    also for child `python -P -m lanefather verify` subprocesses."""
     env = {
         k: v
         for k, v in os.environ.items()
         if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_", "GIT_"))
     }
-    # Filter out any PATH directory that contains a real slotfather binary (keep /usr/bin, /bin, python's dir).
-    path_dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d and not (Path(d) / "slotfather").is_file()]
-    py_dir = str(Path(sys.executable).parent)
-    if py_dir not in path_dirs:
-        path_dirs.insert(0, py_dir)
-    env["PATH"] = os.pathsep.join(path_dirs)
+    env["PATH"] = path_without_slotfather(tmp, env.get("PATH", ""))
     env.update(
         LANEFATHER_STATE=str(state_dir),
         LANEFATHER_REGISTRY=str(tmp / "projects.json"),
@@ -49,28 +41,6 @@ def _hermetic_env(tmp: Path, state_dir: Path) -> dict[str, str]:
 def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
     proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True)
     return proc.stdout.strip()
-
-
-class GlobMatchingTests(unittest.TestCase):
-    def test_posix_glob_semantics(self) -> None:
-        self.assertTrue(builtin_verify.match_glob("**", "a/b/c.py"))
-        self.assertTrue(builtin_verify.match_glob("docs/**", "docs/guide.md"))
-        self.assertTrue(builtin_verify.match_glob("docs/**", "docs/a/b.md"))
-        self.assertFalse(builtin_verify.match_glob("docs/**", "src/docs/a.md"))
-        self.assertTrue(builtin_verify.match_glob("packages/*/src/**", "packages/app/src/index.ts"))
-        self.assertFalse(builtin_verify.match_glob("packages/*/src/**", "packages/a/b/src/index.ts"))
-        self.assertTrue(builtin_verify.match_glob("**/AGENTS.md", "AGENTS.md"))
-        self.assertTrue(builtin_verify.match_glob("**/AGENTS.md", "sub/dir/AGENTS.md"))
-        self.assertTrue(builtin_verify.match_glob("tsconfig*.json", "tsconfig.base.json"))
-        self.assertFalse(builtin_verify.match_glob("tsconfig*.json", "sub/tsconfig.json"))
-        self.assertTrue(builtin_verify.match_glob("src/?.py", "src/a.py"))
-        self.assertFalse(builtin_verify.match_glob("src/?.py", "src/ab.py"))
-        self.assertTrue(builtin_verify.match_glob("src/[ab].py", "src/b.py"))
-        self.assertFalse(builtin_verify.match_glob("src/[ab].py", "src/c.py"))
-        self.assertTrue(builtin_verify.match_glob("src/[!a].py", "src/b.py"))
-        self.assertFalse(builtin_verify.match_glob("src/[!a].py", "src/a.py"))
-        self.assertFalse(builtin_verify.match_glob("a[!x]b", "a/b"))
-        self.assertTrue(builtin_verify.match_glob("./README.md", "README.md"))
 
 
 class BuiltinVerifyRepoCase(unittest.TestCase):

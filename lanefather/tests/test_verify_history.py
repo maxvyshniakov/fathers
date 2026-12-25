@@ -1,11 +1,14 @@
 """Tests for `lanefather.verify`: report parsing, failure classification, and verify-history flake logging."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+
+from support import path_without_slotfather
 
 PACKAGE = Path(__file__).resolve().parent.parent
 if str(PACKAGE) not in sys.path:
@@ -80,6 +83,53 @@ class VerifyHistoryTests(unittest.TestCase):
         self.assertTrue(r2[0]["flake"])
         self.assertFalse(r3[0]["flake"], "second consecutive green must not be flagged as a flake")
 
+    def _record(self, *rows: dict[str, object], tree: str = "d" * 40) -> list[dict[str, object]]:
+        return verify.record_verify_history(self.store, tree, list(rows))
+
+    def test_flake_row_carries_the_failing_tests_of_every_red_run_since_the_last_green(self) -> None:
+        self._record({"id": "unit", "status": "failed", "failed_tests": ["old"]})
+        self._record({"id": "unit", "status": "passed"})
+        self._record({"id": "unit", "status": "failed", "failed_tests": ["a", "b"]})
+        self._record({"id": "unit", "status": "failed", "failed_tests": ["b", "c"]})
+        flake = self._record({"id": "unit", "status": "passed"})[0]
+        self.assertTrue(flake["flake"])
+        self.assertEqual(flake["failed_tests"], ["a", "b", "c"])
+        self.assertNotIn("cause", flake)
+        self.assertEqual(verify.tree_flakes(self.store, {"d" * 40}), [flake])
+        self.assertEqual(verify.tree_flakes(self.store, {"e" * 40}), [])
+        self.assertIn("unit failed, then passed on the same tree dddddddddd: a; b; c", verify.flake_line(flake))
+
+    def test_a_malformed_history_row_is_skipped_and_its_optional_fields_are_dropped(self) -> None:
+        tree = "d" * 40
+        row = {"v": 1, "flake": True, "check": "unit", "tree": tree}
+        rows: list[dict[str, object]] = [
+            {**row, "failed_tests": ["a", 3, ["b"]], "cause": ["infra"]},
+            {**row, "check": "lint", "failed_tests": "abc", "cause": "infra"},
+            {**row, "tree": ["bad"]}, {**row, "tree": {"a": 1}}, {**row, "tree": None}, {**row, "check": ["unit"]},
+        ]
+        path = self.store.verify_history_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(item) + "\n" for item in rows), encoding="utf-8")
+        found = verify.tree_flakes(self.store, {tree})
+        self.assertEqual([(item["check"], item["failed_tests"], item.get("cause")) for item in found],
+                         [("unit", ["a"], None), ("lint", [], "infra")])
+        self.assertIn("unit failed, then passed on the same tree dddddddddd: a", verify.flake_line(found[0]))
+
+    def test_cancelled_and_unrun_checks_neither_make_a_flake_nor_hide_one(self) -> None:
+        self._record({"id": "stopped", "status": "cancelled"}, {"id": "red", "status": "failed"})
+        self._record({"id": "red", "status": "cancelled"}, {"id": "red", "status": "unrun"})
+        after = self._record({"id": "stopped", "status": "passed"}, {"id": "red", "status": "passed"})
+        self.assertEqual([row["flake"] for row in after], [False, True])
+
+    def test_timeouts_are_labelled_infra_and_a_real_failure_among_them_is_not(self) -> None:
+        red = self._record({"id": "slow", "status": "failed", "timed_out": True},
+                           {"id": "mixed", "status": "failed", "timed_out": True})
+        self.assertEqual([row.get("cause") for row in red], ["infra", "infra"])
+        self._record({"id": "mixed", "status": "failed", "failed_tests": ["t"]})
+        green = self._record({"id": "slow", "status": "passed"}, {"id": "mixed", "status": "passed"})
+        self.assertEqual([(row["flake"], row.get("cause")) for row in green], [(True, "infra"), (True, None)])
+        self.assertIn("slow timed out (infra), then passed", verify.flake_line(green[0]))
+
     def test_dirty_working_tree_fix_is_not_flagged_as_same_tree_flake(self) -> None:
         import os
         import subprocess
@@ -102,6 +152,7 @@ class VerifyHistoryTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LANEFATHER_", "SLOTFATHER_"))}
+        env["PATH"] = path_without_slotfather(self.tmp, env.get("PATH", ""))
         env["PYTHONPATH"] = str(PACKAGE)
         env["LANEFATHER_STATE"] = str(self.store.directory)
         env["LANEFATHER_REGISTRY"] = str(self.tmp / "projects.json")

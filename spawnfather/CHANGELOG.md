@@ -171,6 +171,9 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `spawnfather sweep` orphan-branch cleanup (`worktrees.orphan_branches` and `worktrees.delete_branch`) now checks
+  `git symbolic-ref -q HEAD` so a bare repository's `HEAD` target branch is never treated as an orphan even when it
+  is not one of `dev`, `main`, or `master` (fathers#317).
 - Multi-repo T3 Code thread worktrees (`<T3 root>/<project>/t3-<id>/<repo>`) are now guarded as a single unit in
   `spawnfather sweep` and `spawnfather reap --worktree` (fathers#310). A clean, merged sibling worktree is kept
   whenever any sibling Git repository in the same `t3-<id>/` folder is dirty, unmerged into its own upstream bases,
