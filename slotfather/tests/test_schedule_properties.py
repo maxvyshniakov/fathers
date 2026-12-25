@@ -96,9 +96,10 @@ def queues(draw: st.DrawFn, known: bool = False) -> tuple[list[Entry], list[Entr
 
 
 @st.composite
-def crowds(draw: st.DrawFn) -> tuple[list[Entry], list[Entry], int]:
+def crowds(draw: st.DrawFn, known: bool = True) -> tuple[list[Entry], list[Entry], int]:
     """A head that waits for one lease, and behind it small long requests, which can pass only on slots it will not
-    need, or leases back from a yield, which pass by the rest of their run: rare among queues()."""
+    need, or leases back from a yield, which pass by the rest of their run (unknown where not `known`): rare among
+    queues()."""
     slots = draw(st.integers(4, 12))
     taken = draw(st.integers(1, slots - 1))
     base: Entry = {"cmd": "work", "state": "waiting", "priority": "normal"}
@@ -112,7 +113,7 @@ def crowds(draw: st.DrawFn) -> tuple[list[Entry], list[Entry], int]:
         if draw(st.booleans()):
             ran, away = draw(st.integers(0, 9000)), draw(st.integers(0, 3000))
             entry.update(since=stamp(-ran - away), granted=stamp(-ran - away), yielded_at=float(M - away),
-                         rank=float(M - 60), run=draw(RUNS))
+                         rank=float(M - 60), run=draw(RUNS) if known else None)
     return [head, *small], [lease], slots
 
 
@@ -280,6 +281,25 @@ class PlanTests(unittest.TestCase):
         if served(head, order) > 0 or not any(served(entry, order) > 0 for entry in ahead):
             # else the promise to a batch head lapsed: normal or interactive work starts ahead of it (fathers#322)
             self.assertLessEqual(found.reserved, head.get("reserved", start), "the promised start moved later")
+
+    @settings(max_examples=500)
+    @given(queue=queues() | crowds(known=False), other=st.sampled_from((0, 0, 0, 1)), order=ORDERS, window=WINDOWS,
+           p90=st.none() | RUNS)
+    def test_a_forecast_starts_now_what_the_plan_starts(
+            self, queue: tuple[list[Entry], list[Entry], int], other: int, order: dict[str, Any], window: float,
+            p90: float | None) -> None:
+        """fathers#322: a forecast's first look is the plan's, whatever run is unknown or past its estimate."""
+        waiting, held, slots = queue
+        order = {**order, "order": "backfill"}  # the only order that is forecast
+
+        def p90_of(entry: Entry) -> float | None:
+            return p90
+
+        found = sf_schedule.plan(waiting, held, slots, M, estimate=run_of, other=other, settings=order, window=window,
+                                 p90=p90_of)
+        starts = sf_schedule.forecast(waiting, held, slots, M, run_of, other, order, window, p90_of)
+        self.assertEqual([entry["label"] for entry in waiting if any(entry is g for g in found.grants)],
+                         [entry["label"] for entry in waiting if starts.get(id(entry)) == M])
 
 
 @st.composite

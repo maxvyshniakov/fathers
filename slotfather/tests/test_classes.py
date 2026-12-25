@@ -296,6 +296,18 @@ class YieldedRunTests(PlanCase):
                                      runs(one=3600.0, back=60.0, gate=60.0), settings=self.settings)
         self.assertEqual((3000, 3060), (found[id(head)] - M, found[id(back)] - M))
 
+    def test_a_forecast_counts_the_overrun_of_a_yielded_lease_of_unknown_run(self):
+        # fathers#322: past the fallback it runs on for half of the 3500 s it ran, past the head's start in 1000 s,
+        # and, once started, a head that waits for it is promised that end.
+        head, back = waiter("gate", 6, -700), self.back(3500, 60)
+        found = sf_schedule.forecast([head, back], [holder("one", 1, -600)], 6, M, runs(one=1600.0, gate=60.0),
+                                     settings=self.settings)
+        self.assertEqual((1000, 1060), (found[id(head)] - M, found[id(back)] - M))
+        small = waiter("small", 1, -5)
+        found = sf_schedule.forecast([{**back, "rank": float(M - 9000)}, head, small], [], 6, M,
+                                     runs(gate=60.0, small=500.0), settings=self.settings)
+        self.assertEqual(0, found[id(small)] - M, "3 x 500 s ends before 1750 s")
+
 
 class YieldAskTests(PlanCase):
     """An interactive test waits behind six held slots; `gate` (batch, yieldable) has held four for ten minutes and

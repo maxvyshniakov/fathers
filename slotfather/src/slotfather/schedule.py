@@ -6,7 +6,7 @@ caller leaves the settings or the window out, the built-in defaults (config.ORDE
 apply, never a file or the environment."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import math
 import time
 from typing import Any, NamedTuple, TypeVar, cast
@@ -16,6 +16,7 @@ from . import entry as _entry
 
 Entry = _entry.Record  # a queue entry, waiting or held, as the queue files hold it
 Estimate = Callable[[Entry], float | None]  # an entry's expected run in seconds; None when unknown
+Ends = Mapping[int, float]  # id(a held lease) -> its end where already settled, as forecast() settles it
 MemoryState = tuple[str, str | None]  # ("normal", None), ("warning", why) or ("short", why)
 LoadAverages = tuple[float, float, float]  # (1m, 5m, 15m) load averages
 DEFAULTS: dict[str, Any] = _config.ORDER_DEFAULTS  # the order settings where a caller gives none (read-only)
@@ -187,11 +188,14 @@ def _grant_size(entry: Entry, limit: int, slots: int) -> int:
 
 
 
-def expected_end(entry: Entry, moment: float, run: float | None, fallback: float, overrun: float) -> float:
+def expected_end(entry: Entry, moment: float, run: float | None, fallback: float, overrun: float,
+                 ends: Ends | None = None) -> float:
     """When a lease that holds slots, or a waiter that would start at `moment`, is expected to end: its expected
     `run` (`fallback` when unknown) after its grant; one already past it runs on for `overrun` times what it has run
     so far, because a run that overran its kind tends to be a long one. A lease back in the queue after a yield has
-    run until it yielded (entry.held_for())."""
+    run until it yielded (entry.held_for()). A lease in `ends` ends when they say."""
+    if ends is not None and id(entry) in ends:
+        return ends[id(entry)]
     ran = _entry.held_for(entry, moment)
     expected = fallback if run is None else run
     return moment + max(expected - ran, overrun * ran)
@@ -233,11 +237,13 @@ def _holds(entry: Entry, slots: int, granted_counts: dict[int, int] | None = Non
 
 
 def blocking(count: int, held: list[Entry], have: int, slots: int, moment: float, estimate: Estimate,
-             fallback: float, overrun: float, granted_counts: dict[int, int] | None = None) -> list[Entry]:
+             fallback: float, overrun: float, granted_counts: dict[int, int] | None = None,
+             settled: Ends | None = None) -> list[Entry]:
     """The leases of `held` whose expected ends free_at() walks to free `count` slots from `have`, that end nobody
     knows (unknown_end()): what a head waiting for those slots is blocked by."""
-    ends = sorted(((expected_end(e, moment, estimate(e), fallback, overrun), _holds(e, slots, granted_counts), n)
-                   for n, e in enumerate(held)), key=lambda end: (end[0], end[1]))
+    ends = sorted(((expected_end(e, moment, estimate(e), fallback, overrun, settled),
+                    _holds(e, slots, granted_counts), n) for n, e in enumerate(held)),
+                  key=lambda end: (end[0], end[1]))
     found: list[Entry] = []
     for _, size, n in ends:
         if have >= count:
@@ -249,7 +255,7 @@ def blocking(count: int, held: list[Entry], have: int, slots: int, moment: float
 
 
 def reserve(found: Plan, held: list[Entry], slots: int, used: int, moment: float, estimate: Estimate,
-            fallback: float, overrun: float, budget: Budget | None = None) -> int:
+            fallback: float, overrun: float, budget: Budget | None = None, settled: Ends | None = None) -> int:
     """Sets the head's expected start: when, by the expected ends of what holds slots (`held` and the grants so
     far), enough slots will be free for it. Returns the slots spare then, those the head will not need even if the
     leases expected to run on past its start are the largest ones (estimates are rough, and which lease ends first
@@ -257,13 +263,13 @@ def reserve(found: Plan, held: list[Entry], slots: int, used: int, moment: float
     the memory spare then, worked out like the slots."""
     assert found.head is not None
     need: int = found.head["count"]
-    ends = [(expected_end(entry, moment, estimate(entry), fallback, overrun),
+    ends = [(expected_end(entry, moment, estimate(entry), fallback, overrun, settled),
              _holds(entry, slots, found.granted_counts))
             for entry in held + found.grants]
     have, start = free_at(need, ends, slots - used, moment)
     found.start = start
     found.blocked = blocking(need, held + found.grants, slots - used, slots, moment, estimate, fallback, overrun,
-                             found.granted_counts)
+                             found.granted_counts, settled)
     if have < need:  # slots held in an earlier queue, whose end is unknown: nothing passes
         found.start, found.known = moment, False
         return 0
@@ -296,7 +302,7 @@ def reserve(found: Plan, held: list[Entry], slots: int, used: int, moment: float
 
 def soonest_start(count: int, holding: list[Entry], slots: int, used: int, moment: float, estimate: Estimate,
                   overrun: float, granted_counts: dict[int, int] | None = None, budget: Budget | None = None,
-                  need_mb: float = 0.0) -> float | None:
+                  need_mb: float = 0.0, settled: Ends | None = None) -> float | None:
     """When `count` slots (and `need_mb` of a memory `budget`) are expected to be free if nothing more starts: by the
     expected ends of the leases in
     `holding`, a lease past its expected run running on for the overrun as reserve() counts it (#5). None when that
@@ -307,7 +313,7 @@ def soonest_start(count: int, holding: list[Entry], slots: int, used: int, momen
         run = estimate(entry)
         if run is None:
             return None
-        ends.append((expected_end(entry, moment, run, run, overrun), _holds(entry, slots, granted_counts)))
+        ends.append((expected_end(entry, moment, run, run, overrun, settled), _holds(entry, slots, granted_counts)))
     have, start = free_at(count, ends, slots - used, moment)
     if have < count:
         return None
@@ -334,7 +340,7 @@ def fit(waiters: list[Entry], slots: int) -> list[Entry]:
 def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, order: str | None = None,
          estimate: Estimate | None = None, other: int = 0, reserve_head: bool = False,
          settings: dict[str, Any] | None = None, window: float = WINDOW, p90: Estimate | None = None,
-         budget: Budget | None = None, pressure: Pressure | None = None) -> Plan:
+         budget: Budget | None = None, pressure: Pressure | None = None, settled: Ends | None = None) -> Plan:
     """Which of `waiters` (queue order) start now beside `held` (entries; `other` slots more held without one) on
     `slots` slots at epoch `moment`. `estimate(entry)` is its expected run in seconds or None (unknown).
 
@@ -373,6 +379,7 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
     and what passes a head on spare slots takes only memory it will not need. Without one, slots alone decide.
     With `pressure` a waiter that fits starts only if memory pressure and CPU load let it, with the slots they leave it
     (Pressure.admit()); one they hold back (Plan.gated) is passed over and counts for nothing in this plan.
+    `settled` are the ends of `held` leases a forecast has settled: at a later look they are not projected anew.
     `settings` are the caller's settings.order_settings() (DEFAULTS where not given); `order` overrides theirs. The
     head's start is worked out when it holds no reservation yet, when a request behind it fits, or with
     `reserve_head`."""
@@ -443,7 +450,7 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
         projected now; slots held in an earlier queue leave both as they were (nothing passes meanwhile)."""
         nonlocal bound, deadline
         assert found.head is not None
-        spare = reserve(found, held, slots, used, moment, estimate, fallback, overrun, budget)
+        spare = reserve(found, held, slots, used, moment, estimate, fallback, overrun, budget, settled)
         held_before = promise_kept(found.head)
         if not found.known:
             found.reserved, bound = held_before, moment
@@ -541,7 +548,7 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
             if gives_up is not None:
                 soonest = soonest_start(entry["count"], held + found.grants, slots, used, moment, estimate, overrun,
                                         found.granted_counts, budget,
-                                        budget.need(entry) if budget is not None else 0.0)
+                                        budget.need(entry) if budget is not None else 0.0, settled)
                 if soonest is not None and soonest > gives_up:
                     # Its client gives up before the held leases are expected to free its slots: holding the
                     # others back would only leave slots idle until it leaves without running. Past its limit too
@@ -557,7 +564,7 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
                 trial.head = entry
                 trial.grants = list(found.grants)
                 trial.granted_counts = dict(found.granted_counts)
-                reserve(trial, held, slots, used, moment, estimate, fallback, overrun, budget)
+                reserve(trial, held, slots, used, moment, estimate, fallback, overrun, budget, settled)
                 # Once it gave way, only the leases that blocked it then let it give way again: what was granted
                 # since (with an estimate, or by an older client) holds it back no more (fathers#160 review)
                 gave_way = _entry.epoch(entry.get(_entry.HEAD_DROPPED))
@@ -1096,10 +1103,11 @@ def forecast(waiters: list[Entry], held: list[Entry], slots: int, moment: float,
     """When each waiter is expected to start if nothing more comes: id(entry) -> epoch seconds, for the waiters a
     forecast reaches. It plays the queue forward as grant() would: each held lease ends when it is expected to
     (expected_end(); an unknown run counts the fallback), each grant runs its expected run (a lease that yielded,
-    what is left of it), and plan() decides at
-    every end and every FORECAST_STEP seconds between them (windows end and waiters age meanwhile); the head keeps
-    its reservation as grant() keeps it. Memory pressure, yields and give-ups are left out. Slots held in an earlier
-    queue have no known end: then only the waiters that start now are forecast."""
+    what is left of it), and plan() decides at every end and every FORECAST_STEP seconds between them
+    (windows end and waiters age meanwhile), by the same estimates and overrun as grant(), so its first look starts
+    what grant() would; the head keeps its reservation, or gives way, as grant() has it. An end once expected stays
+    (plan()'s `settled`): a lease is not projected past it. Memory pressure, yields and give-ups are left out. Slots
+    held in an earlier queue have no known end: then only the waiters that start now are forecast."""
     settings = settings or DEFAULTS
     estimate = estimate or no_estimate
     fallback, overrun = float(settings["fallback"]), float(settings["overrun"])
@@ -1115,30 +1123,14 @@ def forecast(waiters: list[Entry], held: list[Entry], slots: int, moment: float,
         copy = dict(entry)
         originals[id(copy)] = entry
         queue.append(copy)
-    fixed = dict(settings, overrun=0.0)  # an end comes when it is expected: overrun 0 keeps expected_end() there
-
-    def in_all(entry: Entry, run: float | None) -> float | None:
-        """A waiter's expected `run`, with the overrun of a lease that yielded past it, which `fixed` leaves out."""
-        if run is None:
-            return None
-        return _entry.held_for(entry, at) + expected_end(entry, at, run, fallback, overrun) - at
-
-    def expected(entry: Entry) -> float | None:
-        if id(entry) in ends:  # running: until its end
-            granted = _config.seconds(entry.get("granted"))
-            return None if granted is None else ends[id(entry)] - granted - _entry.yielded_of(entry)
-        return in_all(entry, estimate(entry))
-
-    def expected_p90(entry: Entry) -> float | None:
-        return in_all(entry, p90(entry)) if p90 is not None else None
-
     found: dict[int, float] = {}
     kept: list[Entry] = list(running)
     at = moment
     for _ in range(FORECAST_LOOKS):
-        step = plan(queue, running, slots, at, estimate=expected, other=other, settings=fixed, window=window,
-                    p90=expected_p90, budget=budget)
+        step = plan(queue, running, slots, at, estimate=estimate, other=other, settings=settings, window=window,
+                    p90=p90, budget=budget, settled=ends)
         reservations(queue, step)
+        head_drops(queue, step, at)
         for entry in step.grants:
             found[id(originals[id(entry)])] = at
             queue = [e for e in queue if e is not entry]

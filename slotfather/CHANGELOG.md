@@ -294,6 +294,8 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 - A lease back in the queue after a yield passes a head, and is forecast, by what is left of its run (fathers#322): the
   time it waits no longer counts as run time, and one past its estimate counts the overrun share of what it ran, so it
   no longer starts on its raw estimate and delays the head.
+- A forecast (`status`' expected starts) starts now what the queue starts now (fathers#322): it counts the overrun of a
+  yielded lease of unknown run, and lets a head blocked by leases with no end estimate be passed or give way.
 - A request held back by the expected-peak memory budget (`memory_share`, `--memory-budget-mb`) is no longer starved by
   a stream of smaller requests that fit it (fathers#323): past the overtaking window it becomes the head with a reserved
   start, and a later request passes only if it ends before that start or leaves the memory and slots it needs. `status`
