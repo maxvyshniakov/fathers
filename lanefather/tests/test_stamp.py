@@ -308,6 +308,23 @@ class StampUnitTests(unittest.TestCase):
         _commit_files(self.repo, {"docs/notes.md": "n\n"}, "docs")
         self.assertEqual(check(paths=()).match, "md-only")
 
+    def test_square_brackets_in_a_glob_are_literal_so_a_route_directory_names_everything_below_it(self) -> None:
+        """Brackets are no wildcard here (`*`, `?`, `**`, `{a,b}` are): `app/[id]` is a directory like any other."""
+        below = ["apps/web/app/[id]/page.tsx", "apps/web/app/[id]/edit/form.tsx", "apps/web/app/[id]"]
+        self.assertEqual(stamp.named_paths(below, ["apps/web/app/[id]"]), below)
+        self.assertEqual(stamp.named_paths(below, ["apps/web/app/[id]/"]), below)
+        self.assertEqual(stamp.named_paths(below, ["apps/web/app/[id]/**"]), below)
+        self.assertEqual(stamp.named_paths(["apps/web/[slug].tsx"], ["apps/web/[slug].tsx"]), ["apps/web/[slug].tsx"])
+        # Literal: the brackets are not a character class, and a sibling is not named.
+        self.assertEqual(stamp.named_paths(["apps/web/app/i/page.tsx", "apps/web/app/[idx]/page.tsx"],
+                                           ["apps/web/app/[id]"]), [])
+        # A real wildcard still keeps the pattern as written.
+        self.assertEqual(stamp.named_paths(["apps/web/app/[id]/page.tsx", "apps/web/app/[id]/a/page.tsx"],
+                                           ["apps/web/app/[id]/*.tsx"]), ["apps/web/app/[id]/page.tsx"])
+        # The same grammar decides which Markdown is source.
+        self.assertFalse(stamp.is_md_path("notes/[draft]/a.md", ["notes/[draft]"]))
+        self.assertTrue(stamp.is_md_path("notes/other/a.md", ["notes/[draft]"]))
+
     def test_differential_parity_with_fixture_ledger(self) -> None:
         shipped_dir = self.tmp / "shipped"
         fixture_dir = self.tmp / "fixture"

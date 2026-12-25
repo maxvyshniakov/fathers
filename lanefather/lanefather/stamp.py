@@ -302,7 +302,7 @@ def _glob_matches(pattern: str, path: str) -> bool:
 def _names_source(glob: str, path: str) -> bool:
     return any(
         _glob_matches(
-            pattern if any(c in pattern for c in "*?[") and not pattern.endswith("/") else pattern.rstrip("/") + "/**",
+            pattern if any(c in pattern for c in "*?") and not pattern.endswith("/") else pattern.rstrip("/") + "/**",
             path,
         )
         for pattern in _expand_braces(glob)
