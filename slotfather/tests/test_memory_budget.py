@@ -269,6 +269,21 @@ class YieldBudgetTests(unittest.TestCase):
                     [big, small], held, [lease], 4, M + 1000, settings=settings, budget=budget))
 
 
+class BudgetReaderTests(unittest.TestCase):
+    def test_ram_is_not_read_without_a_share_of_it(self) -> None:
+        def ram() -> float:
+            raise AssertionError("RAM was read")
+        adm = sf_schedule.Admission(
+            [], HELD, 4, M, settings={**DEFAULTS, "memory_share": 0.0, "memory_budget_mb": 4096.0},
+            host=sf_schedule.Host(ram_mb=ram), memory_estimate=lambda _entry: 3000.0)
+        room, advice = adm.dashboard_room(), adm.advise_block("next", "work")
+        reason = "expected memory 6000 MB exceeds 4096 MB (configured budget)"
+        for found in (room, advice):
+            self.assertEqual((reason, 4096.0, 3000.0),
+                             (found.memory_budget_block, found.memory_budget_mb, found.memory_expected_mb))
+        self.assertEqual(0, room.admission)
+
+
 class ReaderTests(SlotCase):
     """grant(), the dashboard block and `advise` on an injected queue of 4 slots, 12 cores and 64 GiB (budget
     55705.6 MB); SLOTFATHER_MEMORY_DEFAULT_MB raises every unknown peak to fill it."""

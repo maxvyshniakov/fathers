@@ -1228,6 +1228,10 @@ class Admission:
         """The memory budget of the shared settings, by which every client's look asks for yields."""
         return self._shared_budget
 
+    def _held_mb(self) -> float:
+        """The held leases' expected peak memory by this client's budget."""
+        return float(sum(self._budget.need(e) for e in self._held))
+
     def _original(self, entry: Entry) -> Entry:
         return self._originals.get(id(entry), entry)
 
@@ -1449,16 +1453,8 @@ class Admission:
                 if not allowance or any(e.get(_entry.PRESSED) for e in self._held):
                     return 0
                 max_count = 1
-            share = float(self._settings.get("memory_share", _config.ORDER_DEFAULTS["memory_share"]))
-            budget_mb = float(self._settings.get("memory_budget_mb", _config.ORDER_DEFAULTS["memory_budget_mb"]))
-            if share > 0 or budget_mb > 0:
-                ram_mb = self._host.ram_mb if share > 0 else None
-                limit_mb, _ = _effective_memory_budget_mb(ram_mb, share, budget_mb)
-                if limit_mb is not None:
-                    held_mb = sum(self.expected_memory(e)[0] for e in self._held)
-                    need_mb = self.expected_memory(probe_meta)[0]
-                    if _budget_wait(held_mb, need_mb, ram_mb, share, budget_mb) is not None:
-                        return 0
+            if self._budget.limit_mb is not None and self._budget.wait(self._held_mb(), probe_meta) is not None:
+                return 0
             load_gate = float(self._settings.get("load_gate", _config.ORDER_DEFAULTS["load_gate"]))
             if (
                 load_gate > 0
@@ -1516,15 +1512,11 @@ class Admission:
             self._settings,
             lambda: self._host.unleased_cpu,
         )
-        share = float(self._settings.get("memory_share", _config.ORDER_DEFAULTS["memory_share"]))
-        budget_mb = float(self._settings.get("memory_budget_mb", _config.ORDER_DEFAULTS["memory_budget_mb"]))
-        ram_mb = self._host.ram_mb
-        limit_mb, _ = _effective_memory_budget_mb(ram_mb, share, budget_mb)
-        held_mb = sum(self.expected_memory(e)[0] for e in self._held)
+        limit_mb = self._budget.limit_mb
+        held_mb = self._held_mb()
         memory_budget_block: str | None = None
         if self._used and limit_mb is not None:
-            need_mb = self.expected_memory({"label": "", "cmd": ""})[0]
-            memory_budget_block = _budget_wait(held_mb, need_mb, ram_mb, share, budget_mb)
+            memory_budget_block = self._budget.wait(held_mb, {"label": "", "cmd": ""})
         memory_budget_mb = round(limit_mb, 1) if limit_mb is not None else None
         memory_expected_mb = round(held_mb, 1)
         admission = self.room(gated=True)
@@ -1558,15 +1550,11 @@ class Admission:
             if self._used
             else None
         )
-        share = float(self._settings.get("memory_share", _config.ORDER_DEFAULTS["memory_share"]))
-        budget_mb = float(self._settings.get("memory_budget_mb", _config.ORDER_DEFAULTS["memory_budget_mb"]))
-        ram_mb = self._host.ram_mb
-        limit_mb, _ = _effective_memory_budget_mb(ram_mb, share, budget_mb)
-        held_mb = sum(self.expected_memory(e)[0] for e in self._held) if self._held else 0.0
+        limit_mb = self._budget.limit_mb
+        held_mb = self._held_mb()
         memory_budget_block: str | None = None
         if self._used and limit_mb is not None:
-            need_mb = self.expected_memory({"label": label, "cmd": command})[0]
-            memory_budget_block = _budget_wait(held_mb, need_mb, ram_mb, share, budget_mb)
+            memory_budget_block = self._budget.wait(held_mb, {"label": label, "cmd": command})
         memory_budget_mb = round(limit_mb, 1) if limit_mb is not None else None
         memory_expected_mb = round(held_mb, 1)
         group_caps = _group_caps_of(self._settings)
