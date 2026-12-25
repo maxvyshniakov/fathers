@@ -59,12 +59,13 @@ def _extract_text(message: dict[str, Any]) -> str:
 def _is_quota_limited(obj: dict[str, Any], message: dict[str, Any]) -> bool:
     """Return True when a `<synthetic>` line reports a rate-limit/quota refusal.
 
-    The structured `error` decides when present, then `apiErrorStatus`; the text only decides for lines with neither.
+    A classified `error` decides, then `apiErrorStatus`; the text only decides for lines with neither. Claude Code's
+    `unknown` is its unclassified catch-all, so it decides nothing.
     """
     if message.get("model") != SYNTHETIC_MODEL:
         return False
     error = obj.get("error")
-    if isinstance(error, str) and error:
+    if isinstance(error, str) and error not in ("", "unknown"):
         return error == "rate_limit"
     status = obj.get("apiErrorStatus")
     if isinstance(status, int) and not isinstance(status, bool):
