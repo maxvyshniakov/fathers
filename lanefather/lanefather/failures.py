@@ -15,6 +15,9 @@ from typing import Any
 MAX_TESTS = 50
 MAX_NAME = 300
 MAX_LOG_BYTES = 8 * 1024 * 1024  # the end of a longer log: runners print their failures last
+HEAD_BYTES = 4096  # and the runner's header, which the readers of TAP and `bun test` ask for, from its start
+_TAP_HEADER = "TAP version "
+_BUN_HEADER = "bun test v"
 
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _VITEST_HEADER = re.compile(r"⎯ Failed (?:Suites|Tests) \d+ ⎯")
@@ -102,7 +105,7 @@ def _node_spec(lines: Sequence[str]) -> Iterator[str]:
 
 
 def _node_tap(lines: Sequence[str]) -> Iterator[str]:
-    if not any(line.startswith("TAP version ") for line in lines):
+    if not any(line.startswith(_TAP_HEADER) for line in lines):
         return
     for index, line in enumerate(lines):
         found = _TAP_FAIL.match(line)
@@ -123,7 +126,7 @@ def _node_tap(lines: Sequence[str]) -> Iterator[str]:
 
 
 def _bun(lines: Sequence[str]) -> Iterator[str]:
-    if not any(line.startswith("bun test v") for line in lines):
+    if not any(line.startswith(_BUN_HEADER) for line in lines):
         return
     path = ""
     for line in lines:
@@ -159,13 +162,20 @@ def failed_tests(output: str, root: Path | None = None) -> list[str]:
 
 
 def read_log(path: Path) -> str:
+    """The log, or the end of a long one below the runner headers of its start. The rest of the start is left out: a
+    file or section it names is not the one the end begins in."""
     try:
         if not path.is_file():
             return ""
         with path.open("rb") as handle:
             size = handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, size - MAX_LOG_BYTES))
-            return handle.read().decode("utf-8", "replace")
+            handle.seek(0)
+            if size <= MAX_LOG_BYTES:
+                return handle.read().decode("utf-8", "replace")
+            start = _ANSI.sub("", handle.read(HEAD_BYTES).decode("utf-8", "replace")).split("\n")
+            headers = [f"{line}\n" for line in start if line.startswith((_TAP_HEADER, _BUN_HEADER))]
+            handle.seek(size - MAX_LOG_BYTES)
+            return "".join(headers) + handle.read().decode("utf-8", "replace")
     except OSError:
         return ""
 

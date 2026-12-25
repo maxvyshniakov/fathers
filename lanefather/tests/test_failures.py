@@ -55,6 +55,22 @@ class FailedTestsTests(unittest.TestCase):
         self.assertEqual(failures.clean_names(["a\x07b", 3, None, "", "a\x07b", "x" * 900]),
                          ["a b", "x" * (failures.MAX_NAME - 1) + "…"])
 
+    def test_a_log_cut_to_its_tail_keeps_the_runner_header_of_its_start(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="lanefather-failures-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log = tmp / "long.log"
+        filler = "x" * 99 + "\n"
+        for head, tail, names in (
+            ("TAP version 13\n", "not ok 1 - breaks\n", ["breaks"]),
+            # In colour; the file named at the start is not the one of the failure at the end.
+            ("\x1b[1mbun test \x1b[0mv1.5.0 (abc)\n\nfirst.test.ts:\n", "(fail) breaks [1.00ms]\n", ["breaks"]),
+        ):
+            with self.subTest(head=head):
+                log.write_text(head + filler * (failures.MAX_LOG_BYTES // len(filler) + 100) + tail, encoding="utf-8")
+                text = failures.read_log(log)
+                self.assertLess(len(text), failures.MAX_LOG_BYTES + 100)
+                self.assertEqual(failures.failed_tests(text), names)
+
     def test_only_failed_rows_without_names_are_read_and_a_missing_log_gives_none(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="lanefather-failures-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
