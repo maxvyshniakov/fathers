@@ -318,9 +318,10 @@ def _check_review_stamp(run: PromoteRun) -> None:
         else:
             print(f"lane: review stamp ok (tree {checked.tree[:10]})")
         return
+    cmd = stamp.stamp_command(stamp.KIND_REVIEW, run.sha, cfg, run.store.project)
     raise LaneError(
         f"promote refused: {run.sha[:10]} has no review stamp in {cfg.review_stamp_file}; "
-        f"run `{cfg.command} stamp review {run.sha[:10]}` after review, or pass `--skip-review <reason>`"
+        f"run `{cmd}` after review, or pass `--skip-review <reason>`"
     )
 
 
@@ -351,9 +352,10 @@ def _check_dispositions(run: PromoteRun) -> None:
         reported = not cfg.review_dispositions or _has_report(run, recorded, cfg)
         if not unsettled and reported:
             return
+        cmd = stamp.stamp_command(stamp.KIND_REVIEW, run.sha, cfg, run.store.project)
         problem = (f"review findings without a valid disposition: {', '.join(unsettled)}" if unsettled
                    else f"no reviewer's report is recorded for {run.sha[:10]}")
-        problem += (f"; run `{cfg.command} stamp review {run.sha[:10]} "
+        problem += (f"; run `{cmd} "
                     + ("--disposition LABEL/ID=..." if unsettled else "--report <file>") + "`")
     if not run.skip_review:
         raise LaneError(f"promote refused: {problem}, or pass `--skip-review <reason>`")

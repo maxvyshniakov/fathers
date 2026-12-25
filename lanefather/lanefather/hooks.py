@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import stat
@@ -384,9 +383,7 @@ class UiReview:
 
     def stamp_command(self, checkout: config.Config) -> str:
         """`stamp ui-review` writes to the checkout's ledger: the commit's is named when it is another file."""
-        ledger = self.project.ui_review_stamp_file
-        command = f"{self.project.command} stamp ui-review {self.sha[:10]}"
-        return command if ledger == checkout.ui_review_stamp_file else f"{command} --file {shlex.quote(ledger)}"
+        return stamp.stamp_command(stamp.KIND_UI_REVIEW, self.sha, self.project, checkout)
 
 
 def ui_reviews(

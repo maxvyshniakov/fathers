@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -454,6 +456,49 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertGreaterEqual(len(review_overrides), 2, overrides)
         self.assertIn("broken config hotfix", json.dumps(review_overrides))
         self.assertIn("cannot read .lanefather.toml", json.dumps(review_overrides))
+
+    def test_promote_review_remedy_names_commit_ledger_and_runs_verbatim(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        base_cfg = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        base = self._commit({".lanefather.toml": base_cfg, "app.py": "x = 1\n"}, "base")
+        _git(self.repo, "push", "origin", "dev")
+
+        # Feature commit requires review in a custom ledger while checkout HEAD keeps the default ledger.
+        _git(self.repo, "checkout", "-b", "alt-ledger")
+        alt_cfg = (
+            'project = "demo"\n'
+            '[gate]\n'
+            'review_stamp_file = "alt-reviewed-trees"\n'
+            '[review]\n'
+            'required = true\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        sha = self._commit({".lanefather.toml": alt_cfg, "app.py": "x = 2\n"}, "custom review ledger")
+        _git(self.repo, "checkout", "dev")
+
+        refused = self.run_cli("promote", sha)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--file alt-reviewed-trees", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # Extract the printed `run `...`` command and execute it verbatim, then promote again.
+        match = re.search(r"run `([^`]+)`", refused.stderr)
+        assert match is not None, refused.stderr
+        argv = shlex.split(match.group(1))
+        self.assertEqual(argv[0], "lanefather")
+        stamped = self.run_cli(*argv[1:])
+        self.assertEqual(stamped.returncode, 0, stamped.stdout + stamped.stderr)
+
+        ok = self.run_cli("promote", sha)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self._remote_dev(), sha)
 
     def test_promote_runs_install_and_deploy_steps(self) -> None:
         _git(self.repo, "checkout", "dev")
