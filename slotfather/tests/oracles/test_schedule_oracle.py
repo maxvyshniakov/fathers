@@ -118,7 +118,12 @@ class Scheduler(RuleBasedStateMachine):
         sf_schedule.head_drops(waiting, outcome.keeper, self.now)
         for entry in waiting:
             before, after = promised.get(entry["label"]), entry.get("reserved")
-            if before is not None and after is not None:
+            if before is None or after is None:
+                continue
+            if self.served(entry["label"]) == LEVEL["batch"] and any(
+                    self.served(other["label"]) > LEVEL["batch"] for other, _ in started):
+                self.reached["a batch head was promised anew"] += 1  # other work starts ahead of it (fathers#322)
+            else:
                 self.reached["a head kept its promise over looks"] += 1
                 assert after <= before, f"the start promised to {entry['label']} moved later"
         for item in outcome.started:
@@ -414,7 +419,8 @@ class ScheduleOracleTests(unittest.TestCase):
         Scheduler.reached.clear()
         run_state_machine_as_test(Scheduler, settings=settings(  # pyright: ignore[reportUnknownMemberType]
             max_examples=300, stateful_step_count=30))
-        for effect in ("a head kept its promise over looks", "an aged request started", "a yield started its asker",
+        for effect in ("a head kept its promise over looks", "a batch head was promised anew",
+                       "an aged request started", "a yield started its asker",
                        "a lease yielded for the last time",
                        "like requests kept their order", "a wait beside new requests drained",
                        "a wait under a budget and beside new requests drained",

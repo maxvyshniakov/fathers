@@ -289,7 +289,8 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 - The start promised to a head served as `batch` binds later batch work only (fathers#322): it lapses while a `normal`
   or `interactive` request waits, so a request that came later is no longer ranked behind the batch one, and is firm
-  against every class once the batch request has aged to `normal`.
+  against every class once the batch request has aged to `normal`. When such a request starts at once, the batch one
+  stays the head over later batch work and is promised a new start.
 - A lease back in the queue after a yield passes a head, and is forecast, by what is left of its run (fathers#322): the
   time it waits no longer counts as run time, and one past its estimate counts the overrun share of what it ran, so it
   no longer starts on its raw estimate and delays the head.

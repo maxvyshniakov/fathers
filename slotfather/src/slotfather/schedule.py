@@ -356,7 +356,8 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
     no head: it would leave without running, so it holds nobody back. Nor is a batch waiter (deferring(); one that
     aged is normal) while a normal or interactive one waits (others_wait()), and a batch one for the whole machine
     does not start then; once none waits it is the head as any other. Its reservation binds later batch work only and
-    lapses in a look where a normal or interactive request waits or starts (fathers#322).
+    lapses in a look where a normal or interactive request waits or starts; where none is left waiting it is the
+    head in that same look, promised a start beside what started (fathers#322).
     A yielded lease whose command waits on a lock (entry.lock_of(), fathers#159) is left out: neither granted nor
     the head until it has the lock.
     A head whose reserved start has passed while leases whose end nobody knows (Plan.blocked: no estimate;
@@ -429,13 +430,21 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
         return f"{free} of {slots} slots free; {entry.get('label')} is batch and lets the normal and interactive " \
                "requests that wait go first"
 
+    def promise_kept(head: Entry) -> float | None:
+        """The start `head` was promised at an earlier look. One served as batch loses it in a look that starts normal
+        or interactive work ahead of it, and is promised another beside that work: kept, it would be a promise that
+        work already broke, and nothing could pass the head once it aged and is firm (fathers#322)."""
+        if deferring(head, settings, moment) and any(not deferring(e, settings, moment) for e in found.grants):
+            return None
+        return _entry.reservation(head)
+
     def promise() -> int:
         """reserve() for the head, and the start it is promised: the earlier of what it held and what is
         projected now; slots held in an earlier queue leave both as they were (nothing passes meanwhile)."""
         nonlocal bound, deadline
         assert found.head is not None
         spare = reserve(found, held, slots, used, moment, estimate, fallback, overrun, budget)
-        held_before = _entry.reservation(found.head)
+        held_before = promise_kept(found.head)
         if not found.known:
             found.reserved, bound = held_before, moment
         else:
@@ -499,12 +508,8 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
             }
             if group_caps else None
         )
-        # A start it was promised lapses as well in a look that starts such work: kept, the promise would be one that
-        # work already broke, and nothing could pass it once it aged and is firm (fathers#322).
-        defers = order == "backfill" and deferring(entry, settings, moment) and (
+        defers = order == "backfill" and deferring(entry, settings, moment) and \
             others_wait(waiters, entry, found.grants, settings, moment, excluded=capped_excluded)
-            or (_entry.reservation(entry) is not None
-                and any(not deferring(e, settings, moment) for e in found.grants)))
         if defers and entry["count"] <= free and _entry.whole_machine(entry, slots):
             found.reason = found.reason or quiet(free, entry)
             continue
@@ -546,7 +551,7 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
                     found.reason = found.reason or (f"{free} of {slots} slots free; {entry.get('label')} gives up at "
                                                     f"{clock}, before they are expected, so requests that fit pass it")
                     continue
-            promised = _entry.reservation(entry)
+            promised = promise_kept(entry)
             if timeout and promised is not None and moment - promised >= timeout:
                 trial = Plan()
                 trial.head = entry
@@ -569,10 +574,10 @@ def plan(waiters: list[Entry], held: list[Entry], slots: int, moment: float, ord
                         f"{_config.duration(moment - promised)} ago while leases with no end estimate hold its "
                         f"slots ({names})")
                     continue
-            if reserve_head or _entry.reservation(entry) is None:
+            if reserve_head or promised is None:
                 extra = promise()
             else:
-                found.reserved = _entry.reservation(entry)
+                found.reserved = promised
             found.reason = (
                 f"{free} of {slots} slots free; {entry.get('label')} is next, and a later request that fits "
                             f"starts first only if it ends before {entry.get('label')} can start")

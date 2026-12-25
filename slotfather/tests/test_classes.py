@@ -172,9 +172,21 @@ class BatchDefersTests(PlanCase):
                                                                                        "interactive")
         found = self.plan([gate, test], self.held, one=3600, test=3300)
         sf_schedule.reservations([gate, test], found)
-        self.assertEqual((["test"], None), ([e["label"] for e in found.grants], gate.get("reserved")))
+        self.assertEqual((["test"], gate, M + 3300),
+                         ([e["label"] for e in found.grants], found.head, gate.get("reserved")), "promised anew")
         found = self.plan([gate], [*self.held, holder("test", 1, 0)], one=3600, test=3300)
-        self.assertEqual((gate, M + 3300), (found.head, found.reserved), "promised anew")
+        self.assertEqual((gate, M + 3300), (found.head, found.reserved), "and kept")
+
+    def test_it_stays_the_head_over_batch_work_when_other_work_passes_it(self):
+        # fathers#322: skipped as the head for that look, it lost its turn to the batch work behind it.
+        gate, test = classed(waiter("gate", 4, -1700), "batch", reserved=M + 60), waiter("test", 1, -10)
+        held = [holder("one", 3, -600)]
+        cargo, second = classed(waiter("cargo", 2, -5), "batch"), classed(waiter("second", 5, -700), "batch")
+        for why, later in {"long work that fits": cargo, "a later waiter for more slots": second}.items():
+            with self.subTest(why):
+                found = self.plan([gate, later, test], held, one=3600, test=3300, cargo=7200, second=60)
+                self.assertEqual((["test"], gate, M + 3000),
+                                 ([e["label"] for e in found.grants], found.head, found.reserved))
 
     def test_priority_decides_not_size_or_yielding(self):
         cases = {"batch for five slots": (classed(waiter("pair", 5, -7200), "batch"), [holder("one", 2, -600)]),

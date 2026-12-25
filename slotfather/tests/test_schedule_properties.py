@@ -8,7 +8,7 @@ import copy
 from pathlib import Path
 import sys
 import time
-from typing import Any, cast
+from typing import Any
 import unittest
 
 from hypothesis import given, settings
@@ -236,8 +236,8 @@ class PlanTests(unittest.TestCase):
     @given(queue=queues() | overtaken(), order=ORDERS, window=WINDOWS)
     def test_a_batch_reservation_binds_nobody_while_other_work_waits(
             self, queue: tuple[list[Entry], list[Entry], int], order: dict[str, Any], window: float) -> None:
-        """fathers#322: once a normal or interactive request is left waiting, the plan is the one without the starts
-        promised to waiters served as batch."""
+        """fathers#322: beside a normal or interactive request, left waiting or started at once, the plan is the one
+        without the starts promised to waiters served as batch."""
         waiting, held, slots = queue
         order = {**order, "order": "backfill", "group_caps": {}}
         bare = [{key: value for key, value in entry.items() if key != "reserved"} if served(entry, order) == 0
@@ -250,11 +250,8 @@ class PlanTests(unittest.TestCase):
                     found.head and found.head["label"], found.reserved,
                     [entry["label"] for entry in sf_schedule.ranked(entries, order, M)])
 
-        found = outcome(waiting)
-        started = {label for label, _ in cast(list[tuple[str, int]], found[0])}
-        if any(served(entry, order) > 0 and "lock" not in entry and entry["label"] not in started
-               for entry in waiting):
-            self.assertEqual(outcome(bare), found)
+        if any(served(entry, order) > 0 and "lock" not in entry for entry in waiting):
+            self.assertEqual(outcome(bare), outcome(waiting))
 
     @settings(max_examples=500)
     @given(queue=queues(known=True) | crowds(), order=ORDERS, window=WINDOWS)
@@ -280,7 +277,9 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(start, start_beside(found.grants))
         assert found.reserved is not None
         self.assertLessEqual(found.reserved, start)
-        self.assertLessEqual(found.reserved, head.get("reserved", start), "the promised start moved later")
+        if served(head, order) > 0 or not any(served(entry, order) > 0 for entry in ahead):
+            # else the promise to a batch head lapsed: normal or interactive work starts ahead of it (fathers#322)
+            self.assertLessEqual(found.reserved, head.get("reserved", start), "the promised start moved later")
 
 
 @st.composite
