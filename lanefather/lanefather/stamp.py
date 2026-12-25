@@ -95,8 +95,8 @@ def stamp_line(tree: str, kind: str = KIND_VERIFY) -> str:
     return f"{_STAMPED_LABEL[kind]} tree {tree} stamped."
 
 
-def not_stamped_line(reason: str) -> str:
-    return f"Verified tree not stamped: {reason}."
+def not_stamped_line(reason: str, kind: str = KIND_VERIFY) -> str:
+    return f"{_STAMPED_LABEL[kind]} tree not stamped: {reason}."
 
 
 def validate_stamp_file(name: str) -> str:
@@ -456,6 +456,8 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     if review_flag and named_kind not in (None, KIND_REVIEW):
         raise LaneUsageError(f"--review does not go with {'--kind ' if flag_kind else ''}{named_kind}")
     kind = named_kind or (KIND_REVIEW if review_flag else KIND_VERIFY)
+    # What `record` and `finish` say they stamped: a bare `--review` keeps the verification line.
+    recorded_kind = named_kind or KIND_VERIFY
     if args.file is not None:
         raw_file = args.file
     elif kind == KIND_REVIEW:
@@ -497,7 +499,6 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
             raise LaneError(str(error)) from None
         except ValueError as error:
             raise LaneUsageError(str(error)) from None
-        recorded_kind = named_kind or KIND_VERIFY
         line = stamp_line(entry.tree, recorded_kind)
         if as_json:
             print(json.dumps({
@@ -524,11 +525,15 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
             raise LaneError(str(error)) from None
         except ValueError as error:
             raise LaneUsageError(str(error)) from None
-        line = stamp_line(entry.tree) if ok and entry is not None else not_stamped_line(reason)
+        if ok and entry is not None:
+            line = stamp_line(entry.tree, recorded_kind)
+        else:
+            line = not_stamped_line(reason, recorded_kind)
         if as_json:
             print(json.dumps({
                 "v": VERSION,
                 "stamped": ok,
+                "kind": recorded_kind,
                 "tree": entry.tree if entry is not None else None,
                 "commit": entry.commit if entry is not None else None,
                 "timestamp": entry.timestamp if entry is not None else None,

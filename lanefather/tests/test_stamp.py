@@ -594,6 +594,42 @@ class StampCLITests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_cli(*argv).returncode, 2)
 
+    def test_cli_finish_names_the_kind_it_stamped_like_record_does(self) -> None:
+        _sha, tree = _commit_files(self.repo, {"web/page.tsx": "a\n"}, "screen")
+        snapshot = self.run_cli("stamp", "start").stdout.strip()
+        self.assertEqual(snapshot, f"{tree} clean")
+
+        for kind, label, ledger in (("ui-review", "UI-reviewed", "ui-reviewed-trees"),
+                                    ("review", "Reviewed", "reviewed-trees"),
+                                    ("verify", "Verified", "verified-trees")):
+            with self.subTest(kind=kind):
+                done = self.run_cli("stamp", "finish", snapshot, "--kind", kind, "--json")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                data = json.loads(done.stdout)
+                self.assertEqual((data["stamped"], data["kind"], data["tree"]), (True, kind, tree))
+                self.assertEqual(data["line"], f"{label} tree {tree} stamped.")
+                self.assertTrue(data["ledger"].endswith(f"/{ledger}"))
+                self.assertEqual(self.run_cli("stamp", "finish", snapshot, "--kind", kind).stdout.strip(),
+                                 f"{label} tree {tree} stamped.")
+        self.assertEqual(self.run_cli("stamp", "check", "--kind", "ui-review").returncode, 0)
+
+        # Without a kind the line stays the one `lanefather.verify` parses, also with the old `--review`.
+        plain = json.loads(self.run_cli("stamp", "finish", snapshot, "--json").stdout)
+        self.assertEqual((plain["kind"], plain["line"]), ("verify", f"Verified tree {tree} stamped."))
+        flagged = json.loads(self.run_cli("stamp", "finish", snapshot, "--review", "--json").stdout)
+        self.assertEqual((flagged["kind"], flagged["line"]), ("verify", f"Verified tree {tree} stamped."))
+        self.assertTrue(flagged["ledger"].endswith("/reviewed-trees"))
+
+        # A refused stamp names its kind too.
+        (self.repo / "web/page.tsx").write_text("dirty\n", encoding="utf-8")
+        for kind, label in (("ui-review", "UI-reviewed"), ("review", "Reviewed"), ("verify", "Verified")):
+            with self.subTest(refused=kind):
+                refused = json.loads(self.run_cli("stamp", "finish", snapshot, "--kind", kind, "--json").stdout)
+                self.assertEqual((refused["stamped"], refused["kind"]), (False, kind))
+                self.assertEqual(refused["line"], f"{label} tree not stamped: tracked files changed during the run.")
+        self.assertEqual(verify.stamp_of(self.run_cli("stamp", "finish", snapshot).stdout),
+                         {"stamped": False, "tree": None, "reason": "tracked files changed during the run"})
+
     def test_cli_record_with_the_review_flag_reads_as_before(self) -> None:
         """`record --review` only ever chose the ledger file: its line and kind stay the verification ones."""
         _sha, tree = _commit_files(self.repo, {"app.py": "x = 1\n"}, "feat")

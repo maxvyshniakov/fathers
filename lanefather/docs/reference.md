@@ -585,7 +585,9 @@ ui_review_paths = ["apps/web/**", "packages/ui"]
 - **Unset** (the default), or a push that changes no named path: pre-push behaves as it did, and reads no
   `ui-review` ledger.
 - **CLI**: `lanefather stamp ui-review [REV] [--json]` records `REV`'s tree (default `HEAD`) and prints `UI-reviewed
-  tree <tree> stamped.`; `lanefather stamp record [REV] --kind ui-review` is the same with `record`'s `--token`.
+  tree <tree> stamped.`; `lanefather stamp record [REV] --kind ui-review` is the same with `record`'s `--token`,
+  and `finish STATE --kind ui-review` the guarded form. `record` and `finish` name the kind in their line and in
+  `--json` (`"kind"`).
   `--kind verify|review|ui-review` chooses the ledger for `record`, `check`, `list`, `finish`, `abort` and
   `complete`; `review` and `--review` stay as they were (`--kind review`). Naming two kinds in one command exits 2.
   `check --kind ui-review --json` adds `"kind": "ui-review"` and `"reviewed"` to the fields of `check`.
