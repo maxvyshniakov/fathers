@@ -348,6 +348,35 @@ class OrphanBranchTests(SweepCase):
         steps = worktrees.plan({"kind": "worktree", "id": str(path), "repo": str(self.repo)})
         self.assertEqual(["update-ref", "--no-deref", "-d", "refs/heads/feat/x"], steps[-1][3:7])
 
+    def test_a_bare_repositorys_head_branch_stays(self):
+        self.push_main("one.txt")
+        self.push_main("two.txt")
+        bare = (self.tmp / "bare.git").resolve()
+        self.git(self.tmp, "init", "-q", "--bare", str(bare))
+        self.git(bare, "remote", "add", "origin", str(self.origin))
+        self.git(bare, "fetch", "-q", "origin")
+        self.git(bare, "branch", "trunk", "origin/main~2")
+        self.git(bare, "branch", "feat/stale", "origin/main~1")
+        self.git(bare, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        trunk_sha = self.git(bare, "rev-parse", "refs/heads/trunk").strip()
+        common = worktrees.common_dir(str(bare)) or ""
+        found = worktrees.orphan_branches(str(bare), common, DAY, time.time() + 2 * DAY)
+        assert found is not None
+        self.assertEqual(["feat/stale"], [item["branch"] for item in found])
+        _, why = worktrees.delete_branch(str(bare), common, "trunk", trunk_sha)
+        self.assertEqual("HEAD points to it", why)
+        self.assertEqual(trunk_sha, self.git(bare, "rev-parse", "--verify", "refs/heads/trunk").strip())
+        os.environ["SPAWNFATHER_REPOS"] = str(bare)
+        report = self.run_sweep(later=2 * DAY)
+        self.assertEqual([("feat/stale", "deleted")],
+                         [(row["branch"], row["result"]) for row in report["worktrees"]["branches"]])
+        self.assertEqual(trunk_sha, self.git(bare, "rev-parse", "--verify", "refs/heads/trunk").strip())
+        # Detached HEAD does not break orphan_branches.
+        self.git(bare, "update-ref", "--no-deref", "HEAD", trunk_sha)
+        found_detached = worktrees.orphan_branches(str(bare), common, DAY, time.time() + 2 * DAY)
+        assert found_detached is not None
+        self.assertEqual(["trunk"], [item["branch"] for item in found_detached])
+
 
 class IntegrationWorktreeTests(SweepCase):
     def integration(self, name: str = "integrate/batch") -> Path:
