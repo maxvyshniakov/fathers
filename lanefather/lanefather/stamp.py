@@ -34,6 +34,7 @@ from fathers_common.atomic import atomic_write
 from . import config
 from .errors import LaneError, LaneUsageError
 from .gitops import common_dir, git, resolve
+from .globs import matches_any
 
 VERSION = 1
 BUILTIN = "builtin"
@@ -266,58 +267,13 @@ def finish(
     return True, "", entry
 
 
-def _expand_braces(pattern: str) -> list[str]:
-    match = re.search(r"\{([^{}]+)\}", pattern)
-    if not match:
-        return [pattern]
-    prefix, suffix = pattern[:match.start()], pattern[match.end():]
-    out: list[str] = []
-    for option in match.group(1).split(","):
-        out.extend(_expand_braces(prefix + option + suffix))
-    return out
-
-
-def _glob_matches(pattern: str, path: str) -> bool:
-    norm_path = path.lstrip("/")
-    norm_pat = pattern.lstrip("/")
-    if norm_pat.endswith("/**"):
-        prefix_re = (
-            re.escape(norm_pat[:-3].rstrip("/"))
-            .replace(r"\*\*/", "(?:.+/)?")
-            .replace(r"\*\*", ".*")
-            .replace(r"\*", "[^/]*")
-            .replace(r"\?", "[^/]")
-        )
-        return bool(re.match(f"^{prefix_re}(?:/.*)?$", norm_path))
-    regex = (
-        "^"
-        + re.escape(norm_pat)
-        .replace(r"\*\*/", "(?:.+/)?")
-        .replace(r"\*\*", ".*")
-        .replace(r"\*", "[^/]*")
-        .replace(r"\?", "[^/]")
-        + "$"
-    )
-    return bool(re.match(regex, norm_path))
-
-
-def _names_source(glob: str, path: str) -> bool:
-    return any(
-        _glob_matches(
-            pattern if any(c in pattern for c in "*?") and not pattern.endswith("/") else pattern.rstrip("/") + "/**",
-            path,
-        )
-        for pattern in _expand_braces(glob)
-    )
-
-
 def named_paths(paths: Sequence[str], globs: Sequence[str]) -> list[str]:
     """The `paths` that one of the repository-top `globs` names (the grammar of `[gate] md_source`)."""
-    return [path for path in paths if any(_names_source(glob, path) for glob in globs)]
+    return [path for path in paths if matches_any(globs, path)]
 
 
 def is_md_path(path: str, md_source: Sequence[str] = ()) -> bool:
-    return path.endswith(".md") and not any(_names_source(glob, path) for glob in md_source)
+    return path.endswith(".md") and not matches_any(md_source, path)
 
 
 def _diff_paths(cwd: str, tree_a: str, tree_b: str, env: Mapping[str, str] | None = None) -> list[str] | None:

@@ -69,9 +69,10 @@ COMMANDS: dict[str, Command] = {
     "hooks": Command("sync or install managed Git hooks, or run the pre-push gate",
                      "sync [--check] [--force] [--json] | install [--force] [--json] | pre-push [REMOTE] [URL]",
                      "install"),
-    "promote": Command("run the batch gate on a SHA, check review stamp, and move dev (and main)",
+    "promote": Command("run the batch gate on a SHA, check review and UI review stamps, and move dev (and main)",
                        "<sha> [--ship] [--no-push] [--slots N] [--remote NAME] [--wait SECONDS] "
-                       "[--install [--deploy HOST]] [--skip-review REASON] [--force-reason REASON] [--json]",
+                       "[--install [--deploy HOST]] [--skip-review REASON] [--skip-ui-review REASON] "
+                       "[--force-reason REASON] [--json]",
                        "1a2b3c4 --no-push"),
     "sync": Command("fast-forward local dev and main to the remote",
                     "[--drop-local] [--remote NAME] [--wait SECONDS]", ""),
@@ -206,6 +207,7 @@ def build_parser() -> _Parser:
     p.add_argument("--install", action="store_true")
     p.add_argument("--deploy")
     p.add_argument("--skip-review")
+    p.add_argument("--skip-ui-review")
     p.add_argument("--force-reason")
     p.add_argument("--json", action="store_true")
 

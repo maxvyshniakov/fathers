@@ -43,28 +43,6 @@ def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
     return proc.stdout.strip()
 
 
-class GlobMatchingTests(unittest.TestCase):
-    def test_posix_glob_semantics(self) -> None:
-        self.assertTrue(builtin_verify.match_glob("**", "a/b/c.py"))
-        self.assertTrue(builtin_verify.match_glob("docs/**", "docs/guide.md"))
-        self.assertTrue(builtin_verify.match_glob("docs/**", "docs/a/b.md"))
-        self.assertFalse(builtin_verify.match_glob("docs/**", "src/docs/a.md"))
-        self.assertTrue(builtin_verify.match_glob("packages/*/src/**", "packages/app/src/index.ts"))
-        self.assertFalse(builtin_verify.match_glob("packages/*/src/**", "packages/a/b/src/index.ts"))
-        self.assertTrue(builtin_verify.match_glob("**/AGENTS.md", "AGENTS.md"))
-        self.assertTrue(builtin_verify.match_glob("**/AGENTS.md", "sub/dir/AGENTS.md"))
-        self.assertTrue(builtin_verify.match_glob("tsconfig*.json", "tsconfig.base.json"))
-        self.assertFalse(builtin_verify.match_glob("tsconfig*.json", "sub/tsconfig.json"))
-        self.assertTrue(builtin_verify.match_glob("src/?.py", "src/a.py"))
-        self.assertFalse(builtin_verify.match_glob("src/?.py", "src/ab.py"))
-        self.assertTrue(builtin_verify.match_glob("src/[ab].py", "src/b.py"))
-        self.assertFalse(builtin_verify.match_glob("src/[ab].py", "src/c.py"))
-        self.assertTrue(builtin_verify.match_glob("src/[!a].py", "src/b.py"))
-        self.assertFalse(builtin_verify.match_glob("src/[!a].py", "src/a.py"))
-        self.assertFalse(builtin_verify.match_glob("a[!x]b", "a/b"))
-        self.assertTrue(builtin_verify.match_glob("./README.md", "README.md"))
-
-
 class BuiltinVerifyRepoCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="lanefather-builtin-verify-"))

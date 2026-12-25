@@ -14,6 +14,7 @@ import re
 import subprocess
 import tomllib
 from typing import Any, cast
+import unicodedata
 
 from .errors import LaneError
 
@@ -432,14 +433,27 @@ def _path_globs(gate: dict[str, Any], key: str, example: str) -> tuple[str, ...]
     return tuple(str(item) for item in items)
 
 
-def _ui_review_stamp_file(gate: dict[str, Any], default: str, others: tuple[str, ...]) -> str:
-    value = _stamp_file(gate, "ui_review_stamp_file", default)
-    if value in others:
-        raise LaneError(
-            f"{CONFIG_NAME}: [gate] ui_review_stamp_file ({value!r}) must differ from stamp_file and "
-            "review_stamp_file: a verification or review stamp is not a UI review"
-        )
-    return value
+def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
+    """The ledger file of each stamp kind, all three different files: a stamp of one kind is never another's.
+
+    Compared as macOS compares file names (APFS): neither case nor Unicode composition tells two files apart.
+    """
+    files = {
+        "stamp_file": _stamp_file(gate, "stamp_file", default.stamp_file),
+        "review_stamp_file": _stamp_file(gate, "review_stamp_file", default.review_stamp_file),
+        "ui_review_stamp_file": _stamp_file(gate, "ui_review_stamp_file", default.ui_review_stamp_file),
+    }
+    seen: dict[str, str] = {}
+    for key, value in files.items():
+        folded = unicodedata.normalize("NFD", unicodedata.normalize("NFD", value).casefold())
+        if folded in seen:
+            other = seen[folded]
+            raise LaneError(
+                f"{CONFIG_NAME}: [gate] {key} ({value!r}) must differ from {other} ({files[other]!r}) in more than "
+                "case: each kind of stamp has its own ledger, and one never stands in for another"
+            )
+        seen[folded] = key
+    return files
 
 
 def _promoted(table: dict[str, Any], default: tuple[str, ...]) -> tuple[str, ...]:
@@ -567,8 +581,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
             )
     check_worker_memory = _positive_float(checks, "worker_memory", "checks")
     check_prepare = _argv(checks, "prepare", "checks", allow_empty=True) if "prepare" in checks else ()
-    stamp_file = _stamp_file(gate, "stamp_file", default.stamp_file)
-    review_stamp_file = _stamp_file(gate, "review_stamp_file", default.review_stamp_file)
+    stamp_files = _stamp_files(gate, default)
     return Config(
         path=path,
         project=_string(data, "project", default.project),
@@ -592,11 +605,9 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         review_required=review_required,
         slot_priority=_slot_priority(slot_table),
         stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
-        stamp_file=stamp_file,
-        review_stamp_file=review_stamp_file,
-        ui_review_stamp_file=_ui_review_stamp_file(
-            gate, default.ui_review_stamp_file, (stamp_file, review_stamp_file)
-        ),
+        stamp_file=stamp_files["stamp_file"],
+        review_stamp_file=stamp_files["review_stamp_file"],
+        ui_review_stamp_file=stamp_files["ui_review_stamp_file"],
         ui_review_paths=_path_globs(gate, "ui_review_paths", "apps/web/**"),
         md_source=_path_globs(gate, "md_source", "release-notes/**"),
         pre_push_hook=_string(gate, "pre_push_hook", default.pre_push_hook),

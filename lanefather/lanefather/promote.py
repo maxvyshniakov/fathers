@@ -1,7 +1,8 @@
 """Promote and sync.
 
 `promote <sha>` runs the batch gate (if `<sha>`'s tree is not stamped), checks the review stamp when
-`[review] required = true` (unless `--skip-review <reason>` is given), runs the perf suite on `--ship`,
+`[review] required = true` (unless `--skip-review <reason>` is given) and the UI review stamp when the commit changes
+`[gate] ui_review_paths` (unless `--skip-ui-review <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
 promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps.
 
@@ -14,11 +15,12 @@ from dataclasses import dataclass, field
 import datetime
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from typing import Any
 
-from . import config, github, journal, slots, stamp, state
+from . import config, github, hooks, journal, slots, stamp, state
 from .errors import LaneError, LaneUsageError
 from .gate import (
     batch_gate,
@@ -254,6 +256,7 @@ class PromoteRun:
     install: bool = False
     deploy: str | None = None
     skip_review: str | None = None
+    skip_ui_review: str | None = None
     force_reason: str | None = None
     as_json: bool = False
     branches: list[str] = field(default_factory=lambda: [])
@@ -295,6 +298,40 @@ def _check_review_stamp(run: PromoteRun) -> None:
         f"promote refused: {run.sha[:10]} has no review stamp in {cfg.review_stamp_file}; "
         f"run `{cfg.command} stamp review {run.sha[:10]}` after review, or pass `--skip-review <reason>`"
     )
+
+
+def _check_ui_review_stamp(run: PromoteRun) -> None:
+    """Hold a promote that changes `[gate] ui_review_paths` on a remote branch until its screens were looked at.
+
+    The rule of `lanefather hooks pre-push` (`hooks.ui_reviews`), which the `--no-verify` push does not run.
+    """
+    checkout = run.store.project
+    # Git lists a tree from the folder it runs in: read the commit's config and paths from the top.
+    top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
+    ranges = [(run.sha, tracking(run.cwd, run.remote, branch)[1] or "") for branch in run.branches]
+    try:
+        reviews = hooks.ui_reviews(Path(top), run.common, checkout, ranges, run.remote, os.environ)
+    except LaneError as error:
+        problem, remedy = str(error), "fix that"
+    else:
+        missing = next((review for review in reviews if not review.checked.verified), None)
+        if missing is None:
+            for review in reviews:
+                print(f"lane: {review.stamped_line()}")
+            return
+        problem = missing.missing_line()
+        remedy = f"look at the changed screens, then run `{missing.stamp_command(checkout)}`"
+    if not run.skip_ui_review:
+        raise LaneError(f"promote refused: {problem}; {remedy}, or pass `--skip-ui-review <reason>`")
+    journal.ledger(
+        f"promote {run.sha[:10]} skipped UI review stamp: {run.skip_ui_review}",
+        kind="override",
+        level="warn",
+        subject={"type": "commit", "id": run.sha},
+        details={"command": "promote", "reason": run.skip_ui_review, "flag": "--skip-ui-review", "skipped": problem},
+        store=run.store,
+    )
+    print(f"lane: UI review stamp skipped ({run.skip_ui_review})")
 
 
 def _check_ship_refusal(run: PromoteRun) -> None:
@@ -399,6 +436,9 @@ def promote_sha(run: PromoteRun) -> int:
     # Review stamp gate when [review] required = true.
     _check_review_stamp(run)
 
+    # UI review gate when the commit changes `[gate] ui_review_paths`.
+    _check_ui_review_stamp(run)
+
     # Optional perf suite on --ship.
     if run.ship:
         perf_suite(run.store, run.cwd, run.common, run.sha, ship=True, remote=run.remote)
@@ -473,6 +513,7 @@ def promote(args: Any, store: state.Store) -> int:
         install=bool(args.install),
         deploy=args.deploy,
         skip_review=args.skip_review,
+        skip_ui_review=args.skip_ui_review,
         force_reason=args.force_reason,
         as_json=bool(args.json),
     )

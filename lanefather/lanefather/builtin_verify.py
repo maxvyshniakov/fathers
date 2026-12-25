@@ -1,8 +1,7 @@
 """Built-in declarative verification planner and step runner (`[[checks.steps]]`, fathers#303).
 
 Repositories without a custom `verify.sh` declare their verification steps directly in `.lanefather.toml`.
-This module implements:
-- Deterministic POSIX glob matching (`*`, `?`, `[...]`, `**`, `**/`, `/**`)
+This module implements (its path globs are `lanefather.globs`, with character classes):
 - Changed-path planning (`build_plan`) with `inert`, `runner`, fail-closed `unowned`, and transitive `needs` closure
 - Parallel DAG execution with wave-0 `canary` barrier, `cheap`-first ordering, `worker_memory` admission throttling,
   per-step process-group timeouts, optional `prepare` command, Slotfather self-leasing, `report.json` output, and
@@ -14,7 +13,6 @@ from collections.abc import Iterable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 import datetime
-import functools
 import json
 import os
 from pathlib import Path
@@ -29,6 +27,7 @@ import uuid
 
 from . import config, gitops, slots, stamp, state
 from .errors import LaneError, LaneUsageError
+from .globs import matches_any, normalize_relpath
 
 CAPABILITIES: tuple[str, ...] = ("base",)
 _POLL_INTERVAL = 0.02
@@ -69,74 +68,8 @@ def step_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return out
 
 
-def _normalize_relpath(raw: str, *, convert_backslash: bool = False) -> str:
-    text = raw.replace("\\", "/") if convert_backslash else raw
-    while text.startswith("./"):
-        text = text[2:]
-    return text.lstrip("/")
-
-
-@functools.lru_cache(maxsize=512)
-def _compile_glob(pattern: str) -> re.Pattern[str]:
-    """Compile a POSIX path glob (`*`, `?`, `[...]`, `**`, `**/`, `/**`) to a full-match regex."""
-    norm = _normalize_relpath(pattern, convert_backslash=True)
-    if norm == "**":
-        return re.compile(r"^.*$")
-    out: list[str] = ["^"]
-    i = 0
-    n = len(norm)
-    while i < n:
-        if norm.startswith("**/", i):
-            out.append("(?:.+/)?")
-            i += 3
-            continue
-        if norm.startswith("/**", i) and i + 3 == n:
-            out.append("(?:/.*)?")
-            i += 3
-            continue
-        if norm.startswith("**", i):
-            out.append(".*")
-            i += 2
-            continue
-        ch = norm[i]
-        if ch == "*":
-            out.append("[^/]*")
-            i += 1
-        elif ch == "?":
-            out.append("[^/]")
-            i += 1
-        elif ch == "[":
-            j = i + 1
-            if j < n and norm[j] in ("!", "^"):
-                j += 1
-            if j < n and norm[j] == "]":
-                j += 1
-            while j < n and norm[j] != "]":
-                j += 1
-            if j >= n:
-                out.append(re.escape(ch))
-                i += 1
-            else:
-                body = norm[i + 1 : j]
-                if body.startswith("!"):
-                    body = "^" + body[1:]
-                body = body.replace("\\", "\\\\")
-                out.append(f"(?!/)[{body}]")
-                i = j + 1
-        else:
-            out.append(re.escape(ch))
-            i += 1
-    out.append("$")
-    return re.compile("".join(out))
-
-
-def match_glob(pattern: str, path: str) -> bool:
-    """Return True if repo-relative `path` matches POSIX glob `pattern`."""
-    return _compile_glob(pattern).match(_normalize_relpath(path)) is not None
-
-
 def _matches_any(patterns: Sequence[str], path: str) -> bool:
-    return any(match_glob(pat, path) for pat in patterns)
+    return matches_any(patterns, path, char_classes=True)
 
 
 def default_base(root: Path, project: config.Config) -> str:
@@ -164,7 +97,7 @@ def _git_paths(root: Path, *args: str) -> list[str]:
         err = result.stderr.decode("utf-8", errors="replace").strip()
         raise LaneError(f"git {' '.join(args)} in {root}: {err}")
     return [
-        _normalize_relpath(part.decode("utf-8", errors="surrogateescape"))
+        normalize_relpath(part.decode("utf-8", errors="surrogateescape"))
         for part in result.stdout.split(b"\x00")
         if part
     ]
@@ -206,7 +139,7 @@ def runner_globs(project: config.Config) -> tuple[str, ...]:
     """Globs whose modification triggers a full verification run."""
     patterns: list[str] = [config.CONFIG_NAME]
     if project.pre_push_hook:
-        patterns.append(_normalize_relpath(project.pre_push_hook))
+        patterns.append(normalize_relpath(project.pre_push_hook))
     patterns.extend(project.check_runner)
     return tuple(dict.fromkeys(patterns))
 

@@ -11,6 +11,7 @@ zero-lease fast path for already-stamped trees. It first refuses a push that cha
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -359,6 +360,73 @@ def _pushed_paths(
     return _git_paths(root, env, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", sha)
 
 
+@dataclass(frozen=True)
+class UiReview:
+    """A commit whose push changes UI paths: which ones, by whose rules, and whether its screens were looked at."""
+
+    sha: str
+    paths: tuple[str, ...]
+    project: config.Config
+    checked: stamp.CheckResult
+
+    def stamped_line(self) -> str:
+        tree, matched = self.checked.tree[:10], self.checked.matched_tree
+        if self.checked.match == "ui-unchanged" and matched is not None:
+            return f"{self.sha[:10]} UI review stamped (tree {tree} matches {matched[:10]}, no UI path differs)"
+        return f"{self.sha[:10]} UI review stamped (tree {tree})"
+
+    def missing_line(self) -> str:
+        shown = ", ".join(self.paths[:_UI_PATHS_SHOWN])
+        if len(self.paths) > _UI_PATHS_SHOWN:
+            shown += f", ... {len(self.paths) - _UI_PATHS_SHOWN} more"
+        return (f"{self.sha[:10]} changes UI paths ({shown}) and tree {self.checked.tree[:10]} has no ui-review stamp "
+                f"in {self.project.ui_review_stamp_file}")
+
+    def stamp_command(self, checkout: config.Config) -> str:
+        """`stamp ui-review` writes to the checkout's ledger: the commit's is named when it is another file."""
+        ledger = self.project.ui_review_stamp_file
+        command = f"{self.project.command} stamp ui-review {self.sha[:10]}"
+        return command if ledger == checkout.ui_review_stamp_file else f"{command} --file {shlex.quote(ledger)}"
+
+
+def ui_reviews(
+    root: Path,
+    common: str,
+    checkout: config.Config,
+    ranges: Sequence[tuple[str, str]],
+    remote: str,
+    env: Mapping[str, str],
+) -> list[UiReview]:
+    """The UI review state of each commit in `ranges` (`(sha, remote_sha)`) that changes `[gate] ui_review_paths`.
+
+    The one rule of the pre-push hook and `promote`. Each commit is held to the `.lanefather.toml` it commits;
+    `checkout` stands in for a commit without one. `root` is the top of the working tree. Raises `LaneError` when a
+    config or the changed paths cannot be read: nothing then says the screens are unchanged.
+    """
+    configs: dict[str, config.Config] = {}
+    ui_paths: dict[str, list[str]] = {}
+    for sha, remote_sha in ranges:
+        if sha not in configs:
+            configs[sha] = _commit_config(root, sha, checkout, env)
+        project = configs[sha]
+        if not project.ui_review_paths:
+            continue
+        changed = _pushed_paths(root, project, sha, remote_sha, remote, env)
+        if changed is None:
+            raise LaneError(f"cannot list the paths {sha[:10]} changes")
+        found = stamp.named_paths(changed, project.ui_review_paths)
+        if found:
+            seen = ui_paths.setdefault(sha, [])
+            seen.extend(path for path in found if path not in seen)
+    return [
+        UiReview(sha, tuple(paths), configs[sha], stamp.check_ui_review(
+            str(root), common, sha, stamp_file=configs[sha].ui_review_stamp_file,
+            ui_paths=configs[sha].ui_review_paths, md_source=configs[sha].md_source, env=env,
+        ))
+        for sha, paths in ui_paths.items()
+    ]
+
+
 def _check_ui_review(
     root: Path,
     common: str,
@@ -367,59 +435,22 @@ def _check_ui_review(
     remote_args: Sequence[str],
     env: Mapping[str, str],
 ) -> int:
-    """Refuse (1) a push that changes `[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp.
-
-    Each pushed commit is held to the `.lanefather.toml` it commits; `checkout` (the config of the checkout the push
-    runs in) stands in for a commit without one.
-    """
+    """Refuse (1) a push that changes `[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp."""
     remote = remote_args[0] if remote_args else "origin"
-    configs: dict[str, config.Config] = {}
-    ui_paths: dict[str, list[str]] = {}
-    for sha, remote_sha in parse_pushed_ranges(stdin_text):
-        if sha not in configs:
-            try:
-                configs[sha] = _commit_config(root, sha, checkout, env)
-            except LaneError as error:
-                print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
-                return 1
-        project = configs[sha]
-        if not project.ui_review_paths:
-            continue
-        changed = _pushed_paths(root, project, sha, remote_sha, remote, env)
-        if changed is None:
-            print(f"pre-push: cannot list the paths {sha[:10]} changes; nothing was pushed.", file=sys.stderr)
-            return 1
-        found = stamp.named_paths(changed, project.ui_review_paths)
-        if found:
-            seen = ui_paths.setdefault(sha, [])
-            seen.extend(path for path in found if path not in seen)
+    try:
+        reviews = ui_reviews(root, common, checkout, parse_pushed_ranges(stdin_text), remote, env)
+    except LaneError as error:
+        print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
+        return 1
     refused = False
-    for sha, paths in ui_paths.items():
-        project = configs[sha]
-        checked = stamp.check_ui_review(
-            str(root), common, sha, stamp_file=project.ui_review_stamp_file,
-            ui_paths=project.ui_review_paths, md_source=project.md_source, env=env,
-        )
-        if checked.verified:
-            if checked.match == "ui-unchanged" and checked.matched_tree is not None:
-                how = f"tree {checked.tree[:10]} matches {checked.matched_tree[:10]}, no UI path differs"
-            else:
-                how = f"tree {checked.tree[:10]}"
-            print(f"pre-push: {sha[:10]} UI review stamped ({how})", flush=True)
+    for review in reviews:
+        if review.checked.verified:
+            print(f"pre-push: {review.stamped_line()}", flush=True)
             continue
         refused = True
-        shown = ", ".join(paths[:_UI_PATHS_SHOWN])
-        if len(paths) > _UI_PATHS_SHOWN:
-            shown += f", ... {len(paths) - _UI_PATHS_SHOWN} more"
-        # `stamp ui-review` writes to the checkout's ledger: name the commit's when it is another file.
-        ledger = project.ui_review_stamp_file
-        stamp_command = f"{project.command} stamp ui-review {sha[:10]}"
-        if ledger != checkout.ui_review_stamp_file:
-            stamp_command += f" --file {shlex.quote(ledger)}"
         print(
-            f"pre-push: {sha[:10]} changes UI paths ({shown}) and tree {checked.tree[:10]} has no ui-review stamp "
-            f"in {ledger}; nothing was pushed.\n"
-            f"pre-push: look at the changed screens, then run `{stamp_command}` and push again.",
+            f"pre-push: {review.missing_line()}; nothing was pushed.\n"
+            f"pre-push: look at the changed screens, then run `{review.stamp_command(checkout)}` and push again.",
             file=sys.stderr,
         )
     return 1 if refused else 0

@@ -8,6 +8,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Breaking
 
+- `.lanefather.toml` is refused when two of `[gate] stamp_file`, `review_stamp_file` and `ui_review_stamp_file` name
+  the same file, also when they differ only in case (`Seen` and `seen` are one file on macOS): one kind of stamp would
+  stand in for another (fathers#318). Before, only an exact repeat of the UI review ledger was refused.
 - Shrunk `lanefather` to its harness-agnostic core (`verify`, `stamp`, `hooks`, `promote`, `sync`, `perf`, `shipped`,
   `gc`, `settings`, `status`, `capabilities`, `changelog`, `version`, `help`), removing the lane/review/receipt/postmerge/specifier/scope
   state machines and their CLI subcommands (`start`, `next`, `adopt`, `scope`, `check`, `wait`, `land`, `review`,
@@ -18,6 +21,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `lanefather promote` asks for the `ui-review` stamp too (fathers#318): a commit that changes `[gate]
+  ui_review_paths` on `dev`, or on `main` with `--ship`, is refused until its screens were looked at, by the rule of
+  `lanefather hooks pre-push`. `--skip-ui-review <reason>` promotes anyway and records the reason.
 - UI review stamp in the managed pre-push hook: with `[gate] ui_review_paths = [...]` in `.lanefather.toml`,
   `lanefather hooks pre-push` refuses a push that changes one of those paths until the pushed tree has a `ui-review`
   stamp, and prints the command to run after looking at the screens (`lanefather stamp ui-review <sha>`). The stamp
@@ -524,6 +530,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- `[checks]` path globs (`inert`, `runner`, a step's `inputs`) and `[gate]` ones now go through one matcher
+  (fathers#318). In `[checks]`, `{a,b}` is expanded and a name without `*` or `?` also names everything below that
+  directory (`inert = ["docs"]` is `docs/**`); before, it named only a file. Square brackets stay a character class in
+  `[checks]` and literal in `[gate]`.
 - Release worktrees for `promote --worktree` live under `<state_dir>/worktrees/` and are recorded in
   `promote-<sha>.json`, so a restart no longer loses the checkout of an unfinished promote; `gc` sweeps finished or
   orphaned ones while sparing unfinished promotes (fathers#304).
