@@ -3,6 +3,7 @@ of like requests and the head's promised start, and starts every request in the 
 profile derandomizes them: every run tries the same queues (docs/agents/checks.md, Property tests)."""
 from __future__ import annotations
 
+import calendar
 import copy
 from pathlib import Path
 import sys
@@ -67,7 +68,9 @@ def waiters(draw: st.DrawFn, slots: int, known: bool = False) -> list[Entry]:
         elif extra == "reserved":
             entry["reserved"] = float(M + draw(st.integers(-7200, 7200)))
         elif extra == "yielded":
-            entry.update(granted=stamp(-waited), yielded_at=float(M - draw(st.integers(0, waited))),
+            away = draw(st.integers(0, waited))  # since its present yield; `yielded` is what earlier ones took
+            entry.update(granted=stamp(-waited), yielded_at=float(M - away),
+                         yielded=float(draw(st.integers(0, waited - away))),
                          rank=float(M - draw(st.integers(0, 9000))))
         elif extra == "lock":
             entry.update(granted=stamp(-waited), yielded_at=float(M - waited), lock="/tmp/lock")
@@ -93,9 +96,10 @@ def queues(draw: st.DrawFn, known: bool = False) -> tuple[list[Entry], list[Entr
 
 
 @st.composite
-def crowds(draw: st.DrawFn) -> tuple[list[Entry], list[Entry], int]:
-    """A head that waits for one lease, and small long requests behind it that can pass only on slots it will not need:
-    rare among queues()."""
+def crowds(draw: st.DrawFn, known: bool = True) -> tuple[list[Entry], list[Entry], int]:
+    """A head that waits for one lease, and behind it small long requests, which can pass only on slots it will not
+    need, or leases back from a yield, which pass by the rest of their run (unknown where not `known`): rare among
+    queues()."""
     slots = draw(st.integers(4, 12))
     taken = draw(st.integers(1, slots - 1))
     base: Entry = {"cmd": "work", "state": "waiting", "priority": "normal"}
@@ -105,7 +109,29 @@ def crowds(draw: st.DrawFn) -> tuple[list[Entry], list[Entry], int]:
             "run": 60.0}
     small = [{**base, "label": f"small{number}", "count": count, "since": stamp(-60), "run": 7200.0}
              for number, count in enumerate(draw(st.lists(st.integers(1, 3), min_size=1, max_size=5)))]
+    for entry in small:
+        if draw(st.booleans()):
+            ran, away = draw(st.integers(0, 9000)), draw(st.integers(0, 3000))
+            entry.update(since=stamp(-ran - away), granted=stamp(-ran - away), yielded_at=float(M - away),
+                         rank=float(M - 60), run=draw(RUNS) if known else None)
     return [head, *small], [lease], slots
+
+
+@st.composite
+def overtaken(draw: st.DrawFn) -> tuple[list[Entry], list[Entry], int]:
+    """A batch waiter promised a start, and work that came after it, with one lease running: rare among queues()."""
+    slots = draw(st.integers(2, 12))
+    taken = draw(st.integers(1, slots - 1))
+    base: Entry = {"cmd": "work", "state": "waiting"}
+    lease: Entry = {**base, "label": "lease", "count": taken, "state": "held", "since": stamp(-60),
+                    "granted": stamp(-60), "priority": "normal", "run": draw(RUNS), "meta": {}}
+    first = {**base, "label": "first", "count": draw(st.integers(slots - taken + 1, slots)), "since": stamp(-1700),
+             "priority": "batch", "run": 60.0, "reserved": float(M + draw(st.integers(-1200, 7200)))}
+    later = [{**base, "label": f"later{number}", "count": draw(st.integers(1, slots)), "since": stamp(-waited),
+              "priority": draw(st.sampled_from(sorted(CLASSES))), "run": draw(optional(RUNS))}
+             for number, waited in enumerate(sorted(draw(st.lists(st.integers(0, 1600), min_size=1, max_size=5)),
+                                                    reverse=True))]
+    return [first, *later], [lease], slots
 
 
 ORDERS = st.fixed_dictionaries({
@@ -124,6 +150,16 @@ def size(entry: Entry, slots: int) -> int:
 
 def served(entry: Entry, order: dict[str, Any]) -> int:
     return CLASSES[sf_schedule.effective_priority(entry, order, M)]
+
+
+def end_of(entry: Entry, order: dict[str, Any]) -> float:
+    """When an entry of known run is expected to end if it runs from M on, by its own fields: what it ran before (a
+    lease that yielded stopped then) counts towards its run, and one past its run goes on for a share of it."""
+    ran = 0.0
+    if "granted" in entry:
+        granted = calendar.timegm(time.strptime(entry["granted"], "%Y-%m-%dT%H:%M:%SZ"))
+        ran = entry.get("yielded_at", M) - granted - entry.get("yielded", 0.0)
+    return M + max(entry["run"] - ran, order["overrun"] * ran)
 
 
 def free_from(count: int, slots: int, holding: list[tuple[float, int]]) -> float:
@@ -198,12 +234,31 @@ class PlanTests(unittest.TestCase):
                               and id(entry) not in found.group_capped])
 
     @settings(max_examples=500)
+    @given(queue=queues() | overtaken(), order=ORDERS, window=WINDOWS)
+    def test_a_batch_reservation_binds_nobody_while_other_work_waits(
+            self, queue: tuple[list[Entry], list[Entry], int], order: dict[str, Any], window: float) -> None:
+        """fathers#322: beside a normal or interactive request, left waiting or started at once, the plan is the one
+        without the starts promised to waiters served as batch."""
+        waiting, held, slots = queue
+        order = {**order, "order": "backfill", "group_caps": {}}
+        bare = [{key: value for key, value in entry.items() if key != "reserved"} if served(entry, order) == 0
+                else dict(entry) for entry in waiting]
+
+        def outcome(entries: list[Entry]) -> tuple[object, ...]:
+            found = sf_schedule.plan(entries, held, slots, M, estimate=run_of, settings=order, window=window,
+                                     reserve_head=True)
+            return ([(entry["label"], found.granted_count(entry)) for entry in found.grants],
+                    found.head and found.head["label"], found.reserved,
+                    [entry["label"] for entry in sf_schedule.ranked(entries, order, M)])
+
+        if any(served(entry, order) > 0 and "lock" not in entry for entry in waiting):
+            self.assertEqual(outcome(bare), outcome(waiting))
+
+    @settings(max_examples=500)
     @given(queue=queues(known=True) | crowds(), order=ORDERS, window=WINDOWS)
     def test_what_passes_the_head_never_delays_its_start(
             self, queue: tuple[list[Entry], list[Entry], int], order: dict[str, Any], window: float) -> None:
         waiting, held, slots = queue
-        # A yielded lease past its estimate passes by the estimate, though it is then expected to overrun.
-        waiting = [entry for entry in waiting if "rank" not in entry]
         order = {**order, "order": "backfill"}
         found = sf_schedule.plan(waiting, held, slots, M, estimate=run_of, settings=order, window=window,
                                  reserve_head=True)
@@ -217,15 +272,34 @@ class PlanTests(unittest.TestCase):
         def start_beside(grants: list[Entry]) -> float:
             holding = [(entry, size(entry, slots)) for entry in held]
             holding += [(entry, found.granted_count(entry)) for entry in grants]
-            return free_from(head["count"], slots, [
-                (sf_schedule.expected_end(entry, M, entry["run"], order["fallback"], order["overrun"]), taken)
-                for entry, taken in holding])
+            return free_from(head["count"], slots, [(end_of(entry, order), taken) for entry, taken in holding])
 
         start = start_beside(ahead)
         self.assertEqual(start, start_beside(found.grants))
         assert found.reserved is not None
         self.assertLessEqual(found.reserved, start)
-        self.assertLessEqual(found.reserved, head.get("reserved", start), "the promised start moved later")
+        if served(head, order) > 0 or not any(served(entry, order) > 0 for entry in ahead):
+            # else the promise to a batch head lapsed: normal or interactive work starts ahead of it (fathers#322)
+            self.assertLessEqual(found.reserved, head.get("reserved", start), "the promised start moved later")
+
+    @settings(max_examples=500)
+    @given(queue=queues() | crowds(known=False), other=st.sampled_from((0, 0, 0, 1)), order=ORDERS, window=WINDOWS,
+           p90=st.none() | RUNS)
+    def test_a_forecast_starts_now_what_the_plan_starts(
+            self, queue: tuple[list[Entry], list[Entry], int], other: int, order: dict[str, Any], window: float,
+            p90: float | None) -> None:
+        """fathers#322: a forecast's first look is the plan's, whatever run is unknown or past its estimate."""
+        waiting, held, slots = queue
+        order = {**order, "order": "backfill"}  # the only order that is forecast
+
+        def p90_of(entry: Entry) -> float | None:
+            return p90
+
+        found = sf_schedule.plan(waiting, held, slots, M, estimate=run_of, other=other, settings=order, window=window,
+                                 p90=p90_of)
+        starts = sf_schedule.forecast(waiting, held, slots, M, run_of, other, order, window, p90_of)
+        self.assertEqual([entry["label"] for entry in waiting if any(entry is g for g in found.grants)],
+                         [entry["label"] for entry in waiting if starts.get(id(entry)) == M])
 
 
 @st.composite

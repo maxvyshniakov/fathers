@@ -1819,7 +1819,7 @@
    "status": [
     "waiting: 4 slot(s) gate pid=90031 since=2025-11-12T10:00:00Z yieldable yielded=1 priority=batch est-start=2025-11-12T12:46:00Z cmd=make gate",
     "held: 4 slot(s) holder pid=90032 since=2025-11-12T11:45:00Z cmd=make holder",
-    "waiting: 1 slot(s) lone pid=90033 since=2025-11-12T11:58:20Z head reserved=2025-11-12T12:46:00Z est-start=2025-11-12T13:46:00Z cmd=make lone",
+    "waiting: 1 slot(s) lone pid=90033 since=2025-11-12T11:58:20Z head reserved=2025-11-12T12:46:00Z est-start=2025-11-12T13:41:50Z cmd=make lone",
     "4 of 4 slots held"
    ],
    "status --json": {
@@ -1917,7 +1917,7 @@
       "effective_priority": "normal",
       "est_memory_mb": 2048.0,
       "est_memory_source": "default",
-      "est_start": "2025-11-12T13:46:00Z",
+      "est_start": "2025-11-12T13:41:50Z",
       "expected": null,
       "granted": null,
       "group_wait": null,

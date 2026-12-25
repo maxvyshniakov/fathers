@@ -887,6 +887,7 @@ class CommandTests(unittest.TestCase):
 
     def test_run_dispatches_in_process_without_spawning_real_suites(self) -> None:
         calls: list[tuple[list[str], Path, dict[str, str]]] = []
+        hygiene = ROOT, [[sys.executable, "tools/hygiene.py"]]
 
         def fake_run(argv: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
             calls.append((argv, cwd, env))
@@ -894,12 +895,11 @@ class CommandTests(unittest.TestCase):
 
         with mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
                 mock.patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(0, checks.run("common tests"))
+            self.assertEqual(0, checks.run("test hygiene"))
 
         self.assertEqual(1, len(calls))
         argv, cwd, env = calls[0]
-        self.assertEqual([sys.executable, "-m", "unittest", "discover", "-s", "common/tests"], argv)
-        self.assertEqual(ROOT, cwd)
+        self.assertEqual(hygiene, (cwd, [argv]))
         self.assertEqual("1", env.get("PYRIGHT_PYTHON_IGNORE_WARNINGS"))
 
         with mock.patch.object(checks, "run_unittest_parallel", return_value=0) as parallel_mock, \
@@ -909,6 +909,51 @@ class CommandTests(unittest.TestCase):
                 self.assertIn(pkg, checks.PARALLEL_TEST_PACKAGES)
                 self.assertEqual(0, checks.run(f"{pkg} tests"))
             self.assertEqual(len(checks.PACKAGES), parallel_mock.call_count)
+            parallel_mock.reset_mock()
+            self.assertEqual(0, checks.run("common tests"))
+        parallel_mock.assert_called_once()
+        self.assertEqual((ROOT, ["-s", "common/tests"]), parallel_mock.call_args.args[:2])
+        self.assertEqual("1", parallel_mock.call_args.args[2].get("PYRIGHT_PYTHON_IGNORE_WARNINGS"))
+        common = {key: parallel_mock.call_args.kwargs[key] for key in ("package", "home", "requirements")}
+        self.assertEqual({"package": "common", "home": ROOT / "common",
+                          "requirements": ROOT / "common" / "requirements-dev.txt"}, common)
+
+    def test_a_property_test_of_common_runs_with_commons_pins_from_the_root(self) -> None:
+        """fathers#322: they run from the root, which has no requirements-dev.txt of its own."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "common" / "tests"
+            tests.mkdir(parents=True)
+            plain, properties = tests / "test_plain.py", tests / "test_plan_properties.py"
+            properties.write_text("from hypothesis import given\n")
+            through_uv = ["uv", "run", "--quiet", "--no-project", "--python", sys.executable, "--with-requirements",
+                          str(root / "common" / "requirements-dev.txt"), "python"]
+
+            def ran() -> dict[str, list[str]]:
+                """The interpreter `common tests` runs each file (or the folder) with."""
+                found: dict[str, list[str]] = {}
+
+                def fake_run(argv: list[str], *, cwd: Path, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(root, cwd)
+                    found[argv[-1]] = argv[:argv.index("-m")]
+                    self.assertEqual(["-m", "unittest", "discover", "-s", "common/tests"],
+                                     argv[argv.index("-m"):][:5])
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Ran 1 test in 0.010s\n\nOK\n")
+
+                with mock.patch.object(checks, "ROOT", root), \
+                        mock.patch.object(checks.importlib.util, "find_spec", return_value=None), \
+                        mock.patch.object(checks.shutil, "which", return_value="/bin/uv"), \
+                        mock.patch.object(checks.subprocess, "run", side_effect=fake_run), \
+                        mock.patch.object(checks, "_test_timings_path", return_value=None), \
+                        mock.patch.dict(os.environ, {"FATHERS_TEST_WORKERS": "2"}), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO):
+                    self.assertEqual(0, checks.run("common tests"))
+                return found
+
+            self.assertEqual({"common/tests": through_uv}, ran())
+            plain.write_text("import unittest\n")
+            self.assertEqual({plain.name: [sys.executable], properties.name: through_uv}, ran())
 
     def test_no_recursive_checks_run_subprocesses_in_test_checks(self) -> None:
         own_source = Path(__file__).read_text(encoding="utf-8")
@@ -1027,12 +1072,14 @@ class ParallelRunnerTests(unittest.TestCase):
             self.assertEqual(0, code)
             self.assertEqual({"test_install.py": sys.executable, "test_plan_properties.py": "uv"}, ran)
 
-    def _run_parallel_helper(self, root: Path, workers: int) -> subprocess.CompletedProcess[str]:
+    def _run_parallel_helper(self, root: Path, workers: int,
+                             home: Path | None = None) -> subprocess.CompletedProcess[str]:
         script = (
             f"import os, pathlib, sys; sys.path.insert(0, {str(ROOT / 'tools')!r}); "
             "import checks; "
             f"sys.exit(checks.run_unittest_parallel(pathlib.Path({str(root)!r}), "
-            f"['-s', 'tests', '-p', 'test_*.py'], dict(os.environ), {workers}))"
+            f"['-s', 'tests', '-p', 'test_*.py'], dict(os.environ), {workers}, "
+            f"home={'None' if home is None else f'pathlib.Path({str(home)!r})'}))"
         )
         return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
 
@@ -1532,6 +1579,46 @@ class ParallelRunnerTests(unittest.TestCase):
             for pid in (pid_env, pid_scrub):
                 with self.subTest(pid=pid), self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+    def test_stage_b_reaps_only_under_home(self) -> None:
+        """fathers#322: `common tests` runs from the root, where a sibling package's checks run too."""
+        import contextlib
+        import signal
+
+        def kill(pid_file: Path) -> None:
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            pids = {name: root / f"{name}.pid" for name in ("common", "sibling")}
+            for name, pid_file in pids.items():
+                (root / name).mkdir()
+                (root / "tests" / f"test_{name}.py").write_text(  # env={}: no token, so only Stage B can find it
+                    "import pathlib, subprocess, sys, unittest\n"
+                    "class Leak(unittest.TestCase):\n"
+                    "    def test_leak(self):\n"
+                    "        p = subprocess.Popen(\n"
+                    "            [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+                    f"            cwd={str(root / name)!r}, env={{}}, start_new_session=True,\n"
+                    "            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                    "        )\n"
+                    f"        pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+                )
+            result = self._run_parallel_helper(root, workers=2, home=root / "common")
+            leaked, spared = (int(pids[name].read_text(encoding="utf-8")) for name in ("common", "sibling"))
+            try:
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn("suite leaked 1 orphan process(es)", result.stderr)
+                self.assertIn(f"pid={leaked} ", result.stderr)
+                self.assertNotIn(f"pid={spared} ", result.stderr)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(leaked, 0)
+                os.kill(spared, 0)  # still runs
+            finally:
+                kill(pids["common"])
+                kill(pids["sibling"])
 
     def test_stage_b_ignores_preexisting_process_reparented_mid_suite(self) -> None:
         import contextlib

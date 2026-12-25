@@ -91,6 +91,7 @@ TESTS = {
     "godfather": ["-s", "tests", "-t", "tests"],
     "tokenfather": ["-s", "tests"],
 }
+COMMON_TESTS = ["-s", "common/tests"]  # from the root
 COMMON_PACKAGE_INPUTS = tuple(
     path for pkg in PACKAGES for path in (
         f"{pkg}/CHANGELOG.md",
@@ -321,7 +322,7 @@ def commands(name: str) -> tuple[Path, list[list[str]]]:
     if name == "common lint":
         return ROOT, [lint_tools("ruff", "check", "common", "install.py"), lint_tools("pyright", "-p", "common")]
     if name == "common tests":  # the CLI convention's helper (docs/cli.md)
-        return ROOT, [[sys.executable, "-m", "unittest", "discover", "-s", "common/tests"]]
+        return ROOT, [[sys.executable, "-m", "unittest", "discover", *COMMON_TESTS]]
     if name == "test hygiene":
         return ROOT, [[sys.executable, "tools/hygiene.py"]]
     if name == "tools":
@@ -491,20 +492,22 @@ def discover_test_files(directory: Path, discover_args: list[str]) -> tuple[list
     return sorted(found), top_level
 
 
-def test_python(directory: Path, files: Iterable[Path]) -> list[str]:
+def test_python(directory: Path, files: Iterable[Path], requirements: Path | None = None) -> list[str]:
     """The interpreter command that runs `files`: this Python, or, where one is a property test (it imports
     Hypothesis, fathers#302) and this Python has no Hypothesis, the same Python through uv with the pins of the
-    package's requirements-dev.txt. Without uv the file fails on its import: a property test is never skipped."""
+    package's requirements-dev.txt (`requirements`, else the one in `directory`). Without uv the file fails on its
+    import: a property test is never skipped."""
     if (importlib.util.find_spec("hypothesis") is not None or shutil.which("uv") is None
             or not any(PROPERTY_TEST_RE.search(file.read_text(encoding="utf-8")) for file in files)):
         return [sys.executable]
     return ["uv", "run", "--quiet", "--no-project", "--python", sys.executable,
-            "--with-requirements", str(directory / "requirements-dev.txt"), "python"]
+            "--with-requirements", str(requirements or directory / "requirements-dev.txt"), "python"]
 
 
-def _file_unittest_argv(directory: Path, file: Path, top_level: str | None) -> list[str]:
+def _file_unittest_argv(directory: Path, file: Path, top_level: str | None,
+                        requirements: Path | None = None) -> list[str]:
     start_dir = file.parent.relative_to(directory).as_posix()
-    argv = [*test_python(directory, [file]), "-m", "unittest", "discover", "-s", start_dir]
+    argv = [*test_python(directory, [file], requirements), "-m", "unittest", "discover", "-s", start_dir]
     if top_level is not None:
         argv.extend(["-t", top_level])
     argv.extend(["-p", file.name])
@@ -784,11 +787,14 @@ def _format_orphan_report(label: str, orphans: list[tuple[_ProcInfo, str]]) -> s
 
 def run_unittest_parallel(directory: Path, discover_args: list[str], environment: dict[str, str],
                           workers: int, *, max_workers: int | None = None, timings_path: Path | None = None,
-                          package: str | None = None, ceiling_fn: Callable[[], int] | None = None) -> int:
-    """Run independent unittest files across a bounded subprocess pool with deterministic output and exit code."""
+                          package: str | None = None, ceiling_fn: Callable[[], int] | None = None,
+                          requirements: Path | None = None, home: Path | None = None) -> int:
+    """Run independent unittest files across a bounded subprocess pool with deterministic output and exit code.
+    The tests run in `directory`; `home` is the package's own folder where that is another one: a process left there
+    is the suite's to reap, one elsewhere in `directory` may be a sibling check's."""
     files, top_level = discover_test_files(directory, discover_args)
     ceiling = min(max(workers, max_workers or workers), len(files)) if files else 0
-    python = test_python(directory, files)
+    python = test_python(directory, files, requirements)
     # One process for all, unless uv would run it: its virtual environment is for the property tests alone.
     if len(files) <= 1 or (ceiling <= 1 and python == [sys.executable]):
         argv = [*python, "-m", "unittest", "discover", *discover_args]
@@ -819,7 +825,7 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
     def run_one(index: int) -> FileTestResult:
         file = files[index]
         relative = file.relative_to(directory).as_posix()
-        argv = _file_unittest_argv(directory, file, top_level)
+        argv = _file_unittest_argv(directory, file, top_level, requirements)
         token = f"{package_key}:{os.getpid()}:{index}:{secrets.token_hex(6)}"
         file_tmp = Path(tempfile.mkdtemp(prefix=f"fathers-ut-{index}-"))
         file_env = {
@@ -879,7 +885,7 @@ def run_unittest_parallel(directory: Path, discover_args: list[str], environment
             and (proc.started_epoch is None or proc.started_epoch >= suite_started_epoch - 2.0)
         ]
         if new_ppid1:
-            pkg_root = str(directory.resolve())
+            pkg_root = str((home or directory).resolve())
             cwds = _read_proc_cwds(proc.pid for proc in new_ppid1)
             for proc in new_ppid1:
                 cwd = cwds.get(proc.pid, "")
@@ -933,7 +939,7 @@ def run(name: str) -> int:
     owner, _, kind = name.partition(" ")
     environment = {**os.environ, "PYRIGHT_PYTHON_IGNORE_WARNINGS": "1"}
     environment.setdefault("FATHERS_HOOKS_PATH_CHECKED", str(ROOT.resolve()))
-    if owner in PARALLEL_TEST_PACKAGES and kind == "tests":
+    if kind == "tests" and (owner in PARALLEL_TEST_PACKAGES or owner == "common"):
         workers = test_workers(environment)
         ceiling_fn: Callable[[], int] | None = None
         if not environment.get("FATHERS_TEST_WORKERS", "").strip() and _has_slotfather_lease(environment):
@@ -956,6 +962,12 @@ def run(name: str) -> int:
             ceiling = (max_test_workers(environment)
                        if environment.get("FATHERS_VERIFY_RUNNING_DIR") or _leased_slots(environment) is None
                        else workers)
+        if owner == "common":  # its tests run from the root and read every package
+            home = ROOT / "common"
+            return run_unittest_parallel(
+                ROOT, COMMON_TESTS, environment, workers, max_workers=ceiling, ceiling_fn=ceiling_fn,
+                package="common", requirements=home / "requirements-dev.txt", home=home,
+            )
         return run_unittest_parallel(
             ROOT / owner, TESTS[owner], environment, workers, max_workers=ceiling, ceiling_fn=ceiling_fn,
         )
