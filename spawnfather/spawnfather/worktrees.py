@@ -725,11 +725,24 @@ def branch_touched(repo: str, common: str, branch: str) -> float | None:
     return None
 
 
+def _head_branch(repo: str) -> tuple[bool, str | None]:
+    """The local branch `HEAD` points to, for bare repositories whose `git worktree list` entry omits `branch`.
+    Returns `(True, branch)` when `HEAD` is a symbolic ref to `refs/heads/<branch>`, `(True, None)` when `HEAD` is
+    detached or points outside `refs/heads/`, and `(False, None)` when `git symbolic-ref` fails unexpectedly."""
+    code, out = git(repo, "symbolic-ref", "-q", "HEAD")
+    if code == 0:
+        ref = out.strip()
+        return True, ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else None
+    if code == 1:
+        return True, None
+    return False, None
+
+
 def orphan_branches(repo: str, common: str, idle: float, now: float | None = None) -> list[dict[str, str]] | None:
     """Local branches that are provably finished and that nothing uses, each {branch, sha, base}; None when git
     cannot list the repository's refs, worktrees or operations. One qualifies only when all of these hold:
 
-    - not dev, main, master or integrate/*, and neither a symbolic ref nor what one points to;
+    - not dev, main, master or integrate/*, and neither a symbolic ref nor what one (including HEAD) points to;
     - no worktree (main or linked, missing ones included) has it checked out, and no rebase or bisect in one will
       come back to it;
     - origin has no branch of that name (a long-lived branch that trails the base is not finished work);
@@ -742,7 +755,8 @@ def orphan_branches(repo: str, common: str, idle: float, now: float | None = Non
                     "refs/remotes/origin/")
     items = listing(repo)
     busy = operating(common)
-    if code != 0 or items is None or busy is None:
+    head_ok, head = _head_branch(repo)
+    if code != 0 or items is None or busy is None or not head_ok:
         return None
     heads: list[tuple[str, str, bool]] = []
     origin: dict[str, str] = {}
@@ -759,6 +773,8 @@ def orphan_branches(repo: str, common: str, idle: float, now: float | None = Non
             origin[words[1]] = words[0]
     targets = [(ref, origin[ref]) for ref in ORIGIN_BASES if ref in origin]
     used = {str(item.get("branch")) for item in items if item.get("branch")} | busy | aliased
+    if head:
+        used.add(head)
     moment = time.time() if now is None else now
     found: list[dict[str, str]] = []
     for branch, sha, symbolic in heads:
@@ -787,10 +803,13 @@ def delete_branch(repo: str, common: str, branch: str, sha: str) -> tuple[list[s
         return argv, "a protected branch"
     items = listing(repo)
     busy = operating(common)
-    if items is None or busy is None:
+    head_ok, head = _head_branch(repo)
+    if items is None or busy is None or not head_ok:
         return argv, "its repository's worktrees cannot be listed"
     if branch in busy or any(item.get("branch") == branch for item in items):
         return argv, "a worktree has it checked out"
+    if branch == head:
+        return argv, "HEAD points to it"
     ran = run(argv, timeout=RESOURCE_TIMEOUT)
     return argv, None if ran.code == 0 else f"it moved meanwhile, or git refused: {ran.why()}"
 
