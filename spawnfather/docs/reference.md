@@ -452,7 +452,7 @@ that no entry owns (owner-approved). The rest are reported in `unowned_resources
 common, branch, size, delete_branch, result}]`, `pruned`, `notes`; `sweep --dry-run` prints the plan (`would remove worktree ...`, `would prune ...`) and changes nothing.
 
 **Merged orphan branches** (`worktrees.branches`). In each of those repositories a local branch is deleted only
-when all of this holds: it is not `dev`, `main`, `master` or `integrate/*`, and neither a symbolic ref nor the target of one; no worktree, main
+when all of this holds: it is not `dev`, `main`, `master` or `integrate/*`, and neither a symbolic ref nor the target of one (including `HEAD`); no worktree, main
 or linked, has it checked out, and no rebase or bisect in one will return to it; origin has no branch of that name;
 its tip is a strict ancestor of `origin/dev`, `origin/main` or `origin/master` as last fetched (a branch at the
 base's tip may be new and empty; a squash or a rebase is not proof, since nothing else holds those commits; a

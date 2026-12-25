@@ -171,6 +171,9 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- Worktree branch cleanup (`worktrees.branch_tip`) now checks the repository's `HEAD` via `_head_branch` so removing a
+  linked worktree on a bare repository's `HEAD` target branch keeps the branch instead of leaving `HEAD` dangling, and
+  `worktrees.delete_branch` reports a distinct refusal reason when `HEAD` cannot be read (fathers#319).
 - `spawnfather sweep` orphan-branch cleanup (`worktrees.orphan_branches` and `worktrees.delete_branch`) now checks
   `git symbolic-ref -q HEAD` so a bare repository's `HEAD` target branch is never treated as an orphan even when it
   is not one of `dev`, `main`, or `master` (fathers#317).
