@@ -236,19 +236,26 @@ def workloads(draw: st.DrawFn) -> tuple[int, list[tuple[int, Entry]]]:
 
 
 def simulate(slots: int, arrivals: list[tuple[int, Entry]], steps: int,
-             order: dict[str, Any]) -> tuple[dict[str, int], list[str]]:
+             order: dict[str, Any]) -> tuple[dict[str, int], dict[str, float]]:
     """The step each request starts at, with one look a step that grants and keeps reservations as grant() does; and
-    the requests that were still waiting past the start they were promised."""
+    the earliest start each head was promised, kept here because reservations() may drop the entry's own. A batch
+    request that waited beside normal or interactive work is left out: it lets that go first (#5), and with it its
+    place before the batch requests behind it."""
     waiting: list[Entry] = []
     held: list[Entry] = []
     started: dict[str, int] = {}
-    late: list[str] = []
+    promised: dict[str, float] = {}
+    deferred: set[str] = set()
     for step in range(steps):
         moment = M + step * STEP
         waiting += [entry for at, entry in arrivals if at == step]
         held = [entry for entry in held if started[entry["label"]] * STEP + entry["run"] > step * STEP]
         found = sf_schedule.plan(waiting, held, slots, moment, estimate=run_of, settings=order)
-        late += [entry["label"] for entry in waiting if entry.get("reserved", moment) < moment]
+        if any(entry["priority"] != "batch" for entry in waiting):
+            deferred |= {entry["label"] for entry in waiting if entry["priority"] == "batch"}
+        if found.head is not None and found.reserved is not None:
+            label = found.head["label"]
+            promised[label] = min(found.reserved, promised.get(label, found.reserved))
         sf_schedule.reservations(waiting, found)
         for entry in found.grants:
             entry.update(state="held", granted=stamp(step * STEP))
@@ -257,7 +264,7 @@ def simulate(slots: int, arrivals: list[tuple[int, Entry]], steps: int,
         waiting = [entry for entry in waiting if entry["state"] == "waiting"]
         if sum(entry["count"] for entry in held) > slots:
             raise AssertionError(f"overbooked at step {step}")
-    return started, late
+    return started, {label: start for label, start in promised.items() if label not in deferred}
 
 
 class NoStarvationTests(unittest.TestCase):
@@ -272,9 +279,10 @@ class NoStarvationTests(unittest.TestCase):
         # slots as spare that the head needs a little sooner. No ageing: a request that came before the head and
         # ages into its class goes ahead of it.
         order = {**sf_config.ORDER_DEFAULTS, "overrun": 0.0, "aging_batch": 0.0, "aging_normal": 0.0}
-        started, late = simulate(slots, arrivals, steps, order)
+        started, promised = simulate(slots, arrivals, steps, order)
         self.assertEqual({entry["label"] for _, entry in arrivals}, set(started))
-        self.assertEqual([], late)
+        for label, start in promised.items():
+            self.assertLessEqual(M + started[label] * STEP, start, f"{label} started after its promised start")
 
     @settings(max_examples=60)
     @given(slots=st.integers(2, 6), priority=st.sampled_from(sorted(CLASSES)),
