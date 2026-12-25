@@ -80,7 +80,7 @@ class Graph:
         return [name for name in sorted(FILES) if self.trees[one].get(name) != self.trees[other].get(name)]
 
     def resolve(self, _cwd: Any, ref: str) -> str | None:
-        found = [sha for sha in self.commits if sha.startswith(ref)]
+        found = [sha for sha in self.commits if ref and sha.startswith(ref)]
         return found[0] if len(found) == 1 else None
 
     def git(self, _cwd: Any, *args: str, check: bool = True, env: Any = None) -> str:
@@ -227,6 +227,7 @@ class ReviewGate(RuleBasedStateMachine):
         for one in self.reports:
             assert one.label in recorded, f"report {one.label} was lost"
             assert recorded[one.label].findings == one.findings
+            assert set(recorded[one.label].commits) == one.commits
             assert set(recorded[one.label].trees) == one.trees
 
     def at(self, pick: int) -> str:
@@ -362,9 +363,12 @@ class ReviewGate(RuleBasedStateMachine):
         if refusal is not None:
             return
         known = self.holding(self.graph.published) if self.graph.published else []
-        rejected = {(report.label, name) for report in self.holding(sha) if not any(report is one for one in known)
+        rejected = {(report.label, name): any(report is one for one in known) for report in self.holding(sha)
                     for name, value in report.findings.items() if name[0] == "W" and (value or "")[:8] == "rejected"}
-        assert {(item["label"], item["id"]) for item in run.rejected_follow_ups} == rejected
+        told = {(item["label"], item["id"]) for item in run.rejected_follow_ups}
+        assert told == {name for name, published in rejected.items() if not published}
+        self.reached["a rejected follow-up was told"] += bool(told)
+        self.reached["a published follow-up was not told again"] += bool(rejected.keys() - told)
         self.graph.published = sha
 
 
@@ -375,7 +379,8 @@ class ReviewGateOracleTests(unittest.TestCase):
             max_examples=200, stateful_step_count=25))
         for effect in ("stamp accepted", "stamp refused", "a fix covered by its report", "promote refused: no stamp",
                        "promote refused: an open finding", "promote refused: a fix that is not in it",
-                       "promote refused: no report", "promote passed: exact stamp", "promote passed: Markdown only"):
+                       "promote refused: no report", "promote passed: exact stamp", "promote passed: Markdown only",
+                       "a rejected follow-up was told", "a published follow-up was not told again"):
             self.assertGreater(ReviewGate.reached[effect], 0, f"no history reached: {effect}; {ReviewGate.reached}")
 
 
@@ -415,8 +420,20 @@ class SnapshotTests(unittest.TestCase):
                     shown = [graph.git(None, "rev-parse", "--verify", "--quiet", f"{fakes[name]}^{{tree}}")
                              for name in (one, other)]
                     self.assertEqual(trees[0] == trees[1], shown[0] == shown[1])
-                    listed = git("diff-tree", "-r", "--name-only", "-z", *trees).split("\0")
-                    self.assertEqual(sorted(filter(None, listed)), graph.differ(*shown))
+                    listed = stamp._diff_paths(str(tmp), trees[0], trees[1])  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(listed, graph.differ(*shown))
+        for name, sha in real.items():
+            tree = git("rev-parse", f"{sha}^{{tree}}")
+            fake, shown_tree = fakes[name], graph.commits[fakes[name]].tree
+            for ref, shown_ref, found, shown_found in ((sha, fake, sha, fake), (sha[:12], fake[:12], sha, fake),
+                                                       (tree, shown_tree, None, None)):
+                with self.subTest(name=name, ref=ref):
+                    self.assertEqual(gitops.resolve(tmp, ref), found)
+                    self.assertEqual(graph.resolve(None, shown_ref), shown_found)
+        for ref in ("", "0" * 40):
+            with self.subTest(ref=ref):
+                self.assertIsNone(gitops.resolve(tmp, ref))
+                self.assertIsNone(graph.resolve(None, ref))
 
 
 if __name__ == "__main__":
