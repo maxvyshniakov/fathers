@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+from support import path_without_slotfather
+
 PACKAGE = Path(__file__).resolve().parent.parent
 
 
@@ -48,6 +50,7 @@ class PromoteAndSyncTests(unittest.TestCase):
             k: v for k, v in os.environ.items()
             if not k.startswith(("LANEFATHER_", "STRAYLIGHT_", "SLOTFATHER_", "LANDING_"))
         }
+        self.env["PATH"] = path_without_slotfather(self.tmp, self.env.get("PATH", ""))
         self.env["PYTHONPATH"] = str(PACKAGE)
         self.env["LANEFATHER_STATE"] = str(self.state)
         self.env["LANEFATHER_EVENTS"] = str(self.tmp / "events.jsonl")
