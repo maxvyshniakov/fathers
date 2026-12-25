@@ -418,6 +418,43 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertEqual(self._remote_dev(), sha)
 
+    def test_promote_unreadable_commit_config_fails_closed_and_allows_skip_review(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        valid_cfg = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        base = self._commit({".lanefather.toml": valid_cfg, "app.py": "x = 1\n"}, "base")
+        _git(self.repo, "push", "origin", "dev")
+
+        # Commit an unreadable .lanefather.toml on a feature branch, pre-stamp its tree, and switch back to dev.
+        _git(self.repo, "checkout", "-b", "bad-cfg")
+        bad_sha = self._commit({".lanefather.toml": "[review\nbroken = true\n", "app.py": "x = 2\n"}, "bad config")
+        _git(self.repo, "checkout", "dev")
+        self.assertEqual(self.run_cli("stamp", "record", bad_sha).returncode, 0)
+
+        # Without --skip-review, promote fails closed with the `promote refused:` prefix.
+        refused = self.run_cli("promote", bad_sha)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("promote refused: cannot read .lanefather.toml", refused.stderr)
+        self.assertIn("--skip-review", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+        # With --skip-review (and --skip-ui-review for the UI gate reading the same unreadable config), promote succeeds
+        # and logs audited overrides.
+        skipped = self.run_cli(
+            "promote", bad_sha, "--skip-review", "broken config hotfix", "--skip-ui-review", "broken config hotfix"
+        )
+        self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+        self.assertEqual(self._remote_dev(), bad_sha)
+        overrides = self._overrides()
+        review_overrides = [row for row in overrides if '"--skip-review"' in json.dumps(row)]
+        self.assertGreaterEqual(len(review_overrides), 2, overrides)
+        self.assertIn("broken config hotfix", json.dumps(review_overrides))
+        self.assertIn("cannot read .lanefather.toml", json.dumps(review_overrides))
+
     def test_promote_runs_install_and_deploy_steps(self) -> None:
         _git(self.repo, "checkout", "dev")
         marker = self.tmp / "steps.log"

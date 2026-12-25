@@ -276,7 +276,22 @@ def _commit_config(run: PromoteRun) -> config.Config:
 
 
 def _check_review_stamp(run: PromoteRun) -> None:
-    cfg = _commit_config(run)
+    try:
+        cfg = _commit_config(run)
+    except LaneError as error:
+        problem = str(error)
+        if not run.skip_review:
+            raise LaneError(f"promote refused: {problem}; fix that, or pass `--skip-review <reason>`") from None
+        journal.ledger(
+            f"promote {run.sha[:10]} skipped review stamp: {run.skip_review}",
+            kind="override",
+            level="warn",
+            subject={"type": "commit", "id": run.sha},
+            details={"command": "promote", "reason": run.skip_review, "flag": "--skip-review", "skipped": problem},
+            store=run.store,
+        )
+        print(f"lane: review stamp skipped ({run.skip_review}): {problem}")
+        return
     if not cfg.review_required:
         return
     if run.skip_review:
@@ -321,8 +336,8 @@ def _new_reviews(run: PromoteRun, held: list[dispositions.Review]) -> list[dispo
 def _check_dispositions(run: PromoteRun) -> None:
     """Refuse while a recorded review finding of this commit is open or its fix is missing; print the follow-ups its
     reviews rejected."""
-    cfg = _commit_config(run)
     try:
+        cfg = _commit_config(run)
         recorded = dispositions.read_reviews(run.common)
     except LaneError as error:
         problem = str(error)
