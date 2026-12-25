@@ -640,6 +640,11 @@ lanefather stamp review 5d6e7f8 \
   commit that `<sha>` does not contain, also without `[review] required`, and prints each `W*` rejected since the
   branches it moves (`rejected_follow_ups` in `--json`). `--skip-review <reason>` promotes anyway and records the reason
   with what it skipped. The pre-push hook does not look at review findings.
+- **Whose rules**: `promote` holds each commit to the `.lanefather.toml` it commits (`[review] required`,
+  `dispositions`, `[gate] review_stamp_file`, `md_source`), not to the checkout's, which may be on another branch or
+  edited — including when a commit removes `[review] required`. A commit without the file follows the checkout's
+  config; one whose file cannot be read is refused (overridable with `--skip-review <reason>`). When the commit names
+  another review ledger than the checkout, the refusal adds `--file <ledger>` to the `stamp review` command.
 - **Configuration**:
   ```toml
   [review]
