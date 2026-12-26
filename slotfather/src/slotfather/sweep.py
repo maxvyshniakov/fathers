@@ -10,8 +10,8 @@ Classes (the 2026-11-03 incident, straylight#661):
   removed     a process whose working directory, or a path in its command, is in a directory that no longer
               exists (a removed worktree or temporary directory), older than removed_age: --live stops it
   orphan      a process adopted by launchd/init (ppid 1) of a known dev kind (verify and test runners, vitest,
-              cargo/swift test, `tail -f`), older than orphan_age: --live stops it. Not browsers: Spawnfather owns
-              them and reports those nobody owns (fathers#31)
+              `playwright test`, cargo/swift test, `tail -f`), older than orphan_age: --live stops it. Not a plain
+              browser: Spawnfather owns those and reports the ones nobody owns (fathers#31)
   dev-server  storybook/vite/next dev servers older than dev_server_age whose parent chain reaches no live
               session and in whose project no session works: reported only (fathers#31); --dev-servers is deprecated and
               stops nothing

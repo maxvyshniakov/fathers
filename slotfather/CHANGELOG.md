@@ -285,9 +285,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 ### Removed
 
 - `slotfather sweep` no longer takes adopted browsers (agent-browser, headless Chromium, Playwright, Puppeteer) as
-  orphans, and so no longer spares those in a live session's checkout (fathers#31): Spawnfather owns browsers and
-  reports the unowned ones in agent directories. A browser left by a removed worktree is still stopped (`removed`);
-  test runners such as vitest stay orphans.
+  orphans (fathers#31): Spawnfather owns browsers and reports the unowned ones in agent directories. A browser left by
+  a removed worktree is still stopped (`removed`). Test runners and tools that only name a browser stay orphans, spared
+  as before while a session works in their checkout, and are now listed by their own kind: `pytest tests/playwright` as
+  `pytest` instead of `playwright`, `playwright test` as `playwright-test`.
 - The in-tree dashboard and the `slotfather-dashboard` command: the dashboard is part of
   [Godfather](https://github.com/maxvyshniakov/fathers/tree/main/godfather) now. `slotfather dashboard [ARGS]`, and `slotfather`
   alone in a terminal, run `godfather ARGS` (its arguments and exit code), or say where to get it and exit 2 when

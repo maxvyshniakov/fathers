@@ -241,6 +241,50 @@ class PlanTests(unittest.TestCase):
                              {pid: (i["class"], i["kind"], i["action"]) for pid, i in found.items()},
                              "a session in the checkout spares no test runner")
 
+    def test_a_runner_or_tool_that_names_a_browser_stays_an_orphan(self):
+        """Its command decides, not a browser's name in a path or an option (fathers#31); as before, it is spared while
+        a session works in its checkout."""
+        commands = {
+            "python3 -m pytest tests/playwright": "pytest",
+            "pytest --browser chromium --headless": "pytest",
+            "node --test tests/playwright/login.test.mjs": "runner",
+            "node /w/run-browser-checks.mjs --engine playwright": "runner",
+            "bun test tests/playwright.test.ts": "runner",
+            "sh ./verify.sh --agent-browser": "runner",
+            "python3 /w/slotfather run --cores 6 -- npx playwright test": "playwright-test",
+            "slotfather run --cores 6 -- npx playwright test": "playwright-test",
+            "cargo test --manifest-path /w/puppeteer-rs/Cargo.toml": "cargo-test",
+            "swift test --filter playwright": "swift-test",
+            "/opt/bin/rustc --crate-name app /w/playwright-app/src/main.rs": "rustc",
+            "/w/agent-browser/node_modules/esbuild/bin/esbuild --service=0.2": "esbuild",
+            "tail -f /w/playwright.log": "tail-f",
+            "playwright test": "playwright-test",
+            "/w/node_modules/.bin/playwright test --headed": "playwright-test",
+            "npx playwright test": "playwright-test",
+            "node /w/node_modules/.bin/playwright test": "playwright-test",
+            "node /w/node_modules/@playwright/test/cli.js test": "runner",
+            "node /w/node_modules/playwright/lib/common/process.js": "playwright-test",
+        }
+        runners = [proc(100 + n, 1, cmd) for n, cmd in enumerate(commands)]
+        procs = [*runners, *(proc(300 + n, 1, cmd) for n, cmd in enumerate(self.BROWSER_COMMANDS))]
+        session = proc(400, 1, "/Users/m/.local/share/claude/versions/2.1.293")
+        cwds = {p.pid: sweep_plan.Cwd("/kit/wt-a", False) for p in [*procs, session]}
+        for table, action in ((procs, "stop"), ([*procs, session], "spared")):
+            found = plan(snap(table, cwds), live=True)
+            self.assertEqual({p.pid: (p.cmd, "orphan", commands[p.cmd], action) for p in runners},
+                             {pid: (i["cmd"], i["class"], i["kind"], i["action"]) for pid, i in found.items()})
+        self.assertIn("a session works in its checkout /kit/wt-a", found[100]["reason"])
+
+    def test_an_unlisted_browser_in_use_still_spares_the_tree_it_is_in(self):
+        """Linux: a user's systemd below a candidate adopted a browser that a live session's checkout holds."""
+        procs = [proc(100, 1, "node cli.mjs verify"), proc(101, 100, "/usr/lib/systemd/systemd --user"),
+                 proc(102, 101, "/usr/lib/chromium/chromium --headless"),
+                 proc(103, 1, "/Users/m/.local/share/claude/versions/2.1.293")]
+        cwds = {pid: sweep_plan.Cwd("/kit/wt-a", False) for pid in (102, 103)}
+        with unittest.mock.patch.object(sweep_plan, "LINUX", True):
+            found = plan(snap(procs, cwds), live=True)
+        self.assertEqual({100: "spared"}, {pid: i["action"] for pid, i in found.items()})
+
     def test_the_browsers_and_dev_servers_of_a_removed_worktree_still_stop(self):
         gone = f"{HOME}/sweep-fixture-gone"
         commands = (*self.BROWSER_COMMANDS, "node /w/node_modules/.bin/vite --port 5173")
