@@ -1,6 +1,7 @@
 """Incremental daily rollup store under ~/.local/state/tokenfather/."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import fcntl
 import json
@@ -25,6 +26,7 @@ from .schema import (
     nonneg_int,
     valid_daily_row,
 )
+from .usage import UsageSum, day_file_id, dump_sums, load_sums, sum_usage
 
 
 def default_state_dir() -> Path:
@@ -54,12 +56,28 @@ def _should_replace_daily_row(prev: dict[str, Any], rec: RequestRecord) -> bool:
     )
 
 
+def _daily_records(text: str) -> Iterator[RequestRecord]:
+    """The valid rows of one `daily/*.jsonl` file."""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = as_dict(json.loads(stripped))
+        except ValueError:
+            continue
+        if obj is None or valid_daily_row(obj) is None:
+            continue
+        yield RequestRecord.from_dict(obj)
+
+
 class RollupStore:
-    """Manages cursors.json and daily/YYYY-MM-DD.jsonl under the tokenfather state directory."""
+    """Manages cursors.json, daily/YYYY-MM-DD.jsonl and sums/YYYY-MM-DD.json under the tokenfather state directory."""
 
     def __init__(self, state_dir: Path | None = None, *, events_log: Path | None = None):
         self.state_dir = (state_dir or default_state_dir()).expanduser()
         self.daily_dir = self.state_dir / "daily"
+        self.sums_dir = self.state_dir / "sums"
         self.cursors_path = self.state_dir / "cursors.json"
         self.events_log = events_log
 
@@ -301,6 +319,7 @@ class RollupStore:
 
                 days_updated = self._rewrite_daily(all_new) if rebuild else self._append_daily(all_new)
                 self.save_cursors(cursors)
+                self._refresh_sums()
 
                 summary = CollectSummary(
                     files_scanned=files_scanned,
@@ -341,6 +360,55 @@ class RollupStore:
         )
         events.append(ev, log=self.events_log)
 
+    def read_day_text(self, path: Path) -> tuple[dict[str, int], str]:
+        """Read one day file with the identity of exactly the content read."""
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return day_file_id(os.fstat(handle.fileno())), handle.read()
+
+    def _fresh_sums(self, day_path: Path) -> list[UsageSum] | None:
+        """The day's stored sums, or None when they are missing, corrupt or older than the day file."""
+        try:
+            source = day_file_id(os.stat(day_path))
+            text = (self.sums_dir / f"{day_path.stem}.json").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return load_sums(text, source)
+
+    def _refresh_sums(self) -> None:
+        """Write the sums of each day whose file changed since they were written, or that has none yet."""
+        for day_path in sorted(self.daily_dir.glob("*.jsonl")):
+            if self._fresh_sums(day_path) is not None:
+                continue
+            try:
+                source, text = self.read_day_text(day_path)
+                payload = dump_sums(source, sum_usage(_daily_records(text)))
+                atomic_write(self.sums_dir / f"{day_path.stem}.json", payload, mode=0o600)
+            except OSError:
+                # Sums only save time: the rollup is already saved, and `status` reads this day in full.
+                continue
+
+    def read_usage(self, *, lane_index: LaneIndex | None = None) -> list[UsageSum]:
+        """Read all usage as sums with today's lane attribution, opening only day files without fresh sums."""
+        usage: list[UsageSum] = []
+        for day_path in sorted(self.daily_dir.glob("*.jsonl")):
+            day_usage = self._fresh_sums(day_path)
+            if day_usage is None:
+                try:
+                    _source, text = self.read_day_text(day_path)
+                except OSError:
+                    continue
+                day_usage = sum_usage(_daily_records(text))
+            usage.extend(day_usage)
+        if lane_index is not None:
+            for item in usage:
+                rec = item.record
+                if rec.lane_id in ("", COORDINATOR_LANE_ID):
+                    lane_index.rebind(rec)
+                elif not rec.lane_project:
+                    # Only a lane without a project is looked up again, so only it needs its fallback known.
+                    lane_index.hydrate_fallback(rec)
+        return usage
+
     def read_records(
         self,
         *,
@@ -370,20 +438,10 @@ class RollupStore:
             if until_dt and day > until_dt.strftime("%Y-%m-%d"):
                 continue
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                _source, text = self.read_day_text(path)
             except OSError:
                 continue
-            for raw_line in text.splitlines():
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = as_dict(json.loads(stripped))
-                except ValueError:
-                    continue
-                if obj is None or valid_daily_row(obj) is None:
-                    continue
-                rec = RequestRecord.from_dict(obj)
+            for rec in _daily_records(text):
                 rec_dt = parse_timestamp(rec.time)
                 if since_dt and rec_dt and rec_dt < since_dt:
                     continue
@@ -391,10 +449,7 @@ class RollupStore:
                     continue
                 if lane_index is not None:
                     if rec.lane_id in ("", COORDINATOR_LANE_ID):
-                        lane, inferred_role = lane_index.match_with_role(rec)
-                        if lane is not None and (not rec.lane_id or lane.lane_id != COORDINATOR_LANE_ID):
-                            rec.lane_id = lane.lane_id
-                            rec.lane_project = lane.project
+                        inferred_role = lane_index.rebind(rec)
                         if inferred_role and not rec.task_role:
                             rec.task_role = inferred_role
                     elif rec.lane_id:

@@ -192,9 +192,7 @@ def cmd_status(args: Any) -> int:
         session_parents=t3_context.session_parents,
         session_worktrees=t3_context.session_worktrees,
     )
-    records = store.read_records(lane_index=lane_index, cache_policies=load_provider_cache_policies())
-    pricing = load_pricing()
-    snapshot = build_status(records, pricing, lane_index=lane_index)
+    snapshot = build_status(store.read_usage(lane_index=lane_index), load_pricing(), lane_index=lane_index)
     if args.json:
         print(json.dumps(snapshot, indent=2))
     else:

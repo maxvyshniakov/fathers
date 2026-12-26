@@ -7,6 +7,7 @@ from typing import Any
 from .attribution import COORDINATOR_LANE_ID, LaneIndex
 from .pricing import PricingTable
 from .schema import RequestRecord, parse_timestamp
+from .usage import UsageSum, merge_for_pricing
 
 
 def _percentile(values: list[int], pct: float) -> int:
@@ -529,13 +530,13 @@ def format_report(report: dict[str, Any]) -> str:
 
 
 def build_status(
-    records: list[RequestRecord],
+    usage: list[UsageSum],
     pricing: PricingTable,
     *,
     lane_index: LaneIndex | None = None,
     today: str | None = None,
 ) -> dict[str, Any]:
-    """Compute the read-only tokenfather status snapshot (v: 1) from materialized RequestRecords."""
+    """Compute the read-only tokenfather status snapshot (v: 1) from summed usage."""
     today_day = today if today is not None else datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
 
     today_requests = 0
@@ -547,34 +548,39 @@ def build_status(
 
     by_lane: dict[tuple[str, str], dict[str, Any]] = {}
 
-    for rec in records:
+    keyed: list[tuple[tuple[Any, ...], UsageSum]] = []
+    for item in usage:
+        rec = item.record
+        lane_key: tuple[str, str] | None = None
+        if rec.lane_id:
+            lane_meta = lane_index.get_lane(rec.lane_id, rec.lane_project) if lane_index else None
+            lane_key = (rec.lane_project or (lane_meta.project if lane_meta else ""), rec.lane_id)
+        keyed.append(((rec.day == today_day, lane_key), item))
+
+    for (is_today, lane_key), item in merge_for_pricing(keyed):
+        rec = item.record
         comp = pricing.weighted_components(rec)
-        if rec.day == today_day:
-            today_requests += 1
+        if is_today:
+            today_requests += item.requests
             today_input += rec.input_tokens
             today_output += rec.output_tokens
             today_w_cread += comp["cache_read"]
             today_w_total += comp["total"]
-            if rec.cache_miss:
-                today_misses += 1
+            today_misses += item.cache_misses
 
-        if rec.lane_id:
-            lane_meta = lane_index.get_lane(rec.lane_id, rec.lane_project) if lane_index else None
-            lane_proj = rec.lane_project or (lane_meta.project if lane_meta else "")
-            lane_key = (lane_proj, rec.lane_id)
+        if lane_key is not None:
             lane_row = by_lane.setdefault(lane_key, {
-                "project": lane_proj,
-                "lane_id": rec.lane_id,
+                "project": lane_key[0],
+                "lane_id": lane_key[1],
                 "requests": 0,
                 "weighted_units": 0.0,
                 "output_tokens": 0,
                 "cache_misses": 0,
             })
-            lane_row["requests"] += 1
+            lane_row["requests"] += item.requests
             lane_row["weighted_units"] += comp["total"]
             lane_row["output_tokens"] += rec.output_tokens
-            if rec.cache_miss:
-                lane_row["cache_misses"] += 1
+            lane_row["cache_misses"] += item.cache_misses
 
     lanes_out: list[dict[str, Any]] = [
         {
