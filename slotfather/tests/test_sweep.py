@@ -273,7 +273,8 @@ class PlanTests(unittest.TestCase):
             found = plan(snap(table, cwds), live=True)
             self.assertEqual({p.pid: (p.cmd, "orphan", commands[p.cmd], action) for p in runners},
                              {pid: (i["cmd"], i["class"], i["kind"], i["action"]) for pid, i in found.items()})
-        self.assertIn("a session works in its checkout /kit/wt-a", found[100]["reason"])
+        in_use = plan(snap([*procs, session], cwds), live=True)
+        self.assertIn("a session works in its checkout /kit/wt-a", in_use[100]["reason"])
 
     def test_an_unlisted_browser_in_use_still_spares_the_tree_it_is_in(self):
         """Linux: a user's systemd below a candidate adopted a browser that a live session's checkout holds."""
