@@ -20,7 +20,7 @@ from . import lineage as _lineage
 from .lineage import program
 
 LINUX = sys.platform.startswith("linux")
-STOPPING = ("removed", "orphan")  # what --live stops; dev-server only with --dev-servers
+STOPPING = ("removed", "orphan")  # what --live stops; dev-server is only reported (fathers#31)
 
 Item = dict[str, Any]  # one process (or container) the sweep found, with its class and action
 Carriers = Callable[[list[int]], Mapping[int, "str | None"]]  # pid -> the lease it carries; None: unknown
@@ -40,15 +40,11 @@ class Proc(NamedTuple):
     pgid: int = 0
 
 
-# (kind, pattern on the command line) for the orphan class; the first that matches names it.
-ORPHAN_KINDS = (
+# (kind, pattern on the command line) of test runners and build tools; the first that matches names the kind.
+TOOL_KINDS = (
     ("vitest", re.compile(r"(^|[\s/])vitest(\.m?js)?(\s|$)")),
     ("jest", re.compile(r"(^|[\s/])jest(\.js)?(\s|$)")),
     ("storybook-test", re.compile(r"(^|[\s/])(test-storybook|storybook\s+test)(\s|$)")),
-    ("agent-browser", re.compile(r"agent-browser")),
-    ("playwright", re.compile(r"playwright")),
-    ("chromium", re.compile(r"(?i)(chrom(e|ium)[^/]*|headless_shell)(\s.*)?\s--(headless|remote-debugging-p\w+)")),
-    ("puppeteer", re.compile(r"puppeteer")),
     ("cargo-test", re.compile(
         r"(^|[\s/])cargo\s+(test|nextest)(\s|$)|/target/(debug|release)/deps/[\w-]+-[0-9a-f]{16}(\s|$)"
     )),
@@ -56,7 +52,21 @@ ORPHAN_KINDS = (
     ("swift-test", re.compile(r"(^|[\s/])swift[\s-](test|build)(\s|$)|swiftpm-testing-helper|(^|/)xctest(\s|$)")),
     ("pytest", re.compile(r"(^|[\s/])pytest(\s|$)|\s-m\s+(pytest|unittest)(\s|$)")),
     ("esbuild", re.compile(r"(^|/)esbuild\s.*--service")),
+    ("playwright-test", re.compile(  # its command, and the processes it forks (1.59: process.js, 1.66: the others)
+        r"(^|[\s/])playwright(/cli)?(\.m?js)?\s+test(\s|$)"
+        r"|/playwright/lib/(common/process|worker/workerProcessEntry|loader/loaderProcessEntry)\.js(\s|$)"
+    )),
 )
+# Browsers and their daemons, by a name anywhere in the command: a kind only where tool_kind() finds none. No orphans
+# the sweep lists, since Spawnfather owns browsers and reports those nobody owns (fathers#31); `removed` takes them.
+BROWSER_KINDS = (
+    ("agent-browser", re.compile(r"agent-browser")),
+    ("playwright", re.compile(r"playwright")),
+    ("chromium", re.compile(r"(?i)(chrom(e|ium)[^/]*|headless_shell)(\s.*)?\s--(headless|remote-debugging-p\w+)")),
+    ("puppeteer", re.compile(r"puppeteer")),
+)
+# Runners never spared for a browser they name; the other tools are while a session works in their checkout.
+UNSPARED = ("vitest", "jest", "storybook-test")
 SHELLS = ("sh", "bash", "zsh", "dash")
 RUNNERS = ("node", "bun", "deno", "npm", "npx", "pnpm", "yarn", "tsx", "python", "Python", "uv", "make") + SHELLS
 RUNNER_WORD = re.compile(r"^(verify|test|tests|run-tests|smoke|e2e|heavy|run-browser-checks|browser-checks)$")
@@ -67,7 +77,6 @@ DEV_SERVERS = (
     ("astro-dev", re.compile(r"(^|[\s/])astro\s+dev(\s|$)")),
     ("webpack-serve", re.compile(r"webpack-dev-server|(^|[\s/])webpack\s+serve(\s|$)")),
 )
-BROWSERS = ("agent-browser", "chromium", "playwright", "puppeteer")  # daemons a live session may still drive
 # GUI apps whose children outlive the conversation that started them: they are not a live session (#661's preview
 # server ran 27 h under the desktop app).
 AGENT_APPS = re.compile(r"/(Claude|ChatGPT|Codex)\.app/")
@@ -81,7 +90,18 @@ def words(cmd: str) -> list[str]:
 
 
 def orphan_kind(cmd: str) -> str | None:
-    for name, pattern in ORPHAN_KINDS:
+    """The dev kind of a command: a tool's, else a browser's."""
+    return tool_kind(cmd) or browser_kind(cmd)
+
+
+def browser_kind(cmd: str) -> str | None:
+    """The browser a command names anywhere, also a tool's command (`pytest tests/playwright`)."""
+    return next((name for name, pattern in BROWSER_KINDS if pattern.search(cmd)), None)
+
+
+def tool_kind(cmd: str) -> str | None:
+    """The test runner, build tool or `tail -f` a command is, or None."""
+    for name, pattern in TOOL_KINDS:
         if pattern.search(cmd):
             return name
     parts = words(cmd)
@@ -527,7 +547,7 @@ def spawnfather_owned(snap: Snapshot, spawned: Sequence[Mapping[str, Any]]) -> d
 
 def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, str] | None = None,
          carriers: Carriers | None = None, only: set[int] | None = None, live: bool = False,
-         dev_servers: bool = False, gone_since: Mapping[str, float] | None = None,
+         gone_since: Mapping[str, float] | None = None,
          spawned: Sequence[Mapping[str, Any]] | None = None) -> list[Item]:
     """The sweep's items: each candidate process with its class, kind, tree and action (would-stop or stop, report,
     spared). `protected` maps pids in a live lease's tree to its label; `carriers(pids)` gives those of pids that
@@ -568,9 +588,11 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
             kind = orphan_kind(proc.cmd)
             if kind and not dev_server_kind(proc.cmd):
                 item = {"class": "orphan", "kind": kind, "reason": f"{kind} adopted by pid {proc.ppid}"}
-                if kind in BROWSERS and cwd and not cwd.removed:
+                if tool_kind(proc.cmd) is None:
+                    item["browser"] = True  # judged only to spare a tree it is in, then dropped below
+                if kind not in UNSPARED and browser_kind(proc.cmd) and cwd and not cwd.removed:
                     session_dirs = session_roots(snap) if session_dirs is None else session_dirs
-                    if project_root(cwd.path) in session_dirs:  # its browser may be in use
+                    if project_root(cwd.path) in session_dirs:  # the session may be driving it
                         item.update(spare=f"a session works in its checkout {project_root(cwd.path)}")
         if item is None and "dev-server" in enabled and age >= settings["dev_server_age"]:
             kind = dev_server_kind(proc.cmd)
@@ -627,7 +649,7 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
             item.update(action="spared", reason=f"{item['reason']}; {item.pop('spare')}")
         elif session is not None:
             item.update(action="spared", reason=f"{item['reason']}; a session (pid {session}) in its tree")
-        elif item["class"] in STOPPING or (item["class"] == "dev-server" and dev_servers):
+        elif item["class"] in STOPPING:
             beside = above is not None and same_gone_dir(snap, above, item)
             if above is not None and (beside or not (
                     item.get("cwd_gone") and item.get("gone_for", 0) >= settings["session_removed_age"])):
@@ -650,6 +672,7 @@ def plan(snap: Snapshot, settings: Mapping[str, Any], protected: Mapping[int, st
         if child is not None:
             item.update(action="spared",
                         reason=f"{item['reason']}; a spared process (pid {child}) in its tree")
+    found = [item for item in found if not item.get("browser")]  # Spawnfather's to report (fathers#31)
     if only is not None:
         found = [item for item in found if item["pid"] in only]
     # A candidate inside another that will be stopped goes with it; one inside another reported under a session is

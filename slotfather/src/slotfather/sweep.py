@@ -2,18 +2,19 @@
 """slotfather-sweep: find, and with --live stop, processes left behind on the machine (#662); `slotfather sweep`
 runs it.
 
-  slotfather sweep [--live [--dev-servers]] [--json] [--quiet] [--pid PID]... [--no-log]
+  slotfather sweep [--live] [--json] [--quiet] [--pid PID]... [--no-log]
   slotfather sweep config [KEY VALUE]... | config reset
-  slotfather sweep --plist [--live [--dev-servers]] [--interval SECONDS]
+  slotfather sweep --plist [--live] [--interval SECONDS]
 
 Classes (the 2026-11-03 incident, straylight#661):
   removed     a process whose working directory, or a path in its command, is in a directory that no longer
               exists (a removed worktree or temporary directory), older than removed_age: --live stops it
   orphan      a process adopted by launchd/init (ppid 1) of a known dev kind (verify and test runners, vitest,
-              Playwright, agent-browser, headless Chromium, cargo/swift test, `tail -f`), older than orphan_age:
-              --live stops it
+              `playwright test`, cargo/swift test, `tail -f`), older than orphan_age: --live stops it. Not a plain
+              browser: Spawnfather owns those and reports the ones nobody owns (fathers#31)
   dev-server  storybook/vite/next dev servers older than dev_server_age whose parent chain reaches no live
-              session and in whose project no session works: reported; --live --dev-servers stops them
+              session and in whose project no session works: reported only (fathers#31); --dev-servers is deprecated and
+              stops nothing
   container   containers in a restart loop: reported only
   memory      while swap or memory runs short, the largest resident processes with their class: reported only
 
@@ -67,9 +68,11 @@ DEFAULTS = _settings.SWEEP_DEFAULTS  # sweep.json's settings and their defaults 
 PROCESS_CLASSES = CLASSES[:3]  # removed, orphan, dev-server: the classes of processes; the others are reports
 LOG_MAX = 4 << 20  # bytes of sweep.jsonl before it becomes sweep.jsonl.1
 LABEL = "com.slotfather.sweep"
-USAGE = ("usage: slotfather sweep [--live [--dev-servers]] [--json] [--quiet] [--pid PID]... [--no-log]\n"
+USAGE = ("usage: slotfather sweep [--live] [--json] [--quiet] [--pid PID]... [--no-log]\n"
          "       slotfather sweep config [KEY VALUE]... | config reset\n"
-         "       slotfather sweep --plist [--live [--dev-servers]] [--interval SECONDS]")
+         "       slotfather sweep --plist [--live] [--interval SECONDS]")
+DEV_SERVERS_DEPRECATED = ("--dev-servers is deprecated and stops nothing: the sweep only reports dev servers; "
+                          "start them with `spawnfather own`, which ends them with their owner")
 
 
 # Leases: never touch what runs inside one
@@ -192,10 +195,10 @@ def sweep(directory: Path, live: bool = False, dev_servers: bool = False, only: 
     spawned = sweep_disk.spawnfather_entries()
     before = read_state(directory).get("gone_since", {})
     items = sweep_plan.plan(
-        snap, found_settings, protected, carriers, only, live, dev_servers, before, spawned=spawned
+        snap, found_settings, protected, carriers, only, live, before, spawned=spawned
     )
     stops_by: str | None = None  # who stopped the trees: spawnfather, or (deprecated) slotfather itself
-    deprecated: list[str] = []
+    deprecated = [DEV_SERVERS_DEPRECATED] if dev_servers else list[str]()
     if live and any(item["action"] == "stop" for item in items):
         forward = sweep_forward.find()
         stops_by = "spawnfather" if forward is not None else "slotfather"
@@ -232,7 +235,8 @@ def sweep(directory: Path, live: bool = False, dev_servers: bool = False, only: 
     waits = sweep_plan.self_matching_waits(snap, only)
     counts = {c: sum(i["class"] == c for i in items) for c in PROCESS_CLASSES}
     counts["container"] = len(docker["items"])
-    report: dict[str, Any] = {"v": VERSION, "at": round(snap.moment, 3), "live": live, "dev_servers": dev_servers,
+    report: dict[str, Any] = {"v": VERSION, "at": round(snap.moment, 3), "live": live,
+              "dev_servers": False,  # it stops none any more (fathers#31); kept for older readers
               "only": sorted(only) if only is not None else None,
               "settings": {k: found_settings[k] for k in DEFAULTS},
               "settings_error": found_settings.get("error"), "live_refused": refused,
@@ -279,7 +283,7 @@ def text(report: dict[str, Any], quiet: bool = False) -> str:
                       for d in disk_items if d["action"] in ("removed", "pruned", "notified", "failed")]
         return "\n".join([*proc_lines, *disk_lines])
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(report["at"]))
-    mode = "live" + (" with dev servers" if report["dev_servers"] else "") if report["live"] else \
+    mode = "live" if report["live"] else \
         ("dry run (live refused: settings)" if report.get("live_refused") else "dry run")
     found = report["found"]
     lines.append(f"slotfather sweep · {mode} · {when} · removed {found['removed']}, orphans {found['orphan']}, "
@@ -358,19 +362,17 @@ def text(report: dict[str, Any], quiet: bool = False) -> str:
                      f"({report.get('under_session', 0)} under a live session), failed {report['failed']}{disk_tail}")
     else:
         lines.append(f"dry run: nothing was signalled; {report['would_stop']} would be stopped with --live"
-                     + ("" if report["dev_servers"] else " (dev servers only with --live --dev-servers)")
+                     + " (dev servers are only reported)"
                      + f"; spared {report['spared']} ({report.get('under_session', 0)} under a live session)"
                      + disk_tail)
     return "\n".join(lines)
 
 
-def plist(live: bool, dev_servers: bool, interval: int, directory: Path) -> str:
+def plist(live: bool, interval: int, directory: Path) -> str:
     """A launchd agent that runs the sweep every `interval` seconds, dry-run unless `live`."""
     command = [sys.executable, str(Path(__file__).resolve().with_name("__main__.py")), "sweep", "--quiet"]
     if live:
         command.append("--live")
-    if dev_servers:
-        command.append("--dev-servers")
     environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")}
     if os.environ.get("SLOTFATHER_DIR"):
         environment["SLOTFATHER_DIR"] = os.environ["SLOTFATHER_DIR"]
@@ -415,7 +417,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 raise SweepError(f"unknown or incomplete option {option}")
         if as_plist:
-            print(plist(live, dev, interval, directory), end="")
+            if dev:
+                print(f"slotfather sweep: warning: {DEV_SERVERS_DEPRECATED}", file=sys.stderr)
+            print(plist(live, interval, directory), end="")
             return 0
         if live:
             _state.require_own(directory, "a live sweep")

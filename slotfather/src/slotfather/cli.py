@@ -297,12 +297,12 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "sweep",
-        "sweep [--live [--dev-servers]] [--json] [--quiet] [--no-log] [--pid PID]... | "
-        "sweep config [KEY VALUE]... | sweep --plist [--live [--dev-servers]] [--interval SECONDS]",
+        "sweep [--live] [--json] [--quiet] [--no-log] [--pid PID]... | "
+        "sweep config [KEY VALUE]... | sweep --plist [--live] [--interval SECONDS]",
         "find (and stop) processes left behind",
         options=(
             OptionSpec(("--live",), help="signal matching processes instead of dry-run"),
-            OptionSpec(("--dev-servers",), help="also include dev servers (with --live)"),
+            OptionSpec(("--dev-servers",), help="deprecated, stops nothing: dev servers are only reported"),
             OptionSpec(("--json",), help="print sweep report as JSON"),
             OptionSpec(("--quiet",), help="suppress output when nothing is found"),
             OptionSpec(("--no-log",), help="do not record dry-run to sweep.jsonl"),
