@@ -38,7 +38,7 @@ Apart from rule 5 above, priority changes only the order in which `plan()` takes
 
 ### Ageing
 
-A waiting request moves up one class after waiting *aging_batch* seconds as batch (1800: it is then served as normal) and *aging_normal* more as normal (3600: then as interactive); a normal request becomes interactive after *aging_normal*. `0` stops it at that class. An aged request keeps its arrival: it ranks as a request of its new class that came when it came, so it is ahead of every later request of that class, and a batch request reaches the interactive class after 90 minutes at most, from when it queued. Ageing moves a request only up, and only while it waits: a held lease keeps its class, and one back in the queue after a yield ages from when it yielded. Everything that reads a class reads the aged one: the order, rule 5 (an aged batch request is normal and no longer defers), and yield requests (a request aged to interactive asks). `grant()` writes the class a request was granted in as `aged` on its entry; the history line keeps `priority`, the class asked, and adds `aged`.
+A waiting request moves up one priority after waiting *aging_batch* seconds as batch (1800: its served priority becomes normal) and *aging_normal* more as normal (3600: then interactive); a normal request becomes interactive after *aging_normal*. `0` stops it at that priority. An aged request keeps its arrival: it ranks as a request of its served priority that came when it came, so it is ahead of every later request of that priority, and a batch request reaches interactive after 90 minutes at most, from when it queued. Ageing moves a request only up, and only while it waits: a held lease keeps its priority, and one back in the queue after a yield ages from when it yielded. Queue ordering, rule 5 (an aged batch request is served as normal and no longer defers), and yield asks (a request aged to interactive asks) all read the served priority; the exception is the `2.5 × G × cores` interactive CPU load fast-path (see CPU load admission), which checks the requested or reprioritized priority rather than the served priority. `grant()` writes the served priority a request was granted at as `aged` on its entry; the history line keeps `priority`, the priority asked, and adds `aged`.
 
 `slotfather reprioritize PID|LABEL interactive|normal|batch` moves one request (a label must name exactly one, or one waiting request) to another class without losing its place: its `since` stays, so it ranks as a request of the new class that came when it came; its ageing starts again from the change (`reprioritized_at` on the entry), so a request moved down stays there for the new class's steps. Only its owner may (the uid of its holder); the entry keeps the class it asked first as `reprioritized`, queue.log records `reprioritized LABEL (pid N) from A to B` (EVENTS shows it), the history line adds `reprioritized`, and the queue grants at once. Queueing the request again instead gives it a new arrival: on 2026-11-11 the Safari run lost six hours of seniority that way, twice.
 
@@ -74,9 +74,12 @@ and the unleased load is that less the held slots' share of the cores (`held × 
 it. With `load_gate` *G* (default 1):
 
 - an idle machine (no slot held) starts its first request whatever the load, so work always makes progress;
-- beside running leases nothing more starts while the unleased load is at least *G* × cores, or the load itself is
-  at least 1.5 × *G* × cores (leases that run more threads than their slots saturate the machine too). Requests
-  start again on the first look after the load drops under both.
+- beside running leases, `normal`, `batch`, and multi-slot or `-n all` requests wait while the unleased load is at
+  least *G* × cores, or the load itself is at least 1.5 × *G* × cores (leases that run more threads than their slots
+  saturate the machine too). Requests start again on the first look after the load drops under both;
+- beside running leases, an explicitly `interactive` 1-slot request (or `-n 1-MAX` clamped to 1 slot, not `-n all`)
+  may still start when slots are free and memory/group guards allow it, up to an upper load ceiling of
+  2.5 × *G* × cores (`LOAD_INTERACTIVE_PEAK`). Aged `normal`/`batch` requests keep the normal load gate.
 
 On the 12-core Mac's telemetry (fathers#184: 30,512 intervals over 15 days) an unleased load of at least the cores
 came with a median real CPU use of 98.9%, and under 50% in 1.1% of the samples. `slotfather order --load-gate X`
