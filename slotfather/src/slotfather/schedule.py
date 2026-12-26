@@ -1103,16 +1103,16 @@ class Pressure:
                 if not (base == 1 and int(entry["count"]) == 1 and type(upper) is int and upper > 1):
                     return take, GateBlock("memory", WARNING_WAIT)
                 take = 1
+        interactive = _entry.priority_of(entry) == "interactive" and not entry.get("all")
+        if interactive and take == 1 and base == 1:
+            ceil = self._interactive_load_block()
+            return take, None if ceil is None else GateBlock("load", ceil)
         load = self._load_block()
         if load is None:
             return take, None
-        if _entry.priority_of(entry) == "interactive" and not entry.get("all"):
-            if take == 1:
-                ceil = self._interactive_load_block()
-                return take, None if ceil is None else GateBlock("load", ceil)
-            if base == 1 and int(entry["count"]) == 1 and type(upper) is int and upper > 1:
-                ceil = self._interactive_load_block()
-                return (1, None) if ceil is None else (take, GateBlock("load", ceil))
+        if interactive and base == 1 and int(entry["count"]) == 1 and type(upper) is int and upper > 1:
+            ceil = self._interactive_load_block()
+            return (1, None) if ceil is None else (take, GateBlock("load", ceil))
         return take, GateBlock("load", load)
 
     def _load_block(self) -> str | None:

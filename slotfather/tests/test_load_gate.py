@@ -203,6 +203,74 @@ class LoadWaitTests(unittest.TestCase):
         self.assertEqual([], aged_out.started)
         self.assertEqual([("aged", "load")], [(e["label"], b.kind) for e, b in aged_out.gated])
 
+        # Ranged -n 2-3 interactive stays gated at elevated load (and when count shrank to 1 beside 1 free slot).
+        wide_ranged: list[dict[str, Any]] = [
+            {"count": 2, "min_count": 2, "max_count": 3, "label": "rng23", "since": SINCE,
+             "state": "waiting", "priority": "interactive"},
+        ]
+        wide_out = sf_schedule.Admission(wide_ranged, held, 4, M, settings=DEFAULTS, host=hot).plan_grants()
+        self.assertEqual([], wide_out.started)
+        self.assertEqual([("rng23", "load")], [(e["label"], b.kind) for e, b in wide_out.gated])
+        shrunk_ranged: list[dict[str, Any]] = [
+            {"count": 1, "min_count": 2, "max_count": 3, "label": "shrunk23", "since": SINCE,
+             "state": "waiting", "priority": "interactive"},
+        ]
+        held_three = [{"count": 3, "label": "running", "since": SINCE, "granted": SINCE, "state": "held"}]
+        shrunk_out = sf_schedule.Admission(shrunk_ranged, held_three, 4, M, settings=DEFAULTS, host=hot).plan_grants()
+        self.assertEqual([], shrunk_out.started)
+        self.assertEqual([("shrunk23", "load")], [(e["label"], b.kind) for e, b in shrunk_out.gated])
+
+        # load_gate=0 grants full unclamped -n 1-3 interactive under arbitrary load.
+        extreme = sf_schedule.Host(averages=flat(99.0), cores=12)
+        ungated = sf_schedule.Admission(
+            ranged, held, 4, M, settings={**DEFAULTS, "load_gate": 0.0}, host=extreme
+        ).plan_grants()
+        self.assertEqual([("rng", 3)], [(s.entry["label"], s.count) for s in ungated.started])
+
+    def test_interactive_fast_path_skips_unleased_cpu_probe_and_blocks_unfitted_all(self) -> None:
+        held = [{"count": 1, "label": "running", "since": SINCE, "granted": SINCE, "state": "held"}]
+        fast: dict[str, Any] = {
+            "count": 1, "label": "fast", "since": SINCE, "state": "waiting", "priority": "interactive",
+        }
+        calls = 0
+
+        def fail_if_called() -> float:
+            nonlocal calls
+            calls += 1
+            return 0.0
+
+        hot = sf_schedule.Host(averages=flat(24.0), cores=12, unleased_cpu=fail_if_called)
+        out = sf_schedule.Admission([fast], held, 4, M, settings=DEFAULTS, host=hot).plan_grants()
+        self.assertEqual(["fast"], [s.entry["label"] for s in out.started])
+        self.assertEqual(0, calls, "1-slot explicit interactive evaluates upper ceiling without invoking unleased_cpu")
+
+        # Calm Linux host with inflated loadavg: ranged -n 1-3 interactive still checks unleased_cpu to keep MAX slots.
+        ranged_calls = 0
+
+        def quiet_unleased() -> float:
+            nonlocal ranged_calls
+            ranged_calls += 1
+            return 0.08
+
+        ranged: dict[str, Any] = {
+            "count": 1, "min_count": 1, "max_count": 3, "label": "rng", "since": SINCE,
+            "state": "waiting", "priority": "interactive",
+        }
+        linux_calm = sf_schedule.Host(averages=flat(11.5), cores=8, unleased_cpu=quiet_unleased)
+        ranged_out = sf_schedule.Admission([ranged], held, 6, M, settings=DEFAULTS, host=linux_calm).plan_grants()
+        self.assertEqual([("rng", 3)], [(s.entry["label"], s.count) for s in ranged_out.started])
+        self.assertEqual(1, ranged_calls)
+
+        # Direct plan() with unfitted all=True and count=1: still load-gated (non-tautological guard check).
+        unfitted_all: dict[str, Any] = {
+            "count": 1, "all": True, "label": "all", "since": SINCE, "state": "waiting", "priority": "interactive",
+        }
+        pressure = sf_schedule.Pressure(DEFAULTS, sf_schedule.Host(averages=flat(24.0), cores=12), held, 1, 4)
+        found = sf_schedule.plan([unfitted_all], held, 4, M, settings=DEFAULTS, pressure=pressure)
+        self.assertEqual([], found.grants)
+        self.assertIn(id(unfitted_all), found.gated)
+        self.assertEqual("load", found.gated[id(unfitted_all)].kind)
+
     def test_interactive_upper_load_ceiling_and_guards_still_enforced(self) -> None:
         held = [{"count": 1, "label": "running", "since": SINCE, "granted": SINCE, "state": "held"}]
         fast: list[dict[str, Any]] = [
@@ -260,13 +328,20 @@ class GrantTests(SlotCase):
         self.queue.mkdir(parents=True)
         self.sequence = 0
 
-    def entry(self, label: str, count: int, state: str = "waiting", priority: str = "normal") -> _Path:
+    def entry(self, label: str, count: int, state: str = "waiting", priority: str = "normal",
+              max_count: int | None = None) -> _Path:
         pid, start = self.holder()
         self.sequence += 1
         path = self.queue / f"{self.sequence:010d}-{pid}.json"
-        path.write_text(json.dumps({"pid": pid, "start": start, "count": count, "label": label, "cmd": "fake",
-                                    "since": "2026-11-12T00:00:00Z", "state": state, "priority": priority,
-                                    **({"granted": "2026-11-12T00:00:00Z"} if state == "held" else {})}))
+        payload: dict[str, Any] = {
+            "pid": pid, "start": start, "count": count, "label": label, "cmd": "fake",
+            "since": "2026-11-12T00:00:00Z", "state": state, "priority": priority,
+            **({"granted": "2026-11-12T00:00:00Z"} if state == "held" else {}),
+        }
+        if max_count is not None:
+            payload["min_count"] = count
+            payload["max_count"] = max_count
+        path.write_text(json.dumps(payload))
         return path
 
     def environment(self, load: str, **env: str) -> dict[str, str]:
@@ -320,6 +395,26 @@ class GrantTests(SlotCase):
         self.assertEqual("CPU load 30.0 is at or above 30 (2.5 x 12 cores)", capped_item["load_wait"])
         self.assertIn("24.0 unleased is at or above 12 cores", norm_item["load_wait"])
         self.assertIsNone(capped_item["est_start"])
+
+    def test_grant_and_status_for_ranged_interactive_under_load_and_at_ceiling(self) -> None:
+        self.entry("running", 1, "held")
+        ranged_ok = self.entry("rng-ok", 1, priority="interactive", max_count=3)
+        self.assertIsNone(self.grant("24"))
+        saved = json.loads(ranged_ok.read_text())
+        self.assertEqual(("held", 1), (saved["state"], saved["count"]))
+        with mock.patch.dict(os.environ, self.environment("24"), clear=True):
+            status_ok: dict[str, Any] = cast(Any, sf_query).status_json(self.state)
+        ok_item = next(e for e in status_ok["entries"] if e["label"] == "rng-ok")
+        self.assertEqual(("held", 1), (ok_item["state"], ok_item["count"]))
+
+        ranged_cap = self.entry("rng-cap", 1, priority="interactive", max_count=3)
+        self.assertEqual("CPU load 30.0 is at or above 30 (2.5 x 12 cores)", self.grant("30"))
+        self.assertEqual("waiting", self.state_of(ranged_cap))
+        with mock.patch.dict(os.environ, self.environment("30"), clear=True):
+            status_cap: dict[str, Any] = cast(Any, sf_query).status_json(self.state)
+        cap_item = next(e for e in status_cap["entries"] if e["label"] == "rng-cap")
+        self.assertEqual("CPU load 30.0 is at or above 30 (2.5 x 12 cores)", cap_item["load_wait"])
+        self.assertIsNone(cap_item["est_start"])
 
     def test_the_dashboard_and_advise_report_the_block(self) -> None:
         self.entry("running", 1, "held")

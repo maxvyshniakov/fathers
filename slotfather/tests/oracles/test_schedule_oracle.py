@@ -1,5 +1,5 @@
-"""The scheduler's laws over any history (fathers#314): requests come, end, give up, age and yield while the memory
-state changes, and after every step the queue is held to a ledger this file keeps by itself.
+"""The scheduler's laws over any history (fathers#314): requests come, end, give up, age and yield while memory
+and CPU load states change, and after every step the queue is held to a ledger this file keeps by itself.
 
 The machine drives schedule.Admission, yield_asks() and the entry transitions as leases.grant() and yield_lease() do,
 with its own clock and no files. Hypothesis's built-in `ci` profile derandomizes it: every run tries the same
@@ -41,6 +41,12 @@ MOST_YIELDS = 2
 YIELD_AFTER = 120
 PRIORITIES = st.sampled_from(sorted(LEVEL))
 RUNS = st.integers(1, 60).map(lambda minutes: minutes * 60)
+CORES = 12
+LOAD_AVERAGES = {
+    "calm": (0.0, 0.0, 0.0),
+    "elevated": (24.0, 24.0, 24.0),  # [1.5x, 2.5x) of 12 cores: normal gated, 1-slot explicit interactive fast-path
+    "ceiling": (30.0, 30.0, 30.0),   # >= 2.5x of 12 cores: all grants beside running leases gated
+}
 
 
 def stamp(moment: float) -> str:
@@ -58,6 +64,7 @@ class Scheduler(RuleBasedStateMachine):
         self.budget = 0
         self.order: dict[str, Any] = {}
         self.memory = "normal"
+        self.load = "calm"
         self.requests: list[Entry] = []  # every live entry, in arrival order
         # The oracle's own record, by label: never read back from the entries the scheduler writes.
         self.facts: dict[str, dict[str, Any]] = {}
@@ -109,7 +116,8 @@ class Scheduler(RuleBasedStateMachine):
         promised = {entry["label"]: entry["reserved"] for entry in waiting if "reserved" in entry}
         outcome = sf_schedule.Admission(
             waiting, held, self.slots, self.now, settings=self.order, estimate=self.run_of,
-            memory_estimate=self.peak_of, host=sf_schedule.Host((self.memory, None)),
+            memory_estimate=self.peak_of,
+            host=sf_schedule.Host((self.memory, None), averages=LOAD_AVERAGES[self.load], cores=CORES),
         ).plan_grants()
         started = [(item.entry, item.count) for item in outcome.started]
         self.hold_to_the_laws(waiting, started)
@@ -126,19 +134,36 @@ class Scheduler(RuleBasedStateMachine):
             else:
                 self.reached["a head kept its promise over looks"] += 1
                 assert after <= before, f"the start promised to {entry['label']} moved later"
+        used_so_far = sum(self.taken.values())
         for item in outcome.started:
             label = item.entry["label"]
+            free_before = self.slots - used_so_far
+            beside_running = used_so_far > 0
             sf_entry.to_held(item.entry, stamp(self.now), self.now, pressed=item.pressed, served=item.served,
                              count=item.count)
             self.taken[label] = item.count
+            used_so_far += item.count
             self.facts[label].update(granted=self.now, pressed=self.memory != "normal")
             assert LEVEL[item.served] == self.served(label), f"{label} was served as {item.served}"
             if self.served(label) > LEVEL[self.facts[label]["priority"]] and not self.draining:
                 self.reached["an aged request started"] += 1
-        self.what_waits_has_a_reason(waiting, [(entry["label"], block.kind) for entry, block in outcome.gated])
+            if beside_running and self.load == "elevated" and not self.draining:
+                self.reached["an interactive request used the load fast-path"] += 1
+                if (self.memory == "normal" and free_before >= 2 and self.facts[label]["most"] > 1
+                        and self.taken[label] == 1):
+                    self.reached["a ranged interactive request clamped to 1 under elevated load"] += 1
+        gated_pairs = [(entry["label"], block.kind) for entry, block in outcome.gated]
+        self.what_waits_has_a_reason(waiting, gated_pairs)
         self.gated = bool(outcome.gated)
-        for _, block in (*outcome.gated, *outcome.capped) if not self.draining else ():
+        for entry, block in (*outcome.gated, *outcome.capped) if not self.draining else ():
             self.reached[f"held back: {block.kind}"] += 1
+            if block.kind == "load" and entry["label"] not in self.taken:
+                label = entry["label"]
+                if self.load == "ceiling" and self.interactive_fast_path(label):
+                    self.reached["the load ceiling held back an interactive request"] += 1
+                elif (self.load == "elevated" and self.facts[label]["priority"] != "interactive"
+                      and self.served(label) == LEVEL["interactive"]):
+                    self.reached["elevated load held back an aged interactive waiter"] += 1
         self.slots_are_conserved()  # Hypothesis checks the invariants between rules only
         self.a_group_stays_within_its_cap()
         self.one_lease_at_a_time_starts_under_memory_pressure()
@@ -155,9 +180,16 @@ class Scheduler(RuleBasedStateMachine):
             cls = "normal" if cls == "batch" else "interactive"
         return LEVEL[cls]
 
+    def interactive_fast_path(self, label: str) -> bool:
+        """Whether `label` qualifies for the 1-slot interactive CPU load fast-path beside running leases:
+        explicitly interactive (not aged), not `-n all`, and minimum count is 1."""
+        fact = self.facts[label]
+        return fact["priority"] == "interactive" and not fact["whole"] and fact["count"] == 1
+
     def hold_to_the_laws(self, waiting: list[Entry], started: list[tuple[Entry, int]]) -> None:
         waiters = [entry["label"] for entry in waiting]
         names = [entry["label"] for entry, _ in started]
+        grants = dict((e["label"], c) for e, c in started)
         assert len(set(names)) == len(names) and set(names) <= set(waiters), f"{names} started of {waiters}"
         for entry, count in started:
             fact = self.facts[entry["label"]]
@@ -169,13 +201,21 @@ class Scheduler(RuleBasedStateMachine):
             if running and self.memory == "short":
                 raise AssertionError(f"{name} started beside {running} while memory is short")
             if running and self.memory == "warning":
-                assert dict((e["label"], c) for e, c in started)[name] == 1, f"{name} took slots under a warning"
+                assert grants[name] == 1, f"{name} took slots under a warning"
+            if running and self.load == "ceiling":
+                raise AssertionError(f"{name} started beside {running} at the CPU load ceiling")
+            if running and self.load == "elevated":
+                assert self.interactive_fast_path(name), (
+                    f"{name} started beside {running} under elevated load without the 1-slot interactive fast-path"
+                )
+                assert grants[name] == 1, f"{name} took {grants[name]} slots under elevated load"
             running.append(name)
             peak = sum(self.facts[label]["mb"] for label in running)
             assert not self.budget or len(running) == 1 or peak <= self.budget, f"{running} may use {peak} MB"
 
         # Alike but for class and arrival: the earlier of at least the class starts first. A lease back from a yield
-        # has a place of its own.
+        # has a place of its own. Under calm load (and whenever both share fast-path eligibility), served priority
+        # order holds unweakened; under elevated load, an explicit interactive 1-slot waiter may pass an aged one.
         def kind(label: str) -> tuple[Any, ...]:
             fact = self.facts[label]
             return tuple(fact[key] for key in ("count", "most", "run", "known", "mb", "group", "whole"))
@@ -184,6 +224,11 @@ class Scheduler(RuleBasedStateMachine):
         for place, first in enumerate(plain):
             for second in plain[place + 1:]:
                 if second in names and kind(first) == kind(second) and self.served(first) >= self.served(second):
+                    if (self.load == "elevated" and self.interactive_fast_path(second)
+                            and not self.interactive_fast_path(first)):
+                        if first not in names and not self.draining:
+                            self.reached["an explicit interactive request passed an aged one under elevated load"] += 1
+                        continue
                     self.reached["like requests kept their order"] += 1
                     assert first in names, f"{second} started before {first}"
 
@@ -200,15 +245,26 @@ class Scheduler(RuleBasedStateMachine):
         for label, kind in gated:
             if kind == "budget":
                 assert not self.fits(label), f"{label} waits for a budget that has room for it"
+            elif kind == "load":
+                assert self.load != "calm", f"{label} was load-gated under calm load"
+                assert self.taken, f"{label} was load-gated on an idle host"
+                if self.load == "elevated":
+                    assert not self.interactive_fast_path(label), (
+                        f"1-slot explicit interactive {label} was load-gated under elevated load"
+                    )
         promised = [entry["label"] for entry in left if "reserved" in entry]
         for label in promised:
             assert not self.fits(label), f"{label} is promised a later start, though it fits now"
         if promised or self.memory == "short" or (
                 self.memory == "warning" and any(self.facts[label]["pressed"] for label in self.taken)):
             return
+        if self.load == "ceiling" and self.taken:
+            return
         for entry in left:
             label, fact = entry["label"], self.facts[entry["label"]]
             if fact["count"] == self.slots or (self.memory == "warning" and fact["count"] > 1):
+                continue
+            if self.load == "elevated" and self.taken and not self.interactive_fast_path(label):
                 continue
             if fact["group"] and self.cap and sum(self.facts[other]["group"] for other in self.taken) >= self.cap:
                 continue
@@ -252,7 +308,7 @@ class Scheduler(RuleBasedStateMachine):
                  most=fact["most"], whole=fact["whole"])
         self.look()
 
-    @precondition(lambda self: self.memory == "normal" and 0 < len(self.requests) < 10)
+    @precondition(lambda self: self.memory == "normal" and self.load == "calm" and 0 < len(self.requests) < 10)
     @rule(count=st.integers(1, 8), other=st.integers(1, 8), priority=st.sampled_from(("batch", "normal")),
           times=st.integers(1, 3))
     def contend(self, count: int, other: int, priority: str, times: int) -> None:
@@ -272,7 +328,7 @@ class Scheduler(RuleBasedStateMachine):
                     self.remove(entry)
             self.look()
 
-    @precondition(lambda self: self.memory == "normal" and not self.requests)
+    @precondition(lambda self: self.memory == "normal" and self.load == "calm" and not self.requests)
     @rule(priority=st.sampled_from(("batch", "normal")))
     def contend_until_a_lease_is_asked_no_more(self, priority: str) -> None:
         lease = f"r{len(self.facts)}"
@@ -280,7 +336,8 @@ class Scheduler(RuleBasedStateMachine):
         if self.asked[lease] == MOST_YIELDS and len(self.requests) > len(self.taken):
             self.reached["a lease yielded for the last time"] += 1
 
-    @precondition(lambda self: self.memory == "normal" and self.slots > 1 and not self.requests)
+    @precondition(lambda self: self.memory == "normal" and self.load == "calm" and self.slots > 1
+                  and not self.requests)
     @rule(count=st.integers(1, 7), since=st.sampled_from((30, 119, 120, 130)))
     def contend_with_a_fresh_lease(self, count: int, since: int) -> None:
         """A lease that would yield starts beside an interactive request for every slot, which asks once both waited."""
@@ -303,8 +360,8 @@ class Scheduler(RuleBasedStateMachine):
             self.add(1, priority, run=600, mb=256 if group else 2048, group=group)
             self.look()
 
-    @precondition(lambda self: self.memory == "normal" and bool(self.budget) and self.slots > 1
-                  and len(self.requests) < 9)
+    @precondition(lambda self: self.memory == "normal" and self.load == "calm" and bool(self.budget)
+                  and self.slots > 1 and len(self.requests) < 9)
     @rule(mb=st.sampled_from((3900, 6000)), priority=PRIORITIES, run=RUNS, known=st.booleans())
     def wait_for_the_budget(self, mb: int, priority: str, run: int, known: bool) -> None:
         """One slot is enough for a large request and its memory is not free: new small ones fit beside what runs."""
@@ -326,6 +383,24 @@ class Scheduler(RuleBasedStateMachine):
         for count in counts:
             self.add(count, "interactive", run=600)
             self.look()
+
+    @precondition(lambda self: self.memory == "normal" and bool(self.taken) and len(self.requests) < 8)
+    @rule(load=st.sampled_from(("elevated", "ceiling")),
+          count=st.sampled_from((1, 1, 2)),
+          most=st.sampled_from((None, 3)),
+          priority=st.sampled_from(("interactive", "interactive", "normal", "batch")),
+          whole=st.sampled_from((False, False, False, True)),
+          age_first=st.booleans())
+    def load_spike(self, load: str, count: int, most: int | None, priority: str, whole: bool,
+                   age_first: bool) -> None:
+        """CPU load rises beside running leases while interactive, ranged, aged, multi-slot and -n all work arrives."""
+        self.load = load
+        if age_first:
+            self.add(1, "normal", run=600, most=most)
+            self.now += AGEING["normal"]
+            self.look()
+        self.add(count, priority, run=600, most=most, whole=whole)
+        self.look()
 
     @precondition(lambda self: bool(self.taken))
     @rule(choice=st.integers(0, 9))
@@ -351,7 +426,12 @@ class Scheduler(RuleBasedStateMachine):
         self.memory = memory
         self.look()
 
-    @precondition(lambda self: self.memory == "normal" and len(self.requests) > len(self.taken))
+    @rule(load=st.sampled_from(("calm", "calm", "elevated", "ceiling")))
+    def load_changes(self, load: str) -> None:
+        self.load = load
+        self.look()
+
+    @precondition(lambda self: self.memory == "normal" and self.load == "calm" and len(self.requests) > len(self.taken))
     @rule()
     def preempt(self) -> None:
         """The holders the queue asks all yield at once: only opted-in ones of a lower class that ran a while and were
@@ -391,12 +471,14 @@ class Scheduler(RuleBasedStateMachine):
         """No starvation: from wherever the history is, everything that waits starts, though a short interactive
         request keeps coming, small enough for a memory budget that holds back a larger one. A rule, not teardown(),
         which also runs while a failure unwinds and would replace it with its own."""
-        self.memory, self.draining = "normal", True
+        was_loaded = self.load != "calm"
+        self.memory, self.load, self.draining = "normal", "calm", True
         old = set(self.facts)
         ends = {label: self.now + self.facts[label]["run"] for label in self.taken}
         runs = sum(self.facts[entry["label"]]["run"] for entry in self.requests)
         # Ageing to the top class, the overtaking window, then one lease after another with a short one between.
         limit = self.now + sum(AGEING.values()) + 600 + 2 * runs + 600 * len(self.requests)
+        had_old_waiters = bool({entry["label"] for entry in self.split()[0]} & old)
         self.look()
         while waits := {entry["label"] for entry in self.split()[0]} & old:
             self.reached["a wait under a budget and beside new requests drained" if self.budget else
@@ -411,6 +493,8 @@ class Scheduler(RuleBasedStateMachine):
             if len(self.split()[0]) < len(waits) + 3:
                 self.add(1, "interactive", run=120)
             self.look()
+        if was_loaded and had_old_waiters and not ({entry["label"] for entry in self.split()[0]} & old):
+            self.reached["a load-gated queue drained once calm"] += 1
         self.draining = False
 
 
@@ -426,7 +510,14 @@ class ScheduleOracleTests(unittest.TestCase):
                        "a wait under a budget and beside new requests drained",
                        "a request the budget held back started beside new ones", "held back: memory",
                        "a warning held back only larger requests",
-                       "held back: budget", "held back: group_cap"):
+                       "held back: budget", "held back: group_cap",
+                       "held back: load",
+                       "an interactive request used the load fast-path",
+                       "a ranged interactive request clamped to 1 under elevated load",
+                       "the load ceiling held back an interactive request",
+                       "elevated load held back an aged interactive waiter",
+                       "an explicit interactive request passed an aged one under elevated load",
+                       "a load-gated queue drained once calm"):
             self.assertGreater(Scheduler.reached[effect], 0, f"no history reached: {effect}")
 
 
