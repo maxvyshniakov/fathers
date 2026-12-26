@@ -200,7 +200,7 @@ class Cli(unittest.TestCase):
     def test_standalone_imports_only_the_standard_library(self) -> None:
         source = (ROOT.parent / "common" / "eventcheck.py").read_text(encoding="utf-8")
         imports = set(re.findall(r"^(?:from|import) (\w+)", source, re.M))
-        self.assertLessEqual(imports, {"__future__", "datetime", "json", "re", "sys", "typing"})
+        self.assertLessEqual(imports, {"__future__", "datetime", "json", "math", "re", "sys", "typing"})
         self.assertTrue(source.startswith("# MIT License"))
 
 
