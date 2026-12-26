@@ -264,6 +264,8 @@ class PlanTests(unittest.TestCase):
             "node /w/node_modules/.bin/playwright test": "playwright-test",
             "node /w/node_modules/@playwright/test/cli.js test": "runner",
             "node /w/node_modules/playwright/lib/common/process.js": "playwright-test",
+            "node /w/node_modules/playwright/lib/worker/workerProcessEntry.js": "playwright-test",
+            "node /w/node_modules/playwright/lib/loader/loaderProcessEntry.js": "playwright-test",
         }
         runners = [proc(100 + n, 1, cmd) for n, cmd in enumerate(commands)]
         procs = [*runners, *(proc(300 + n, 1, cmd) for n, cmd in enumerate(self.BROWSER_COMMANDS))]

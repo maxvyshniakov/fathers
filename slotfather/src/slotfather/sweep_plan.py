@@ -52,8 +52,9 @@ TOOL_KINDS = (
     ("swift-test", re.compile(r"(^|[\s/])swift[\s-](test|build)(\s|$)|swiftpm-testing-helper|(^|/)xctest(\s|$)")),
     ("pytest", re.compile(r"(^|[\s/])pytest(\s|$)|\s-m\s+(pytest|unittest)(\s|$)")),
     ("esbuild", re.compile(r"(^|/)esbuild\s.*--service")),
-    ("playwright-test", re.compile(  # its command, and the worker processes it forks
-        r"(^|[\s/])playwright(/cli)?(\.m?js)?\s+test(\s|$)|/playwright/lib/common/process\.js(\s|$)"
+    ("playwright-test", re.compile(  # its command, and the processes it forks (1.59: process.js, 1.66: the others)
+        r"(^|[\s/])playwright(/cli)?(\.m?js)?\s+test(\s|$)"
+        r"|/playwright/lib/(common/process|worker/workerProcessEntry|loader/loaderProcessEntry)\.js(\s|$)"
     )),
 )
 # Browsers and their daemons, by a name anywhere in the command: a kind only where tool_kind() finds none. No orphans
