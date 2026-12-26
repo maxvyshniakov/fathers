@@ -175,6 +175,8 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `spawnfather sweep --plist` writes an empty `$T3_WORKTREES_DIR` too, so the hourly sweep keeps T3 Code's worktrees
+  turned off when they are; reload the agent with `install.py --launchd` (fathers#325).
 - Worktree branch cleanup (`worktrees.branch_tip`) now checks the repository's `HEAD` via `_head_branch` so removing a
   linked worktree on a bare repository's `HEAD` target branch keeps the branch instead of leaving `HEAD` dangling, and
   `worktrees.delete_branch` reports a distinct refusal reason when `HEAD` cannot be read (fathers#319).

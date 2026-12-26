@@ -997,8 +997,9 @@ def plist(command: list[str], interval: int, directory: Path) -> str:
     if t3_home:
         environment["T3_HOME"] = os.path.abspath(os.path.expanduser(t3_home))
     t3_worktrees = os.environ.get("T3_WORKTREES_DIR")
-    if t3_worktrees:
-        environment["T3_WORKTREES_DIR"] = os.path.abspath(os.path.expanduser(t3_worktrees))
+    if t3_worktrees is not None:  # set but empty turns the T3 worktrees off (worktrees.t3_root)
+        t3_worktrees = t3_worktrees.strip()
+        environment["T3_WORKTREES_DIR"] = os.path.abspath(os.path.expanduser(t3_worktrees)) if t3_worktrees else ""
     data = {"Label": LABEL, "ProgramArguments": command, "StartInterval": interval, "RunAtLoad": True,
             "ProcessType": "Background", "LowPriorityIO": True, "Nice": 10, "EnvironmentVariables": environment,
             "StandardOutPath": str(directory / "sweep.out"), "StandardErrorPath": str(directory / "sweep.out")}
