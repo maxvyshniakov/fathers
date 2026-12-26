@@ -23,7 +23,7 @@ reap as `failed` and the entry keeps running.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from enum import Enum
 import os
@@ -199,6 +199,28 @@ def active_members(entries: Sequence[Entry], table: _procs.Table) -> dict[str, l
                 procs, _ = members(_entry.with_daemons(entry, extra), table)
         found[entry["id"]] = procs
     return found
+
+
+def active_holders(entries: Sequence[Entry], table: _procs.Table) -> dict[int, list[str]]:
+    """Read-only map of pid -> sorted active entry ids holding that process (each active non-resource entry's
+    `active_members` and its live supervisor)."""
+    by_entry = active_members(entries, table)
+    holders: dict[int, set[str]] = {}
+    me = os.getpid()
+    for entry in entries:
+        if entry.get("state") not in _entry.ACTIVE or entry.get("mode") == "resource":
+            continue
+        entry_id = str(entry["id"])
+        for proc in by_entry.get(entry_id, ()):
+            holders.setdefault(proc.pid, set()).add(entry_id)
+        supervisor = entry.get("supervisor")
+        if isinstance(supervisor, Mapping):
+            sup_pid = supervisor.get("pid")
+            sup_start = supervisor.get("start")
+            if (isinstance(sup_pid, int) and not isinstance(sup_pid, bool) and sup_pid != me
+                    and isinstance(sup_start, str) and table.alive(sup_pid, sup_start)):
+                holders.setdefault(sup_pid, set()).add(entry_id)
+    return {pid: sorted(ids) for pid, ids in holders.items()}
 
 
 def join_daemons(store: Store, entry: Entry, table: _procs.Table) -> Entry:
@@ -478,14 +500,14 @@ def reap_unowned(store: Store, pid: int, table: _procs.Table, force: bool, reaso
                  grace: float | None = None,
                  dry_run: bool = False, via: str | None = None) -> list[dict[str, Any]]:
     """Stop an unowned process: only with `force`, only one the last sweep listed, only when it is still the same
-    process (start time and command) and still unowned (safety.force_refusal). The one result row; Refused (exit 6
-    when the pid does not run, else 3) when refused."""
+    process (start time and command) and still unowned with no active entry in its tree (safety.force_refusal). The
+    one result row; Refused (exit 6 when the pid does not run, else 3) when refused."""
     if not force:
         raise Refused(f"pid {pid} is not owned; spawnfather stops an unowned process only with --force, and only one "
                       "`spawnfather sweep` listed", NOT_FOUND if table.get(pid) is None else REFUSED)
 
-    owned_pids = {p.pid for procs in active_members(store.entries(), table).values() for p in procs}
-    refused = _safety.force_refusal(pid, table, store, owned_pids.__contains__)
+    holders = active_holders(store.entries(), table)
+    refused = _safety.force_refusal(pid, table, store, holders)
     if refused:
         raise Refused(f"refusing pid {pid}: {refused}", NOT_FOUND if table.get(pid) is None else REFUSED)
     proc = table.get(pid)
@@ -510,16 +532,17 @@ def reap_identity(store: Store, pid: int, started: float, cmd: str, table: _proc
     live sweep, which decided it may go (fathers#171). No sweep of Spawnfather's need have listed it; the policy is
     `reap --pid --force`'s (safety.force_refusal with that identity: the start within EPOCH_SLACK and the command,
     this user's, not a terminal's, an agent session's or protected, nothing of that kind below it, no entry holding
-    it). With `tree`, its descendants go too (safety.forced_targets). The one result row: `gone` (exit 0) when the pid
-    runs another process or none, since the one named has ended; Refused (exit 3) when the policy refuses it."""
+    it or anything in its tree). With `tree`, its descendants go too (safety.forced_targets). The one result row:
+    `gone` (exit 0) when the pid runs another process or none, since the one named has ended; Refused (exit 3) when
+    the policy refuses it."""
     proc = table.get(pid)
     if not _procs.same_process(started, cmd, proc):
         why = "it no longer runs" if proc is None else "the pid now belongs to another process"
         return [{"id": f"pid {pid}", "result": "gone", "reason": f"{reason}; {why}", "pids": [],
                  "how": "unowned, by identity"}]
 
-    owned_pids = {p.pid for procs in active_members(store.entries(), table).values() for p in procs}
-    refused = _safety.force_refusal(pid, table, store, owned_pids.__contains__, identity=(started, cmd))
+    holders = active_holders(store.entries(), table)
+    refused = _safety.force_refusal(pid, table, store, holders, identity=(started, cmd))
     if refused:
         raise Refused(f"refusing pid {pid}: {refused}", REFUSED)
     assert proc is not None

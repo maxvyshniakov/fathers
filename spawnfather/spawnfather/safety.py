@@ -11,7 +11,7 @@ unowned resource is only ever reported.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import os
 import re
 from typing import Any
@@ -209,12 +209,18 @@ def adopt_refusal(pid: int, table: _procs.Table, owned: Callable[[int], bool], o
     return None
 
 
-def force_refusal(pid: int, table: _procs.Table, store: Store, owned: Callable[[int], bool],
+def held_below(pid: int, table: _procs.Table, holders: Mapping[int, Sequence[str]]) -> list[str]:
+    """The sorted active entry ids holding any descendant of `pid`."""
+    return sorted({entry_id for proc in table.descendants(pid) for entry_id in holders.get(proc.pid, ())})
+
+
+def force_refusal(pid: int, table: _procs.Table, store: Store, holders: Mapping[int, Sequence[str]],
                   identity: tuple[float, str] | None = None) -> str | None:
     """Why `reap --pid --force` may not stop this unowned pid, or None: the last sweep must have listed it, and it
-    must still be that process and still unowned. `owned` tells whether an entry holds it now. With `identity`
-    (`reap --pid --started --cmd`: the epoch second it started and its command, as the caller saw it) that identity
-    takes the place of the sweep's listing: the start within EPOCH_SLACK and the command must both match."""
+    must still be that process and neither owned itself nor above an active entry (`holders`: pid -> entry ids).
+    With `identity` (`reap --pid --started --cmd`: the epoch second it started and its command, as the caller saw
+    it) that identity takes the place of the sweep's listing: the start within EPOCH_SLACK and the command must
+    both match."""
     proc = table.get(pid)
     if identity is None:
         listed = listed_unowned(store, pid)
@@ -238,8 +244,13 @@ def force_refusal(pid: int, table: _procs.Table, store: Store, owned: Callable[[
         return "not a process spawnfather may stop"
     if untouchable_tree(pid, table):
         return "its tree holds a terminal's process or an agent session"
-    if owned(pid):
+    if holders.get(pid):
         return "an entry owns it now (reap that entry)"
+    below = held_below(pid, table, holders)
+    if len(below) == 1:
+        return f"its tree holds entry {below[0]} (reap that entry)"
+    if below:
+        return f"its tree holds entries {', '.join(below)} (reap those entries)"
     return None
 
 

@@ -4,11 +4,13 @@ same policy as `reap --pid --force`: the start (within EPOCH_SLACK) and the comm
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
-from support import FAKE_START, Case, proc, table
+from support import FAKE_START, Case, as_entry, proc, table
 
 from spawnfather import procs, reap
+from spawnfather.errors import Refused
 
 STARTED: float = procs.started_at(FAKE_START) or 0.0  # the fake table's processes started then
 
@@ -63,6 +65,60 @@ class IdentityRuleTests(Case):
         self.assertEqual(("gone", "sweep; it no longer runs", []),
                          (found[0]["result"], found[0]["reason"], found[0]["pids"]))
 
+    def test_an_unowned_parent_with_running_entries_in_its_tree_is_refused_on_macos_and_linux_tables(self):
+        uid = os.getuid()
+        me = os.getpid()
+        calls = self.stopped()
+        for platform_name, tty_none, init_cmd, drift in (
+            ("macos", "??", "/sbin/launchd", 0),
+            ("linux", "?", "/sbin/init", procs.EPOCH_SLACK),
+        ):
+            with self.subTest(platform=platform_name):
+                raw_ps = (
+                    f"    1     0     1     0  0.0 {tty_none:<8} {FAKE_START} {init_cmd}\n"
+                    f"{me:5d}     1 {me:5d} {uid:5d}  0.0 {tty_none:<8} {FAKE_START} python3\n"
+                    f"  500     1   500 {uid:5d}  0.0 {tty_none:<8} {FAKE_START} sh -c wrapper\n"
+                    f"  501   500   501 {uid:5d}  0.0 {tty_none:<8} {FAKE_START} node server.js\n"
+                    f"  502   501   501 {uid:5d}  0.0 {tty_none:<8} {FAKE_START} node child.js\n"
+                    f"  503   500   503 {uid:5d}  0.0 {tty_none:<8} {FAKE_START} node other.js\n"
+                )
+                here = procs.Table(procs.parse(raw_ps))
+                for old in self.store.entries():
+                    (self.store.root / "entries" / f"{old['id']}.json").unlink(missing_ok=True)
+                self.store.save(as_entry({
+                    "id": "j0000b1", "state": "running", "pid": 501, "pgid": 501, "start": FAKE_START,
+                    "seen": "node server.js", "group": True, "known": [[501, FAKE_START]],
+                    "argv": ["node", "server.js"], "expires": 0, "keep": "owner", "owner": {},
+                }))
+                for tree in (True, False):
+                    for dry_run in (False, True):
+                        with self.assertRaises(Refused) as one_err:
+                            reap.reap_identity(
+                                self.store, 500, STARTED + drift, "sh -c wrapper", here,
+                                "slotfather sweep: orphan", tree=tree, dry_run=dry_run, stopper=self.stopper,
+                            )
+                        self.assertEqual(3, one_err.exception.code)
+                        self.assertEqual(
+                            "refusing pid 500: its tree holds entry j0000b1 (reap that entry)",
+                            str(one_err.exception),
+                        )
+
+                self.store.save(as_entry({
+                    "id": "j0000b2", "state": "reaping", "pid": 503, "pgid": 503, "start": FAKE_START,
+                    "seen": "node other.js", "group": True, "known": [[503, FAKE_START]],
+                    "argv": ["node", "other.js"], "expires": 0, "keep": "owner", "owner": {},
+                }))
+                with self.assertRaises(Refused) as two_err:
+                    reap.reap_identity(
+                        self.store, 500, STARTED + drift, "sh -c wrapper", here,
+                        "slotfather sweep: orphan", tree=True, stopper=self.stopper,
+                    )
+                self.assertEqual(
+                    "refusing pid 500: its tree holds entries j0000b1, j0000b2 (reap those entries)",
+                    str(two_err.exception),
+                )
+        self.assertEqual([], calls, "no signal is ever sent when a descendant entry is held")
+
 
 class IdentityCliTests(Case):
     def identity(self, pid: int) -> list[str]:
@@ -110,6 +166,31 @@ class IdentityCliTests(Case):
         self.assertEqual((3, "spawnfather: refusing pid 4300: not a process spawnfather may stop\n"),
                          (agent.returncode, agent.stderr))
         self.assertTrue(self.runs(4200) and self.runs(4300))
+
+    def test_an_unowned_wrapper_above_a_real_adopted_entry_is_refused_by_identity(self):
+        shell = self.spawn("sh", "-c", "sleep 600 & wait", start_new_session=True)
+        below = self.runs_600(shell, below=True)
+        adopted = self.cli("adopt", str(below), "--ttl", "1h")
+        self.assertEqual(0, adopted.returncode, adopted.stderr)
+        (owned,) = self.store.entries()
+        entry_id = owned["id"]
+
+        expected = f"spawnfather: refusing pid {shell.pid}: its tree holds entry {entry_id} (reap that entry)\n"
+        for extra in (("--tree",), ("--tree", "--dry-run"), ()):
+            refused = self.cli(
+                "reap", *self.identity(shell.pid), *extra,
+                "--reason", "slotfather sweep: orphan (process)", "--grace", "1", "--json",
+            )
+            self.assertEqual(3, refused.returncode, refused.stdout + refused.stderr)
+            self.assertEqual("", refused.stdout)
+            self.assertEqual(expected, refused.stderr)
+            self.assertEqual("running", self.state_of(entry_id))
+            self.assertTrue(self.runs(shell.pid) and self.runs(below))
+
+        # Reaping the owned entry lets the wrapper exit (or be reaped by identity if still alive).
+        self.assertEqual(0, self.cli("reap", "--id", entry_id, "--grace", "2").returncode)
+        self.assertIsNotNone(shell.wait(10))
+        self.wait_for(lambda: not self.runs(below), what="the adopted child to exit")
 
     def test_a_gone_identity_exits_0(self):
         self.fake_proc(4200, cmd="sleep 600")

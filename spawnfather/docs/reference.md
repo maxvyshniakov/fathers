@@ -156,11 +156,12 @@ Slotfather's "another user's queue" (fathers#118) and is not used here.
 - **A failed TTL reap**: the supervisor tries again after 1 s, then 2, 4 and so on up to 60 s, and only the first
   failure of a streak writes `entry.reap_failed`; each failure still updates `last_error`.
 - **Never** a process spawnfather did not start or adopt, except `reap --pid PID --force` on a pid the last sweep
-  listed as unowned, with the same start time and command and still unowned, and `reap --pid PID --started EPOCH
-  --cmd CMD [--tree] --reason TEXT` (fathers#171) on the process its caller names by that identity: the epoch
-  second it started (within one second: Linux derives it from the uptime) and its command must both match what
-  runs now, and the same policy as `--force` applies (this user's, no terminal, no agent session, nothing of the
-  kind below it, not protected, no entry holding it: exit 3 otherwise). No sweep need have listed it: Slotfather's
+  listed as unowned, with the same start time and command and still unowned (with no active entry in its tree), and
+  `reap --pid PID --started EPOCH --cmd CMD [--tree] --reason TEXT` (fathers#171) on the process its caller names by
+  that identity: the epoch second it started (within one second: Linux derives it from the uptime) and its command
+  must both match what runs now, and the same policy as `--force` applies (this user's, no terminal, no agent
+  session, nothing of the kind below it, not protected, no entry holding it or anything in its tree: exit 3
+  otherwise). No sweep need have listed it: Slotfather's
   `sweep --live` decides which leftovers go, under its leases, and asks this call to stop them. A pid that runs
   another process, or none, is `gone` (exit 0); `--tree` takes its descendants too (less any unsafe one with its
   subtree); `--dry-run` shows `would-stop`. And the sweep's stop of an unowned process whose Claude Code session is
