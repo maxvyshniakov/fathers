@@ -205,6 +205,86 @@ class T3Worktrees(Leftovers):
         self.assertEqual([690, 695], self.listed(report))
 
 
+class ReapedInTheSamePassTests(Leftovers):
+    """What the sweep's own reap ended is no leftover of the same pass (fathers#325); the table was read before."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.t3 = self.tmp / "t3"
+        os.environ["T3_WORKTREES_DIR"] = str(self.t3)  # Case removes it
+        self.ended()
+
+    def expired(self, *pids: int) -> None:
+        """A running entry past its TTL, led by the first of `pids`, whose members they are."""
+        self.store.save(as_entry({"v": 1, "id": "jdue01", "state": "running", "pid": pids[0], "pgid": pids[0],
+                                  "start": LEFT, "seen": "node server.js", "group": True,
+                                  "known": [[pid, LEFT] for pid in pids], "mode": "detached", "owner": {},
+                                  "created": NOW - 7200, "expires": NOW - 60, "ttl": 7140.0}))
+
+    def reaping(self, *ends: int, result: str = "stopped") -> dict[str, Any]:
+        """A sweep whose reap really ends only `ends` and answers `result`; a dead process has no environment."""
+        def stop(targets: list[procs.Proc], grace: float) -> dict[str, Any]:
+            for pid in ends:
+                self.fake_procs.pop(pid, None)
+                self.fake_envs.pop(pid, None)
+            return {"result": result, "signalled": [p.pid for p in targets],
+                    "left": [p.pid for p in targets if p.pid in self.fake_procs]}
+
+        with mock.patch.object(reap, "stop", stop):
+            return self.sweep()
+
+    def test_a_reaped_entrys_processes_are_not_reported(self) -> None:
+        for cwd in (f"{SCRATCH}s1", str(self.t3 / "project")):
+            with self.subTest(cwd=cwd):
+                self.leftover(700, claude_pid="600")
+                self.leftover(701, claude_pid="600", ppid=700, pgid=700)
+                self.fake_cwds.update({700: cwd, 701: cwd})
+                self.expired(700, 701)
+                report = self.reaping(700, 701)
+                self.assertEqual(["stopped"], [r["result"] for r in report["reaped"]])
+                self.assertEqual([], report["unowned"])
+                self.assertEqual([], self.stopped)
+                self.assertEqual([], self.events("unowned.reported"))
+
+    def test_a_reaped_entrys_supervisor_that_ended_with_it_is_not_reported(self) -> None:
+        self.leftover(690, cmd=f"python3 -m spawnfather own -- node {SCRATCH}s1/server.js")
+        self.leftover(700, claude_pid="600", ppid=690, pgid=700)
+        self.expired(700)
+        self.store.save(as_entry({**(self.store.load("jdue01") or {}), "supervisor": {"pid": 690, "start": LEFT}}))
+        self.assertEqual([], self.reaping(700, 690)["unowned"])
+
+    def test_a_process_the_reap_left_running_is_reported_and_not_stopped(self) -> None:
+        self.leftover(700, claude_pid="600")
+        self.leftover(701, claude_pid="600", ppid=700, pgid=701)
+        self.leftover(702, claude_pid="600", pgid=700)
+        self.expired(700)
+        report = self.reaping(700)  # it says stopped, and 701 and 702 still run
+        self.assertEqual([701, 702], sorted(i["pid"] for i in report["unowned"]))
+        self.assertEqual([], self.stopped)
+
+    def test_a_failed_reap_keeps_its_entrys_processes_out_of_the_report_as_before(self) -> None:
+        self.leftover(700, claude_pid="600")
+        self.leftover(701, claude_pid="600", ppid=700, pgid=700)
+        self.expired(700, 701)
+        report = self.reaping(700, result="failed")
+        self.assertEqual(["failed"], [r["result"] for r in report["reaped"]])
+        self.assertEqual([], report["unowned"])
+        self.assertEqual([], self.stopped)
+
+    def test_a_leftover_above_a_reaped_process_is_still_stopped(self) -> None:
+        self.leftover(690, claude_pid="600", pgid=690)
+        self.leftover(700, claude_pid="600", ppid=690, pgid=700)
+        self.expired(700)
+        self.assertEqual([], self.reaping(700)["unowned"])
+        self.assertEqual([[690, 700]], self.stopped)
+
+    def test_processes_that_cannot_be_read_again_are_reported(self) -> None:
+        self.leftover(700, claude_pid="600")
+        self.expired(700)
+        with mock.patch.object(procs, "identities", side_effect=procs.ProcError("no ps")):
+            self.assertEqual([700], [i["pid"] for i in self.reaping(700)["unowned"]])
+
+
 class StopTests(Leftovers):
     def test_a_reparented_process_of_a_session_that_ended_is_stopped_with_its_tree(self):
         self.leftover()

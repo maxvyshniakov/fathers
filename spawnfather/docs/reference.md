@@ -402,7 +402,8 @@ path in their command is under `/private/tmp/claude-<uid>/`, `/tmp/claude-<uid>/
 `.claude/worktrees/` or `.codex/worktrees/` directory. Left out: agent sessions, processes with a terminal, anything
 below a live agent session (its shells, MCP and language servers at work), and any process whose tree holds a
 terminal's process or an agent session (a tmux server). A browser or server left behind has been adopted by launchd,
-so it is reported; one item per tree and process group. A process that points only into T3 Code's worktrees
+so it is reported; one item per tree and process group. What the same pass has just reaped and ended is left out; a
+process that outlived the reap below it or in its group is reported, and at the earliest the next sweep stops it. A process that points only into T3 Code's worktrees
 (`$T3_WORKTREES_DIR`, empty: none; else `$T3_HOME/worktrees` or `~/.t3/worktrees`) is reported by the same rules,
 (a relative root, or one that is `/` or a link to it, counts as none), also leaving out a tree that holds a process of a Slotfather lease, or runs below one, while the leases can be read;
 the sweep never stops it, whatever its session, so its item has no `session` (fathers#325). It also reports booted simulators, running containers and

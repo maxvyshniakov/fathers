@@ -1089,7 +1089,6 @@ class SweepTests(WorktreeCase):
             self.assertFalse(wt_main.exists())
 
     def test_multi_repo_t3_symlink_thread_and_project_dirs_refuse_and_plist_preserves_t3_home(self) -> None:
-
         t3_home = self.tmp / "t3-sym-home"
         sib_origin = self.tmp / "sym-sib-origin.git"
         sib_repo = self.tmp / "sym-sib-repo"

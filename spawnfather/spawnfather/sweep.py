@@ -149,6 +149,31 @@ def unowned(table: _procs.Table, cwds: dict[int, str], owned: set[int], roots: l
     return sorted(groups.values(), key=lambda item: -(item["age"] or 0))
 
 
+def no_longer_running(pids: dict[int, str]) -> set[int]:
+    """Those of `pids` (pid -> start time) that run no more; none when that cannot be read."""
+    if not pids:
+        return set()
+    try:
+        here = _procs.identities(list(pids))
+    except _procs.ProcError:
+        return set()
+    return {pid for pid, start in pids.items() if here.get(pid) != start}
+
+
+def without_ended(ended: set[int], find: Callable[[set[int]], list[dict[str, Any]]]
+                  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The report items `find` lists while leaving out what this pass's own reaps ended (`ended`), in two parts:
+    those that do not depend on it, which may be stopped, and those that show only without it (a process that ran
+    below an ended one, or beside it in its group), which this pass only reports. An ended process has no
+    environment left to tie its item to a session, so none of the second part could be stopped before either."""
+    items = find(set())
+    if not ended:
+        return items, []
+    apart = [item for item in items if ended.isdisjoint(_leftovers.tops_of(item))]
+    known = {item["pid"] for item in apart}
+    return apart, [item for item in find(ended) if item["pid"] not in known]
+
+
 def t3_unowned(table: _procs.Table, cwds: dict[int, str], owned: set[int], listed: Sequence[dict[str, Any]],
                leases: set[int] | None, sessions_alive: dict[int, bool]) -> list[dict[str, Any]]:
     """Unowned processes in T3 Code's worktrees: only ever reported. `listed` are the other report items, which may
@@ -192,6 +217,7 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
     if sessions is None:
         sessions = _owner.registry()
     owned: set[int] = set()
+    reaped: dict[int, str] = {}  # pid -> start time of what this pass's own reaps were to end
     snapshot = _resources.Snapshot(table)
     survey = _browser.Survey(table)
     for entry in store.entries():
@@ -254,6 +280,10 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
         if result is not None:
             report["reaped"].append(result)
             if result["result"] in _reap.STOPPED:
+                reaped.update({p.pid: p.start for p in members})
+                reaped.update({p.pid: p.start for p in map(table.get, result["pids"]) if p is not None})
+                if supervised:
+                    reaped[supervisor["pid"]] = table.procs[supervisor["pid"]].start
                 continue
         report["running"] += 1
         owned.update(p.pid for p in members)
@@ -267,7 +297,9 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
         if not cwds:
             report["errors"].append("lsof listed no working directory; paths in commands only")
     live_sessions = agent_sessions(table)
-    found_unowned = unowned(table, cwds, owned, scratch_roots(), live_sessions)
+    ended = no_longer_running(reaped)
+    found_unowned, survivors = without_ended(
+        ended, lambda gone: unowned(table, cwds, owned | gone, scratch_roots(), live_sessions))
     queue, queue_why = (leases or _cpu.leases)()
     report["cpu"], lease_rule = cpu_report(table, cwds, members_of, sessions, (queue, queue_why), survey)
     entry_pids, entry_groups = _leftovers.entry_holds(store, table)
@@ -276,10 +308,10 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
         None if queue is None else _leftovers.lease_holds(queue, table, [*lease_rule.claims,
                                                                          *survey.rule(lease_rule).claims]),
         queue_why)
-    found_t3 = t3_unowned(table, cwds, owned, found_unowned, holders.leases, live_sessions)
+    found_t3 = t3_unowned(table, cwds, owned | ended, found_unowned + survivors, holders.leases, live_sessions)
     report["unowned"], report["stopped_unowned"] = _leftovers.stop_gone(
         store, found_unowned, table, sessions, holders, grace, dry_run, now, environ=environ, stopper=stopper)
-    report["unowned"] = sorted(report["unowned"] + found_t3, key=lambda item: -(item["age"] or 0))
+    report["unowned"] = sorted(report["unowned"] + survivors + found_t3, key=lambda item: -(item["age"] or 0))
     report["agent_browser"] = {"leftovers": _browser.clean(survey, now, dry_run),
                                "idle": survey.idle(owned, lease_rule, now)}
     found, unknown = _resources.unowned(snapshot, _resources.owned_keys(store))
