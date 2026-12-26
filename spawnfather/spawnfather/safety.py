@@ -6,7 +6,8 @@ Never touched, nor anything below them: a process with a terminal and an agent s
 An unowned process is only reported, and stopped only by `reap --pid --force` when the last sweep listed it and it
 is still that process, by `reap --pid --started --cmd` when it is still the process the caller names by its
 identity (Slotfather's live sweep, fathers#171), or by the sweep when its Claude Code session is certainly gone and
-nothing holds it (leftovers.py, fathers#168); an unowned resource is only ever reported.
+nothing holds it (leftovers.py, fathers#168; never one reported only for a T3 Code worktree, fathers#325); an
+unowned resource is only ever reported.
 """
 from __future__ import annotations
 

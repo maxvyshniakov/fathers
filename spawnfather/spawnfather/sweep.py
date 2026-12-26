@@ -16,6 +16,8 @@ A browser or server left behind has been adopted by launchd, so it is reported. 
 the commands to own or end it; the list goes to unowned.json, which `spawnfather reap --pid PID --force` checks.
 One whose environment ties it to a Claude Code session that is gone, and that no entry or Slotfather lease holds, is
 stopped instead (leftovers.py, fathers#168); anything uncertain stays in the report with the reason.
+A process that only points into T3 Code's worktrees (worktrees.t3_root) is reported the same way, unless a Slotfather
+lease holds part of its tree, and never stopped by the sweep, whatever its session (t3_unowned, fathers#325).
 
 Resource entries (resources.py) are marked gone when their kind says so, reaped past their TTL or when their owner
 is gone, and left alone while whether they run cannot be told. Booted simulators, running containers and serve
@@ -80,7 +82,16 @@ def scratch_roots(uid: int | None = None) -> list[str]:
     return roots
 
 
-def points_into(path: str, roots: list[str]) -> str | None:
+def t3_roots() -> list[str]:
+    """T3 Code's worktrees root as configured and as the kernel names it (a working directory has its links
+    resolved, a command does not); none when it is turned off."""
+    root = _worktrees.t3_root()
+    if root is None:
+        return []
+    return [r.rstrip("/") + "/" for r in dict.fromkeys((os.path.abspath(root), os.path.realpath(root)))]
+
+
+def points_into(path: str, roots: list[str], markers: Sequence[str] = WORKTREES) -> str | None:
     """Why a path is in an agent's space: the root or worktree marker it is under, or None."""
     if not path.startswith("/"):
         return None
@@ -88,14 +99,15 @@ def points_into(path: str, roots: list[str]) -> str | None:
     for root in roots:
         if candidate.startswith(root):
             return root
-    for marker in WORKTREES:
+    for marker in markers:
         if marker in candidate:
             return marker.strip("/")
     return None
 
 
 def unowned(table: _procs.Table, cwds: dict[int, str], owned: set[int], roots: list[str],
-            sessions_alive: dict[int, bool], uid: int | None = None) -> list[dict[str, Any]]:
+            sessions_alive: dict[int, bool], uid: int | None = None, markers: Sequence[str] = WORKTREES
+            ) -> list[dict[str, Any]]:
     uid = os.getuid() if uid is None else uid
     skip = _safety.protected(table)
     found: dict[int, dict[str, Any]] = {}
@@ -104,12 +116,12 @@ def unowned(table: _procs.Table, cwds: dict[int, str], owned: set[int], roots: l
             continue
         why = root = None
         cwd = cwds.get(proc.pid)
-        if cwd and points_into(cwd, roots):
-            root = points_into(cwd, roots)
+        if cwd and points_into(cwd, roots, markers):
+            root = points_into(cwd, roots, markers)
             why = f"working directory in {root}"
         else:
             for word in SPLIT.split(proc.cmd):
-                root = points_into(word, roots)
+                root = points_into(word, roots, markers)
                 if root:
                     why = f"command names a path in {root}"
                     break
@@ -133,6 +145,19 @@ def unowned(table: _procs.Table, cwds: dict[int, str], owned: set[int], roots: l
             first["also"].append(item["pid"])
             first["tree"] += item["tree"]
     return sorted(groups.values(), key=lambda item: -(item["age"] or 0))
+
+
+def t3_unowned(table: _procs.Table, cwds: dict[int, str], owned: set[int], listed: Sequence[dict[str, Any]],
+               leases: set[int] | None, sessions_alive: dict[int, bool]) -> list[dict[str, Any]]:
+    """Unowned processes in T3 Code's worktrees: only ever reported. `listed` are the other report items, which may
+    be stopped: found apart from these, so that a T3 process never joins one of them nor hides it."""
+    roots = t3_roots()
+    if not roots:
+        return []
+    leases = leases or set()  # unreadable: reported all the same
+    covered = {pid for item in listed for pid in item["tree"]}
+    found = unowned(table, cwds, owned | covered | leases, roots, sessions_alive, markers=())
+    return [item for item in found if leases.isdisjoint(item["tree"])]
 
 
 def agent_sessions(table: _procs.Table) -> dict[int, bool]:
@@ -239,7 +264,8 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
         cwds = _procs.working_dirs(os.getuid())
         if not cwds:
             report["errors"].append("lsof listed no working directory; paths in commands only")
-    found_unowned = unowned(table, cwds, owned, scratch_roots(), agent_sessions(table))
+    live_sessions = agent_sessions(table)
+    found_unowned = unowned(table, cwds, owned, scratch_roots(), live_sessions)
     queue, queue_why = (leases or _cpu.leases)()
     report["cpu"], lease_rule = cpu_report(table, cwds, members_of, sessions, (queue, queue_why), survey)
     entry_pids, entry_groups = _leftovers.entry_holds(store, table)
@@ -248,8 +274,10 @@ def sweep(store: Store, dry_run: bool = False, table: _procs.Table | None = None
         None if queue is None else _leftovers.lease_holds(queue, table, [*lease_rule.claims,
                                                                          *survey.rule(lease_rule).claims]),
         queue_why)
+    found_t3 = t3_unowned(table, cwds, owned, found_unowned, holders.leases, live_sessions)
     report["unowned"], report["stopped_unowned"] = _leftovers.stop_gone(
         store, found_unowned, table, sessions, holders, grace, dry_run, now, environ=environ, stopper=stopper)
+    report["unowned"] = sorted(report["unowned"] + found_t3, key=lambda item: -(item["age"] or 0))
     report["agent_browser"] = {"leftovers": _browser.clean(survey, now, dry_run),
                                "idle": survey.idle(owned, lease_rule, now)}
     found, unknown = _resources.unowned(snapshot, _resources.owned_keys(store))

@@ -83,6 +83,92 @@ class Leftovers(Case):
         return item
 
 
+class T3Worktrees(Leftovers):
+    """Unowned processes in T3 Code's worktrees (fathers#325) are listed and never stopped by the sweep."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.t3 = self.tmp / "custom-t3"
+        self.worktree = self.t3 / "project" / "t3-1a2b"
+        self.worktree.mkdir(parents=True)
+        os.environ["T3_WORKTREES_DIR"] = str(self.t3)  # Case removes it
+
+    def in_t3(self, pid: int = 700, cwd: str | None = None, **fields: Any) -> procs.Proc:
+        """A leftover of the gone session `s-gone` (its process 600 runs no more) working in a T3 worktree."""
+        made = self.leftover(pid, claude_pid="600", **fields)
+        self.fake_cwds[pid] = str(self.worktree) if cwd is None else cwd
+        return made
+
+    def listed(self, report: dict[str, Any]) -> list[int]:
+        return sorted(item["pid"] for item in report["unowned"])
+
+    def test_a_browser_working_in_a_t3_worktree_is_listed_and_kept_though_its_session_is_gone(self) -> None:
+        self.in_t3(cmd="/Applications/Firefox.app/Contents/MacOS/firefox -headless")
+        self.ended()
+        item = self.kept(self.sweep())
+        self.assertEqual(f"{self.t3}/", item["root"])
+        self.assertEqual(f"working directory in {self.t3}/", item["why"])
+        self.assertEqual([700], [e["subject"]["pid"] for e in self.events("unowned.reported")])
+
+    def test_a_browser_whose_command_names_a_t3_worktree_is_listed_and_kept(self) -> None:
+        self.in_t3(cwd="/", cmd=f"firefox --profile={self.worktree}/profile")
+        self.ended()
+        self.assertEqual(f"command names a path in {self.t3}/", self.kept(self.sweep())["why"])
+
+    def test_a_symlinked_root_matches_by_its_own_path_and_by_the_real_one(self) -> None:
+        link = self.tmp / "link-t3"
+        link.symlink_to(self.t3)
+        os.environ["T3_WORKTREES_DIR"] = str(link)
+        self.in_t3(700)
+        self.in_t3(701, cwd="/", pgid=701, cmd=f"firefox --profile {link}/project/t3-1a2b/profile")
+        self.assertEqual([700, 701], self.listed(self.sweep()))
+
+    def test_the_default_root_is_t3_homes_and_an_empty_variable_lists_none(self) -> None:
+        home = self.tmp / "t3-home"
+        self.in_t3(cwd=str(home / "worktrees" / "project" / "t3-1a2b"))
+        with mock.patch.dict(os.environ, {"T3_HOME": str(home)}):
+            os.environ.pop("T3_WORKTREES_DIR")
+            self.assertEqual([700], self.listed(self.sweep()))
+            os.environ["T3_WORKTREES_DIR"] = ""
+            self.assertEqual([], self.listed(self.sweep()))
+
+    def test_a_live_thread_is_neither_listed_nor_stopped(self) -> None:
+        for pid, agent in ((800, "claude"), (810, "codex"), (820, "agy")):
+            self.in_t3(pid, pgid=pid, cmd=agent)
+            self.in_t3(pid + 1, ppid=pid, pgid=pid + 1, cmd="node dev-server.js")
+        self.in_t3(830, pgid=830, tty="ttys001", cmd="vim")
+        self.in_t3(840, pgid=840, cmd="tmux")
+        self.in_t3(841, ppid=840, pgid=841, tty="ttys002", cmd="zsh")
+        report = self.sweep()
+        self.assertEqual([], report["unowned"])
+        self.assertEqual([], self.stopped)
+
+    def test_a_slotfather_leases_processes_are_not_listed(self) -> None:
+        self.in_t3(700, pgid=700, cmd="sh gate.sh")  # runs the lease
+        self.in_t3(701, ppid=700, pgid=701, cmd="slotfather run")
+        self.in_t3(702, ppid=701, pgid=702, cmd="node test")
+        self.in_t3(710, pgid=710, cmd="node left-behind.js")
+        self.assertEqual([710], self.listed(self.sweep(leases=([{"pid": 701, "tree": [701]}], ""))))
+
+    def test_a_scratchpad_process_that_also_points_into_a_t3_worktree_is_still_stopped(self) -> None:
+        self.in_t3(700, cmd=f"firefox --profile {SCRATCH}s1/profile")
+        self.in_t3(701, cwd=f"{SCRATCH}s1", pgid=701, cmd=f"node {self.worktree}/server.js")
+        self.ended()
+        report = self.sweep()
+        self.assertEqual([[700], [701]], sorted(self.stopped))
+        self.assertEqual([], report["unowned"])
+
+    def test_a_t3_process_neither_joins_nor_shields_the_stop_of_a_scratchpad_process(self) -> None:
+        self.in_t3(690, pgid=690)  # above it
+        self.leftover(700, claude_pid="600", ppid=690, pgid=700)
+        self.in_t3(695, pgid=700)  # beside it, in its process group
+        self.in_t3(701, ppid=700, pgid=700)  # below it: part of its tree, as before
+        self.ended()
+        report = self.sweep()
+        self.assertEqual([[700, 701]], self.stopped)
+        self.assertEqual([690, 695], self.listed(report))
+
+
 class StopTests(Leftovers):
     def test_a_reparented_process_of_a_session_that_ended_is_stopped_with_its_tree(self):
         self.leftover()
