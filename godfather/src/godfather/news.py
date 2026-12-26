@@ -82,7 +82,7 @@ def parse_changelog(text: str) -> list[Release]:
 
 def version_key(version: str) -> tuple[int, ...]:
     """A version's numbers, its build metadata (`+1138486`, a commit) left out: never ordered by a hash."""
-    parts = tuple(int(part) for part in re.findall(r"\d+", version.split("+")[0]))
+    parts = tuple(int(part) for part in re.findall(r"\d+", version.split("+", 1)[0]))
     return parts if parts else (-1,)
 
 
@@ -285,7 +285,7 @@ Read = dict[str, str]  # tool: the newest version read, or `version+commit` once
 
 
 def read_version(value: str) -> tuple[int, ...]:
-    return version_key(value.split("+")[0])
+    return version_key(value.split("+", 1)[0])
 
 
 def unread(news: News | None, read: Read) -> list[Item]:

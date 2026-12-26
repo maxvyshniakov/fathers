@@ -69,7 +69,9 @@ class InstallDispatch(unittest.TestCase):
                 "    sys.exit(0)\n"
                 "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'common'))\n"
                 "from fathers_common.installer import resolve_interpreter\n"
-                "resolve_interpreter(sys.executable, (3, 11), tool='tokenfather', source_dir=Path(__file__).resolve().parent)\n",
+                "resolve_interpreter(\n"
+                "    sys.executable, (3, 11), tool='tokenfather', source_dir=Path(__file__).resolve().parent\n"
+                ")\n",
                 encoding="utf-8",
             )
             env = {key: val for key, val in os.environ.items() if key != "FATHERS_HOOKS_PATH_CHECKED"}

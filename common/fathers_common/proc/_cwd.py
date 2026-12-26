@@ -5,9 +5,10 @@ A listing that cannot be read is never "no process is in there": strict readers 
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 import os
 import sys
-from typing import Callable, Iterable, Mapping, NamedTuple
+from typing import NamedTuple
 
 from ._ps import ProcTableError, Runner, environment, package_run
 

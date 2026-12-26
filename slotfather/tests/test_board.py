@@ -157,12 +157,12 @@ class BoardTests(SlotCase):
             sweep = importlib.import_module("slotfather.sweep")
             path = self.state / "queue" / f"{stem}.json"
             readers = {
-                "status": lambda: query.status_lines(),
-                "status --json": lambda: query.status_json(),
+                "status": query.status_lines,
+                "status --json": query.status_json,
                 "status --json --pid": lambda: query.status_json(pid=os.getpid()),
                 "long wait": lambda: query.long_wait_report(self.state, path),
-                "available": lambda: query.available(),
-                "advise": lambda: query.advise(),
+                "available": query.available,
+                "advise": query.advise,
                 "slots": lambda: cli.slots_command([]),
                 "sweep protection": lambda: sweep.leases(self.state),
             }

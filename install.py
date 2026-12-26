@@ -740,7 +740,7 @@ def install_systemd_user(
     enable: bool = False,
     config_home: Path | None = None,
 ) -> int:
-    """Write `fathers-sync.service` and `fathers-sync.timer` under systemd user config; optionally enable via systemctl."""
+    """Write `fathers-sync.service` and `fathers-sync.timer` under systemd user config; optionally enable them."""
     try:
         service_text, timer_text = render_systemd_units(
             root,

@@ -22,7 +22,7 @@ shell outside it, such as root's through the guest agent, counts the same capaci
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 import hashlib
@@ -92,7 +92,7 @@ def lock_wait() -> float:
 
 
 @contextmanager
-def lock(path: Path) -> Iterator[None]:
+def lock(path: Path) -> Generator[None, None, None]:
     """Takes the lock at `path`, retrying for lock_wait() seconds via `fathers_common.installer.install_lock`."""
     with install_lock(path, lock_wait(), label="queue operation"):
         yield

@@ -75,7 +75,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_shared_rules_select_every_lint_gate(self) -> None:
         lint = {f"{name} lint" for name in checks.PACKAGES}
-        self.assertEqual(lint | ALWAYS, self.selected("tools/ruff.toml"))
+        self.assertEqual(lint | {"common lint"} | ALWAYS, self.selected("tools/ruff.toml"))
         self.assertEqual(lint | ALWAYS, self.selected("tools/package_check.py"))
 
     def test_a_workflow_selects_its_package(self) -> None:

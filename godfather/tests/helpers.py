@@ -1,7 +1,7 @@
 """Shared test seams: the package on sys.path, a time zone, a fake Slotfather on PATH."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 import contextlib
 import importlib
 import json
@@ -21,7 +21,7 @@ FAKE = ROOT / "tests" / "fake_slotfather.py"
 
 
 @contextlib.contextmanager
-def timezone(name: str) -> Iterator[None]:
+def timezone(name: str) -> Generator[None, None, None]:
     before = os.environ.get("TZ")
     os.environ["TZ"] = name
     time.tzset()
@@ -75,7 +75,7 @@ class FakeSlotfather:
                 "XDG_CONFIG_HOME": str(self.root / "config")}
 
     @contextlib.contextmanager
-    def active(self) -> Iterator[FakeSlotfather]:
+    def active(self) -> Generator[FakeSlotfather, None, None]:
         with mock.patch.dict(os.environ, self.environ()):
             os.environ.pop("GODFATHER_FIXTURES", None)
             yield self

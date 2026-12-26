@@ -20,7 +20,7 @@ Only the standard library; Python 3.11 and later, like the tools it checks.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 import io
@@ -29,7 +29,7 @@ import os
 import re
 import subprocess
 import sys
-from typing import Callable, cast
+from typing import cast
 import unittest
 
 # The two codes of docs/cli.md's table these cases can provoke without knowing the tool.

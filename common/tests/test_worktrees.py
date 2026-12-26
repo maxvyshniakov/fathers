@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import ClassVar
 import unittest
 from unittest import mock
 
@@ -460,7 +461,7 @@ class WorktreeTreeHelperTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("git"), "no git here")
 class T3MultiRepoThreadTests(unittest.TestCase):
-    GIT_ENV = {
+    GIT_ENV: ClassVar[dict[str, str]] = {
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "t",
@@ -560,7 +561,7 @@ class T3MultiRepoThreadTests(unittest.TestCase):
         def deny_sib_git(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> os.stat_result:
             if os.fsdecode(path) == str(wt_b / ".git"):
                 raise PermissionError(errno.EACCES, "denied", os.fsdecode(path))
-            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+            return real_lstat(path, *args, **kwargs)
 
         with mock.patch("os.lstat", side_effect=deny_sib_git):
             info_eacces = inspect_t3_multi_repo_thread(wt_a, t3_root=self.t3_root)

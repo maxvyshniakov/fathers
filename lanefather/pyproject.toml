@@ -14,7 +14,7 @@ extend-exclude = ["tests/fixtures"]
 
 [tool.ruff.lint.per-file-ignores]
 # The command tests came over from Straylight's tools/test-lane.py (#648) with their long assertion lines.
-"tests/*" = ["E501", "RUF012", "B905", "PLW0108"]
+"tests/*" = ["E501", "PLW0108"]
 
 [tool.pyright]
 include = ["lanefather", "tests", "install.py", "tools"]

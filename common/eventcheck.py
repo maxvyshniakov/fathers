@@ -33,9 +33,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, cast
 
 SCHEMA_VERSION = 1
 MAX_LINE_BYTES = 16 * 1024  # with its newline
@@ -55,15 +56,15 @@ _SOURCE = re.compile(r"\A[a-z][a-z0-9-]{0,31}\Z")
 _KIND = re.compile(r"\A[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*\Z")
 _CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
 
-Problems = List[str]
+Problems = list[str]
 
 
-def _mapping(value: Any) -> Dict[Any, Any]:
-    return cast(Dict[Any, Any], value)
+def _mapping(value: Any) -> dict[Any, Any]:
+    return cast(dict[Any, Any], value)
 
 
-def _sequence(value: Any) -> List[Any]:
-    return cast(List[Any], value)
+def _sequence(value: Any) -> list[Any]:
+    return cast(list[Any], value)
 
 
 def _is_int(value: Any) -> bool:
@@ -98,7 +99,7 @@ def _depth(value: Any) -> int:
 
 
 def _finite(path: str, value: Any, problems: Problems) -> None:
-    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+    if isinstance(value, float) and not math.isfinite(value):
         problems.append(f"{path}: must be a finite number")
     elif isinstance(value, dict):
         for key, item in _mapping(value).items():
@@ -203,8 +204,8 @@ def validate(found: Any, strict: bool = False) -> Problems:
     return problems
 
 
-def _no_duplicates(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-    seen: Dict[str, Any] = {}
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    seen: dict[str, Any] = {}
     for key, value in pairs:
         if key in seen:
             raise ValueError(f"duplicate key {key!r}")
@@ -216,7 +217,7 @@ def _no_constants(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
-def validate_line(line: Union[bytes, str], strict: bool = False) -> Problems:
+def validate_line(line: bytes | str, strict: bool = False) -> Problems:
     """The problems with one log line, its newline optional: size, UTF-8, JSON, then validate()."""
     data = line.encode("utf-8", "surrogatepass") if isinstance(line, str) else line
     body = data[:-1] if data.endswith(b"\n") else data
@@ -242,7 +243,7 @@ def validate_file(path: str, strict: bool = False) -> Problems:
     if not data:
         return problems
     lines = data.split(b"\n")
-    last: Optional[bytes] = lines.pop()  # b"" when the file ends with a newline
+    last: bytes | None = lines.pop()  # b"" when the file ends with a newline
     for number, line in enumerate(lines, 1):
         problems.extend(f"{number}: {problem}" for problem in validate_line(line, strict=strict))
     if last:
@@ -252,7 +253,7 @@ def validate_file(path: str, strict: bool = False) -> Problems:
     return problems
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     strict = False
     if args and args[0] == "--strict":

@@ -7,6 +7,7 @@ on:
     paths:
       - 'common/**'
       - 'install.py'
+      - 'tools/ruff.toml'
       - 'tools/checks.py'
       - 'tools/verify.py'
       - 'slotfather/src/**'
@@ -22,6 +23,7 @@ on:
     paths:
       - 'common/**'
       - 'install.py'
+      - 'tools/ruff.toml'
       - 'tools/checks.py'
       - 'tools/verify.py'
       - 'slotfather/src/**'

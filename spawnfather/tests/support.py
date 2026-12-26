@@ -73,7 +73,7 @@ def as_entry(data: Mapping[str, Any]) -> Entry:
 class _FakeCwds(dict[int, str]):
     """In-memory stand-in for `lsof -d cwd`: maps recorded PIDs to their cwd and any other PID to `/`."""
 
-    def get(self, key: int, default: Any = "/") -> Any:  # type: ignore[override]
+    def get(self, key: int, default: Any = "/") -> Any:
         return super().get(key, "/" if default is None else default)
 
 

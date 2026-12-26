@@ -20,7 +20,7 @@ Slotfather's newest release unread.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 import contextlib
 import datetime as dt
 import importlib.util
@@ -333,7 +333,8 @@ def write_procs() -> None:
                 "agent": "a71c", "lane": lane, "owner_alive": alive, "age": age, "ttl": 7200, "ttl_left": ttl_left,
                 "keep": "owner", "pid": pid, "pgid": pgid or pid, "processes": None if resource else 3,
                 "label": label, "mode": "resource" if resource else "detached", "cwd": cwd,
-                "argv": argv if argv is not None else (None if resource else ["bun", "run", label.split()[0]]),
+                "argv": (argv if argv is not None
+                         else (None if resource else ["bun", "run", label.split(maxsplit=1)[0]])),
                 "log": f"/fixture/spawnfather/logs/{ident}.log", "end": None, "exit": None, "resource": resource}
 
     status: dict[str, Any] = {"v": 2, "host": "mbp", "time": "2026-11-04T09:59:39Z", "entries": [
@@ -384,7 +385,7 @@ def fake_state(state: dict[str, Any]) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def environment(theme: str | None, scene: Path = SCENE) -> Iterator[None]:
+def environment(theme: str | None, scene: Path = SCENE) -> Generator[None, None, None]:
     keep = {key: value for key, value in os.environ.items()
             if not key.startswith(("SLOTFATHER_", "GODFATHER_", "COLORFGBG", "NO_COLOR"))}
     keep.update(GODFATHER_FIXTURES=str(scene), TZ="Etc/GMT-2", HOME="/nonexistent")

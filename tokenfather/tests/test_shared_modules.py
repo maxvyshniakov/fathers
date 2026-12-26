@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
-import eventcheck  # pyright: ignore[reportMissingImports]
+import eventcheck
 
 from fathers_common import atomic as common_atomic
 from fathers_common import events as common_events
@@ -40,7 +40,7 @@ class EventTests(Case):
         self.assertRegex(found["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
         self.assertTrue(events.append(found, self.log))
         self.assertEqual(0o600, self.log.stat().st_mode & 0o777)
-        problems: list[str] = eventcheck.validate_file(str(self.log), strict=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        problems: list[str] = eventcheck.validate_file(str(self.log), strict=True)
         self.assertEqual([], problems)
 
     def test_the_shared_writer_does_the_appending_capping_and_rotating(self) -> None:

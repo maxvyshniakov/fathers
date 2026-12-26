@@ -6,7 +6,7 @@ with byte-for-byte verification, atomic `current` symlink switching, and multi-c
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 import contextlib
 from contextlib import contextmanager
 import errno
@@ -116,7 +116,7 @@ def _ensure_hooks_path_once(source_dir: Path, *, tool: str, err: TextIO | None =
 
 
 @contextmanager
-def install_lock(path: Path, wait: float = 15.0, *, label: str = "install") -> Iterator[None]:
+def install_lock(path: Path, wait: float = 15.0, *, label: str = "install") -> Generator[None, None, None]:
     """Acquire an exclusive flock at `path`, retrying for up to `wait` seconds before raising `InstallError`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
@@ -416,7 +416,9 @@ def smoke_check_release(
                 try:
                     parsed: object = json.loads(result.stdout)
                 except ValueError as error:
-                    raise InstallError(f"smoke check failed for {release.name} ({label}): invalid JSON: {error}") from None
+                    raise InstallError(
+                        f"smoke check failed for {release.name} ({label}): invalid JSON: {error}"
+                    ) from None
                 if not isinstance(parsed, dict):
                     raise InstallError(f"smoke check failed for {release.name} ({label}): expected a JSON object")
 
@@ -563,7 +565,7 @@ def swap_commands(
             with contextlib.suppress(OSError):
                 _restore_command(prev_path, prev_snap)
 
-    for (link_path, target, relative_to), (_, snap) in zip(symlinks, symlink_snapshots):
+    for (link_path, target, relative_to), (_, snap) in zip(symlinks, symlink_snapshots, strict=True):
         try:
             switch_symlink(link_path, target, relative_to=relative_to)
             changed.append((link_path, snap))
@@ -574,7 +576,7 @@ def swap_commands(
             _rollback(link_path, snap)
             raise
 
-    for (name, write_fn), (target, snap) in zip(writers, writer_snapshots):
+    for (name, write_fn), (target, snap) in zip(writers, writer_snapshots, strict=True):
         try:
             write_fn(target)
             changed.append((target, snap))

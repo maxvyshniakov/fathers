@@ -14,7 +14,7 @@ import sys as _path_sys
 
 _path_sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "src"))
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 import contextlib
 import io
 import json
@@ -100,7 +100,7 @@ class Queue:
         return dict(self.table)
 
     @contextlib.contextmanager
-    def running(self) -> Iterator[None]:
+    def running(self) -> Generator[None, None, None]:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SLOTFATHER", "STRAYLIGHT_SLOT"))}
         env.update(SLOTFATHER_DIR=str(self.directory), SLOTFATHER_LEGACY_DIRS="", SLOTFATHER_OVERTAKE_WINDOW="0",
                    SLOTFATHER_CORES="12", SLOTFATHER_MEMORY_FILE=str(self.memory), SLOTFATHER_GIT_FACTS="0",

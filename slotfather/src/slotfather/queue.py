@@ -4,7 +4,7 @@ process runs under, and the estimator a look hands the scheduler. `leases` (the 
 and the sweep read the queue through it, so that `query` does not import `leases`."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 import contextlib
 import math
 import os
@@ -86,7 +86,7 @@ def reap(directory: Path, table: Table) -> list[tuple[Path, dict[str, Any]]]:
 
 @contextlib.contextmanager
 def looking(directory: Path, processes: Callable[[], Table] | None = None, log: bool = False
-            ) -> Iterator[tuple[Table, list[tuple[Path, dict[str, Any]]]]]:
+            ) -> Generator[tuple[Table, list[tuple[Path, dict[str, Any]]]], None, None]:
     """Read the process table and reap the queue under one lock, held through the caller's transaction."""
     with _state.locked(directory):
         table = processes() if processes is not None else process_table(directory, log=log)
@@ -250,7 +250,7 @@ def live_host(
     directory: Path | None = None,
     averages: tuple[float, float, float] | None = None,
     cores: int | None = None,
-    unleased_cpu: float | None | Callable[[], float | None] = None,
+    unleased_cpu: float | Callable[[], float | None] | None = None,
 ) -> _schedule.Host:
     """Host resource readers wired lazily to platform/config, with optional pre-sampled overrides."""
     memory_reader = (

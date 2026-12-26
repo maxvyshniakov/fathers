@@ -9,7 +9,7 @@ only.
 - One test file, from the package's directory: `python3 -m unittest tests/test_<area>.py` (Godfather:
   `python3 -m unittest discover -s tests -t tests -p 'test_<area>.py'`).
 - One package's lint gate, from its directory: `python3 tools/check.py` (about 10 s). After a small edit run
-  `uvx ruff@0.14.3 check <file>` there first (under 1 s, with the package's rules): an unused import or a long line
+  `uvx ruff@0.17.8 check <file>` there first (under 1 s, with the package's rules): an unused import or a long line
   fails in a second, not 10 s into `python3 tools/checks.py run "<package> lint"`.
 - The root tools: `python3 tools/checks.py run tools`. Any check by name: `python3 tools/checks.py run "<name>"`.
 - `common/`'s tests (the CLI convention's helper and the root entry points), from the root:
@@ -83,11 +83,10 @@ only.
 
 ## Pins
 
-- Ruff 0.14.3 and Pyright 1.1.407 in each package's and `common/`'s `requirements-dev.txt`: every package's
+- Ruff 0.17.8 and Pyright 1.1.414 in each package's and `common/`'s `requirements-dev.txt`: every package's
   type-baseline budget is now retired (removed in Slotfather in fathers#264; empty or absent elsewhere). Move all six
   pins together.
 - Hypothesis 6.179.0 in the `requirements-dev.txt` of each package with property tests: move those together.
-- uv 0.13.5 in the Lanefather and Spawnfather workflows, which run the pinned tools through uv.
 
 ## Review
 

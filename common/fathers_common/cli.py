@@ -8,7 +8,6 @@ import difflib
 import sys
 from typing import Any, NoReturn, TypeVar, cast, overload
 
-
 _Namespace = TypeVar("_Namespace")
 
 SUGGEST_CUTOFF = 0.8
@@ -47,16 +46,16 @@ class UsageParser(argparse.ArgumentParser):
         self._unknown_options: list[str] = []
 
     @overload
-    def parse_known_args(self, args: Sequence[str] | None = None,
+    def parse_known_args(self, args: Iterable[str] | None = None,
                          namespace: None = None) -> tuple[argparse.Namespace, list[str]]: ...
 
     @overload
-    def parse_known_args(self, args: Sequence[str] | None, namespace: _Namespace) -> tuple[_Namespace, list[str]]: ...
+    def parse_known_args(self, args: Iterable[str] | None, namespace: _Namespace) -> tuple[_Namespace, list[str]]: ...
 
     @overload
     def parse_known_args(self, *, namespace: _Namespace) -> tuple[_Namespace, list[str]]: ...
 
-    def parse_known_args(self, args: Sequence[str] | None = None,
+    def parse_known_args(self, args: Iterable[str] | None = None,
                          namespace: Any = None) -> tuple[Any, list[str]]:
         self._unknown_options.clear()
         self._arguments = list(sys.argv[1:] if args is None else args)

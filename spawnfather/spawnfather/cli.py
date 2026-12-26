@@ -485,8 +485,8 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
     chosen = [bool(args.id), bool(args.owner), bool(args.lane), args.pid is not None, bool(args.worktree)]
     if sum(chosen) != 1:
         raise Usage("reap takes one of --id, --owner, --lane, --pid or --worktree")
-    identity = args.started is not None or args.cmd is not None or args.tree
-    if identity:
+    identity_args: tuple[float, str] | None = None
+    if args.started is not None or args.cmd is not None or args.tree:
         if args.pid is None or args.started is None or args.cmd is None:
             raise Usage("--started, --cmd and --tree go with --pid, and --started and --cmd with each other")
         if not math.isfinite(args.started):
@@ -495,6 +495,7 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
             raise Usage("--started takes no --force, --expired or --lifecycle")
         if not (args.reason or "").strip():
             raise Usage("--started needs a --reason")
+        identity_args = (args.started, args.cmd)
     args.reason = args.reason or "reap"
     if args.agent and not args.owner:
         raise Usage("--agent goes with --owner SESSION")
@@ -537,8 +538,9 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
         table = _procs.read_or_none()
         if table is None:
             raise Refused("the process table cannot be read")
-        if identity:
-            return report(_reap.reap_identity(store, args.pid, args.started, args.cmd, table, args.reason,
+        if identity_args is not None:
+            started, cmd = identity_args
+            return report(_reap.reap_identity(store, args.pid, started, cmd, table, args.reason,
                                               tree=args.tree, grace=args.grace, dry_run=args.dry_run, via=args.via),
                           args)
         if args.force:
@@ -546,7 +548,7 @@ def reap_command(store: Store, args: argparse.Namespace) -> int:
                                              args.via), args)
     selected, results = _reap.select(store, args.id, args.owner, args.agent, args.lane, table, args.pid,
                                      lifecycle=lifecycle)
-    if table is not None and not selected and not results:
+    if table is not None and args.pid is not None and not selected and not results:
         return report(_reap.reap_unowned(store, args.pid, table, False, args.reason, args.grace, args.dry_run,
                                          args.via), args)
     if args.expired:

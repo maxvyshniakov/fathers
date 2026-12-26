@@ -1,7 +1,7 @@
 """Queue locking, atomic entry and sequence writes, bounded journals, and persisted state schema contracts."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 import contextlib
 import fcntl
 import json
@@ -122,7 +122,7 @@ def session_uses(path: Path) -> dict[str, Any] | None:
 
 
 @contextlib.contextmanager
-def editing(path: Path) -> Iterator[dict[str, Any] | None]:
+def editing(path: Path) -> Generator[dict[str, Any] | None, None, None]:
     """Read the current entry while holding the queue lock for its transaction."""
     with locked(path.parent.parent):
         yield read_entry(path)

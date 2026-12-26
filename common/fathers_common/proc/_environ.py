@@ -4,9 +4,9 @@ Imports only os, subprocess, sys and typing, matching fathers_common.proc's fast
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import os
 import sys
-from typing import Mapping, Sequence
 
 from ._ps import ProcTableError, Runner, environment, package_run
 

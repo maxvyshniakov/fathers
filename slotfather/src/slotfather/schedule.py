@@ -783,10 +783,10 @@ class Host:
     def __init__(
         self,
         memory: MemoryState | Callable[[], MemoryState] = ("normal", None),
-        ram_mb: float | None | Callable[[], float | None] = None,
-        averages: LoadAverages | None | Callable[[], LoadAverages | None] = None,
+        ram_mb: float | Callable[[], float | None] | None = None,
+        averages: LoadAverages | Callable[[], LoadAverages | None] | None = None,
         cores: int | Callable[[], int] = 0,
-        unleased_cpu: float | None | Callable[[], float | None] = None,
+        unleased_cpu: float | Callable[[], float | None] | None = None,
     ) -> None:
         self._memory_src = memory
         self._ram_mb_src = ram_mb
@@ -794,10 +794,10 @@ class Host:
         self._cores_src = cores
         self._unleased_cpu_src = unleased_cpu
         self._memory: MemoryState | _Unset = _UNSET
-        self._ram_mb: float | None | _Unset = _UNSET
-        self._averages: LoadAverages | None | _Unset = _UNSET
+        self._ram_mb: float | _Unset | None = _UNSET
+        self._averages: LoadAverages | _Unset | None = _UNSET
         self._cores: int | _Unset = _UNSET
-        self._unleased_cpu: float | None | _Unset = _UNSET
+        self._unleased_cpu: float | _Unset | None = _UNSET
 
     @property
     def memory_sampled(self) -> bool:
@@ -960,7 +960,7 @@ def _group_cap_wait(entry: Entry, active_groups: dict[str, int], group_caps: dic
 
 def _load_wait(averages: tuple[float, float, float] | None, cores: int, slots: int, held: int,
                settings: dict[str, Any],
-               unleased_cpu: float | None | Callable[[], float | None] = None) -> str | None:
+               unleased_cpu: float | Callable[[], float | None] | None = None) -> str | None:
     """Why sustained CPU load holds back grants beside running leases (fathers#184), or None. With `load_gate` G
     (an order setting; 0 disables) and `held` slots of `slots` held on `cores` cores, under load `averages` (1, 5
     and 15 minutes; None: unknown, no gate): the load is min(load1, load5), so a short burst does not count; the
@@ -1073,8 +1073,8 @@ class Pressure:
     def __init__(self, settings: dict[str, Any], host: Host, held: list[Entry], used: int, slots: int) -> None:
         self._settings, self._host, self._used, self._slots = settings, host, used, slots
         self._pressed = any(e.get(_entry.PRESSED) for e in held)
-        self._load: str | None | _Unset = _UNSET
-        self._interactive_load: str | None | _Unset = _UNSET
+        self._load: str | _Unset | None = _UNSET
+        self._interactive_load: str | _Unset | None = _UNSET
 
     def admit(self, entry: Entry, take: int, used: int, started: bool) -> tuple[int, GateBlock | None]:
         """The slots of `take` that `entry` starts on beside `used` slots, and why it waits instead, or None. `started`:

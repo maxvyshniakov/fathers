@@ -12,7 +12,7 @@ detached commands and an append-only event log, all under one directory.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 import contextlib
 import fcntl
 import json
@@ -84,7 +84,7 @@ class Store:
         self.logs_dir = self.root / "logs"
 
     @contextlib.contextmanager
-    def lock(self, name: str = "lock", blocking: bool = True) -> Iterator[bool]:
+    def lock(self, name: str = "lock", blocking: bool = True) -> Generator[bool, None, None]:
         """An exclusive flock; yields False when not blocking and someone else holds it."""
         self.root.mkdir(parents=True, exist_ok=True)
         with open(self.root / name, "a") as handle:

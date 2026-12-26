@@ -130,7 +130,8 @@ CHECKS = [
         Check(f"{name} lint", 0.7, inputs=_package_inputs(name, "lint")),
         Check(f"{name} tests", 0.3, 30 if name == "lanefather" else 15, inputs=_package_inputs(name, "tests")),
     )),
-    Check("common lint", 0.4, inputs=("common/", "install.py", ".github/workflows/common.yml", *RUNNER_INPUTS)),
+    Check("common lint", 0.4, inputs=("common/", "install.py", ".github/workflows/common.yml", "tools/ruff.toml",
+                                      *RUNNER_INPUTS)),
     Check("common tests", 0.2, inputs=(
         "common/", "install.py", ".github/workflows/common.yml", *RUNNER_INPUTS,
         "slotfather/src/", "spawnfather/spawnfather/", *COMMON_PACKAGE_INPUTS,
@@ -320,7 +321,8 @@ def commands(name: str) -> tuple[Path, list[list[str]]]:
     if owner in PACKAGES and kind == "tests":
         return ROOT / owner, [[sys.executable, "-m", "unittest", "discover", *TESTS[owner]]]
     if name == "common lint":
-        return ROOT, [lint_tools("ruff", "check", "common", "install.py"), lint_tools("pyright", "-p", "common")]
+        return ROOT, [lint_tools("ruff", "check", "--config", "tools/ruff.toml", "common", "install.py"),
+                      lint_tools("pyright", "-p", "common")]
     if name == "common tests":  # the CLI convention's helper (docs/cli.md)
         return ROOT, [[sys.executable, "-m", "unittest", "discover", *COMMON_TESTS]]
     if name == "test hygiene":

@@ -12,7 +12,7 @@ from typing import Any
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
-import eventcheck  # pyright: ignore[reportMissingImports]
+import eventcheck
 
 from tokenfather.attribution import LaneIndex, load_lanes
 from tokenfather.pricing import load_pricing
@@ -106,7 +106,7 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertEqual({"claude-code": 1, "codex": 1, "antigravity": 1}, first.by_provider)
 
         # Shared fathers event log validates in strict mode.
-        problems: list[str] = eventcheck.validate_file(str(self.events), strict=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        problems: list[str] = eventcheck.validate_file(str(self.events), strict=True)
         self.assertEqual([], problems)
 
         # Second collect with no new lines reads nothing.

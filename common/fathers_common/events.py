@@ -43,11 +43,11 @@ def host_name() -> str:
 def timestamp(moment: datetime.datetime | float | int | None = None) -> str:
     """RFC 3339 UTC timestamp with milliseconds (`YYYY-MM-DDTHH:MM:SS.mmmZ`)."""
     if moment is None:
-        utc = datetime.datetime.now(datetime.timezone.utc)
+        utc = datetime.datetime.now(datetime.UTC)
     elif isinstance(moment, (int, float)):
-        utc = datetime.datetime.fromtimestamp(moment, datetime.timezone.utc)
+        utc = datetime.datetime.fromtimestamp(moment, datetime.UTC)
     else:
-        utc = moment.astimezone(datetime.timezone.utc)
+        utc = moment.astimezone(datetime.UTC)
     return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
 
 

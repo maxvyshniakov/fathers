@@ -1,7 +1,7 @@
 """Slotfather query responsibilities."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 import contextlib
 import math
 from pathlib import Path
@@ -121,7 +121,7 @@ def look(directory: Path | None = None, processes: Callable[[], Table] | None = 
 
 @contextlib.contextmanager
 def looking(directory: Path | None = None, processes: Callable[[], Table] | None = None,
-            log: bool = False) -> Iterator[Look]:
+            log: bool = False) -> Generator[Look, None, None]:
     """Look at the queue under its lock and keep it through the caller's read or transaction. A capacity saved
     meanwhile counts for the next look. The process table is also read under the lock; status --pid can supply
     a native one. A look changing the queue sets `log` so failed process reads appear in its event log."""

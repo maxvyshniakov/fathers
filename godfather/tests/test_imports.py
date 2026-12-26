@@ -27,7 +27,7 @@ def module_of(path: Path) -> str:
 
 
 def layer_of(module: str) -> str:
-    head = module.split(".")[0]
+    head = module.split(".", 1)[0]
     return next(layer for layer, names in LAYERS.items() if head in names)
 
 

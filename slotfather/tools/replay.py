@@ -416,11 +416,11 @@ class Replay:
         environment: dict[str, str | None] = {k: os.environ.get(k) for k in env_overrides}
         os.environ.update(env_overrides)
         askers = sf_config.ASKERS
-        sf_config.ASKERS = tuple(cast(tuple[str, ...], self.policy.get("askers", sf_config.ASKERS)))  # type: ignore[assignment]
+        sf_config.ASKERS = tuple(cast(tuple[str, ...], self.policy.get("askers", sf_config.ASKERS)))
         try:
             return self._simulate()
         finally:
-            sf_config.ASKERS = askers  # type: ignore[assignment]
+            sf_config.ASKERS = askers
             for key, value in environment.items():
                 if value is None:
                     os.environ.pop(key, None)

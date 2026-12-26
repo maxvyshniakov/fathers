@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
-from enum import Enum
+from enum import StrEnum
 import os
 import signal
 import time
@@ -47,7 +47,7 @@ ROUNDS = 3  # reads of the entry's members: a process forked during the grace pe
 STOPPED = ("stopped", "killed", "gone")
 
 
-class Lifecycle(str, Enum):
+class Lifecycle(StrEnum):
     """The hook event that scopes a detached reap. Its reason string is for reporting."""
 
     SUBAGENT_STOP = "SubagentStop"

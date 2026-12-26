@@ -80,17 +80,17 @@ def load_scene(advance: bool = False, elapsed: Callable[[], float] | None = None
 
     class Clock(dt.datetime):
         @classmethod
-        def now(cls, tz: Any = None) -> Any:  # type: ignore[override]
+        def now(cls, tz: Any = None) -> Any:
             moment = current()
             return moment.astimezone(tz) if tz else moment.astimezone().replace(tzinfo=None)
 
     class Date(dt.date):
         @classmethod
-        def today(cls) -> Any:  # type: ignore[override]
+        def today(cls) -> Any:
             return current().astimezone().date()
 
     clock = types.SimpleNamespace(datetime=Clock, date=Date, timedelta=dt.timedelta, timezone=dt.timezone, UTC=dt.UTC)
-    app.datetime = clock  # type: ignore[assignment]  # the live loop's clock, which its Tick carries to the state
+    app.datetime = clock  # the live loop's clock, which its Tick carries to the state
     model["history"] = machine.held_history(model["events"], model["used"], origin, 2 * model["history_window"])
     if not recorded:  # EVENTS reads the log (fathers#84)
         model["events"], model["sources"] = scene_events(model), [("slotfather", "slot")]
@@ -135,9 +135,9 @@ def load_scene(advance: bool = False, elapsed: Callable[[], float] | None = None
     def frozen_details(_item: dict[str, Any], *_: Any, **__: Any) -> None:
         pass  # frozen lane summaries; never query a live lanefather
 
-    details.enrich_details = frozen_details  # type: ignore[assignment]
+    details.enrich_details = frozen_details
     holders = [holder["pid"] for holder in model["holders"]]
-    sources.process_cwd = lambda pid: "~/straylight" if pid in holders else None  # type: ignore[assignment]
+    sources.process_cwd = lambda pid: "~/straylight" if pid in holders else None
     app.Scene = Scene  # type: ignore[attr-defined]
     app.scene_clock = current  # type: ignore[attr-defined]
     scene_news(app)
@@ -182,8 +182,8 @@ def scene_news(app: Any) -> tuple[Any, dict[str, str]]:
         pass  # the demo never writes the real read state
 
     app.load_news = load_news
-    news.load_read = lambda: dict(read)  # type: ignore[assignment]
-    news.save_read = save_read  # type: ignore[assignment]
+    news.load_read = lambda: dict(read)
+    news.save_read = save_read
     app.scene_news = (found, read)
     return found, read
 

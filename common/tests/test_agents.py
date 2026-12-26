@@ -5,7 +5,7 @@ Run from the repository root: python3 -m unittest discover -s common/tests
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 import contextlib
 import importlib
 import os
@@ -91,7 +91,7 @@ FIXTURE: tuple[Row, ...] = (
 
 
 @contextlib.contextmanager
-def zone(name: str) -> Iterator[None]:
+def zone(name: str) -> Generator[None, None, None]:
     """Run with TZ=`name`, restoring the caller's zone after."""
     before = os.environ.get("TZ")
     os.environ["TZ"] = name

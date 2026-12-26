@@ -6,7 +6,7 @@ Run from the repository root: python3 -m unittest discover -s common/tests
 from __future__ import annotations
 
 import calendar
-from collections.abc import Iterator
+from collections.abc import Generator
 import contextlib
 import os
 from pathlib import Path
@@ -20,8 +20,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from fathers_common import proc  # noqa: E402
-from fathers_common.proc import _lstart  # noqa: E402  # pyright: ignore[reportPrivateUsage]
+from fathers_common import proc
+from fathers_common.proc import _lstart  # pyright: ignore[reportPrivateUsage]
 
 NEW_YORK = "EST5EDT,M3.2.0,M11.1.0"  # POSIX rules: no tz database needed; clocks go back 2026-11-01 02:00
 BERLIN = "CET-1CEST,M3.5.0,M10.5.0/3"
@@ -42,7 +42,7 @@ TABLE = proc.TABLE
 
 
 @contextlib.contextmanager
-def zone(name: str) -> Iterator[None]:
+def zone(name: str) -> Generator[None, None, None]:
     """Run with TZ=`name`, restoring the caller's zone after."""
     before = os.environ.get("TZ")
     os.environ["TZ"] = name

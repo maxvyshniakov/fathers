@@ -1,9 +1,10 @@
 """One process, and every process at one moment: trees, groups and ages (fathers#171)."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 import time
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 from ._lstart import Clock, norm
 from ._lstart import parse as parse_lstart

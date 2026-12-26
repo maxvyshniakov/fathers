@@ -498,14 +498,16 @@ class InstallerTests(unittest.TestCase):
             "import external_leak_mod\ndef main():\n    print(external_leak_mod.VALUE)\n    return 0\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"PYTHONPATH": str(leak_dir)}, clear=False):
-            with self.assertRaisesRegex(installer.InstallError, "smoke check failed"):
-                installer.smoke_check_release(
-                    broken_rel,
-                    sys.executable,
-                    ((["--version"], False),),
-                    entry_module="demo.cli",
-                )
+        with (
+            mock.patch.dict(os.environ, {"PYTHONPATH": str(leak_dir)}, clear=False),
+            self.assertRaisesRegex(installer.InstallError, "smoke check failed"),
+        ):
+            installer.smoke_check_release(
+                broken_rel,
+                sys.executable,
+                ((["--version"], False),),
+                entry_module="demo.cli",
+            )
         shutil.rmtree(broken_rel)
 
         # Pre-existing release stays intact if a subsequent smoke_check fails.

@@ -73,7 +73,8 @@ class ToolTests(Fixtures):
         self.assertEqual(news.Installed("lanefather", None, "absent"), news.tool("lanefather")[0])
         self.reply("lanefather", {})
         self.assertEqual("failed", news.tool("lanefather")[0].state)
-        for bad in (dict(v=2), dict(tool="slotfather"), dict(entries={})):
+        bad_overrides: tuple[dict[str, Any], ...] = (dict(v=2), dict(tool="slotfather"), dict(entries={}))
+        for bad in bad_overrides:
             with self.subTest(bad=bad):
                 self.assertIsNone(news.from_reply("spawnfather", changelog("spawnfather", "0.1.0", [], **bad)["json"]))
         self.assertIsNotNone(news.from_reply("spawnfather", {"tool": "spawnfather", "version": "0.1.0", "entries": []}),

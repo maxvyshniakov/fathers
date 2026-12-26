@@ -1,10 +1,10 @@
 """Running `ps` and reading its rows by column (fathers#171, fail-closed per fathers#121)."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import os
 import subprocess
 import sys
-from typing import Callable, Mapping, Sequence
 
 from ._lstart import Clock
 from ._lstart import parse as parse_lstart

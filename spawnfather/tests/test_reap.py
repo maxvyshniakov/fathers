@@ -897,7 +897,7 @@ class BeginReapSkipReasonTests(Case):
                           str | None, str]] = [
             ("already exited", lambda s, i: s.update(i, lambda e: e.update(state="exited", exit=0)),
              None, None, None, "reap"),
-            ("already gone", lambda s, i: entry_module.gone(s, i),
+            ("already gone", entry_module.gone,
              None, None, None, "reap"),
             ("another reaper has it", lambda s, i: s.update(i, lambda e: e.update(
                 state="reaping", reaping={"reason": "other", "at": 1.0, "by": 4242, "by_start": A})),

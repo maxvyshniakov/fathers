@@ -59,7 +59,7 @@ class EventLogTests(Case):
         from spawnfather import hook
         from spawnfather.state import Store
         original = Store.entries
-        Store.entries = lambda self: (_ for _ in ()).throw(RuntimeError("broken store"))  # type: ignore
+        Store.entries = lambda self: (_ for _ in ()).throw(RuntimeError("broken store"))
         try:
             import io
             import sys
@@ -70,7 +70,7 @@ class EventLogTests(Case):
             finally:
                 sys.stdin = stdin
         finally:
-            Store.entries = original  # type: ignore
+            Store.entries = original
         (event,) = self.lines()
         self.assertEqual(("hook.failed", "error"), (event["kind"], event["level"]))
         self.assertEqual([], eventcheck.validate(event, strict=True))

@@ -14,12 +14,12 @@ Imports only os, subprocess, sys and time, so a command's fast path can load it.
 """
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from ._cwd import Cwd, Cwds, pid_working_dirs, proc_start_epoch, working_dirs
 from ._environ import environments
-from ._lstart import Clock, epochs, names, norm, render
 from ._lstart import FORMAT as LSTART
+from ._lstart import Clock, epochs, names, norm, render
 from ._lstart import parse as parse_lstart
 from ._ps import ProcTableError, columns, environment, fields, parse, rows, run, table_rows
 from ._table import EPOCH_SLACK, Proc, Table, command_matches, same_process
