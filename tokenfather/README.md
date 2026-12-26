@@ -43,7 +43,7 @@ tokenfather --version
   records to Lanefather lanes, and appends a `usage.collected` event when new requests are recorded. `--rebuild` resets
   cursors and rewrites daily rollups atomically while preserving rows whose source transcripts were deleted.
 - `status`: prints a read-only snapshot (`v: 1`) of today's UTC usage and lane totals from existing daily rollups
-  without scanning transcripts or writing state. Polled by Godfather (`status --json`).
+  (through their per-day sums) without scanning transcripts or writing state. Polled by Godfather (`status --json`).
 - `report`: collects new transcripts (unless `--no-collect` is passed) and summarizes usage by provider, model/effort,
   agent role, day, ISO week, lane, causal cache misses, turn patterns, and attribution/pricing health. `--since` and
   `--until` accept ISO-8601 dates or timestamps; `--project` filters by substring match on project or lane project;
@@ -69,6 +69,8 @@ Under `~/.local/state/tokenfather/` (or `TOKENFATHER_STATE` / `--state-dir`):
 - `cursors.json`: `v: 1` per-transcript read state (`inode`, `size`, byte `offset`, `provider`, and adapter state).
 - `daily/YYYY-MM-DD.jsonl`: `v: 1` normalized `RequestRecord` rows per UTC day, deduplicated by
   `(provider, request_id)`.
+- `sums/YYYY-MM-DD.json`: `v: 1` token sums of one day file, written by `collect` for `status`. Safe to delete: `status`
+  reads the day file while its sums are missing or out of date, and the next `collect` writes them again.
 - `collect.lock`: advisory `flock` serializing concurrent `collect` runs.
 
 Event log (default `~/.local/state/tokenfather/events.jsonl`, overridden only by `TOKENFATHER_EVENTS` — independent of

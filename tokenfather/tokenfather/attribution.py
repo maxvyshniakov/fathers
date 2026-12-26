@@ -418,6 +418,7 @@ class LaneIndex:
         self.by_worktree: list[tuple[str, LaneMeta]] = []
         self.known_projects: set[str] = {lane.project for lane in lanes if lane.project}
         self._realpath_cache: dict[str, str] = {}
+        self._lane_path_cache: dict[tuple[str, str], tuple[LaneMeta | None, bool]] = {}
         self._git_info_cache: dict[str, tuple[str, str] | None] = {}
         self._fallback_lanes: dict[tuple[str, str], LaneMeta] = {}
         known_roots_map: dict[str, str] = {}
@@ -711,6 +712,14 @@ class LaneIndex:
 
     def _match_lane_path(self, raw_path: str, resolved: str) -> tuple[LaneMeta | None, bool]:
         """Return `(lane, is_review_checkout)` for a path inside a lane's worktree or recorded review checkout."""
+        # Many sessions share a path, and one search walks every worktree of every lane.
+        key = (raw_path, resolved)
+        found = self._lane_path_cache.get(key)
+        if found is None:
+            found = self._lane_path_cache[key] = self._find_lane_path(raw_path, resolved)
+        return found
+
+    def _find_lane_path(self, raw_path: str, resolved: str) -> tuple[LaneMeta | None, bool]:
         for wt, lane in self.by_worktree:
             if (
                 resolved == wt
@@ -904,6 +913,15 @@ class LaneIndex:
                 worktree="",
                 agents=(),
             )
+
+    def rebind(self, record: RequestRecord) -> str:
+        """Attribute a stored record that has no lane or only the coordinator, now that more lanes may be known.
+        Returns the inferred task role."""
+        lane, inferred_role = self.match_with_role(record)
+        if lane is not None and (not record.lane_id or lane.lane_id != COORDINATOR_LANE_ID):
+            record.lane_id = lane.lane_id
+            record.lane_project = lane.project
+        return inferred_role
 
     def match(self, record: RequestRecord) -> LaneMeta | None:
         return self.match_with_role(record)[0]

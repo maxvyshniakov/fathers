@@ -14,6 +14,9 @@ in the [fathers glossary](../GLOSSARY.md).
 - **Daily rollup**: the per-UTC-day JSON Lines store (`daily/YYYY-MM-DD.jsonl`) under Tokenfather's state directory.
   Rows are deduplicated by `(provider, request_id)` — keeping the fuller record when `output_tokens` or `tools` grows —
   and written atomically by `collect`.
+- **Day sums**: one day's requests summed by lane, model and agent role (`sums/YYYY-MM-DD.json`), derived from the
+  daily rollup by `collect` so `status` need not read every request. Requests without a lane, or with only
+  `coordinator`, are summed per session and path, so a lane recorded later still claims them.
 - **Cursor**: per-transcript incremental read state in `cursors.json` (`v: 1`), recording `inode`, `size`, byte
   `offset`, `provider`, and any adapter-local parser state. `collect` reads only newly appended complete newline-ended
   lines and resets to byte 0 if a file's inode changes or its size shrinks.

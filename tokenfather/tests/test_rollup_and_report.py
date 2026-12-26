@@ -513,6 +513,7 @@ class RollupAndReportTests(unittest.TestCase):
         self.assertEqual(0, res.returncode, res.stderr)
         self.assertFalse((self.state / "cursors.json").exists())
         self.assertFalse((self.state / "collect.lock").exists())
+        self.assertFalse((self.state / "sums").exists())
         self.assertFalse(self.events.exists())
         self.assertEqual(before_today, today_file.read_text(encoding="utf-8"))
         self.assertEqual(before_old, old_file.read_text(encoding="utf-8"))
@@ -547,8 +548,9 @@ class RollupAndReportTests(unittest.TestCase):
         # Direct pinned-day build_status check (avoids UTC midnight rollover dependency).
         from tokenfather.pricing import load_pricing
         from tokenfather.report import build_status
+        from tokenfather.usage import sum_usage
 
-        pinned = build_status([rec_today, rec_old], load_pricing(), today="2026-11-16")
+        pinned = build_status(sum_usage([rec_today, rec_old]), load_pricing(), today="2026-11-16")
         self.assertEqual("2026-11-16", pinned["today"]["day"])
         self.assertEqual(1, pinned["today"]["requests"])
         self.assertEqual(500, pinned["today"]["input_tokens"])
