@@ -84,11 +84,13 @@ def scratch_roots(uid: int | None = None) -> list[str]:
 
 def t3_roots() -> list[str]:
     """T3 Code's worktrees root as configured and as the kernel names it (a working directory has its links
-    resolved, a command does not); none when it is turned off."""
+    resolved, a command does not); none when it is turned off, relative (it would follow the sweep's own working
+    directory) or the whole disk (every process would be an agent's, and `reap --pid --force` could stop it)."""
     root = _worktrees.t3_root()
-    if root is None:
+    if root is None or not root.is_absolute():
         return []
-    return [r.rstrip("/") + "/" for r in dict.fromkeys((os.path.abspath(root), os.path.realpath(root)))]
+    roots = [os.path.abspath(root).rstrip("/"), os.path.realpath(root).rstrip("/")]
+    return [r + "/" for r in dict.fromkeys(roots)] if all(roots) else []
 
 
 def points_into(path: str, roots: list[str], markers: Sequence[str] = WORKTREES) -> str | None:

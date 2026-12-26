@@ -132,6 +132,25 @@ class T3Worktrees(Leftovers):
             os.environ["T3_WORKTREES_DIR"] = ""
             self.assertEqual([], self.listed(self.sweep()))
 
+    def test_a_relative_root_or_one_that_is_the_whole_disk_lists_none(self) -> None:
+        slash = self.tmp / "slash"
+        slash.symlink_to("/")
+        self.in_t3(cwd=str(self.tmp / "t3-relative" / "project"))
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        for root, cwd in (("/", before), ("//", before), ("/tmp/..", before), (str(slash), before), (".", "/"),
+                          ("t3-relative", str(self.tmp)), ("./t3-relative", str(self.tmp))):
+            with self.subTest(root=root):
+                os.chdir(cwd)
+                os.environ["T3_WORKTREES_DIR"] = root
+                self.assertEqual([], self.listed(self.sweep()))
+
+    def test_a_root_under_the_home_folder_is_expanded(self) -> None:
+        os.environ["T3_WORKTREES_DIR"] = "~/custom-t3"
+        self.in_t3()
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            self.assertEqual([700], self.listed(self.sweep()))
+
     def test_a_live_thread_is_neither_listed_nor_stopped(self) -> None:
         for pid, agent in ((800, "claude"), (810, "codex"), (820, "agy")):
             self.in_t3(pid, pgid=pid, cmd=agent)

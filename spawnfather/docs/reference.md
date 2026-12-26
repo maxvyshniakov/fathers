@@ -404,7 +404,7 @@ below a live agent session (its shells, MCP and language servers at work), and a
 terminal's process or an agent session (a tmux server). A browser or server left behind has been adopted by launchd,
 so it is reported; one item per tree and process group. A process that points only into T3 Code's worktrees
 (`$T3_WORKTREES_DIR`, empty: none; else `$T3_HOME/worktrees` or `~/.t3/worktrees`) is reported by the same rules,
-also leaving out a tree that holds a process of a Slotfather lease, or runs below one, while the leases can be read;
+(a relative root, or one that is `/` or a link to it, counts as none), also leaving out a tree that holds a process of a Slotfather lease, or runs below one, while the leases can be read;
 the sweep never stops it, whatever its session, so its item has no `session` (fathers#325). It also reports booted simulators, running containers and
 `tailscale serve` routes that no live entry owns (not Safari Technology Preview, which is as often a person's own
 browser), once each in `unowned.reported`; a kind whose tool is not installed is skipped, and one that cannot be
