@@ -3,20 +3,69 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 from typing import Any
 
-from fathers_common.worktrees import prune_worktree_admin_for_paths
+from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
 
 from . import config, journal, slots, stamp, state, verify
 from .errors import LaneError
 from .gitops import common_dir, git
 
+_HEX_OID_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_GATE_WORKTREE_RE = re.compile(r"^gate-[0-9a-f]{7,40}-(\d+)$")
 
-def promote_lock_message(store: state.Store) -> str:
-    return f"lane: waiting for another promote's gate worktree (lock {store.directory / '.promote.lock'})"
+
+def _short_oid(sha: str) -> str:
+    if not _HEX_OID_RE.fullmatch(sha):
+        raise LaneError(f"invalid commit sha: {sha!r}")
+    return sha[:10].lower()
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _sweep_stale_gate_worktrees(store: state.Store, common: str) -> None:
+    """Remove leftover `gate-<sha>-<pid>` worktrees whose owning PID is no longer alive."""
+    root = store.release_worktrees_dir
+    if root.is_dir() and not root.is_symlink():
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            match = _GATE_WORKTREE_RE.fullmatch(entry.name)
+            if match is None:
+                continue
+            if not _pid_alive(int(match.group(1))):
+                remove_gate_worktree(common, entry)
+
+    root_resolved = os.path.realpath(root)
+
+    def _is_dead_gate_admin(_admin_name: str, wt_path: str) -> bool:
+        parent = os.path.dirname(wt_path)
+        if os.path.realpath(parent) != root_resolved:
+            return False
+        match = _GATE_WORKTREE_RE.fullmatch(os.path.basename(wt_path))
+        return match is not None and not _pid_alive(int(match.group(1)))
+
+    prune_worktree_admin_entries(common, _is_dead_gate_admin)
 
 
 def stamped_trees(common: str, project: config.Config = config.DEFAULT) -> set[str]:
@@ -50,7 +99,9 @@ def verified_why(store: state.Store, cwd: str, sha: str) -> str:
 
 def gate_worktree(store: state.Store, common: str, sha: str) -> Path:
     """Create or reset a clean detached worktree for `sha` under `<state>/worktrees/gate-<sha>-<pid>`."""
-    wt = store.release_worktrees_dir / f"gate-{sha[:10]}-{os.getpid()}"
+    short = _short_oid(sha)
+    _sweep_stale_gate_worktrees(store, common)
+    wt = store.release_worktrees_dir / f"gate-{short}-{os.getpid()}"
     wt.parent.mkdir(parents=True, exist_ok=True)
     main = Path(common).parent if Path(common).name == ".git" else Path(common)
     if wt.exists():
@@ -64,7 +115,7 @@ def gate_worktree(store: state.Store, common: str, sha: str) -> Path:
         text=True,
     )
     if added.returncode != 0:
-        raise LaneError(f"gate worktree failed for {sha[:10]}: {added.stderr.strip()}")
+        raise LaneError(f"gate worktree failed for {short}: {added.stderr.strip()}")
     return wt
 
 
@@ -114,16 +165,26 @@ def bisect_list(
 
 
 def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
+    short = _short_oid(sha)
     wt = gate_worktree(store, common, sha)
-    label = f"promote-{sha[:10]}"
+    label = f"promote-{short}"
     job_count = jobs or store.project.check_slots or 2
     slots.warn_outer_lease("promote", job_count, prog=store.prog)
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _on_terminate(signum: int, _frame: Any) -> None:
+            raise SystemExit(128 + signum)
+
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                prev_handlers[sig] = signal.signal(sig, _on_terminate)
     try:
         tree_cfg = verify.checkout_config(wt, store.project)
         if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit and not (wt / tree_cfg.verify).is_file():
             tree = git(cwd, "rev-parse", sha + "^{tree}")
             stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
-            print(f"lane: no verifier configured in {sha[:10]}; stamped tree {tree[:10]}")
+            print(f"lane: no verifier configured in {short}; stamped tree {tree[:10]}")
             return
         outcome = verify.run_verify(
             wt,
@@ -131,10 +192,12 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
             phase="gate",
             store=store,
             jobs=job_count,
-            meta={"sha": sha[:10]},
-            banner=f"lane: batch gate on {sha[:10]} in {wt} with {job_count} jobs (log {{log}})",
+            meta={"sha": short},
+            banner=f"lane: batch gate on {short} in {wt} with {job_count} jobs (log {{log}})",
         )
     finally:
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
         remove_gate_worktree(common, wt)
 
     stamped = bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project)
@@ -169,11 +232,12 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
 
 
 def batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
-    lock_name = f"promote-{sha[:10]}"
-    waiting = f"lane: waiting for another promote of {sha[:10]} (lock {store.directory / f'.{lock_name}.lock'})"
+    short = _short_oid(sha)
+    lock_name = f"promote-{short}"
+    waiting = f"lane: waiting for another promote of {short} (lock {store.directory / f'.{lock_name}.lock'})"
     with store.locked(lock_name, waiting):
         if verified(cwd, common, sha, store.project):
-            print(f"lane: {sha[:10]}'s tree was verified while this promote waited; no batch gate needed")
+            print(f"lane: {short}'s tree was verified while this promote waited; no batch gate needed")
             return
         run_batch_gate(store, cwd, common, sha, jobs)
 
@@ -196,11 +260,14 @@ def _has_perf_suite(project: config.Config) -> bool:
 def perf_suite(
     store: state.Store, cwd: str, common: str, sha: str, ship: bool, remote: str = "origin"
 ) -> dict[str, Any] | None:
+    short = _short_oid(sha)
     if not _has_perf_suite(store.project):
-        print(f"lane: {sha[:10]} has no perf suite configured; nothing to measure")
+        print(f"lane: {short} has no perf suite configured; nothing to measure")
         return None
     tree = git(cwd, "rev-parse", sha + "^{tree}")
-    with store.locked("promote", promote_lock_message(store)):
+    lock_name = f"perf-{short}"
+    waiting = f"lane: waiting for another perf run of {short} (lock {store.directory / f'.{lock_name}.lock'})"
+    with store.locked(lock_name, waiting):
         tmp = Path(tempfile.mkdtemp(prefix="lanefather-perf-"))
         main = Path(common).parent if Path(common).name == ".git" else Path(common)
         try:
@@ -209,16 +276,16 @@ def perf_suite(
                 cwd=main, capture_output=True, text=True,
             )
             if added.returncode != 0:
-                raise LaneError(f"perf worktree failed for {sha[:10]}: {added.stderr.strip()}")
+                raise LaneError(f"perf worktree failed for {short}: {added.stderr.strip()}")
             outcome = verify.run_verify(
                 tmp,
-                label=f"perf-{sha[:10]}",
+                label=f"perf-{short}",
                 phase="perf",
                 store=store,
                 jobs=1,
                 suites=["perf"],
-                meta={"sha": sha[:10]},
-                banner=f"lane: perf suite on {sha[:10]} in {tmp} (log {{log}})",
+                meta={"sha": short},
+                banner=f"lane: perf suite on {short} in {tmp} (log {{log}})",
             )
         finally:
             remove_gate_worktree(common, tmp)

@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from support import path_without_slotfather
@@ -62,13 +64,14 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.env["LANEFATHER_SETTINGS"] = str(self.tmp / "settings.json")
         self.env["HOME"] = str(self.tmp)
 
-    def run_cli(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def run_cli(self, *args: str, cwd: Path | None = None, timeout: float = 60) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, "-m", "lanefather", *args],
             cwd=cwd or self.repo,
             env=self.env,
             capture_output=True,
             text=True,
+            timeout=timeout,
         )
 
     def _commit(self, files: dict[str, str], msg: str) -> str:
@@ -645,13 +648,40 @@ class PromoteAndSyncTests(unittest.TestCase):
             'command = ["python3", "-c", "print(1)"]\n'
         )
         sha = self._commit({".lanefather.toml": cfg_text, "app.py": "1\n"}, "parallel promote test")
+        # Plant a dead-PID gate worktree to verify stale gate-* cleanup.
+        stale = self.state / "worktrees" / f"gate-{sha[:10]}-999999"
+        stale.mkdir(parents=True, exist_ok=True)
+        (stale / "leftover.txt").write_text("stale\n", encoding="utf-8")
+
         # Hold the legacy global .promote.lock as another repo's promote would:
         # this promote has a distinct SHA and must enter its own gate worktree without blocking.
         store = state.Store(config.Config(state_dir=str(self.state)), directory=self.state)
         with store.locked("promote"):
-            res = self.run_cli("promote", sha)
+            res = self.run_cli("promote", sha, timeout=30)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn(f"gate-{sha[:10]}-", res.stdout)
+        self.assertFalse(stale.exists(), "dead-PID gate worktree must be swept")
+        self.assertEqual(
+            list((self.state / "worktrees").glob("gate-*")),
+            [],
+            "per-run gate worktree must be removed after batch gate completes",
+        )
+
+        # Same-SHA lock still serializes concurrent promotes of the same commit.
+        sha2 = self._commit({"app.py": "2\n"}, "same-sha lock test")
+        lock_name = f"promote-{sha2[:10]}"
+        result_box: list[subprocess.CompletedProcess[str]] = []
+
+        with store.locked(lock_name):
+            worker = threading.Thread(target=lambda: result_box.append(self.run_cli("promote", sha2, timeout=30)))
+            worker.start()
+            time.sleep(0.3)
+            self.assertEqual(self.run_cli("stamp", "record", sha2, timeout=30).returncode, 0)
+        worker.join(timeout=30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(result_box), 1)
+        self.assertEqual(result_box[0].returncode, 0, result_box[0].stdout + result_box[0].stderr)
+        self.assertIn("verified while this promote waited", result_box[0].stdout)
 
 
 if __name__ == "__main__":

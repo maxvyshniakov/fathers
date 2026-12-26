@@ -6,13 +6,6 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ## Unreleased
 
-### Fixed
-
-- `lanefather promote` now uses a per-run gate worktree (`<state>/worktrees/gate-<sha>-<pid>`) and a per-SHA lock
-  (`.promote-<sha>.lock`) instead of a single shared `.promote.lock` across all repositories sharing `state_dir`.
-  Promotes of different commits or repositories now enter `slotfather` / Godfather immediately rather than blocking
-  invisibly behind another repository's promote.
-
 ### Breaking
 
 - `.lanefather.toml` is refused when two of `[gate] stamp_file`, `review_stamp_file` and `ui_review_stamp_file` name
@@ -705,6 +698,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather promote` and `lanefather perf` now use per-run gate worktrees (`<state>/worktrees/gate-<sha>-<pid>`) and
+  per-SHA locks (`.promote-<sha>.lock` / `.perf-<sha>.lock`) instead of a single shared `.promote.lock` across all
+  repositories sharing `state_dir`, sweeping dead-PID `gate-*` worktrees and unwinding on `SIGTERM`/`SIGHUP`. Promotes
+  of different commits or repositories now enter Slotfather / Godfather immediately rather than blocking invisibly
+  behind another repository's promote.
 - `lanefather promote` now reads `[review]` policy (`required`, `dispositions`, and review stamp settings) from the
   promoted commit's `.lanefather.toml` rather than the current checkout's, matching `[gate] ui_review_paths`; and
   `lanefather.verify` checks `status`, `id`, and `timed_out` types strictly instead of coercing non-strings
