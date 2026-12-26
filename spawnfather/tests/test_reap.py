@@ -1,6 +1,7 @@
 """Which processes a reap may signal, and how it signals them: identity first, a reused pid never."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -618,6 +619,199 @@ class ForcedUnownedBypassTests(Case):
         self.assertEqual("running", self.state_of(owned["id"]))
         self.assertTrue(self.runs(sub) and self.runs(owned["pid"]))
         self.assertEqual(0, self.cli("reap", "--id", owned["id"], "--grace", "1").returncode)
+
+
+class OwnedDescendantRefusalTests(Case):
+    """fathers#326: `reap --pid PID --force` refuses when an unowned parent's tree holds an active entry."""
+
+    def spawn_detached_wrapper(self, script: str, *script_args: str, cwd: str,
+                               env: dict[str, str]) -> tuple[int, str]:
+        """Double-fork a real unowned wrapper shell (`ppid == 1`, its own session/group) and clean it up on exit."""
+        self.use_real_procs()
+        pid_file = self.tmp / f"wrapper-{len(self.children)}.pid"
+        launcher_code = (
+            "import os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "child = subprocess.Popen(sys.argv[2:], cwd=os.environ['WRAPPER_CWD'], start_new_session=True,\n"
+            "                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        )
+        py_path = os.pathsep.join([str(ROOT), str(ROOT.parent / "common")])
+        existing_py_path = env.get("PYTHONPATH")
+        launcher_env = {
+            **env,
+            "WRAPPER_CWD": cwd,
+            "PYTHONPATH": f"{py_path}{os.pathsep}{existing_py_path}" if existing_py_path else py_path,
+        }
+        done = subprocess.run(
+            [sys.executable, "-c", launcher_code, str(pid_file), "sh", "-c", script, "sh", *script_args],
+            env=launcher_env, capture_output=True, text=True, timeout=15, check=True,
+        )
+        self.assertEqual("", done.stderr)
+        wrapper_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.fake_cwds[wrapper_pid] = os.path.realpath(cwd)
+        wrapper_start = procs.identities([wrapper_pid]).get(wrapper_pid)
+        self.assertIsNotNone(wrapper_start)
+        assert isinstance(wrapper_start, str)
+
+        def cleanup() -> None:
+            for item in self.store.entries():
+                sup = item.get("supervisor") or {}
+                for candidate_pid, candidate_start in (
+                    (item.get("pid"), item.get("start")),
+                    (sup.get("pid"), sup.get("start")),
+                ):
+                    if (
+                        isinstance(candidate_pid, int)
+                        and isinstance(candidate_start, str)
+                        and procs.identities([candidate_pid]).get(candidate_pid) == procs.norm(candidate_start)
+                    ):
+                        with contextlib.suppress(OSError):
+                            os.kill(candidate_pid, signal.SIGKILL)
+            if procs.identities([wrapper_pid]).get(wrapper_pid) == wrapper_start:
+                with contextlib.suppress(OSError):
+                    os.killpg(wrapper_pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    os.kill(wrapper_pid, signal.SIGKILL)
+
+        self.addCleanup(cleanup)
+        return wrapper_pid, wrapper_start
+
+    def test_real_unowned_wrapper_above_attached_owned_entry_is_refused_until_entry_is_reaped(self) -> None:
+        claude = self.fake_claude("s-wrap")
+        env = self.claude_env("s-wrap", claude)
+        wt = self.tmp / "repo" / ".claude" / "worktrees" / "w-326"
+        wt.mkdir(parents=True)
+
+        wrapper_pid, _ = self.spawn_detached_wrapper(
+            '"$1" -m spawnfather own --quiet --ttl 1h -- sleep 600; sleep 600',
+            sys.executable,
+            cwd=str(wt),
+            env=env,
+        )
+        self.wait_for(lambda: len(self.store.entries()) == 1 and self.store.entries()[0].get("state") == "running",
+                      what="the wrapper's owned entry to start")
+        (owned,) = self.store.entries()
+        entry_id = owned["id"]
+        leader_pid = owned["pid"]
+        sup_pid = (owned.get("supervisor") or {}).get("pid")
+        assert isinstance(leader_pid, int) and isinstance(sup_pid, int)
+
+        swept = self.cli("sweep", "--json", env=self.env)
+        self.assertEqual(0, swept.returncode, swept.stderr)
+        unowned_pids = [item["pid"] for item in json.loads(swept.stdout)["unowned"]]
+        self.assertIn(wrapper_pid, unowned_pids, "the launchd-adopted wrapper shell is listed as unowned")
+
+        expected = f"spawnfather: refusing pid {wrapper_pid}: its tree holds entry {entry_id} (reap that entry)\n"
+        for extra in ((), ("--dry-run",)):
+            forced = self.cli("reap", "--pid", str(wrapper_pid), "--force", "--grace", "1", *extra)
+            self.assertEqual(3, forced.returncode, forced.stdout + forced.stderr)
+            self.assertEqual("", forced.stdout)
+            self.assertEqual(expected, forced.stderr)
+            self.assertEqual("running", self.state_of(entry_id))
+            self.assertTrue(self.runs(wrapper_pid) and self.runs(sup_pid) and self.runs(leader_pid))
+
+        # Once the held entry itself is reaped, the unowned wrapper can be force-reaped cleanly.
+        reap_entry = self.cli("reap", "--id", entry_id, "--grace", "2")
+        self.assertEqual(0, reap_entry.returncode, reap_entry.stderr)
+        self.assertEqual("reaped", self.state_of(entry_id))
+        self.wait_for(lambda: not self.runs(leader_pid) and not self.runs(sup_pid),
+                      what="the reaped entry and its supervisor to exit")
+        self.assertTrue(self.runs(wrapper_pid))
+
+        forced_after = self.cli("reap", "--pid", str(wrapper_pid), "--force", "--grace", "2", "--json")
+        self.assertEqual(0, forced_after.returncode, forced_after.stderr)
+        (row,) = json.loads(forced_after.stdout)["results"]
+        self.assertEqual("stopped", row["result"])
+        self.assertIn(wrapper_pid, row["pids"])
+        self.wait_for(lambda: not self.runs(wrapper_pid), what="the unowned wrapper to exit")
+
+    def test_macos_and_linux_parsed_tables_refuse_parent_with_single_multiple_reaping_or_supervisor_entries(
+        self,
+    ) -> None:
+        from spawnfather.errors import Refused
+
+        uid = os.getuid()
+        me = os.getpid()
+        for platform_name, tty_none, init_cmd in (
+            ("macos", "??", "/sbin/launchd"),
+            ("linux", "?", "/sbin/init"),
+        ):
+            with self.subTest(platform=platform_name):
+                raw_ps = (
+                    f"    1     0     1     0  0.0 {tty_none:<8} {A} {init_cmd}\n"
+                    f"{me:5d}     1 {me:5d} {uid:5d}  0.0 {tty_none:<8} {A} python3\n"
+                    f"  500     1   500 {uid:5d}  0.0 {tty_none:<8} {A} sh -c wrapper\n"
+                    f"  501   500   500 {uid:5d}  0.0 {tty_none:<8} {A} python3 -m spawnfather supervise j0000a1\n"
+                    f"  502   501   502 {uid:5d}  0.0 {tty_none:<8} {A} node server.js\n"
+                    f"  503   500   503 {uid:5d}  0.0 {tty_none:<8} {A} node worker.js\n"
+                    f"  600     1   502 {uid:5d}  0.0 {tty_none:<8} {A} node daemon.js\n"
+                )
+                here = procs.Table(procs.parse(raw_ps))
+                self.state.mkdir(parents=True, exist_ok=True)
+                (self.state / "unowned.json").write_text(
+                    json.dumps({"v": 1, "items": [
+                        {"pid": 500, "start": A, "cmd": "sh -c wrapper"},
+                        {"pid": 501, "start": A, "cmd": "python3 -m spawnfather supervise j0000a1"},
+                    ]}),
+                    encoding="utf-8",
+                )
+                for old in self.store.entries():
+                    (self.store.root / "entries" / f"{old['id']}.json").unlink(missing_ok=True)
+
+                first = entry(pid=502, start=A, cmd="node server.js", known=[[502, A]])
+                first["id"] = "j0000a1"
+                first["supervisor"] = {"pid": 501, "start": A}
+                self.store.save(first)
+
+                with self.assertRaises(Refused) as one_err:
+                    reap.reap_unowned(self.store, 500, here, True, "reap", dry_run=True)
+                self.assertEqual(3, one_err.exception.code)
+                self.assertEqual(
+                    "refusing pid 500: its tree holds entry j0000a1 (reap that entry)",
+                    str(one_err.exception),
+                )
+
+                # Direct force-reap of the live supervisor itself is also refused as owned.
+                with self.assertRaises(Refused) as sup_err:
+                    reap.reap_unowned(self.store, 501, here, True, "reap", dry_run=True)
+                self.assertEqual(
+                    "refusing pid 501: an entry owns it now (reap that entry)",
+                    str(sup_err.exception),
+                )
+
+                # Multiple held entries (one `reaping`, one `running`) are both named in sorted order.
+                self.store.update("j0000a1", lambda e: e.update(state="reaping"))
+                second = entry(pid=503, start=A, cmd="node worker.js", known=[[503, A]])
+                second["id"] = "j0000a2"
+                self.store.save(second)
+                with self.assertRaises(Refused) as two_err:
+                    reap.reap_unowned(self.store, 500, here, True, "reap", dry_run=True)
+                self.assertEqual(
+                    "refusing pid 500: its tree holds entries j0000a1, j0000a2 (reap those entries)",
+                    str(two_err.exception),
+                )
+
+                # Leader 502 exited leaving reparented daemon 600 (ppid=1) in `known`, while supervisor 501 still
+                # runs under wrapper 500: wrapper 500 is still refused because its tree holds 501's entry.
+                self.store.update("j0000a2", lambda e: e.update(state="reaped"))
+                self.store.update(
+                    "j0000a1",
+                    lambda e: e.update(state="running", known=[[600, A]], known_seen=[[600, A, "node daemon.js"]]),
+                )
+                without_leader = procs.Table({k: v for k, v in here.procs.items() if k != 502})
+                with self.assertRaises(Refused) as sup_tree_err:
+                    reap.reap_unowned(self.store, 500, without_leader, True, "reap", dry_run=True)
+                self.assertEqual(
+                    "refusing pid 500: its tree holds entry j0000a1 (reap that entry)",
+                    str(sup_tree_err.exception),
+                )
+
+                # Once all entries below 500 have finished (and stale supervisor start time no longer matches),
+                # dry-run force-reap of 500 succeeds.
+                self.store.update("j0000a1", lambda e: e.update(state="exited", exit=0))
+                preview = reap.reap_unowned(self.store, 500, without_leader, True, "reap", dry_run=True)
+                self.assertEqual(("would-stop", [500, 501, 503]), (preview[0]["result"], sorted(preview[0]["pids"])))
 
 
 class BeginReapSkipReasonTests(Case):

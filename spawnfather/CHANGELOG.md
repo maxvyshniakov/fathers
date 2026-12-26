@@ -175,6 +175,9 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `spawnfather reap --pid PID --force` and `spawnfather reap --pid PID --started EPOCH --cmd CMD [--tree]` now
+  refuse to stop an unowned parent process whose descendant tree holds an active Spawnfather entry (including its
+  live supervisor), naming the held entry instead of signalling it (fathers#326).
 - `spawnfather sweep` no longer reports the processes of an entry it reaped in the same pass as unowned; one that
   still runs after the reap is reported (fathers#325).
 - `spawnfather sweep --plist` writes an empty `$T3_WORKTREES_DIR` too, so the hourly sweep keeps T3 Code's worktrees
