@@ -68,6 +68,12 @@ def _external_agent(env: Mapping[str, str]) -> tuple[str, str] | None:
     return None
 
 
+def _t3_owner(cmd: str) -> bool:
+    """T3 Code as a process an owner may be pinned to. Not a named channel's app (`T3 Code (Nightly).app`): the end
+    of a pinned process reaps the entry, and entries of its threads end by their TTL only (fathers#325)."""
+    return _safety.t3(cmd) and not _safety.t3_channel(cmd)
+
+
 def _nearest_external_ancestor(table: _procs.Table | None, me: int, kind: str,
                                env: Mapping[str, str]) -> _procs.Proc | None:
     """Nearest live Antigravity or T3 Code agent ancestor for a session, or None (TTL-only, like codex).
@@ -79,8 +85,8 @@ def _nearest_external_ancestor(table: _procs.Table | None, me: int, kind: str,
     """
     if table is None:
         return None
-    primary = _safety.antigravity if kind == "antigravity" else _safety.t3
-    secondary = _safety.t3 if kind == "antigravity" else _safety.antigravity
+    primary = _safety.antigravity if kind == "antigravity" else _t3_owner
+    secondary = _t3_owner if kind == "antigravity" else _safety.antigravity
     ancestors = set(table.ancestors(me))
     pid_vars = ("ANTIGRAVITY_PID",) if kind == "antigravity" else ("T3_PID", "T3CODE_PID")
     for var in pid_vars:

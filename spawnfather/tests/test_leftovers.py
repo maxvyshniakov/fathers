@@ -143,6 +143,13 @@ class T3Worktrees(Leftovers):
         self.assertEqual([], report["unowned"])
         self.assertEqual([], self.stopped)
 
+    def test_a_child_of_t3_code_itself_is_not_listed_whatever_its_release_channel(self) -> None:
+        for app in ("T3 Code", "T3 Code (Nightly)"):
+            with self.subTest(app=app):
+                self.in_t3(800, pgid=800, cwd="/", cmd=f"/Applications/{app}.app/Contents/MacOS/{app} --require x.cjs")
+                self.in_t3(801, ppid=800, pgid=801, cmd="opencode acp")
+                self.assertEqual([], self.listed(self.sweep()))
+
     def test_a_slotfather_leases_processes_are_not_listed(self) -> None:
         self.in_t3(700, pgid=700, cmd="sh gate.sh")  # runs the lease
         self.in_t3(701, ppid=700, pgid=701, cmd="slotfather run")

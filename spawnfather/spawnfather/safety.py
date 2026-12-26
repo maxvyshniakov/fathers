@@ -29,9 +29,10 @@ ANTIGRAVITY = re.compile(
     re.IGNORECASE,
 )
 T3 = re.compile(
-    r"(^|/)(t3-code|t3code|t3-acp|acp-mcp)$|/T3[ -]Code\.app/Contents/",
+    r"(^|/)(t3-code|t3code|t3-acp|acp-mcp)$|/T3[ -]Code(?: \([^/()]+\))?\.app/Contents/",
     re.IGNORECASE,
 )
+T3_CHANNEL = re.compile(r"/T3[ -]Code \([^/()]+\)\.app/Contents/", re.IGNORECASE)
 _APP_BUNDLE = re.compile(r"(/(?:[^ ]| (?![-/]))*?\.app/Contents/\S*)")
 _INTERPRETER = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|Python|node|bun|deno)$")
 _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
@@ -120,6 +121,11 @@ def antigravity(cmd: str) -> bool:
 def t3(cmd: str) -> bool:
     """A T3 Code session's process, by its command."""
     return any(T3.search(target) for target in _cmd_targets(cmd))
+
+
+def t3_channel(cmd: str) -> bool:
+    """T3 Code's app of a named release channel (`T3 Code (Nightly).app`), by its command."""
+    return any(T3_CHANNEL.search(target) for target in _cmd_targets(cmd))
 
 
 def agent_kind(cmd: str) -> str | None:

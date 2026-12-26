@@ -8,7 +8,8 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 - `spawnfather sweep` also reports unowned processes in T3 Code's worktrees (`$T3_WORKTREES_DIR`, else
   `$T3_HOME/worktrees` or `~/.t3/worktrees`): a browser or server left behind there is listed, and the sweep never
-  stops it, even when its Claude Code session is gone (fathers#325).
+  stops it, even when its Claude Code session is gone (fathers#325). `T3 Code (Nightly).app` counts as T3 Code: what
+  runs below it is left out of the report and never stopped as unowned.
 - Antigravity and T3 Code session ownership: `spawnfather` now detects Antigravity (`ANTIGRAVITY_CONVERSATION_ID`,
   `ANTIGRAVITY_SESSION_ID`, `ANTIGRAVITY_AGENT` -> `kind = "antigravity"`) and T3 Code (`T3CODE_THREAD_ID`,
   `T3_THREAD_ID`, `T3_CODE_THREAD_ID`, `T3_SESSION_ID`, `T3_ACP_MCP_ENDPOINT` -> `kind = "t3"`) sessions, preferring
