@@ -166,6 +166,90 @@ class LoadWaitTests(unittest.TestCase):
             4, sf_schedule.Admission([batch], [], 4, M, settings=DEFAULTS, host=hot).dashboard_room().admission,
                          "a generic normal probe ranks ahead of a batch waiter on an idle host under load_block")
 
+    def test_interactive_one_slot_fast_path_above_normal_load_gate(self) -> None:
+        held = [{"count": 1, "label": "running", "since": SINCE, "granted": SINCE, "state": "held"}]
+        waiters: list[dict[str, Any]] = [
+            {"count": 1, "label": "norm", "since": SINCE, "state": "waiting", "priority": "normal"},
+            {"count": 1, "label": "bat", "since": SINCE, "state": "waiting", "priority": "batch"},
+            {"count": 1, "label": "fast", "since": SINCE, "state": "waiting", "priority": "interactive"},
+            {"count": 2, "label": "wide", "since": SINCE, "state": "waiting", "priority": "interactive"},
+            {"count": 4, "all": True, "label": "all", "since": SINCE, "state": "waiting", "priority": "interactive"},
+        ]
+        # 12 cores, 4 slots: normal peak is 18.0 (1.5x), interactive ceiling is 30.0 (2.5x).
+        hot = sf_schedule.Host(averages=flat(24.0), cores=12)
+        outcome = sf_schedule.Admission(waiters, held, 4, M, settings=DEFAULTS, host=hot).plan_grants()
+        self.assertEqual(["fast"], [s.entry["label"] for s in outcome.started])
+        self.assertEqual(1, outcome.started[0].count)
+        gated_labels = {e["label"]: b.kind for e, b in outcome.gated}
+        self.assertEqual({"norm": "load", "bat": "load", "wide": "load"}, gated_labels)
+
+        # Ranged -n 1-3 interactive clamps to 1 slot above normal load gate, and gets full range when calm.
+        ranged: list[dict[str, Any]] = [
+            {"count": 1, "min_count": 1, "max_count": 3, "label": "rng", "since": SINCE,
+             "state": "waiting", "priority": "interactive"},
+        ]
+        clamped = sf_schedule.Admission(ranged, held, 4, M, settings=DEFAULTS, host=hot).plan_grants()
+        self.assertEqual([("rng", 1)], [(s.entry["label"], s.count) for s in clamped.started])
+        calm = sf_schedule.Host(averages=flat(4.0), cores=12)
+        full = sf_schedule.Admission(ranged, held, 4, M, settings=DEFAULTS, host=calm).plan_grants()
+        self.assertEqual([("rng", 3)], [(s.entry["label"], s.count) for s in full.started])
+
+        # Aged normal waiter (effective_priority == interactive) stays gated; only explicit interactive bypasses.
+        aged_since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(M - 7200))
+        aged_normal: list[dict[str, Any]] = [
+            {"count": 1, "label": "aged", "since": aged_since, "state": "waiting", "priority": "normal"},
+        ]
+        aged_out = sf_schedule.Admission(aged_normal, held, 4, M, settings=DEFAULTS, host=hot).plan_grants()
+        self.assertEqual([], aged_out.started)
+        self.assertEqual([("aged", "load")], [(e["label"], b.kind) for e, b in aged_out.gated])
+
+    def test_interactive_upper_load_ceiling_and_guards_still_enforced(self) -> None:
+        held = [{"count": 1, "label": "running", "since": SINCE, "granted": SINCE, "state": "held"}]
+        fast: list[dict[str, Any]] = [
+            {"count": 1, "label": "fast", "since": SINCE, "state": "waiting", "priority": "interactive"},
+        ]
+        # Just below 2.5 * 12 = 30.0 admits; at 30.0 blocks with the upper ceiling reason.
+        below = sf_schedule.Host(averages=flat(29.9), cores=12)
+        self.assertEqual(["fast"], [s.entry["label"] for s in
+                                    sf_schedule.Admission(fast, held, 4, M, settings=DEFAULTS, host=below)
+                                    .plan_grants().started])
+        at_cap = sf_schedule.Host(averages=flat(30.0), cores=12)
+        capped = sf_schedule.Admission(fast, held, 4, M, settings=DEFAULTS, host=at_cap).plan_grants()
+        self.assertEqual([], capped.started)
+        self.assertEqual([("fast", "load")], [(e["label"], b.kind) for e, b in capped.gated])
+        self.assertEqual("CPU load 30.0 is at or above 30 (2.5 x 12 cores)", capped.gated[0][1].reason)
+
+        # Ceiling scales with load_gate (0.5 -> 2.5 * 0.5 * 12 = 15.0).
+        tight_host = sf_schedule.Host(averages=flat(15.0), cores=12)
+        tight = sf_schedule.Admission(
+            fast, held, 4, M, settings={**DEFAULTS, "load_gate": 0.5}, host=tight_host
+        ).plan_grants()
+        self.assertEqual([], tight.started)
+        self.assertEqual("CPU load 15.0 is at or above 15 (1.25 x 12 cores)", tight.gated[0][1].reason)
+
+        # Memory pressure (short, warning with pressed lease, warning with warning_admits=0) still blocks first.
+        mem_short = sf_schedule.Host(memory=("short", "free memory 10% < 15%"), averages=flat(22.0), cores=12)
+        short_out = sf_schedule.Admission(fast, held, 4, M, settings=DEFAULTS, host=mem_short).plan_grants()
+        self.assertEqual([], short_out.started)
+        self.assertEqual([("fast", "memory")], [(e["label"], b.kind) for e, b in short_out.gated])
+
+        pressed_held = [{**held[0], "pressed": True}]
+        mem_warn = sf_schedule.Host(memory=("warning", "level 2"), averages=flat(22.0), cores=12)
+        warn_out = sf_schedule.Admission(fast, pressed_held, 4, M, settings=DEFAULTS, host=mem_warn).plan_grants()
+        self.assertEqual([], warn_out.started)
+        self.assertEqual([("fast", "memory")], [(e["label"], b.kind) for e, b in warn_out.gated])
+
+        warn_off = sf_schedule.Admission(
+            fast, held, 4, M, settings={**DEFAULTS, "warning_admits": 0.0}, host=mem_warn
+        ).plan_grants()
+        self.assertEqual([], warn_off.started)
+        self.assertEqual([("fast", "memory")], [(e["label"], b.kind) for e, b in warn_off.gated])
+
+        # Slot limits still enforced when all slots are held.
+        full_held = [{"count": 4, "label": "full", "since": SINCE, "granted": SINCE, "state": "held"}]
+        no_slots = sf_schedule.Admission(fast, full_held, 4, M, settings=DEFAULTS, host=below).plan_grants()
+        self.assertEqual([], no_slots.started)
+
 
 class GrantTests(SlotCase):
     """grant() on an injected queue of 4 slots on 12 cores: live fake holders, the load seam."""
@@ -176,12 +260,12 @@ class GrantTests(SlotCase):
         self.queue.mkdir(parents=True)
         self.sequence = 0
 
-    def entry(self, label: str, count: int, state: str = "waiting") -> _Path:
+    def entry(self, label: str, count: int, state: str = "waiting", priority: str = "normal") -> _Path:
         pid, start = self.holder()
         self.sequence += 1
         path = self.queue / f"{self.sequence:010d}-{pid}.json"
         path.write_text(json.dumps({"pid": pid, "start": start, "count": count, "label": label, "cmd": "fake",
-                                    "since": "2026-11-12T00:00:00Z", "state": state,
+                                    "since": "2026-11-12T00:00:00Z", "state": state, "priority": priority,
                                     **({"granted": "2026-11-12T00:00:00Z"} if state == "held" else {})}))
         return path
 
@@ -217,6 +301,25 @@ class GrantTests(SlotCase):
         first, second = self.entry("first", 1), self.entry("second", 1)
         self.assertIn("CPU load 99.0", self.grant("99") or "")
         self.assertEqual(("held", "waiting"), (self.state_of(first), self.state_of(second)))
+
+    def test_grant_admits_one_slot_interactive_under_normal_load_gate_and_caps_at_ceiling(self) -> None:
+        self.entry("running", 1, "held")
+        norm = self.entry("norm", 1, priority="normal")
+        fast = self.entry("fast", 1, priority="interactive")
+        # At load 24 (above 18 normal peak, below 30 interactive ceiling): fast starts, norm stays gated.
+        self.assertIn("CPU load 24.0", self.grant("24") or "")
+        self.assertEqual(("held", "waiting"), (self.state_of(fast), self.state_of(norm)))
+        # At load 30 (at interactive ceiling): a new 1-slot interactive waiter is gated and status reports why.
+        capped = self.entry("capped", 1, priority="interactive")
+        self.assertIsNotNone(self.grant("30"))
+        self.assertEqual("waiting", self.state_of(capped))
+        with mock.patch.dict(os.environ, self.environment("30"), clear=True):
+            found: dict[str, Any] = cast(Any, sf_query).status_json(self.state)
+        capped_item = next(e for e in found["entries"] if e["label"] == "capped")
+        norm_item = next(e for e in found["entries"] if e["label"] == "norm")
+        self.assertEqual("CPU load 30.0 is at or above 30 (2.5 x 12 cores)", capped_item["load_wait"])
+        self.assertIn("24.0 unleased is at or above 12 cores", norm_item["load_wait"])
+        self.assertIsNone(capped_item["est_start"])
 
     def test_the_dashboard_and_advise_report_the_block(self) -> None:
         self.entry("running", 1, "held")

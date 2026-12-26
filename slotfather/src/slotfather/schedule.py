@@ -767,6 +767,7 @@ def idle_asks(waiters: list[Entry], held: list[Entry], idle: list[Entry], slots:
 
 WARNING_WAIT = "memory pressure warning: one 1-slot lease at a time"
 LOAD_PEAK = 1.5  # fathers#184: min(load1, load5) at this multiple of the gate's cores holds grants too
+LOAD_INTERACTIVE_PEAK = 2.5  # upper load ceiling for 1-slot interactive requests beside running leases
 
 
 class _Unset:
@@ -986,6 +987,23 @@ def _load_wait(averages: tuple[float, float, float] | None, cores: int, slots: i
     return None
 
 
+def _interactive_load_wait(averages: tuple[float, float, float] | None, cores: int, slots: int,
+                           settings: dict[str, Any]) -> str | None:
+    """Upper CPU load ceiling for 1-slot interactive requests beside running leases, or None. Lets short
+    interactive requests start past the normal load gate when slots are free, while capping sustained load at
+    LOAD_INTERACTIVE_PEAK x load_gate x cores so the machine cannot thrash."""
+    gate = float(settings.get("load_gate", _config.ORDER_DEFAULTS["load_gate"]))
+    if averages is None or not gate > 0 or cores < 1 or slots < 1:
+        return None
+    if not (math.isfinite(averages[0]) and math.isfinite(averages[1])):
+        return None
+    load = min(averages[0], averages[1])
+    if load >= LOAD_INTERACTIVE_PEAK * gate * cores:
+        return (f"CPU load {load:.1f} is at or above {LOAD_INTERACTIVE_PEAK * gate * cores:g} "
+                f"({LOAD_INTERACTIVE_PEAK * gate:g} x {cores} cores)")
+    return None
+
+
 def _effective_memory_budget_mb(
     ram_mb: float | None, share: float, budget_mb: float = 0.0
 ) -> tuple[float | None, str]:
@@ -1056,14 +1074,17 @@ class Pressure:
         self._settings, self._host, self._used, self._slots = settings, host, used, slots
         self._pressed = any(e.get(_entry.PRESSED) for e in held)
         self._load: str | None | _Unset = _UNSET
+        self._interactive_load: str | None | _Unset = _UNSET
 
     def admit(self, entry: Entry, take: int, used: int, started: bool) -> tuple[int, GateBlock | None]:
         """The slots of `take` that `entry` starts on beside `used` slots, and why it waits instead, or None. `started`:
         the same look already started a lease. While memory is short nothing starts beside a running lease. Under
         warning, with `warning_admits` on, a 1-slot request (or a `-n 1-MAX` range request, clamped to 1 slot) starts
         when no running lease was granted while memory was not normal (entry.PRESSED), so one such lease runs at a
-        time; others wait. While sustained CPU load holds grants (_load_wait(), fathers#184) nothing starts beside a
-        running lease either. An idle machine (nothing used) always starts its first request, a range request on
+        time; others wait. While sustained CPU load holds grants (_load_wait(), fathers#184), normal, batch and
+        multi-slot requests wait beside running leases; an explicitly interactive 1-slot request (or `-n 1-MAX`
+        clamped to 1 slot, not `-n all`) may still start while sustained load stays below the upper ceiling
+        (_interactive_load_wait()). An idle machine (nothing used) always starts its first request, a range request on
         fewer slots while memory is not normal."""
         kind, why = self._host.memory
         minimum = entry.get("min_count")
@@ -1083,7 +1104,16 @@ class Pressure:
                     return take, GateBlock("memory", WARNING_WAIT)
                 take = 1
         load = self._load_block()
-        return take, None if load is None else GateBlock("load", load)
+        if load is None:
+            return take, None
+        if _entry.priority_of(entry) == "interactive" and not entry.get("all"):
+            if take == 1:
+                ceil = self._interactive_load_block()
+                return take, None if ceil is None else GateBlock("load", ceil)
+            if base == 1 and int(entry["count"]) == 1 and type(upper) is int and upper > 1:
+                ceil = self._interactive_load_block()
+                return (1, None) if ceil is None else (take, GateBlock("load", ceil))
+        return take, GateBlock("load", load)
 
     def _load_block(self) -> str | None:
         if isinstance(self._load, _Unset):
@@ -1091,6 +1121,14 @@ class Pressure:
             self._load = _load_wait(self._host.averages, self._host.cores, self._slots, self._used, self._settings,
                                     lambda: self._host.unleased_cpu) if gate > 0 else None
         return self._load
+
+    def _interactive_load_block(self) -> str | None:
+        if isinstance(self._interactive_load, _Unset):
+            gate = float(self._settings.get("load_gate", _config.ORDER_DEFAULTS["load_gate"]))
+            self._interactive_load = _interactive_load_wait(
+                self._host.averages, self._host.cores, self._slots, self._settings
+            ) if gate > 0 else None
+        return self._interactive_load
 
 
 FORECAST_STEP = 300.0  # seconds between a forecast's looks when no lease is expected to end sooner

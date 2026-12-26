@@ -202,6 +202,11 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Changed
 
+- CPU load admission (`schedule.Pressure`) now admits explicitly `interactive` 1-slot requests (and `-n 1-MAX`
+  interactive range requests clamped to 1 slot, excluding `-n all`) beside running leases when slots are free and
+  memory/group guards allow it, up to a 2.5 × `load_gate` × cores upper load ceiling (`LOAD_INTERACTIVE_PEAK`).
+  `normal`, `batch` (including aged waiters), and multi-slot `interactive` requests continue to respect the existing
+  1.0× unleased / 1.5× total load gate.
 - `slotfather sweep` only reports stale dev servers and never stops them for being stale (fathers#31): Spawnfather ends
   the ones started through it with their owner. The class goes in a later release. `sweep.jsonl` and `--json` keep
   `dev_servers`, now always `false`. A dev server of a removed worktree is still stopped (`removed`).

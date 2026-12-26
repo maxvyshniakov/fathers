@@ -74,9 +74,12 @@ and the unleased load is that less the held slots' share of the cores (`held × 
 it. With `load_gate` *G* (default 1):
 
 - an idle machine (no slot held) starts its first request whatever the load, so work always makes progress;
-- beside running leases nothing more starts while the unleased load is at least *G* × cores, or the load itself is
-  at least 1.5 × *G* × cores (leases that run more threads than their slots saturate the machine too). Requests
-  start again on the first look after the load drops under both.
+- beside running leases, `normal`, `batch`, and multi-slot or `-n all` requests wait while the unleased load is at
+  least *G* × cores, or the load itself is at least 1.5 × *G* × cores (leases that run more threads than their slots
+  saturate the machine too). Requests start again on the first look after the load drops under both;
+- beside running leases, an explicitly `interactive` 1-slot request (or `-n 1-MAX` clamped to 1 slot, not `-n all`)
+  may still start when slots are free and memory/group guards allow it, up to an upper load ceiling of
+  2.5 × *G* × cores (`LOAD_INTERACTIVE_PEAK`). Aged `normal`/`batch` requests keep the normal load gate.
 
 On the 12-core Mac's telemetry (fathers#184: 30,512 intervals over 15 days) an unleased load of at least the cores
 came with a median real CPU use of 98.9%, and under 50% in 1.1% of the samples. `slotfather order --load-gate X`
