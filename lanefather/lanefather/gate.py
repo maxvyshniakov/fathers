@@ -49,8 +49,8 @@ def verified_why(store: state.Store, cwd: str, sha: str) -> str:
 
 
 def gate_worktree(store: state.Store, common: str, sha: str) -> Path:
-    """Create or reset a clean detached worktree for `sha` under `<state>/worktrees/gate`."""
-    wt = store.release_worktrees_dir / "gate"
+    """Create or reset a clean detached worktree for `sha` under `<state>/worktrees/gate-<sha>-<pid>`."""
+    wt = store.release_worktrees_dir / f"gate-{sha[:10]}-{os.getpid()}"
     wt.parent.mkdir(parents=True, exist_ok=True)
     main = Path(common).parent if Path(common).name == ".git" else Path(common)
     if wt.exists():
@@ -169,7 +169,9 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
 
 
 def batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
-    with store.locked("promote", promote_lock_message(store)):
+    lock_name = f"promote-{sha[:10]}"
+    waiting = f"lane: waiting for another promote of {sha[:10]} (lock {store.directory / f'.{lock_name}.lock'})"
+    with store.locked(lock_name, waiting):
         if verified(cwd, common, sha, store.project):
             print(f"lane: {sha[:10]}'s tree was verified while this promote waited; no batch gate needed")
             return

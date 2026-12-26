@@ -6,6 +6,13 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ## Unreleased
 
+### Fixed
+
+- `lanefather promote` now uses a per-run gate worktree (`<state>/worktrees/gate-<sha>-<pid>`) and a per-SHA lock
+  (`.promote-<sha>.lock`) instead of a single shared `.promote.lock` across all repositories sharing `state_dir`.
+  Promotes of different commits or repositories now enter `slotfather` / Godfather immediately rather than blocking
+  invisibly behind another repository's promote.
+
 ### Breaking
 
 - `.lanefather.toml` is refused when two of `[gate] stamp_file`, `review_stamp_file` and `ui_review_stamp_file` name

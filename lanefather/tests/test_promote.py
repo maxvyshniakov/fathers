@@ -14,6 +14,8 @@ import unittest
 
 from support import path_without_slotfather
 
+from lanefather import config, state
+
 PACKAGE = Path(__file__).resolve().parent.parent
 
 
@@ -633,6 +635,23 @@ class PromoteAndSyncTests(unittest.TestCase):
         res = self.run_cli("promote", sha, "--install")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertTrue(sentinel.exists(), "_run_config_step must not wipe <state>/worktrees/gate")
+
+    def test_promote_batch_gate_uses_per_run_worktree_and_does_not_wait_on_global_promote_lock(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg_text = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        sha = self._commit({".lanefather.toml": cfg_text, "app.py": "1\n"}, "parallel promote test")
+        # Hold the legacy global .promote.lock as another repo's promote would:
+        # this promote has a distinct SHA and must enter its own gate worktree without blocking.
+        store = state.Store(config.Config(state_dir=str(self.state)), directory=self.state)
+        with store.locked("promote"):
+            res = self.run_cli("promote", sha)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(f"gate-{sha[:10]}-", res.stdout)
 
 
 if __name__ == "__main__":
