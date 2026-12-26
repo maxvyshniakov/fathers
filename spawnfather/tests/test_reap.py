@@ -624,6 +624,38 @@ class ForcedUnownedBypassTests(Case):
 class OwnedDescendantRefusalTests(Case):
     """fathers#326: `reap --pid PID --force` refuses when an unowned parent's tree holds an active entry."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self._tracked_children: list[tuple[int, str]] = []
+
+    def wait_descendant_600(self, parent_pid: int, *, exclude: frozenset[int] = frozenset()) -> int:
+        """Wait for a non-shell `... 600` descendant below `parent_pid` (mirroring `Case.runs_600(..., below=True)`)
+        and track its `(pid, start)` so `cleanup()` reaps it even if the parent shell already exited."""
+        found: list[procs.Proc] = []
+
+        def ready() -> bool:
+            here = procs.Table.read()
+            found[:] = [
+                p for p in here.descendants(parent_pid)
+                if p.pid not in exclude and p.cmd.endswith(" 600") and p.program not in ("sh", "bash", "dash", "zsh")
+            ]
+            return bool(found)
+
+        def seen() -> str:
+            try:
+                here = procs.Table.read()
+            except procs.ProcError as error:
+                return f"ps: {error}"
+            rows = [here.get(parent_pid), *here.descendants(parent_pid)]
+            return "\n".join(
+                f"  pid {p.pid} ppid {p.ppid} tty {p.tty or '-'}: {p.cmd}" for p in rows if p is not None
+            ) or f"  pid {parent_pid}: not in ps"
+
+        self.wait_for(ready, what=f"follow-up sleep 600 below pid {parent_pid}", seen=seen)
+        child = found[0]
+        self._tracked_children.append((child.pid, child.start))
+        return child.pid
+
     def spawn_detached_wrapper(self, script: str, *script_args: str, cwd: str,
                                env: dict[str, str]) -> tuple[int, str]:
         """Double-fork a real unowned wrapper shell (`ppid == 1`, its own session/group) and clean it up on exit."""
@@ -663,14 +695,19 @@ class OwnedDescendantRefusalTests(Case):
                 ):
                     if (
                         isinstance(candidate_pid, int)
+                        and not isinstance(candidate_pid, bool)
                         and isinstance(candidate_start, str)
                         and procs.identities([candidate_pid]).get(candidate_pid) == procs.norm(candidate_start)
                     ):
                         with contextlib.suppress(OSError):
                             os.kill(candidate_pid, signal.SIGKILL)
+            for child_pid, child_start in self._tracked_children:
+                if procs.identities([child_pid]).get(child_pid) == procs.norm(child_start):
+                    with contextlib.suppress(OSError):
+                        os.kill(child_pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.killpg(wrapper_pid, signal.SIGKILL)
             if procs.identities([wrapper_pid]).get(wrapper_pid) == wrapper_start:
-                with contextlib.suppress(OSError):
-                    os.killpg(wrapper_pid, signal.SIGKILL)
                 with contextlib.suppress(OSError):
                     os.kill(wrapper_pid, signal.SIGKILL)
 
@@ -684,7 +721,7 @@ class OwnedDescendantRefusalTests(Case):
         wt.mkdir(parents=True)
 
         wrapper_pid, _ = self.spawn_detached_wrapper(
-            '"$1" -m spawnfather own --quiet --ttl 1h -- sleep 600; sleep 600',
+            '"$1" -m spawnfather own --quiet --ttl 1h -- sleep 600; sleep 600 & wait',
             sys.executable,
             cwd=str(wt),
             env=env,
@@ -711,25 +748,35 @@ class OwnedDescendantRefusalTests(Case):
             self.assertEqual("running", self.state_of(entry_id))
             self.assertTrue(self.runs(wrapper_pid) and self.runs(sup_pid) and self.runs(leader_pid))
 
-        # Once the held entry itself is reaped, the unowned wrapper can be force-reaped cleanly.
+        # Once the held entry itself is reaped, wait for the wrapper's follow-up `sleep 600` child to appear
+        # before force-reaping the wrapper so both the shell and its follow-up child are reaped without race.
         reap_entry = self.cli("reap", "--id", entry_id, "--grace", "2")
         self.assertEqual(0, reap_entry.returncode, reap_entry.stderr)
         self.assertEqual("reaped", self.state_of(entry_id))
         self.wait_for(lambda: not self.runs(leader_pid) and not self.runs(sup_pid),
                       what="the reaped entry and its supervisor to exit")
-        self.assertTrue(self.runs(wrapper_pid))
+        followup_pid = self.wait_descendant_600(wrapper_pid, exclude=frozenset({leader_pid}))
+        self.assertTrue(self.runs(wrapper_pid) and self.runs(followup_pid))
 
         forced_after = self.cli("reap", "--pid", str(wrapper_pid), "--force", "--grace", "2", "--json")
         self.assertEqual(0, forced_after.returncode, forced_after.stderr)
         (row,) = json.loads(forced_after.stdout)["results"]
         self.assertEqual("stopped", row["result"])
-        self.assertIn(wrapper_pid, row["pids"])
-        self.wait_for(lambda: not self.runs(wrapper_pid), what="the unowned wrapper to exit")
+        self.assertEqual({wrapper_pid, followup_pid}, set(row["pids"]))
+        self.wait_for(
+            lambda: not self.runs(wrapper_pid) and not self.runs(followup_pid),
+            what="the unowned wrapper and its follow-up sleep 600 child to exit",
+        )
 
     def test_macos_and_linux_parsed_tables_refuse_parent_with_single_multiple_reaping_or_supervisor_entries(
         self,
     ) -> None:
+        from collections.abc import Callable
+
         from spawnfather.errors import Refused
+
+        def set_supervisor(sup: dict[str, Any]) -> Callable[[Entry], None]:
+            return lambda e: e.update(supervisor=sup)
 
         uid = os.getuid()
         me = os.getpid()
@@ -807,9 +854,29 @@ class OwnedDescendantRefusalTests(Case):
                     str(sup_tree_err.exception),
                 )
 
-                # Once all entries below 500 have finished (and stale supervisor start time no longer matches),
-                # dry-run force-reap of 500 succeeds.
+                # While j0000a1 stays `running` (via reparented daemon 600 at ppid=1), a mismatched supervisor start
+                # time or malformed JSON supervisor identity (`bool` pid, non-string start) is not treated as alive.
+                bad_supervisors: tuple[dict[str, Any], ...] = (
+                    {"pid": 501, "start": B},
+                    {"pid": True, "start": A},
+                    {"pid": 501, "start": 123},
+                )
+                for bad_supervisor in bad_supervisors:
+                    self.store.update("j0000a1", set_supervisor(bad_supervisor))
+                    self.assertEqual({600: ["j0000a1"]}, reap.active_holders(self.store.entries(), without_leader))
+                    preview = reap.reap_unowned(self.store, 500, without_leader, True, "reap", dry_run=True)
+                    self.assertEqual(
+                        ("would-stop", [500, 501, 503]),
+                        (preview[0]["result"], sorted(preview[0]["pids"])),
+                    )
+
+                # Restoring the matching supervisor refuses again while `running`; once j0000a1 transitions to
+                # `exited`, inactive entries no longer hold supervisor 501 and dry-run force-reap of 500 succeeds.
+                self.store.update("j0000a1", set_supervisor({"pid": 501, "start": A}))
+                with self.assertRaises(Refused):
+                    reap.reap_unowned(self.store, 500, without_leader, True, "reap", dry_run=True)
                 self.store.update("j0000a1", lambda e: e.update(state="exited", exit=0))
+                self.assertEqual({}, reap.active_holders(self.store.entries(), without_leader))
                 preview = reap.reap_unowned(self.store, 500, without_leader, True, "reap", dry_run=True)
                 self.assertEqual(("would-stop", [500, 501, 503]), (preview[0]["result"], sorted(preview[0]["pids"])))
 
