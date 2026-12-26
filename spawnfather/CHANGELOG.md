@@ -6,6 +6,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `spawnfather sweep` also reports unowned processes in T3 Code's worktrees (`$T3_WORKTREES_DIR`, else
+  `$T3_HOME/worktrees` or `~/.t3/worktrees`): a browser or server left behind there is listed, and the sweep never
+  stops it, even when its Claude Code session is gone (fathers#325). `T3 Code (Nightly).app` counts as T3 Code: what
+  runs below it is left out of the report and never stopped as unowned.
 - Antigravity and T3 Code session ownership: `spawnfather` now detects Antigravity (`ANTIGRAVITY_CONVERSATION_ID`,
   `ANTIGRAVITY_SESSION_ID`, `ANTIGRAVITY_AGENT` -> `kind = "antigravity"`) and T3 Code (`T3CODE_THREAD_ID`,
   `T3_THREAD_ID`, `T3_CODE_THREAD_ID`, `T3_SESSION_ID`, `T3_ACP_MCP_ENDPOINT` -> `kind = "t3"`) sessions, preferring
@@ -171,6 +175,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Fixed
 
+- `spawnfather sweep` no longer reports the processes of an entry it reaped in the same pass as unowned; one that
+  still runs after the reap is reported (fathers#325).
+- `spawnfather sweep --plist` writes an empty `$T3_WORKTREES_DIR` too, so the hourly sweep keeps T3 Code's worktrees
+  turned off when they are; reload the agent with `install.py --launchd` (fathers#325).
 - Worktree branch cleanup (`worktrees.branch_tip`) now checks the repository's `HEAD` via `_head_branch` so removing a
   linked worktree on a bare repository's `HEAD` target branch keeps the branch instead of leaving `HEAD` dangling, and
   `worktrees.delete_branch` reports a distinct refusal reason when `HEAD` cannot be read (fathers#319).

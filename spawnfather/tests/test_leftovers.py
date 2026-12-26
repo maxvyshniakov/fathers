@@ -83,6 +83,208 @@ class Leftovers(Case):
         return item
 
 
+class T3Worktrees(Leftovers):
+    """Unowned processes in T3 Code's worktrees (fathers#325) are listed and never stopped by the sweep."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.t3 = self.tmp / "custom-t3"
+        self.worktree = self.t3 / "project" / "t3-1a2b"
+        self.worktree.mkdir(parents=True)
+        os.environ["T3_WORKTREES_DIR"] = str(self.t3)  # Case removes it
+
+    def in_t3(self, pid: int = 700, cwd: str | None = None, **fields: Any) -> procs.Proc:
+        """A leftover of the gone session `s-gone` (its process 600 runs no more) working in a T3 worktree."""
+        made = self.leftover(pid, claude_pid="600", **fields)
+        self.fake_cwds[pid] = str(self.worktree) if cwd is None else cwd
+        return made
+
+    def listed(self, report: dict[str, Any]) -> list[int]:
+        return sorted(item["pid"] for item in report["unowned"])
+
+    def test_a_browser_working_in_a_t3_worktree_is_listed_and_kept_though_its_session_is_gone(self) -> None:
+        self.in_t3(cmd="/Applications/Firefox.app/Contents/MacOS/firefox -headless")
+        self.ended()
+        item = self.kept(self.sweep())
+        self.assertEqual(f"{self.t3}/", item["root"])
+        self.assertEqual(f"working directory in {self.t3}/", item["why"])
+        self.assertEqual([700], [e["subject"]["pid"] for e in self.events("unowned.reported")])
+
+    def test_a_browser_whose_command_names_a_t3_worktree_is_listed_and_kept(self) -> None:
+        self.in_t3(cwd="/", cmd=f"firefox --profile={self.worktree}/profile")
+        self.ended()
+        self.assertEqual(f"command names a path in {self.t3}/", self.kept(self.sweep())["why"])
+
+    def test_a_symlinked_root_matches_by_its_own_path_and_by_the_real_one(self) -> None:
+        link = self.tmp / "link-t3"
+        link.symlink_to(self.t3)
+        os.environ["T3_WORKTREES_DIR"] = str(link)
+        self.in_t3(700)
+        self.in_t3(701, cwd="/", pgid=701, cmd=f"firefox --profile {link}/project/t3-1a2b/profile")
+        self.assertEqual([700, 701], self.listed(self.sweep()))
+
+    def test_the_default_root_is_t3_homes_and_an_empty_variable_lists_none(self) -> None:
+        home = self.tmp / "t3-home"
+        self.in_t3(cwd=str(home / "worktrees" / "project" / "t3-1a2b"))
+        with mock.patch.dict(os.environ, {"T3_HOME": str(home)}):
+            os.environ.pop("T3_WORKTREES_DIR")
+            self.assertEqual([700], self.listed(self.sweep()))
+            os.environ["T3_WORKTREES_DIR"] = ""
+            self.assertEqual([], self.listed(self.sweep()))
+
+    def test_a_relative_root_or_one_that_is_the_whole_disk_lists_none(self) -> None:
+        slash = self.tmp / "slash"
+        slash.symlink_to("/")
+        self.in_t3(cwd=str(self.tmp / "t3-relative" / "project"))
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        for root, cwd in (("/", before), ("//", before), ("/tmp/..", before), (str(slash), before), (".", "/"),
+                          ("t3-relative", str(self.tmp)), ("./t3-relative", str(self.tmp))):
+            with self.subTest(root=root):
+                os.chdir(cwd)
+                os.environ["T3_WORKTREES_DIR"] = root
+                self.assertEqual([], self.listed(self.sweep()))
+
+    def test_a_root_under_the_home_folder_is_expanded(self) -> None:
+        os.environ["T3_WORKTREES_DIR"] = "~/custom-t3"
+        self.in_t3()
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            self.assertEqual([700], self.listed(self.sweep()))
+
+    def test_a_live_thread_is_neither_listed_nor_stopped(self) -> None:
+        for pid, agent in ((800, "claude"), (810, "codex"), (820, "agy")):
+            self.in_t3(pid, pgid=pid, cmd=agent)
+            self.in_t3(pid + 1, ppid=pid, pgid=pid + 1, cmd="node dev-server.js")
+        self.in_t3(830, pgid=830, tty="ttys001", cmd="vim")
+        self.in_t3(840, pgid=840, cmd="tmux")
+        self.in_t3(841, ppid=840, pgid=841, tty="ttys002", cmd="zsh")
+        report = self.sweep()
+        self.assertEqual([], report["unowned"])
+        self.assertEqual([], self.stopped)
+
+    def test_a_child_of_t3_code_itself_is_not_listed_whatever_its_release_channel(self) -> None:
+        for app in ("T3 Code", "T3 Code (Nightly)"):
+            with self.subTest(app=app):
+                self.in_t3(800, pgid=800, cwd="/", cmd=f"/Applications/{app}.app/Contents/MacOS/{app} --require x.cjs")
+                self.in_t3(801, ppid=800, pgid=801, cmd="opencode acp")
+                self.assertEqual([], self.listed(self.sweep()))
+
+    def test_a_slotfather_leases_processes_are_not_listed(self) -> None:
+        self.in_t3(700, pgid=700, cmd="sh gate.sh")  # runs the lease
+        self.in_t3(701, ppid=700, pgid=701, cmd="slotfather run")
+        self.in_t3(702, ppid=701, pgid=702, cmd="node test")
+        self.in_t3(710, pgid=710, cmd="node left-behind.js")
+        self.assertEqual([710], self.listed(self.sweep(leases=([{"pid": 701, "tree": [701]}], ""))))
+
+    def test_while_the_leases_cannot_be_read_it_is_listed_and_kept(self) -> None:
+        self.in_t3()
+        self.ended()
+        self.kept(self.sweep(leases=(None, "slotfather is not installed")))
+
+    def test_a_folder_beside_the_root_that_begins_with_its_name_does_not_match(self) -> None:
+        self.in_t3(700, cwd=f"{self.t3}-old/project")
+        self.in_t3(701, cwd="/", pgid=701, cmd=f"firefox --profile {self.t3}-old/profile")
+        self.assertEqual([], self.listed(self.sweep()))
+
+    def test_a_scratchpad_process_that_also_points_into_a_t3_worktree_is_still_stopped(self) -> None:
+        self.in_t3(700, cmd=f"firefox --profile {SCRATCH}s1/profile")
+        self.in_t3(701, cwd=f"{SCRATCH}s1", pgid=701, cmd=f"node {self.worktree}/server.js")
+        self.ended()
+        report = self.sweep()
+        self.assertEqual([[700], [701]], sorted(self.stopped))
+        self.assertEqual([], report["unowned"])
+
+    def test_a_t3_process_neither_joins_nor_shields_the_stop_of_a_scratchpad_process(self) -> None:
+        self.in_t3(690, pgid=690)  # above it
+        self.leftover(700, claude_pid="600", ppid=690, pgid=700)
+        self.in_t3(695, pgid=700)  # beside it, in its process group
+        self.in_t3(701, ppid=700, pgid=700)  # below it: part of its tree, as before
+        self.ended()
+        report = self.sweep()
+        self.assertEqual([[700, 701]], self.stopped)
+        self.assertEqual([690, 695], self.listed(report))
+
+
+class ReapedInTheSamePassTests(Leftovers):
+    """What the sweep's own reap ended is no leftover of the same pass (fathers#325); the table was read before."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.t3 = self.tmp / "t3"
+        os.environ["T3_WORKTREES_DIR"] = str(self.t3)  # Case removes it
+        self.ended()
+
+    def expired(self, *pids: int) -> None:
+        """A running entry past its TTL, led by the first of `pids`, whose members they are."""
+        self.store.save(as_entry({"v": 1, "id": "jdue01", "state": "running", "pid": pids[0], "pgid": pids[0],
+                                  "start": LEFT, "seen": "node server.js", "group": True,
+                                  "known": [[pid, LEFT] for pid in pids], "mode": "detached", "owner": {},
+                                  "created": NOW - 7200, "expires": NOW - 60, "ttl": 7140.0}))
+
+    def reaping(self, *ends: int, result: str = "stopped") -> dict[str, Any]:
+        """A sweep whose reap really ends only `ends` and answers `result`; a dead process has no environment."""
+        def stop(targets: list[procs.Proc], grace: float) -> dict[str, Any]:
+            for pid in ends:
+                self.fake_procs.pop(pid, None)
+                self.fake_envs.pop(pid, None)
+            return {"result": result, "signalled": [p.pid for p in targets],
+                    "left": [p.pid for p in targets if p.pid in self.fake_procs]}
+
+        with mock.patch.object(reap, "stop", stop):
+            return self.sweep()
+
+    def test_a_reaped_entrys_processes_are_not_reported(self) -> None:
+        for cwd in (f"{SCRATCH}s1", str(self.t3 / "project")):
+            with self.subTest(cwd=cwd):
+                self.leftover(700, claude_pid="600")
+                self.leftover(701, claude_pid="600", ppid=700, pgid=700)
+                self.fake_cwds.update({700: cwd, 701: cwd})
+                self.expired(700, 701)
+                report = self.reaping(700, 701)
+                self.assertEqual(["stopped"], [r["result"] for r in report["reaped"]])
+                self.assertEqual([], report["unowned"])
+                self.assertEqual([], self.stopped)
+                self.assertEqual([], self.events("unowned.reported"))
+
+    def test_a_reaped_entrys_supervisor_that_ended_with_it_is_not_reported(self) -> None:
+        self.leftover(690, cmd=f"python3 -m spawnfather own -- node {SCRATCH}s1/server.js")
+        self.leftover(700, claude_pid="600", ppid=690, pgid=700)
+        self.expired(700)
+        self.store.save(as_entry({**(self.store.load("jdue01") or {}), "supervisor": {"pid": 690, "start": LEFT}}))
+        self.assertEqual([], self.reaping(700, 690)["unowned"])
+
+    def test_a_process_the_reap_left_running_is_reported_and_not_stopped(self) -> None:
+        self.leftover(700, claude_pid="600")
+        self.leftover(701, claude_pid="600", ppid=700, pgid=701)
+        self.leftover(702, claude_pid="600", pgid=700)
+        self.expired(700)
+        report = self.reaping(700)  # it says stopped, and 701 and 702 still run
+        self.assertEqual([701, 702], sorted(i["pid"] for i in report["unowned"]))
+        self.assertEqual([], self.stopped)
+
+    def test_a_failed_reap_keeps_its_entrys_processes_out_of_the_report_as_before(self) -> None:
+        self.leftover(700, claude_pid="600")
+        self.leftover(701, claude_pid="600", ppid=700, pgid=700)
+        self.expired(700, 701)
+        report = self.reaping(700, result="failed")
+        self.assertEqual(["failed"], [r["result"] for r in report["reaped"]])
+        self.assertEqual([], report["unowned"])
+        self.assertEqual([], self.stopped)
+
+    def test_a_leftover_above_a_reaped_process_is_still_stopped(self) -> None:
+        self.leftover(690, claude_pid="600", pgid=690)
+        self.leftover(700, claude_pid="600", ppid=690, pgid=700)
+        self.expired(700)
+        self.assertEqual([], self.reaping(700)["unowned"])
+        self.assertEqual([[690, 700]], self.stopped)
+
+    def test_processes_that_cannot_be_read_again_are_reported(self) -> None:
+        self.leftover(700, claude_pid="600")
+        self.expired(700)
+        with mock.patch.object(procs, "identities", side_effect=procs.ProcError("no ps")):
+            self.assertEqual([700], [i["pid"] for i in self.reaping(700)["unowned"]])
+
+
 class StopTests(Leftovers):
     def test_a_reparented_process_of_a_session_that_ended_is_stopped_with_its_tree(self):
         self.leftover()

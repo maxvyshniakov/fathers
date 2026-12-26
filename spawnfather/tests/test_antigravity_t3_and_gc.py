@@ -85,6 +85,21 @@ class AntigravityT3OwnerTests(Case):
                 self.assertEqual(("t3", "thread-safe", None),
                                  (found_none["kind"], found_none["session"], found_none["pid"]))
 
+    def test_a_nightly_t3_ancestor_is_an_agent_but_no_owner_process_whose_end_reaps(self) -> None:
+        nightly = "/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)"
+        self.assertEqual("t3", safety.agent_kind(nightly))
+        self.assertIsNone(safety.agent_kind("/Applications/T3 Code Notes.app/Contents/MacOS/T3 Code Notes"))
+        t = table(
+            proc(800, cmd=nightly, start=FAKE_START),
+            proc(810, ppid=800, cmd="opencode acp", start=FAKE_START),
+            proc(820, ppid=810, cmd="python3 -m spawnfather own", start=FAKE_START),
+        )
+        for env in ({"T3_THREAD_ID": "thread-n"}, {"ANTIGRAVITY_SESSION_ID": "thread-n"}):
+            with self.subTest(env=env):
+                found = owner.detect({**env, "SPAWNFATHER_LANE_RECORDS": "/nonexistent"}, t, "/", me=820)
+                self.assertEqual(("thread-n", None), (found["session"], found["pid"]))
+                self.assertIsNone(owner.alive(found, table(proc(1, ppid=0, cmd="launchd")), []))
+
     def test_f2_safety_cmd_targets_interpreter_flags_and_inline_code(self) -> None:
         self.assertTrue(safety.t3("node -r ./preload.js /usr/local/bin/t3-code"))
         self.assertFalse(safety.antigravity("python3 -m antigravity"))
