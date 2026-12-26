@@ -176,6 +176,16 @@ class T3Worktrees(Leftovers):
         self.in_t3(710, pgid=710, cmd="node left-behind.js")
         self.assertEqual([710], self.listed(self.sweep(leases=([{"pid": 701, "tree": [701]}], ""))))
 
+    def test_while_the_leases_cannot_be_read_it_is_listed_and_kept(self) -> None:
+        self.in_t3()
+        self.ended()
+        self.kept(self.sweep(leases=(None, "slotfather is not installed")))
+
+    def test_a_folder_beside_the_root_that_begins_with_its_name_does_not_match(self) -> None:
+        self.in_t3(700, cwd=f"{self.t3}-old/project")
+        self.in_t3(701, cwd="/", pgid=701, cmd=f"firefox --profile {self.t3}-old/profile")
+        self.assertEqual([], self.listed(self.sweep()))
+
     def test_a_scratchpad_process_that_also_points_into_a_t3_worktree_is_still_stopped(self) -> None:
         self.in_t3(700, cmd=f"firefox --profile {SCRATCH}s1/profile")
         self.in_t3(701, cwd=f"{SCRATCH}s1", pgid=701, cmd=f"node {self.worktree}/server.js")
