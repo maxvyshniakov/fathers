@@ -5,13 +5,12 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 
 from support import path_without_slotfather
@@ -670,18 +669,30 @@ class PromoteAndSyncTests(unittest.TestCase):
         # Same-SHA lock still serializes concurrent promotes of the same commit.
         sha2 = self._commit({"app.py": "2\n"}, "same-sha lock test")
         lock_name = f"promote-{sha2[:10]}"
-        result_box: list[subprocess.CompletedProcess[str]] = []
-
+        waiting_line = ""
         with store.locked(lock_name):
-            worker = threading.Thread(target=lambda: result_box.append(self.run_cli("promote", sha2, timeout=30)))
-            worker.start()
-            time.sleep(0.3)
-            self.assertEqual(self.run_cli("stamp", "record", sha2, timeout=30).returncode, 0)
-        worker.join(timeout=30)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(len(result_box), 1)
-        self.assertEqual(result_box[0].returncode, 0, result_box[0].stdout + result_box[0].stderr)
-        self.assertIn("verified while this promote waited", result_box[0].stdout)
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "lanefather", "promote", sha2],
+                cwd=self.repo,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                ready, _, _ = select.select([proc.stdout], [], [], 15.0)
+                self.assertTrue(ready, "second promote did not report waiting on per-SHA lock")
+                waiting_line = proc.stdout.readline()
+                self.assertIn(f"waiting for another promote of {sha2[:10]}", waiting_line)
+                self.assertEqual(self.run_cli("stamp", "record", sha2, timeout=30).returncode, 0)
+            except BaseException:
+                proc.kill()
+                proc.communicate()
+                raise
+        rest_out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, waiting_line + rest_out + err)
+        self.assertIn("verified while this promote waited", rest_out)
 
 
 if __name__ == "__main__":
