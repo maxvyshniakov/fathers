@@ -6,6 +6,10 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- Runtime estimates (`estimates.py` and `runtype.py`) now prefer completed runs that exited `0` (or predate status
+  recording), falling back to non-zero exits only when no successful runs exist for that kind, so fast failures no
+  longer pull down gate and verify duration estimates.
+
 - `slotfather settings` now exposes `order.load_gate` ("CPU load gate", step `0.05`, unit `×`, `0` shown as `never`)
   so Godfather's Settings panel can view, edit, and reset the sustained CPU load gate alongside `order.memory_share`.
 

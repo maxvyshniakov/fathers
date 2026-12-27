@@ -33,6 +33,7 @@ class Estimates:
 
     def __init__(self, runs: Iterable[Any] = ()) -> None:  # Run tuples, as the history or a replay gives them
         self.runs: dict[Key, list[float]] = {}
+        self.failed_runs: dict[Key, list[float]] = {}  # non-zero exit runs, used only when no exit-0 run matches
         self.peaks: dict[Key, list[float]] = {}  # peak RSS (MB) of recent runs by label/family/run_type/tag (fathers#9)
         self.slot_peaks: dict[str, list[float]] = {}  # per-slot peak RSS (MB) per label (fathers#251)
         for label, command, ran in cast(Iterable[Run], runs):
@@ -63,9 +64,10 @@ class Estimates:
             found.append(("family_phase", _runtype.family(label), phase))
         return found + cls.keys(label, command)
 
-    def add(self, label: str | None, command: str | None, ran: float) -> None:
+    def add(self, label: str | None, command: str | None, ran: float, *, failed: bool = False) -> None:
+        target = self.failed_runs if failed else self.runs
         for key in self.keys(label, command):
-            recent = self.runs.setdefault(key, [])
+            recent = target.setdefault(key, [])
             recent.append(float(ran))
             del recent[:-_config.ESTIMATE_RUNS]
 
@@ -87,6 +89,9 @@ class Estimates:
     def save(self) -> dict[str, list[float]]:
         return {json.dumps(key): runs for key, runs in self.runs.items()}
 
+    def save_failed(self) -> dict[str, list[float]]:
+        return {json.dumps(key): runs for key, runs in self.failed_runs.items()}
+
     def save_peaks(self) -> dict[str, list[float]]:
         return {json.dumps(key): peaks for key, peaks in self.peaks.items()}
 
@@ -95,10 +100,14 @@ class Estimates:
 
     @classmethod
     def load(cls, saved: dict[str, Any], peaks: dict[str, Any] | None = None,
-             slot_peaks: dict[str, Any] | None = None) -> Estimates:
+             slot_peaks: dict[str, Any] | None = None,
+             failed_runs: dict[str, Any] | None = None) -> Estimates:
         found = cls()
         found.runs = {tuple(cast(list[Any], json.loads(key))): [float(v) for v in cast(list[Any], runs)]
                       for key, runs in saved.items()}
+        if isinstance(failed_runs, dict):
+            found.failed_runs = {tuple(cast(list[Any], json.loads(key))): [float(v) for v in cast(list[Any], runs)]
+                                 for key, runs in failed_runs.items()}
         if isinstance(peaks, dict):
             found.peaks = {tuple(cast(list[Any], json.loads(key))): [float(v) for v in cast(list[Any], vals)]
                            for key, vals in peaks.items()}
@@ -135,23 +144,34 @@ class Estimates:
         p90_gib = float(p90_mb) / 1024.0
         return max(1.0, math.ceil(p90_gib * 2.0) / 2.0)
 
+    def _recent(self, label: str | None, command: str | None) -> list[float] | None:
+        lookup = self.keys(label, command)
+        for bucket in (self.runs, self.failed_runs):
+            for key in lookup:
+                recent = bucket.get(key)
+                if recent:
+                    return recent
+        return None
+
     def p90(self, label: str | None, command: str | None) -> float | None:
         """The 90th percentile (runtype.percentile()) of the closest kind's last runs, as of() finds them; None for
         a request like nothing before. The bound a request that passes a blocked head runs by (fathers#160)."""
-        for key in self.keys(label, command):
-            recent = self.runs.get(key)
-            if recent:
-                return _runtype.percentile(recent, 90)
-        return None
+        recent = self._recent(label, command)
+        return _runtype.percentile(recent, 90) if recent else None
 
     def of(self, label: str | None, command: str | None) -> float | None:
-        for key in self.keys(label, command):
-            recent = self.runs.get(key)
-            if recent:
-                ordered = sorted(recent)
-                middle = len(ordered) // 2
-                return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
-        return None
+        recent = self._recent(label, command)
+        if not recent:
+            return None
+        ordered = sorted(recent)
+        middle = len(ordered) // 2
+        return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _succeeded(item: dict[str, Any]) -> bool:
+    """Whether a finished history entry exited 0 (or predates status recording)."""
+    status = item.get("status")
+    return status is None or status == 0
 
 
 def history_estimates(directory: Path) -> Estimates:
@@ -173,7 +193,7 @@ def history_estimates(directory: Path) -> Estimates:
             if item.get("outcome") in _config.UNFINISHED:
                 continue
             if isinstance(item.get("ran"), (int, float)) and item.get("granted"):
-                found.add(item.get("label"), item.get("cmd"), float(item["ran"]))
+                found.add(item.get("label"), item.get("cmd"), float(item["ran"]), failed=not _succeeded(item))
             peak = item.get("rss_peak_mb")
             if isinstance(peak, (int, float)) and not isinstance(peak, bool) and peak > 0:
                 run_key = item.get("run_key")
@@ -214,13 +234,15 @@ def cached_estimates(directory: Path) -> Estimates:
     with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, KeyError):
         saved: dict[str, Any] = json.loads(cache.read_text())
         if saved["stamp"] == stamp and saved.get("v") == _config.ESTIMATES_VERSION:
-            found = Estimates.load(saved["runs"], saved.get("peaks"), saved.get("slot_peaks"))
+            found = Estimates.load(saved["runs"], saved.get("peaks"), saved.get("slot_peaks"),
+                                   saved.get("failed_runs"))
     if found is None:
         found = history_estimates(directory)
         if _state.foreign_owner(directory) is None:
             with contextlib.suppress(OSError):
                 _state.write(cache, {"v": _config.ESTIMATES_VERSION, "stamp": stamp, "runs": found.save(),
-                                     "peaks": found.save_peaks(), "slot_peaks": found.save_slot_peaks()})
+                                     "failed_runs": found.save_failed(), "peaks": found.save_peaks(),
+                                     "slot_peaks": found.save_slot_peaks()})
     _estimates.clear()
     _estimates[key] = found
     return found

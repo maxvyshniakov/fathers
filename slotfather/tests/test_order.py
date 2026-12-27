@@ -462,6 +462,30 @@ class EstimateTests(unittest.TestCase):
                 handle.write(json.dumps({**line, "ran": 60}) + "\n")
             self.assertEqual(330, sf_estimates.cached_estimates(path).of("a", "make a"))
 
+    def test_failed_runs_are_excluded_when_successful_runs_exist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            base = {"v": 2, "label": "promote-1 gate", "cmd": "node verify.mjs", "count": 2,
+                    "granted": "2026-11-03T10:00:00Z", "ended": "2026-11-03T10:30:00Z", "outcome": "released"}
+            items = [
+                {**base, "ran": 1800, "status": 0},
+                {**base, "ran": 2400, "status": 0},
+                {**base, "label": "promote-2 gate", "ran": 180, "status": 1},
+                {**base, "label": "promote-3 gate", "ran": 200, "status": 1},
+                {**base, "label": "only-fails", "cmd": "make broken", "ran": 45, "status": 2},
+                {**base, "label": "legacy-no-status", "cmd": "make legacy", "ran": 500},
+            ]
+            (path / "history.jsonl").write_text("".join(json.dumps(item) + "\n" for item in items))
+            for found in (sf_estimates.history_estimates(path), sf_estimates.cached_estimates(path)):
+                self.assertEqual(2100.0, found.of("promote-4 gate", "node verify.mjs"))
+                self.assertEqual(2400.0, found.p90("promote-4 gate", "node verify.mjs"))
+                self.assertEqual(45.0, found.of("only-fails", "make broken"))
+                self.assertEqual(500.0, found.of("legacy-no-status", "make legacy"))
+            sf_estimates._estimates.clear()  # pyright: ignore[reportPrivateUsage]
+            reloaded = sf_estimates.cached_estimates(path)
+            self.assertEqual(2100.0, reloaded.of("promote-4 gate", "node verify.mjs"))
+            self.assertEqual(45.0, reloaded.of("only-fails", "make broken"))
+
 
 class KindTests(unittest.TestCase):
     def test_a_runner_or_a_shell_keeps_the_word_that_says_what_it_runs(self):

@@ -177,7 +177,7 @@ ESTIMATE_BYTES = 1 << 20  # of the history's end (and of its rotated part) read 
 UNFINISHED = ("reaped", "left", "refused")
 
 
-ESTIMATES_VERSION = 4  # estimates.json: 4 adds per-slot peak memory samples; older files are rebuilt
+ESTIMATES_VERSION = 5  # estimates.json: 5 prefers exit-0 runs over failed runs; older files are rebuilt
 
 
 HISTORY_MAX = 4 << 20  # bytes of history.jsonl; past it the file becomes history.jsonl.1, replacing the older one

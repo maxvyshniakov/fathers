@@ -85,7 +85,7 @@ TAIL = 4000  # history lines read
 KEPT = TREND_RECENT + TREND_BEFORE  # runs kept per key in the cache
 SEP = " · "
 MARGIN, MARGIN_S = 0.1, 2.0
-VERSION = 1
+VERSION = 2
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -154,7 +154,7 @@ def series(items: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         meta = _entry.meta_of(item)
         run = {"ran": float(item["ran"]), "ended": item.get("ended"), "plan": meta.get("plan"),
                "checks": meta.get("checks"), "lease_id": item.get("lease_id"), "verdict": item.get("verdict"),
-               "run_key": item.get("run_key")}
+               "run_key": item.get("run_key"), "status": item.get("status")}
         for key in keys(item):
             found.setdefault(key, []).append(run)
     return found
@@ -212,15 +212,23 @@ def peek(directory: Path) -> dict[str, list[dict[str, Any]]]:
     return {}
 
 
+def _succeeded(run: dict[str, Any]) -> bool:
+    status = run.get("status")
+    return status is None or status == 0
+
+
 def expected_of(item: dict[str, Any], known: dict[str, list[dict[str, Any]]]) -> dict[str, Any] | None:
-    """{"key", "p50", "p90", "runs", "fallback"} by the most specific key with LEAST runs, else None."""
+    """{"key", "p50", "p90", "runs", "fallback"} by the most specific key with LEAST runs, preferring exit-0 runs
+    (falling back to all finished runs only when no key has LEAST successful runs), else None."""
     chain = keys(item)
-    for at, key in enumerate(chain):
-        runs = [r["ran"] for r in known.get(key, [])][-RECENT:]
-        if len(runs) >= LEAST:
-            p50, p90 = percentile(runs, 50), percentile(runs, 90)
-            return {"key": key, "p50": None if p50 is None else round(p50, 1),
-                    "p90": None if p90 is None else round(p90, 1), "runs": len(runs), "fallback": at > 0}
+    for only_ok in (True, False):
+        for at, key in enumerate(chain):
+            entries = known.get(key, [])
+            runs = [r["ran"] for r in entries if not only_ok or _succeeded(r)][-RECENT:]
+            if len(runs) >= LEAST:
+                p50, p90 = percentile(runs, 50), percentile(runs, 90)
+                return {"key": key, "p50": None if p50 is None else round(p50, 1),
+                        "p90": None if p90 is None else round(p90, 1), "runs": len(runs), "fallback": at > 0}
     return None
 
 

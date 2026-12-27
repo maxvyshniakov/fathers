@@ -78,6 +78,19 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(("fathers · check · plan p1", False, 102.0, 103.6),
                          (exact["key"], exact["fallback"], exact["p50"], exact["p90"]))
 
+    def test_expected_prefers_successful_runs_over_fast_failures(self):
+        mixed = runtype.series([
+            run(1800, 0, status=0), run(2000, 1, status=0), run(2200, 2, status=0),
+            run(120, 3, status=1), run(150, 4, status=1), run(180, 5, status=1),
+        ])
+        found = runtype.expected_of(run(0, 6), mixed)
+        assert found is not None
+        self.assertEqual(("fathers · check · plan p1", 3, 2000.0), (found["key"], found["runs"], found["p50"]))
+        only_failed = runtype.series([run(120, 0, status=1), run(150, 1, status=1), run(180, 2, status=1)])
+        fallback = runtype.expected_of(run(0, 3), only_failed)
+        assert fallback is not None
+        self.assertEqual(("fathers · check · plan p1", 3, 150.0), (fallback["key"], fallback["runs"], fallback["p50"]))
+
     def test_trend_with_and_without_a_plan_change(self):
         same = [run(100, n) for n in range(30)] + [run(150, 30 + n) for n in range(10)]
         found = runtype.trend(runtype.series(same)["fathers · check"])
