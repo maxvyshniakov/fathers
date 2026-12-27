@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
 
@@ -69,6 +70,21 @@ def timestamp(moment: datetime.datetime) -> str:
     return _common_events.timestamp(moment)
 
 
+def actor() -> dict[str, Any]:
+    """Who causes the event: the agent session this process runs for, else the process. A command Godfather runs
+    carries `via: godfather` (`GODFATHER_ACTOR` is `godfather/<version>`)."""
+    found: dict[str, Any] = {"type": "process", "pid": os.getpid()}
+    for var, name in AGENTS:
+        session = os.environ.get(var, "").strip()
+        if session:
+            found.update(type="agent", session=_common_events.clean(session, 1, 200), name=name)
+            break
+    via = os.environ.get("GODFATHER_ACTOR", "").split("/", 1)[0].strip()
+    if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", via):
+        found["via"] = via
+    return found
+
+
 def event(
     kind: str,
     subject: dict[str, Any],
@@ -80,7 +96,7 @@ def event(
         SOURCE,
         kind,
         subject,
-        {"pid": os.getpid()},
+        actor(),
         details,
         level=level,
         moment=moment,

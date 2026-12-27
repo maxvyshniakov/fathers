@@ -698,6 +698,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather.events.event()` now sets `actor.type` (`"process"`, or `"agent"` with `name`/`session` when an agent
+  session environment variable is set, plus `via` from `GODFATHER_ACTOR`), matching Godfather's v1 event schema;
+  lines written since the core shrink lacked `actor.type` and were skipped by Godfather as `invalid`.
 - `lanefather promote` and `lanefather perf` now use per-run gate worktrees (`<state>/worktrees/gate-<sha>-<pid>`) and
   per-SHA locks (`.promote-<sha>.lock` / `.perf-<sha>.lock`) instead of a single shared `.promote.lock` across all
   repositories sharing `state_dir`, sweeping dead-PID `gate-*` worktrees and unwinding on `SIGTERM`/`SIGHUP`. Promotes
