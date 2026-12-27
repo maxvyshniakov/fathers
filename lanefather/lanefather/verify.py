@@ -13,10 +13,12 @@ false-positive same-tree flake flags.
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
+import contextlib
 from dataclasses import dataclass, field
 import datetime
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,15 +26,20 @@ import subprocess
 import sys
 import time
 from typing import Any, cast
+import uuid
 
 from . import builtin_verify, config, failures, gitops, slots, stamp, state
 from .errors import LaneError
 
 HISTORY_VERSION = 1
+REPORT_SUMMARY_VERSION = 1
+MAX_ARCHIVED_REPORTS = 500
 DIRTY_TREE = "dirty"
 CAUSE_INFRA = "infra"
 RED_STATUSES = ("failed", "error", "timed_out")
 _FLAKE_TESTS_SHOWN = 5
+_LABEL_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_ARCHIVED_REPORT_RE = re.compile(r"^\d{8}T\d{6}_\d{6}Z-.+-[0-9a-f]{8}\.json$")
 REPORT_LINE = re.compile(r"^\s*Verification report:\s*(.+?)\s*$", re.MULTILINE)
 STAMPED = re.compile(r"Verified tree ([0-9a-f]{40,64}) stamped\.")
 NOT_STAMPED = re.compile(r"Verified tree not stamped:\s*(.+)")
@@ -217,9 +224,194 @@ class Outcome:
     blocked_checks: list[str]
     started: str
     report_errors: list[str] = field(default_factory=lambda: [])
+    report_summary: Path | None = None
 
 
-def _parse_report_checks(
+def _summary_stamp(ts: str | None) -> tuple[str, str]:
+    """Return `(iso_utc, filename_stamp)` with fixed-width microsecond precision for chronological sorting."""
+    if ts is None:
+        now = datetime.datetime.now(datetime.UTC)
+        return now.strftime("%Y-%m-%dT%H:%M:%SZ"), now.strftime("%Y%m%dT%H%M%S_%fZ")
+    try:
+        parsed = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(datetime.UTC)
+        return ts, parsed.strftime("%Y%m%dT%H%M%S_%fZ")
+    except ValueError:
+        return ts, datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+
+
+def _safe_label(label: str) -> str:
+    cleaned = _LABEL_SAFE_RE.sub("_", label).strip("._-")
+    return cleaned[:64] if cleaned else "verify"
+
+
+def _valid_seconds(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return round(val, 3) if math.isfinite(val) and val >= 0 else None
+
+
+def _compact_check_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract compact per-check timing/status fields from a report row without coercing bad types."""
+    check_id = row.get("id")
+    if not isinstance(check_id, str) or not check_id:
+        return None
+    raw_status = row.get("status")
+    status = raw_status if isinstance(raw_status, str) and raw_status else "unknown"
+    compact: dict[str, Any] = {
+        "id": check_id,
+        "status": status,
+    }
+    sec = _valid_seconds(row.get("seconds"))
+    if sec is not None:
+        compact["seconds"] = sec
+    raw_suite = row.get("suite")
+    if isinstance(raw_suite, str) and raw_suite:
+        compact["suite"] = raw_suite
+    if row.get("timed_out") is True:
+        compact["timed_out"] = True
+    if row.get("reused") is True:
+        compact["reused"] = True
+    raw_failed = row.get("failed_tests")
+    if isinstance(raw_failed, list):
+        cleaned = failures.clean_names(cast(list[Any], raw_failed))
+        if cleaned:
+            compact["failed_tests"] = cleaned
+    raw_blocked = row.get("blocked_by")
+    if isinstance(raw_blocked, list):
+        blocked = [item for item in cast(list[Any], raw_blocked) if isinstance(item, str) and item]
+        if blocked:
+            compact["blocked_by"] = blocked
+    return compact
+
+
+def archive_report_summary(
+    store: state.Store,
+    report: dict[str, Any],
+    *,
+    phase: str,
+    label: str,
+    tree: str,
+    clean: bool,
+    exit_code: int,
+    seconds: float,
+    jobs: int | None = None,
+    sha: str | None = None,
+    mode: str | None = None,
+    log: Path | None = None,
+    report_errors: Sequence[str] = (),
+    ts: str | None = None,
+    max_reports: int = MAX_ARCHIVED_REPORTS,
+) -> Path | None:
+    """Archive a compact per-check timing/status summary under `<state>/reports/` with bounded retention.
+
+    Writes atomically via `state.write_json` (which uses `fathers_common.atomic`) under the `reports` lock so
+    per-check timing and failure rates survive worktree GC without growing unboundedly. Best-effort: an `OSError`
+    or symlinked `reports/` directory emits a warning to stderr and returns `None` rather than failing a green run.
+    """
+    compact_checks: list[dict[str, Any]] = []
+    raw_checks = report.get("checks")
+    if isinstance(raw_checks, list):
+        for raw_row in cast(list[Any], raw_checks):
+            if not isinstance(raw_row, dict):
+                continue
+            compact = _compact_check_row(cast(dict[str, Any], raw_row))
+            if compact is not None:
+                compact_checks.append(compact)
+
+    resolved_jobs: int | None = None
+    raw_jobs = report.get("jobs")
+    if isinstance(raw_jobs, int) and not isinstance(raw_jobs, bool) and raw_jobs > 0:
+        resolved_jobs = raw_jobs
+    elif isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0:
+        resolved_jobs = jobs
+
+    total_seconds = _valid_seconds(seconds)
+    iso_ts, file_ts = _summary_stamp(ts)
+    summary: dict[str, Any] = {
+        "v": REPORT_SUMMARY_VERSION,
+        "ts": iso_ts,
+        "phase": phase,
+        "label": label,
+        "tree": tree if clean else DIRTY_TREE,
+        "clean": clean,
+        "exit": exit_code,
+        "checks": compact_checks,
+    }
+    if total_seconds is not None:
+        summary["seconds"] = total_seconds
+    if resolved_jobs is not None:
+        summary["jobs"] = resolved_jobs
+    if isinstance(sha, str) and sha:
+        summary["sha"] = sha
+    if isinstance(mode, str) and mode:
+        summary["mode"] = mode
+    if log is not None:
+        summary["log"] = str(log)
+    raw_env = report.get("environment")
+    if isinstance(raw_env, dict):
+        env_class = cast(dict[str, Any], raw_env).get("class")
+        if isinstance(env_class, str) and env_class:
+            summary["environment"] = env_class
+    if report_errors:
+        summary["report_errors"] = list(report_errors)
+
+    try:
+        with store.locked("reports"):
+            reports_dir = store.reports_dir
+            if reports_dir.is_symlink():
+                print(
+                    f"lanefather: warning: refusing to archive report summary into symlink {reports_dir}",
+                    file=sys.stderr,
+                )
+                return None
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            target = reports_dir / f"{file_ts}-{_safe_label(label)}-{uuid.uuid4().hex[:8]}.json"
+            state.write_json(target, summary)
+            if max_reports > 0:
+                archived = sorted(
+                    entry for entry in reports_dir.iterdir()
+                    if _ARCHIVED_REPORT_RE.fullmatch(entry.name)
+                    and not entry.is_symlink()
+                    and entry.is_file()
+                )
+                if len(archived) > max_reports:
+                    evict_count = len(archived) - max_reports
+                    evictable = [entry for entry in archived if entry != target]
+                    for stale in evictable[:evict_count]:
+                        with contextlib.suppress(OSError):
+                            stale.unlink()
+    except OSError as error:
+        print(f"lanefather: warning: could not archive report summary: {error}", file=sys.stderr)
+        return None
+    return target
+
+
+def read_report_summaries(store: state.Store) -> list[dict[str, Any]]:
+    """Read archived per-check report summaries from `<state>/reports/`, oldest to newest, skipping malformed files."""
+    reports_dir = store.reports_dir
+    if not reports_dir.is_dir() or reports_dir.is_symlink():
+        return []
+    try:
+        entries = sorted(
+            entry for entry in reports_dir.iterdir()
+            if _ARCHIVED_REPORT_RE.fullmatch(entry.name)
+            and not entry.is_symlink()
+            and entry.is_file()
+        )
+    except OSError:
+        return []
+    summaries: list[dict[str, Any]] = []
+    for entry in entries:
+        parsed = state.read_json(entry)
+        if parsed is not None:
+            summaries.append(parsed)
+    return summaries
+
+
+def parse_report_checks(
     report: dict[str, Any] | None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
     """Parse and validate `report["checks"]` into `(rows, failed, blocked, errors)` without coercing bad types."""
@@ -293,6 +485,7 @@ def run_verify(
             argv.extend(["--config", str(project.path)])
         argv.append("verify")
         env = builtin_verify.python_module_env(env)
+        env[builtin_verify.SKIP_REPORT_ARCHIVE_ENV] = "1"
     else:
         verify_script = root / project.verify
         if not verify_script.is_file():
@@ -319,7 +512,7 @@ def run_verify(
 
     _, report = report_of(combined)
     stamp_info = stamp_of(combined)
-    checks_rows, failed_checks, blocked_checks, report_errors = _parse_report_checks(report)
+    checks_rows, failed_checks, blocked_checks, report_errors = parse_report_checks(report)
 
     end_tree, end_state = stamp.snapshot(str(root))
     is_clean_unchanged = (
@@ -357,6 +550,24 @@ def run_verify(
         recorded = start_tree if is_clean_unchanged else DIRTY_TREE
         record_verify_history(store, recorded, checks_rows, clean=is_clean_unchanged)
 
+    summary_path: Path | None = None
+    if report is not None:
+        raw_sha = meta.get("sha") if meta else None
+        summary_path = archive_report_summary(
+            store,
+            report,
+            phase=phase,
+            label=label,
+            tree=start_tree if is_clean_unchanged else DIRTY_TREE,
+            clean=is_clean_unchanged,
+            exit_code=proc.returncode,
+            seconds=seconds,
+            jobs=jobs,
+            sha=raw_sha if isinstance(raw_sha, str) and raw_sha else None,
+            log=log_path,
+            report_errors=report_errors,
+        )
+
     return Outcome(
         exit=proc.returncode,
         seconds=seconds,
@@ -367,4 +578,5 @@ def run_verify(
         blocked_checks=blocked_checks,
         started=started,
         report_errors=report_errors,
+        report_summary=summary_path,
     )

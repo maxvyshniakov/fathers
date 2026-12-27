@@ -22,13 +22,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import FrameType
-from typing import Any
+from typing import IO, Any
 
 from fathers_common.atomic import atomic_write
 from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
 
-from . import builtin_verify, config, gitops, slots, stamp
+from . import builtin_verify, config, failures, gitops, slots, stamp, state, verify
 from .errors import LaneError, LaneUsageError
 
 VERSION = 1
@@ -495,6 +497,65 @@ def _run_subprocess_forwarding(
         signal.signal(signal.SIGINT, prev_int)
 
 
+def _run_subprocess_tee(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+) -> tuple[int, int | None, str]:
+    """Run `argv` in `cwd`, streaming stdout/stderr live while capturing `Verification report:` lines."""
+    received: list[int] = []
+    report_lines: list[str] = []
+    lock = threading.Lock()
+    child = subprocess.Popen(
+        list(argv),
+        cwd=cwd,
+        env=dict(env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    def _pump(pipe: IO[bytes] | None, target: IO[str]) -> None:
+        if pipe is None:
+            return
+        try:
+            for raw in pipe:
+                text = raw.decode("utf-8", errors="replace")
+                target.write(text)
+                target.flush()
+                if verify.REPORT_LINE.match(text):
+                    with lock:
+                        report_lines.append(text.rstrip("\r\n"))
+        finally:
+            pipe.close()
+
+    out_thread = threading.Thread(target=_pump, args=(child.stdout, sys.stdout), daemon=True)
+    err_thread = threading.Thread(target=_pump, args=(child.stderr, sys.stderr), daemon=True)
+    out_thread.start()
+    err_thread.start()
+
+    def _on_sig(signum: int, _frame: FrameType | None) -> None:
+        if not received:
+            received.append(signum)
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signum)
+            except OSError:
+                child.terminate()
+
+    prev_term = signal.signal(signal.SIGTERM, _on_sig)
+    prev_int = signal.signal(signal.SIGINT, _on_sig)
+    try:
+        rc = child.wait()
+        out_thread.join()
+        err_thread.join()
+        return rc, (received[0] if received else None), "\n".join(report_lines)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
 def _lease_pre_push(
     root: Path,
     project: config.Config,
@@ -622,7 +683,34 @@ def _verify_sha_in_worktree(
                 verify_argv.append("--keep-going")
             run_env = dict(env)
 
-        rc, received_sig = _run_subprocess_forwarding(verify_argv, cwd=tmp, env=run_env)
+        if tree_cfg.uses_builtin_verify:
+            rc, received_sig = _run_subprocess_forwarding(verify_argv, cwd=tmp, env=run_env)
+        else:
+            t0 = time.monotonic()
+            rc, received_sig, report_output = _run_subprocess_tee(verify_argv, cwd=tmp, env=run_env)
+            elapsed = time.monotonic() - t0
+            _, report = verify.report_of(report_output)
+            if report is not None:
+                checks_rows, _, _, report_errors = verify.parse_report_checks(report)
+                if checks_rows:
+                    failures.name_failed_tests(checks_rows, tmp)
+                tree = _git_clean(root, env, "rev-parse", sha + "^{tree}") or verify.DIRTY_TREE
+                clean = bool(stamp.TREE_RE.fullmatch(tree))
+                env_state = next((val for name in tree_cfg.names("STATE") if (val := env.get(name))), None)
+                store = state.Store(tree_cfg, Path(os.path.expanduser(env_state)) if env_state else None)
+                verify.archive_report_summary(
+                    store,
+                    report,
+                    phase="pre-push",
+                    label=f"pre-push-{sha[:10]}",
+                    tree=tree,
+                    clean=clean,
+                    exit_code=(128 + received_sig) if received_sig is not None else rc,
+                    seconds=elapsed,
+                    sha=sha[:10],
+                    mode="full" if full_run else "changed",
+                    report_errors=report_errors,
+                )
         if received_sig is not None:
             print(f"\npre-push: interrupted (signal {received_sig}); nothing was pushed.", file=sys.stderr)
             return 128 + received_sig
