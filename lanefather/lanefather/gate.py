@@ -202,20 +202,23 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
 
     stamped = bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project)
     green = outcome.exit == 0 and stamped and not outcome.blocked_checks and not outcome.report_errors
+    gate_details: dict[str, Any] = {
+        "status": "green" if green else "red",
+        "jobs": job_count,
+        "seconds": round(outcome.seconds, 2),
+        "stamped": bool(green),
+        "failed_checks": outcome.failed_checks,
+        "log": str(outcome.log),
+    }
+    if outcome.report_summary is not None:
+        gate_details["report_summary"] = str(outcome.report_summary)
     journal.ledger(
         f"promote-gate {sha} {'green' if green else 'red'} jobs={job_count} seconds={outcome.seconds:.0f}"
         f"{' stamped' if green else ''}",
         kind="gate.finished",
         level="info" if green else "error",
         subject={"type": "commit", "id": sha},
-        details={
-            "status": "green" if green else "red",
-            "jobs": job_count,
-            "seconds": round(outcome.seconds, 2),
-            "stamped": bool(green),
-            "failed_checks": outcome.failed_checks,
-            "log": str(outcome.log),
-        },
+        details=gate_details,
         store=store,
     )
     if green:
@@ -300,6 +303,8 @@ def perf_suite(
         "failed_checks": outcome.failed_checks,
         "log": str(outcome.log),
     }
+    if outcome.report_summary is not None:
+        result["report_summary"] = str(outcome.report_summary)
     journal.ledger(
         f"perf {sha} {perf_status} seconds={outcome.seconds:.0f}",
         kind="perf.finished",

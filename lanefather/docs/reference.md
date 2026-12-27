@@ -670,6 +670,10 @@ check, status, seconds, failed_tests, flake, cause?}`.
 - `cause: "infra"` marks a red run that timed out, and a flake whose red runs all did.
 - `verify` and `promote` print `lane: flake: <check> failed, then passed on the same tree <tree>: <tests>` at their end;
   `promote` reads the history, so it also names a flake of an earlier run whose stamp it used. Nothing files a ticket.
+- Each `lanefather verify`, `promote` batch-gate, or `perf` run that produces a verification report also archives a
+  compact per-check timing/status summary (`{v: 1, ts, phase, label, tree, clean, exit, seconds, checks: [{id, suite?,
+  status, seconds, timed_out?, failed_tests?, blocked_by?}], ...}`) atomically under `<state>/reports/`, keeping the
+  500 newest runs so per-check timing and failure rates survive worktree cleanup (fathers#329).
 
 ### Recorded promote runs
 

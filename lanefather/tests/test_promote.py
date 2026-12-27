@@ -201,6 +201,73 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertIn("lane: flake: unit failed", green.stdout.splitlines()[-1])
         self.assertIn("test_a.py::TestX::test_p[b - c]", green.stdout.splitlines()[-1])
 
+    def test_promote_archives_report_summary_surviving_gate_worktree_removal(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        # Custom verifier writes report.json INSIDE the temporary gate worktree (deleted after run_verify).
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "report = pathlib.Path.cwd() / '.verify-tmp' / 'report.json'\n"
+            "report.parent.mkdir(parents=True, exist_ok=True)\n"
+            "payload = {'v': 1, 'jobs': 2, 'checks': [\n"
+            "    {'id': 'lint', 'suite': 'lint', 'status': 'passed', 'seconds': 0.75, 'log': str(report.parent / 'lint.log')},\n"
+            "    {'id': 'unit', 'suite': 'unit', 'status': 'passed', 'seconds': 2.5, 'log': str(report.parent / 'unit.log')},\n"
+            "]}\n"
+            "report.write_text(json.dumps(payload), encoding='utf-8')\n"
+            "print(f'Verification report: {report}')\n"
+            "sys.exit(0)\n"
+        )
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        sha = self._commit(
+            {".lanefather.toml": 'project = "demo"\n[checks]\nverify = "verify.sh"\n', "verify.sh": script},
+            "custom verifier",
+        )
+
+        res = self.run_cli("promote", sha, "--no-push")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # Gate worktree was removed, so the verifier's own report path is gone, but the archived summary survived.
+        gate_wts = list((self.state / "worktrees").glob("gate-*")) if (self.state / "worktrees").exists() else []
+        self.assertEqual(gate_wts, [])
+
+        archived_files = sorted((self.state / "reports").glob("*.json"))
+        self.assertEqual(len(archived_files), 1)
+        summary = json.loads(archived_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(summary["v"], 1)
+        self.assertEqual(summary["phase"], "gate")
+        self.assertEqual(summary["label"], f"promote-{sha[:10]}")
+        self.assertEqual(summary["sha"], sha[:10])
+        self.assertEqual(summary["exit"], 0)
+        self.assertEqual(
+            summary["checks"],
+            [
+                {"id": "lint", "suite": "lint", "status": "passed", "seconds": 0.75},
+                {"id": "unit", "suite": "unit", "status": "passed", "seconds": 2.5},
+            ],
+        )
+
+    def test_promote_with_builtin_verify_archives_summary_once(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = (
+            'project = "demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "print(1)"]\n'
+        )
+        sha = self._commit({".lanefather.toml": cfg, "app.py": "x = 1\n"}, "builtin verify")
+
+        res = self.run_cli("promote", sha, "--no-push")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        archived_files = sorted((self.state / "reports").glob("*.json"))
+        self.assertEqual(len(archived_files), 1, "promote with built-in verify must not double-archive")
+        summary = json.loads(archived_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(summary["phase"], "gate")
+        self.assertEqual(summary["label"], f"promote-{sha[:10]}")
+        self.assertEqual([c["id"] for c in summary["checks"]], ["ok"])
+        self.assertEqual(summary["checks"][0]["status"], "passed")
+
     def test_promote_refuses_open_findings_and_prints_rejected_follow_ups_once(self) -> None:
         _git(self.repo, "checkout", "dev")
         cfg = ('project = "demo"\n[review]\nrequired = true\ndispositions = true\n'

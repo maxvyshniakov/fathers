@@ -304,6 +304,169 @@ class VerifyHistoryTests(unittest.TestCase):
                 checked = stamp.check_tree(str(repo), gitops.common_dir(repo), "HEAD", stamp_file=project.stamp_file)
                 self.assertFalse(checked.verified, f"{name} must not write a verified-tree stamp")
 
+    def test_archive_report_summary_compacts_fields_and_enforces_strict_types(self) -> None:
+        tree = "a" * 40
+        report: dict[str, object] = {
+            "v": 1,
+            "jobs": True,  # bool must not be coerced to int
+            "environment": {"class": "prepare-failed", "exit": 1},
+            "checks": [
+                {
+                    "id": "unit",
+                    "suite": "tests",
+                    "status": "passed",
+                    "seconds": 3.4567,
+                    "timed_out": False,
+                    "log": "/tmp/deleted-worktree/unit.log",
+                    "extra_blob": "should-be-dropped",
+                },
+                {
+                    "id": "e2e",
+                    "status": "failed",
+                    "seconds": 12,
+                    "timed_out": True,
+                    "failed_tests": ["test_one", 99, "test_two"],
+                },
+                {
+                    "id": "deploy-check",
+                    "status": "blocked",
+                    "seconds": True,  # bool must not become 1.0
+                    "timed_out": "true",  # string must not become True
+                    "blocked_by": ["e2e", 123, ""],
+                },
+                {"id": "neg-time", "status": 42, "seconds": -5.0, "failed_tests": "not-a-list"},
+                {"id": "nan-time", "status": "passed", "seconds": float("nan")},
+                {"id": 123, "status": "failed", "seconds": 1.0},
+                {"id": True, "status": "failed", "seconds": 1.0},
+                {"id": "", "status": "failed", "seconds": 1.0},
+                "not-a-dict",
+            ],
+        }
+        path = verify.archive_report_summary(
+            self.store,
+            report,
+            phase="gate",
+            label="promote-1234567890",
+            tree=tree,
+            clean=True,
+            exit_code=1,
+            seconds=15.5,
+            sha="1234567890",
+            ts="2026-12-28T01:00:00Z",
+        )
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.parent, self.store.reports_dir)
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["v"], 1)
+        self.assertEqual(data["ts"], "2026-12-28T01:00:00Z")
+        self.assertEqual(data["phase"], "gate")
+        self.assertEqual(data["label"], "promote-1234567890")
+        self.assertEqual(data["tree"], tree)
+        self.assertTrue(data["clean"])
+        self.assertEqual(data["exit"], 1)
+        self.assertEqual(data["seconds"], 15.5)
+        self.assertEqual(data["sha"], "1234567890")
+        self.assertEqual(data["environment"], "prepare-failed")
+        self.assertNotIn("jobs", data)
+        self.assertEqual(
+            data["checks"],
+            [
+                {"id": "unit", "suite": "tests", "status": "passed", "seconds": 3.457},
+                {
+                    "id": "e2e",
+                    "status": "failed",
+                    "seconds": 12.0,
+                    "timed_out": True,
+                    "failed_tests": ["test_one", "test_two"],
+                },
+                {"id": "deploy-check", "status": "blocked", "seconds": 0.0, "blocked_by": ["e2e"]},
+                {"id": "neg-time", "status": "unknown", "seconds": 0.0},
+                {"id": "nan-time", "status": "passed", "seconds": 0.0},
+            ],
+        )
+
+        # Malformed files and symlinks in reports/ are skipped by read_report_summaries.
+        (self.store.reports_dir / "00000000T000000_000000Z-corrupt.json").write_text("{bad json", encoding="utf-8")
+        (self.store.reports_dir / "00000000T000001_000000Z-list.json").write_text("[1, 2]", encoding="utf-8")
+        (self.store.reports_dir / "00000000T000002_000000Z-link.json").symlink_to(path)
+        summaries = verify.read_report_summaries(self.store)
+        self.assertEqual(summaries, [data])
+
+    def test_archive_report_summary_bounded_retention_prunes_oldest(self) -> None:
+        tree = "b" * 40
+        keep_note = self.store.reports_dir / "README.txt"
+        self.store.reports_dir.mkdir(parents=True, exist_ok=True)
+        keep_note.write_text("do not delete\n", encoding="utf-8")
+
+        for idx in range(6):
+            verify.archive_report_summary(
+                self.store,
+                {"v": 1, "checks": [{"id": f"c{idx}", "status": "passed", "seconds": float(idx)}]},
+                phase="verify",
+                label=f"verify-{idx}",
+                tree=tree,
+                clean=True,
+                exit_code=0,
+                seconds=float(idx),
+                ts=f"2026-12-28T01:00:0{idx}Z",
+                max_reports=3,
+            )
+
+        json_files = sorted(p for p in self.store.reports_dir.iterdir() if p.suffix == ".json")
+        self.assertEqual(len(json_files), 3)
+        self.assertTrue(keep_note.exists(), "pruning must not touch non-JSON files")
+        summaries = verify.read_report_summaries(self.store)
+        self.assertEqual([s["label"] for s in summaries], ["verify-3", "verify-4", "verify-5"])
+        self.assertEqual([s["checks"][0]["id"] for s in summaries], ["c3", "c4", "c5"])
+
+    def test_verify_cli_archives_summary_and_strips_internal_env(self) -> None:
+        import os
+        import subprocess
+
+        repo = self.tmp / "repo-verify-archive"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True, capture_output=True)
+        (repo / ".lanefather.toml").write_text(
+            'project = "archive-demo"\n'
+            '[[checks.steps]]\n'
+            'name = "lint"\n'
+            'inputs = ["src/**"]\n'
+            'command = ["python3", "-c", "import os, sys; sys.exit(0 if \'_LANEFATHER_SKIP_REPORT_ARCHIVE\' not in os.environ else 2)"]\n',
+            encoding="utf-8",
+        )
+        (repo / "src").mkdir()
+        (repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LANEFATHER_", "SLOTFATHER_"))}
+        env["PATH"] = path_without_slotfather(self.tmp, env.get("PATH", ""))
+        env["PYTHONPATH"] = str(PACKAGE)
+        env["LANEFATHER_STATE"] = str(self.store.directory)
+        env["LANEFATHER_REGISTRY"] = str(self.tmp / "projects.json")
+        env["LANEFATHER_EVENTS"] = str(self.tmp / "events.jsonl")
+
+        res = subprocess.run(
+            [sys.executable, "-m", "lanefather", "verify"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        summaries = verify.read_report_summaries(self.store)
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["phase"], "verify")
+        self.assertEqual(summaries[0]["label"], "verify")
+        self.assertEqual(summaries[0]["mode"], "full")
+        self.assertEqual(summaries[0]["exit"], 0)
+        self.assertEqual([c["id"] for c in summaries[0]["checks"]], ["lint"])
+        self.assertEqual(summaries[0]["checks"][0]["status"], "passed")
+
 
 if __name__ == "__main__":
     unittest.main()

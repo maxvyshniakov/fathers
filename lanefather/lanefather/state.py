@@ -71,6 +71,10 @@ class Store:
         return self.directory / "verify-history.jsonl"
 
     @property
+    def reports_dir(self) -> Path:
+        return self.directory / "reports"
+
+    @property
     def release_worktrees_dir(self) -> Path:
         return self.directory / "worktrees"
 

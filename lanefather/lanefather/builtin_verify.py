@@ -33,6 +33,7 @@ CAPABILITIES: tuple[str, ...] = ("base",)
 _POLL_INTERVAL = 0.02
 _KILL_GRACE_SECONDS = 5.0
 _ADDED_PYTHONPATH_ENV = "_LANEFATHER_ADDED_PYTHONPATH"
+SKIP_REPORT_ARCHIVE_ENV = "_LANEFATHER_SKIP_REPORT_ARCHIVE"
 
 
 def checkout_config(root: Path, fallback: config.Config) -> config.Config:
@@ -56,9 +57,10 @@ def python_module_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 
 
 def step_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return an environment for child steps with any Lanefather-injected `PYTHONPATH` entry stripped."""
+    """Return an environment for child steps with any Lanefather-injected internal variables stripped."""
     out = dict(os.environ if env is None else env)
     added = out.pop(_ADDED_PYTHONPATH_ENV, "")
+    out.pop(SKIP_REPORT_ARCHIVE_ENV, None)
     if added and "PYTHONPATH" in out:
         parts = [p for p in out["PYTHONPATH"].split(os.pathsep) if p and p != added]
         if parts:
@@ -825,12 +827,14 @@ def command(args: Any, store: state.Store) -> int:
 
     is_full = False
     if check_ids:
+        mode = "checks"
         unknown = [c for c in check_ids if c not in step_by_name]
         if unknown:
             raise LaneError(f"verify: unknown check(s): {', '.join(unknown)}")
         chosen_set = set(check_ids)
         selected = [s for s in project.check_steps if s.name in chosen_set]
     elif suite_names:
+        mode = "suites"
         known_suites = {s.suite for s in project.check_steps}
         unknown_s = [s for s in suite_names if s not in known_suites]
         if unknown_s:
@@ -838,23 +842,30 @@ def command(args: Any, store: state.Store) -> int:
         chosen_suites = set(suite_names)
         selected = [s for s in project.check_steps if s.suite in chosen_suites]
     elif has_smoke:
+        mode = "smoke"
         smoke_ids = set(smoke_step_names(project))
         selected = [s for s in project.check_steps if s.name in smoke_ids]
     elif has_changed:
+        mode = "changed"
         plan_doc = build_plan(root, project, base=args.base, smoke=False, include_working_tree=True)
         selected_ids = {str(r["id"]) for r in plan_doc["checks"]}
         selected = [s for s in project.check_steps if s.name in selected_ids]
     else:
+        mode = "full"
         is_full = True
         selected = list(project.check_steps)
 
+    active_store = state.Store(project) if project is not store.project else store
+    archive_label = "verify" if mode == "full" else f"verify-{mode}"
+
     if not selected:
-        run_dir = _make_run_dir(store)
+        run_dir = _make_run_dir(active_store)
         report_path = run_dir / "report.json"
+        empty_jobs = args.jobs or project.check_slots or 1
         empty_report: dict[str, Any] = {
             "v": 1,
             "checks": [],
-            "jobs": args.jobs or project.check_slots or 1,
+            "jobs": empty_jobs,
             "lease": os.environ.get("SLOTFATHER_LEASE") or None,
             "stopped": None,
             "environment": None,
@@ -862,6 +873,23 @@ def command(args: Any, store: state.Store) -> int:
         }
         state.atomic_write(report_path, json.dumps(empty_report, indent=2) + "\n")
         print(f"Verification report: {report_path}", flush=True)
+        if not os.environ.get(SKIP_REPORT_ARCHIVE_ENV):
+            from . import verify as _verify
+            empty_tree, empty_state = stamp.snapshot(str(root))
+            empty_clean = empty_state == "clean" and bool(stamp.TREE_RE.fullmatch(empty_tree))
+            _verify.archive_report_summary(
+                active_store,
+                empty_report,
+                phase="verify",
+                label=archive_label,
+                tree=empty_tree if empty_clean else _verify.DIRTY_TREE,
+                clean=empty_clean,
+                exit_code=0,
+                seconds=0.0,
+                jobs=empty_jobs,
+                mode=mode,
+                log=report_path,
+            )
         return 0
 
     requested_slots = args.jobs or project.check_slots or min(max(1, len(selected)), 2)
@@ -875,9 +903,9 @@ def command(args: Any, store: state.Store) -> int:
     else:
         granted_jobs = requested_slots
 
-    active_store = state.Store(project) if project is not store.project else store
     start_tree, start_state = stamp.snapshot(str(root))
-    exit_code, _report_path, report = run_steps(
+    t0 = time.monotonic()
+    exit_code, report_path, report = run_steps(
         root,
         project,
         active_store,
@@ -886,6 +914,7 @@ def command(args: Any, store: state.Store) -> int:
         keep_going=bool(args.keep_going),
         is_full=is_full,
     )
+    elapsed = time.monotonic() - t0
     end_tree, end_state = stamp.snapshot(str(root))
     is_clean = (
         start_state == "clean"
@@ -893,9 +922,9 @@ def command(args: Any, store: state.Store) -> int:
         and start_tree == end_tree
         and bool(stamp.TREE_RE.fullmatch(start_tree))
     )
+    from . import verify as _verify
     checks_rows = report.get("checks")
     if isinstance(checks_rows, list) and checks_rows:
-        from . import verify as _verify
         recorded = _verify.record_verify_history(
             active_store,
             start_tree if is_clean else _verify.DIRTY_TREE,
@@ -905,4 +934,18 @@ def command(args: Any, store: state.Store) -> int:
         for entry in recorded:
             if entry["flake"]:
                 print(_verify.flake_line(entry), flush=True)
+    if not os.environ.get(SKIP_REPORT_ARCHIVE_ENV):
+        _verify.archive_report_summary(
+            active_store,
+            report,
+            phase="verify",
+            label=archive_label,
+            tree=start_tree if is_clean else _verify.DIRTY_TREE,
+            clean=is_clean,
+            exit_code=exit_code,
+            seconds=elapsed,
+            jobs=granted_jobs,
+            mode=mode,
+            log=report_path,
+        )
     return exit_code
