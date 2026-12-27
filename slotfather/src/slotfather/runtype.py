@@ -67,35 +67,33 @@ def kind(command: str | None) -> str:
     return " ".join(found)[:60]
 
 
-_HEX_SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
-
-
 def family(label: str | None) -> str:
     """A label without its ticket, SHA, or agent id: lane-636-measure and lane-640-smoke-skip are both lane,
-    promote-9521f814b0 and promote-deadbeef are both promote, agent-a17b708a4e705e421 is agent, sid-kit-wt-646
-    is sid-kit-wt."""
+    promote-9521f814b0 is promote, agent-a17b708a4e705e421 is agent, sid-kit-wt-646 is sid-kit-wt."""
     label = (label or "").split(" · ")[0]  # a derived label (labels.py): its project, then the old rule
     words = label.split("-")
     for at, word in enumerate(words):
-        if at and (any(c.isdigit() for c in word) or _HEX_SHA.fullmatch(word)):
+        if at and any(c.isdigit() for c in word):
             return "-".join(words[:at])
     return label or ""
 
 
-def family_of(item: Mapping[str, Any] | str | None, *, meta: Mapping[str, str] | None = None) -> str:
-    """Resolve a request's calibration/stats family (fathers#328): explicit `meta.family`, then `meta.kind`,
-    falling back to the normalized label prefix (`family()`)."""
+def family_of(item: Mapping[str, Any] | str | None, *, meta: Mapping[str, Any] | None = None) -> str:
+    """Resolve a request's calibration/stats family (fathers#328): explicit string `meta.family`, then string
+    `meta.kind`, falling back to the normalized label prefix (`family()`). Non-string metadata values are ignored."""
     if isinstance(item, Mapping):
-        resolved_meta: Mapping[str, str] = _entry.meta_of(item) if meta is None else meta
+        raw_meta: Any = item.get("meta") if meta is None else meta
         raw_label = item.get("label")
         label = raw_label if isinstance(raw_label, str) else None
     else:
-        resolved_meta = meta or {}
+        raw_meta = meta
         label = item if isinstance(item, str) else None
-    for key in ("family", "kind"):
-        raw = resolved_meta.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
+    if isinstance(raw_meta, Mapping):
+        typed_meta = cast(Mapping[str, Any], raw_meta)
+        for key in ("family", "kind"):
+            raw = typed_meta.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
     return family(label)
 
 RECENT = 20  # runs of a key that make its expected run

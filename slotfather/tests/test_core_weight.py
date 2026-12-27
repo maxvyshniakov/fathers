@@ -33,26 +33,31 @@ def browser(runs: int, cpu: float = 600, count: int = 1) -> list[dict[str, Any]]
 
 
 class CoreArithmeticTests(unittest.TestCase):
-    def test_family_normalizes_hex_shas_and_family_of_prefers_meta_family_and_kind(self):
+    def test_family_preserves_english_words_and_family_of_rejects_non_string_meta(self):
         for label, expected in (
             ("promote-9521f814b0", "promote"),
-            ("promote-deadbeef", "promote"),
-            ("promote-abcdefa", "promote"),
-            ("promote-DEADBEEF", "promote"),
+            ("promote-751bffb4ae", "promote"),
             ("batch-gate", "batch-gate"),
+            ("ui-defaced-banner", "ui-defaced-banner"),
+            ("fix-acceded-x", "fix-acceded-x"),
+            ("check-effaced", "check-effaced"),
             ("check-facade", "check-facade"),
             ("sid-kit-wt-button-spinner", "sid-kit-wt-button-spinner"),
         ):
             with self.subTest(label=label):
                 self.assertEqual(expected, sf_runtype.family(label))
-        self.assertEqual("batch-gate", sf_runtype.family_of({"label": "promote-deadbeef",
+        self.assertEqual("batch-gate", sf_runtype.family_of({"label": "promote-9521f814b0",
                                                              "meta": {"family": "batch-gate", "kind": "other"}}))
-        self.assertEqual("batch-gate", sf_runtype.family_of({"label": "promote-deadbeef",
+        self.assertEqual("batch-gate", sf_runtype.family_of({"label": "promote-9521f814b0",
                                                              "meta": {"kind": "batch-gate"}}))
-        self.assertEqual("promote", sf_runtype.family_of({"label": "promote-deadbeef",
+        self.assertEqual("promote", sf_runtype.family_of({"label": "promote-9521f814b0",
                                                           "meta": {"family": "   "}}))
-        self.assertEqual("promote", sf_runtype.family_of("promote-deadbeef", meta={"kind": ""}))
-        self.assertEqual("batch-gate", sf_runtype.family_of("promote-deadbeef", meta={"family": "batch-gate"}))
+        # Boundary type safety: non-string metadata values are never coerced
+        for bad_meta in ({"family": True}, {"family": 123}, {"kind": False}, {"family": ["x"]}, "not-a-dict"):
+            with self.subTest(bad_meta=bad_meta):
+                self.assertEqual("promote", sf_runtype.family_of({"label": "promote-1", "meta": bad_meta}))
+        self.assertEqual("promote", sf_runtype.family_of("promote-1", meta={"kind": ""}))
+        self.assertEqual("batch-gate", sf_runtype.family_of("promote-1", meta={"family": "batch-gate"}))
 
     def test_slots_hold_the_cores_asked_rounding_up_within_the_capacity(self):
         self.assertEqual([1, 1, 2, 3, 4, 4], [sf_runtype.slots_for(c, 3.0, 4) for c in (0.5, 3, 3.01, 7, 12, 100)])
@@ -196,8 +201,8 @@ class CoreWeightTests(SlotCase):
         self.assertEqual(2, self.tool("advise", "--cores", "none").returncode)
 
     def test_advise_and_run_accumulate_calibration_across_sha_labels_and_meta_family(self):
-        # 6 promote runs with mixed hex SHAs (including all-letter SHAs) tagged with meta.family=batch-gate
-        shas = ("9521f814b0", "751bffb4ae", "deadbeef", "abcdef01", "fedcba98", "cafebabe")
+        # 6 promote runs with digit-bearing SHAs tagged with meta.family=batch-gate
+        shas = ("9521f814b0", "751bffb4ae", "c5a3f17890", "abcdef0123", "fedcba9876", "1234567890")
         self.history([
             line(f"promote-{sha}", 1, 600, cmd="verify.sh --keep-going", meta={"family": "batch-gate"})
             for sha in shas
@@ -212,11 +217,18 @@ class CoreWeightTests(SlotCase):
         self.assertEqual(("batch-gate", 6, "history", 2), (by_kind["family"], by_kind["measured"],
                                                           by_kind["source"], by_kind["slots"]))
         # run --cores auto --meta family=batch-gate picks up the 2-slot history weight despite a new SHA label
-        slots, stderr = self.run_slots("--cores", "auto", "--meta", "family=batch-gate", label="promote-abcdefa")
+        slots, stderr = self.run_slots("--cores", "auto", "--meta", "family=batch-gate", label="promote-1122334455")
         self.assertEqual(2, slots, stderr)
+        # Plain run (no -n / no --cores) also picks up the 2-slot history weight via meta.family
+        plain_slots, plain_stderr = self.run_slots("--meta", "family=batch-gate", label="promote-2233445566")
+        self.assertEqual(2, plain_slots, plain_stderr)
+        # Explicit -n 1 with --meta family=batch-gate emits the under-ask warning from runtype.hint()
+        hint_slots, hint_stderr = self.run_slots("-n", "1", "--meta", "family=batch-gate", label="promote-3344556677")
+        self.assertEqual(1, hint_slots)
+        self.assertTrue(any("warning: batch-gate requests used" in ln for ln in hint_stderr), hint_stderr)
         # Without meta.family, SHA-suffixed promote-<sha> runs still accumulate under "promote"
         self.history([line(f"promote-{sha}", 1, 600, cmd="verify.sh") for sha in shas])
-        sha_weight = json.loads(self.tool("advise", "--label", "promote-abcdefa").stdout)["weight"]
+        sha_weight = json.loads(self.tool("advise", "--label", "promote-9988776655").stdout)["weight"]
         self.assertEqual(
             ("promote", 6, "history", 2, 6.0),
             (sha_weight["family"], sha_weight["measured"], sha_weight["source"], sha_weight["slots"],

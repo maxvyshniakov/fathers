@@ -217,29 +217,37 @@ class StatsTests(SlotCase):
         self.write("history.jsonl", [
             v2("promote-9521f814b0", "verify.sh --keep-going", 2, 0, 100, 400.0),
             v2("promote-751bffb4ae", "verify.sh --keep-going", 2, 10, 200, 600.0),
-            v2("promote-deadbeef", "verify.sh --keep-going", 2, 20, 300, 900.0),
+            v2("promote-c5a3f17890", "verify.sh --keep-going", 2, 20, 300, 900.0),
             v2("promote-9521f814b0-install", "install-app.sh", 1, 0, 30, 30.0),
             v2("promote-abc1234", "verify.sh --keep-going", 2, 5, 150, 450.0,
                meta={"family": "batch-gate", "kind": "ignored-when-family-set"}),
             v2("promote-def5678", "verify.sh --keep-going", 2, 5, 150, 450.0,
                meta={"kind": "batch-gate"}),
+            # Derived labels with distinct phases stay separate in --by both while lanes collapse
+            v2("straylight · lane 743 · check", "verify.sh --keep-going", 2, 0, 100, 300.0),
+            v2("straylight · lane 744 · check", "verify.sh --keep-going", 2, 0, 100, 300.0),
+            v2("straylight · gate", "verify.sh --keep-going", 2, 0, 100, 300.0),
         ])
         summary = json.loads(self.stats("--json"))
         groups = {(g["label"], g["kind"]): g for g in summary["groups"]}
         self.assertEqual(3, groups[("promote", "verify.sh --keep-going")]["requests"])
         self.assertEqual(1, groups[("promote", "install-app.sh")]["requests"])
         self.assertEqual(2, groups[("batch-gate", "verify.sh --keep-going")]["requests"])
+        self.assertEqual(2, groups[("straylight · check", "verify.sh --keep-going")]["requests"])
+        self.assertEqual(1, groups[("straylight · gate", "verify.sh --keep-going")]["requests"])
         by_family = json.loads(self.stats("--json", "--by", "family"))
         self.assertEqual(
-            {"promote": 4, "batch-gate": 2},
+            {"promote": 4, "batch-gate": 2, "straylight": 3},
             {g["family"]: g["requests"] for g in by_family["groups"]},
         )
         asks = {row["family"]: row for row in summary["asks"]}
         self.assertEqual(4, asks["promote"]["measured"])
         self.assertEqual(2, asks["batch-gate"]["measured"])
-        # --by label still preserves raw ungrouped labels when explicitly requested
+        # --by exact preserves raw label x kind, and --by label preserves raw ungrouped labels
+        by_exact = json.loads(self.stats("--json", "--by", "exact"))
+        self.assertEqual(9, len(by_exact["groups"]))
         by_label = json.loads(self.stats("--json", "--by", "label"))
-        self.assertEqual(6, len(by_label["groups"]))
+        self.assertEqual(9, len(by_label["groups"]))
 
     def test_stats_aggregates_active_core_percentiles_budget_seconds_and_rejects_bad_types(self) -> None:
         self.write("history.jsonl", [

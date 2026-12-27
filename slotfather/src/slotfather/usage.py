@@ -200,6 +200,7 @@ class Watch(threading.Thread):
         self.cores_peak: float = 0.0
         self.rate_samples: int = 0
         self._rate_series: list[tuple[float, float]] = []
+        self._was_yielded: bool = False
         self.over_cores_samples: int = 0
         self.over_cores_s: float = 0.0
         self.under_budget_s: float = 0.0
@@ -270,10 +271,17 @@ class Watch(threading.Thread):
             members[key] = total
             self._last_total[key] = total
         cumulative = self._roots_gone + sum(members.values())
+        entry_data = _state.read_entry(self.entry) if self.entry is not None else None
+        is_yielded = entry_data is not None and entry_data.get("state") == _entry.WAITING
         with self.lock:
-            if self._prev_moment is None:
+            if is_yielded:
                 self._prev_moment = moment
-                self._high_water = cumulative
+                self._high_water = max(self._high_water, cumulative)
+                self._was_yielded = True
+            elif self._prev_moment is None or self._was_yielded:
+                self._prev_moment = moment
+                self._high_water = max(self._high_water, cumulative)
+                self._was_yielded = False
             elif moment > self._prev_moment:
                 elapsed = moment - self._prev_moment
                 rate = max(0.0, cumulative - self._high_water) / elapsed

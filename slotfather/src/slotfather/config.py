@@ -181,7 +181,7 @@ ESTIMATE_BYTES = 1 << 20  # of the history's end (and of its rotated part) read 
 UNFINISHED = ("reaped", "left", "refused")
 
 
-ESTIMATES_VERSION = 6  # estimates.json: 6 normalizes hex-SHA families and meta.family/kind; older files are rebuilt
+ESTIMATES_VERSION = 6  # estimates.json: 6 honors meta.family/kind in memory_keys; older files are rebuilt
 
 
 HISTORY_MAX = 4 << 20  # bytes of history.jsonl; past it the file becomes history.jsonl.1, replacing the older one

@@ -250,7 +250,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
             OptionSpec(("--label",), metavar="GLOB", help="filter labels by glob pattern"),
             OptionSpec(
                 ("--by",), metavar="B",
-                help="group by both, label, kind, priority, ticket, family, derived, or meta.KEY",
+                help="group by both, exact, label, kind, priority, ticket, family, derived, or meta.KEY",
             ),
             OptionSpec(("--host",), metavar="HOST", help="read imported history for HOST"),
             OptionSpec(("--top",), metavar="N", help="maximum number of rows to display"),
@@ -1082,12 +1082,12 @@ def stats_command(values: dict[str, Any], positionals: list[str], after_dash: li
     by = "both"
     if "--by" in values:
         raw_by = str(values["--by"])
-        valid_by = raw_by in ("both", "label", "kind", "priority", "ticket", "family", "derived") or (
+        valid_by = raw_by in ("both", "exact", "label", "kind", "priority", "ticket", "family", "derived") or (
             raw_by.startswith("meta.") and raw_by[5:] not in ("class", "priority", "ticket")
             and bool(_config.META_KEY.fullmatch(raw_by[5:])))
         if not valid_by:
             raise UsageError(
-                f"--by takes both, label, kind, priority, ticket, family, derived, or meta.KEY, not {raw_by!r}",
+                f"--by takes both, exact, label, kind, priority, ticket, family, derived, or meta.KEY, not {raw_by!r}",
                              "stats")
         by = raw_by
     top = 25

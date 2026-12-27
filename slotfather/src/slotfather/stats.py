@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """slotfather-stats: request resource use and machine occupancy; `slotfather stats` runs it.
 
-  slotfather stats [--since WHEN] [--label GLOB] [--by both|label|kind|priority|ticket|family|meta.KEY] [--host HOST]
-                   [--top N] [--json]
+  slotfather stats [--since WHEN] [--label GLOB] [--by both|exact|label|kind|priority|ticket|family|derived|meta.KEY]
+                   [--host HOST] [--top N] [--json]
 
 Reads history.jsonl (one line per request that left the queue; version 2 lines carry what a `run` used) and
 machine.jsonl (samples of the machine while leases ran), each with its rotated .1 part. WHEN is an age (90m, 36h,
-7d) or a local date or time (2026-11-02, 2026-11-02T15:00); GLOB matches labels (fnmatch). Requests group by label
-and by command kind, the program and its first argument (`bun run-browser-checks.mjs`, `verify.sh --checks [95]`),
-or by one key of the lease metadata (`--by ticket` or `--by meta.KEY`; requests without that key group under "-"):
-per group the median and 90th percentile of wait and run, and the cores used per slot held, CPU seconds over wall
-seconds times slots. The machine part gives the share of sampled time the one-minute load stood over the cores
-(more runnable threads than cores) and under them, the CPU busy share, and how often a slot's worth of cores sat
-idle. The sweeps (sweep.jsonl, `slotfather sweep`) add what was found and stopped. `asks` compares, per label
-family, the slots asked with the cores used (runtype.py); `--by family` groups by it. `--host HOST` reads the history
-imported from HOST (`slotfather history import HOST`). It only reads; it lives apart from the queue and loads
-the slotfather beside it.
+7d) or a local date or time (2026-11-02, 2026-11-02T15:00); GLOB matches labels (fnmatch). By default (`--by both`),
+requests group by normalized family/phase (explicit `meta.family`/`meta.kind`, derived ` · ` labels with lane/ticket
+IDs stripped, else `runtype.family(label)`) and command kind (`bun run-browser-checks.mjs`, `verify.sh --checks [95]`);
+use `--by exact` for raw label × kind, `--by label` for raw labels, `--by family` for label/metadata family, or
+`--by ticket` / `--by meta.KEY` (requests without that key group under "-"). Per group: median and 90th percentile of
+wait and run, cores used per slot held (CPU seconds over wall seconds times slots), per-lease active-core percentiles
+(`active_cores_p10`/`p50`/`p90`), budget time (`under_budget_s`/`over_budget_s`), and peak RSS. The machine part
+gives the share of sampled time the one-minute load stood over the cores (more runnable threads than cores) and under
+them, the CPU busy share, and how often a slot's worth of cores sat idle. The sweeps (sweep.jsonl, `slotfather sweep`)
+add what was found and stopped. `asks` compares, per family, the slots asked with the cores used (runtype.py).
+`--host HOST` reads the history imported from HOST (`slotfather history import HOST`). It only reads; it lives apart
+from the queue and loads the slotfather beside it.
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ from . import state as _state
 GAP = 60.0  # seconds; a longer gap between machine samples means no lease ran, and counts as this long
 USAGE = (
     "usage: slotfather stats [--since WHEN] [--label GLOB] "
-    "[--by both|label|kind|priority|ticket|family|derived|meta.KEY] "
+    "[--by both|exact|label|kind|priority|ticket|family|derived|meta.KEY] "
     "[--host HOST] [--top N] [--json]\n"
     "       slotfather stats --trend [--project P] [--phase X] [--since WHEN] [--json]"
 )
@@ -352,6 +354,29 @@ def sweeps(items: list[dict[str, Any]]) -> dict[str, Any]:
             "last_live": last.get("live")}
 
 
+def group_label(item: dict[str, Any]) -> str:
+    """Normalized label for default `--by both` grouping (fathers#328): explicit string `meta.family`/`meta.kind`,
+    else for a derived ` · ` label the parts without lane/ticket IDs (preserving distinct phases), else
+    `runtype.family(label)`."""
+    raw_meta = item.get("meta")
+    if isinstance(raw_meta, dict):
+        typed_meta = cast(dict[str, Any], raw_meta)
+        for key in ("family", "kind"):
+            val = typed_meta.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    raw_label = item.get("label")
+    label = raw_label if isinstance(raw_label, str) else ""
+    if " · " in label:
+        parts = [
+            part for part in label.split(" · ")
+            if not (part.startswith("lane ") or part.startswith("#"))
+        ]
+        if parts:
+            return " · ".join(parts)
+    return _runtype.family(label)
+
+
 def summarize(directory: Path | None = None, since: float | None = None, label: str | None = None,
               by: str = "both", moment: float | None = None, host: str | None = None) -> dict[str, Any]:
     """With `host`, the history another host's lines were imported into (`history import HOST`), its cores and
@@ -383,7 +408,9 @@ def summarize(directory: Path | None = None, since: float | None = None, label: 
         elif meta_key:
             key = (_entry.meta_of(item).get(meta_key), None)
         elif by == "both":
-            key = (_runtype.family_of(item), kind(item.get("cmd")))
+            key = (group_label(item), kind(item.get("cmd")))
+        elif by == "exact":
+            key = (item.get("label"), kind(item.get("cmd")))
         else:
             key = (item.get("label") if by != "kind" else None, kind(item.get("cmd")) if by != "label" else None)
         groups.setdefault(key, []).append(item)
@@ -584,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
             elif option == "--label" and argv:
                 label = argv.pop(0)
             elif option == "--by" and argv and (
-                argv[0] in ("both", "label", "kind", "priority", "ticket", "family", "derived") or (
+                argv[0] in ("both", "exact", "label", "kind", "priority", "ticket", "family", "derived") or (
                     argv[0].startswith("meta.") and argv[0][5:] not in ("class", "priority", "ticket")
                     and _config.META_KEY.fullmatch(argv[0][5:]))):
                 by = argv.pop(0)

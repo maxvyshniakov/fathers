@@ -471,6 +471,37 @@ class WatchTests(unittest.TestCase):
             for key in ("cores_p10", "cores_p50", "cores_p90", "under_budget_s", "over_budget_s"):
                 self.assertNotIn(key, found)
 
+    def test_watch_excludes_yielded_intervals_from_under_budget_and_percentiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            (directory / "queue").mkdir()
+            entry = directory / "queue" / "0000000001-50.json"
+            entry.write_text(json.dumps({"state": "held"}) + "\n")
+            usage = sf_usage.TreeUsage(100, SINCE, uid=UID)
+            watch = sf_usage.Watch(usage, directory, entry=entry, cores_budget=8.0)
+            # Held [0..10] @ 7.5c, yielded [10..50] @ 0c, resumed & held [50..70] @ 7.5c
+            steps = [
+                (SINCE + 0.0, "held", 0.0),
+                (SINCE + 10.0, "held", 75.0),
+                (SINCE + 20.0, "waiting", 75.0),
+                (SINCE + 40.0, "waiting", 75.0),
+                (SINCE + 50.0, "held", 75.0),  # first sample back in held re-baselines after yield
+                (SINCE + 60.0, "held", 150.0),
+            ]
+            with mock.patch.object(sf_platform, "children_cpu", return_value=0.0), \
+                    mock.patch.object(sf_process, "commands", return_value={}):
+                for moment, state_name, cpu in steps:
+                    entry.write_text(json.dumps({"state": state_name}) + "\n")
+                    usage.observe(moment, {100: row(HOLDER, cpu)})
+                    watch.record_idle()
+            watch.stopped.set()
+            found = watch.finish(mock.Mock(ru_utime=150.0, ru_stime=0.0, ru_maxrss=0), 60.0)
+            assert found is not None
+            self.assertEqual(0.0, found["under_budget_s"], "yielded intervals must not count as starvation")
+            self.assertEqual(7.5, found["cores_p10"])
+            self.assertEqual(7.5, found["cores_p50"])
+            self.assertEqual(7.5, found["cores_p90"])
+
 
 class RunUsageTests(SlotCase):
     def setUp(self):
@@ -565,6 +596,19 @@ class RunUsageTests(SlotCase):
         result = self.tool("run", "--label", "outer", "--", TOOL, "run", "--label", "inner", "--", "true")
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(["outer"], [item["label"] for item in self.history()])
+
+    def test_real_run_and_all_slot_run_record_active_core_percentiles_and_budget_time(self) -> None:
+        script = '"$PY" -c "$BURN" 0.35; sleep 0.35'
+        for extra_args, label in ((("-n", "1"), "partial-pct"), (("-n", "all"), "all-pct")):
+            with self.subTest(label=label):
+                result = self.tool("run", *extra_args, "--label", label, "--", "sh", "-c", script)
+                self.assertEqual(0, result.returncode, result.stderr)
+                item = self.history()[-1]
+                for key in ("cores_p10", "cores_p50", "cores_p90", "under_budget_s", "over_budget_s", "rss_peak_mb"):
+                    self.assertIn(key, item, f"missing {key} in {item}")
+                self.assertLessEqual(item["cores_p10"], item["cores_p50"])
+                self.assertLessEqual(item["cores_p50"], item["cores_p90"])
+                self.assertLessEqual(item["cores_p90"], item["cores_peak"])
 
 
 def four() -> int:
