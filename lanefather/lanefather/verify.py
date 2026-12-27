@@ -39,6 +39,7 @@ CAUSE_INFRA = "infra"
 RED_STATUSES = ("failed", "error", "timed_out")
 _FLAKE_TESTS_SHOWN = 5
 _LABEL_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_ARCHIVED_REPORT_RE = re.compile(r"^\d{8}T\d{6}_\d{6}Z-.+-[0-9a-f]{8}\.json$")
 REPORT_LINE = re.compile(r"^\s*Verification report:\s*(.+?)\s*$", re.MULTILINE)
 STAMPED = re.compile(r"Verified tree ([0-9a-f]{40,64}) stamped\.")
 NOT_STAMPED = re.compile(r"Verified tree not stamped:\s*(.+)")
@@ -237,8 +238,7 @@ def _summary_stamp(ts: str | None) -> tuple[str, str]:
             parsed = parsed.astimezone(datetime.UTC)
         return ts, parsed.strftime("%Y%m%dT%H%M%S_%fZ")
     except ValueError:
-        cleaned = _LABEL_SAFE_RE.sub("_", ts).strip("._-") or "unknown"
-        return ts, cleaned[:32]
+        return ts, datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S_%fZ")
 
 
 def _safe_label(label: str) -> str:
@@ -246,11 +246,11 @@ def _safe_label(label: str) -> str:
     return cleaned[:64] if cleaned else "verify"
 
 
-def _non_negative_seconds(raw: Any) -> float:
+def _valid_seconds(raw: Any) -> float | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return 0.0
+        return None
     val = float(raw)
-    return round(val, 3) if math.isfinite(val) and val >= 0 else 0.0
+    return round(val, 3) if math.isfinite(val) and val >= 0 else None
 
 
 def _compact_check_row(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -263,13 +263,17 @@ def _compact_check_row(row: dict[str, Any]) -> dict[str, Any] | None:
     compact: dict[str, Any] = {
         "id": check_id,
         "status": status,
-        "seconds": _non_negative_seconds(row.get("seconds", 0.0)),
     }
+    sec = _valid_seconds(row.get("seconds"))
+    if sec is not None:
+        compact["seconds"] = sec
     raw_suite = row.get("suite")
     if isinstance(raw_suite, str) and raw_suite:
         compact["suite"] = raw_suite
     if row.get("timed_out") is True:
         compact["timed_out"] = True
+    if row.get("reused") is True:
+        compact["reused"] = True
     raw_failed = row.get("failed_tests")
     if isinstance(raw_failed, list):
         cleaned = failures.clean_names(cast(list[Any], raw_failed))
@@ -300,11 +304,12 @@ def archive_report_summary(
     report_errors: Sequence[str] = (),
     ts: str | None = None,
     max_reports: int = MAX_ARCHIVED_REPORTS,
-) -> Path:
+) -> Path | None:
     """Archive a compact per-check timing/status summary under `<state>/reports/` with bounded retention.
 
     Writes atomically via `state.write_json` (which uses `fathers_common.atomic`) under the `reports` lock so
-    per-check timing and failure rates survive worktree GC without growing unboundedly.
+    per-check timing and failure rates survive worktree GC without growing unboundedly. Best-effort: an `OSError`
+    or symlinked `reports/` directory emits a warning to stderr and returns `None` rather than failing a green run.
     """
     compact_checks: list[dict[str, Any]] = []
     raw_checks = report.get("checks")
@@ -317,14 +322,13 @@ def archive_report_summary(
                 compact_checks.append(compact)
 
     resolved_jobs: int | None = None
-    if isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0:
+    raw_jobs = report.get("jobs")
+    if isinstance(raw_jobs, int) and not isinstance(raw_jobs, bool) and raw_jobs > 0:
+        resolved_jobs = raw_jobs
+    elif isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0:
         resolved_jobs = jobs
-    else:
-        raw_jobs = report.get("jobs")
-        if isinstance(raw_jobs, int) and not isinstance(raw_jobs, bool) and raw_jobs > 0:
-            resolved_jobs = raw_jobs
 
-    total_seconds = _non_negative_seconds(seconds)
+    total_seconds = _valid_seconds(seconds)
     iso_ts, file_ts = _summary_stamp(ts)
     summary: dict[str, Any] = {
         "v": REPORT_SUMMARY_VERSION,
@@ -334,9 +338,10 @@ def archive_report_summary(
         "tree": tree if clean else DIRTY_TREE,
         "clean": clean,
         "exit": exit_code,
-        "seconds": total_seconds,
         "checks": compact_checks,
     }
+    if total_seconds is not None:
+        summary["seconds"] = total_seconds
     if resolved_jobs is not None:
         summary["jobs"] = resolved_jobs
     if isinstance(sha, str) and sha:
@@ -353,19 +358,34 @@ def archive_report_summary(
     if report_errors:
         summary["report_errors"] = list(report_errors)
 
-    with store.locked("reports"):
-        reports_dir = store.reports_dir
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        target = reports_dir / f"{file_ts}-{_safe_label(label)}-{uuid.uuid4().hex[:8]}.json"
-        state.write_json(target, summary)
-        if max_reports > 0:
-            archived = sorted(
-                entry for entry in reports_dir.iterdir()
-                if entry.suffix == ".json" and not entry.is_symlink() and entry.is_file()
-            )
-            for stale in archived[:-max_reports]:
-                with contextlib.suppress(OSError):
-                    stale.unlink()
+    try:
+        with store.locked("reports"):
+            reports_dir = store.reports_dir
+            if reports_dir.is_symlink():
+                print(
+                    f"lanefather: warning: refusing to archive report summary into symlink {reports_dir}",
+                    file=sys.stderr,
+                )
+                return None
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            target = reports_dir / f"{file_ts}-{_safe_label(label)}-{uuid.uuid4().hex[:8]}.json"
+            state.write_json(target, summary)
+            if max_reports > 0:
+                archived = sorted(
+                    entry for entry in reports_dir.iterdir()
+                    if _ARCHIVED_REPORT_RE.fullmatch(entry.name)
+                    and not entry.is_symlink()
+                    and entry.is_file()
+                )
+                if len(archived) > max_reports:
+                    evict_count = len(archived) - max_reports
+                    evictable = [entry for entry in archived if entry != target]
+                    for stale in evictable[:evict_count]:
+                        with contextlib.suppress(OSError):
+                            stale.unlink()
+    except OSError as error:
+        print(f"lanefather: warning: could not archive report summary: {error}", file=sys.stderr)
+        return None
     return target
 
 
@@ -377,7 +397,9 @@ def read_report_summaries(store: state.Store) -> list[dict[str, Any]]:
     try:
         entries = sorted(
             entry for entry in reports_dir.iterdir()
-            if entry.suffix == ".json" and not entry.is_symlink() and entry.is_file()
+            if _ARCHIVED_REPORT_RE.fullmatch(entry.name)
+            and not entry.is_symlink()
+            and entry.is_file()
         )
     except OSError:
         return []
@@ -389,7 +411,7 @@ def read_report_summaries(store: state.Store) -> list[dict[str, Any]]:
     return summaries
 
 
-def _parse_report_checks(
+def parse_report_checks(
     report: dict[str, Any] | None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
     """Parse and validate `report["checks"]` into `(rows, failed, blocked, errors)` without coercing bad types."""
@@ -490,7 +512,7 @@ def run_verify(
 
     _, report = report_of(combined)
     stamp_info = stamp_of(combined)
-    checks_rows, failed_checks, blocked_checks, report_errors = _parse_report_checks(report)
+    checks_rows, failed_checks, blocked_checks, report_errors = parse_report_checks(report)
 
     end_tree, end_state = stamp.snapshot(str(root))
     is_clean_unchanged = (

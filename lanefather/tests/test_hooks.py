@@ -678,6 +678,67 @@ class UiReviewPrePushTests(HooksTestCase):
         self.assertEqual(stamped.returncode, 0, stamped.stderr)
         self.assertEqual(hook().returncode, 0)
 
+    def test_pre_push_custom_verifier_archives_report_summary_before_worktree_cleanup(self) -> None:
+        script = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, pathlib, sys
+            report = pathlib.Path.cwd() / ".pre-push-report" / "report.json"
+            report.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "v": 1,
+                "jobs": 2,
+                "checks": [
+                    {"id": "lint", "suite": "lint", "status": "passed", "seconds": 0.42},
+                    {"id": "unit", "suite": "unit", "status": "passed", "seconds": 1.75},
+                ],
+            }
+            report.write_text(json.dumps(payload), encoding="utf-8")
+            print(f"Verification report: {report}", flush=True)
+            sys.exit(0)
+            """)
+        sha = self.write_files(
+            {
+                ".lanefather.toml": 'project = "hook-custom"\n[checks]\nverify = "verify.sh"\n',
+                "verify.sh": script,
+            },
+            "custom verifier",
+        )
+        (self.repo / "verify.sh").chmod(0o755)
+        _git(self.repo, self.env, "add", "verify.sh")
+        _git(self.repo, self.env, "commit", "--amend", "--no-edit", "-q")
+        sha = _git(self.repo, self.env, "rev-parse", "HEAD")
+
+        cfg = config.load(self.repo / ".lanefather.toml")
+        with (
+            mock.patch.object(slots, "command", return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            rc = hooks.run_pre_push(
+                f"refs/heads/dev {sha} refs/heads/dev {ZERO}\n",
+                ["origin", "file:///remote"],
+                cfg,
+                cwd=self.repo,
+                env=self.env,
+            )
+        self.assertEqual(rc, 0)
+
+        archived_files = sorted((self.state_dir / "reports").glob("*.json")) if (self.state_dir / "reports").exists() else []
+        self.assertEqual(len(archived_files), 1)
+        summary = json.loads(archived_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(summary["phase"], "pre-push")
+        self.assertEqual(summary["label"], f"pre-push-{sha[:10]}")
+        self.assertEqual(summary["sha"], sha[:10])
+        self.assertEqual(summary["exit"], 0)
+        self.assertEqual(summary["jobs"], 2)
+        self.assertEqual(
+            summary["checks"],
+            [
+                {"id": "lint", "suite": "lint", "status": "passed", "seconds": 0.42},
+                {"id": "unit", "suite": "unit", "status": "passed", "seconds": 1.75},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

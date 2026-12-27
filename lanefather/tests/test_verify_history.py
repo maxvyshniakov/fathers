@@ -325,13 +325,21 @@ class VerifyHistoryTests(unittest.TestCase):
                     "status": "failed",
                     "seconds": 12,
                     "timed_out": True,
+                    "reused": "true",  # string must not be coerced to True
                     "failed_tests": ["test_one", 99, "test_two"],
+                },
+                {
+                    "id": "cached-lint",
+                    "status": "passed",
+                    "seconds": 0.0,
+                    "reused": True,
                 },
                 {
                     "id": "deploy-check",
                     "status": "blocked",
-                    "seconds": True,  # bool must not become 1.0
+                    "seconds": True,  # bool must be omitted, not coerced to 0.0 or 1.0
                     "timed_out": "true",  # string must not become True
+                    "reused": 1,  # int must not be coerced to True
                     "blocked_by": ["e2e", 123, ""],
                 },
                 {"id": "neg-time", "status": 42, "seconds": -5.0, "failed_tests": "not-a-list"},
@@ -354,6 +362,7 @@ class VerifyHistoryTests(unittest.TestCase):
             sha="1234567890",
             ts="2026-12-28T01:00:00Z",
         )
+        assert path is not None
         self.assertTrue(path.is_file())
         self.assertEqual(path.parent, self.store.reports_dir)
 
@@ -380,18 +389,144 @@ class VerifyHistoryTests(unittest.TestCase):
                     "timed_out": True,
                     "failed_tests": ["test_one", "test_two"],
                 },
-                {"id": "deploy-check", "status": "blocked", "seconds": 0.0, "blocked_by": ["e2e"]},
-                {"id": "neg-time", "status": "unknown", "seconds": 0.0},
-                {"id": "nan-time", "status": "passed", "seconds": 0.0},
+                {"id": "cached-lint", "status": "passed", "seconds": 0.0, "reused": True},
+                {"id": "deploy-check", "status": "blocked", "blocked_by": ["e2e"]},
+                {"id": "neg-time", "status": "unknown"},
+                {"id": "nan-time", "status": "passed"},
             ],
         )
 
         # Malformed files and symlinks in reports/ are skipped by read_report_summaries.
-        (self.store.reports_dir / "00000000T000000_000000Z-corrupt.json").write_text("{bad json", encoding="utf-8")
-        (self.store.reports_dir / "00000000T000001_000000Z-list.json").write_text("[1, 2]", encoding="utf-8")
-        (self.store.reports_dir / "00000000T000002_000000Z-link.json").symlink_to(path)
+        (self.store.reports_dir / "00000000T000000_000000Z-corrupt-00000000.json").write_text("{bad json", encoding="utf-8")
+        (self.store.reports_dir / "00000000T000001_000000Z-list-00000001.json").write_text("[1, 2]", encoding="utf-8")
+        (self.store.reports_dir / "00000000T000002_000000Z-link-00000002.json").symlink_to(path)
         summaries = verify.read_report_summaries(self.store)
         self.assertEqual(summaries, [data])
+
+    def test_archive_report_summary_prefers_report_jobs_over_caller_jobs(self) -> None:
+        path = verify.archive_report_summary(
+            self.store,
+            {"v": 1, "jobs": 2, "checks": [{"id": "unit", "status": "passed", "seconds": 1.0}]},
+            phase="gate",
+            label="promote-jobs",
+            tree="a" * 40,
+            clean=True,
+            exit_code=0,
+            seconds=1.0,
+            jobs=4,
+            ts="2026-12-28T01:00:00Z",
+        )
+        assert path is not None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["jobs"], 2)
+
+    def test_archive_report_summary_pruning_safety_clock_stepback_foreign_files_and_symlink(self) -> None:
+        import contextlib
+        import io
+
+        tree = "b" * 40
+        self.store.reports_dir.mkdir(parents=True, exist_ok=True)
+        foreign_old = self.store.reports_dir / "2025-notes.json"
+        foreign_base = self.store.reports_dir / "baseline.json"
+        foreign_old.write_text('{"note": "keep"}\n', encoding="utf-8")
+        foreign_base.write_text('{"baseline": true}\n', encoding="utf-8")
+
+        # Write a newer-timestamped summary first, then a clock-stepped-back summary with max_reports=1.
+        newer = verify.archive_report_summary(
+            self.store,
+            {"v": 1, "checks": [{"id": "newer", "status": "passed", "seconds": 1.0}]},
+            phase="verify",
+            label="verify-newer",
+            tree=tree,
+            clean=True,
+            exit_code=0,
+            seconds=1.0,
+            ts="2026-12-28T02:00:00Z",
+            max_reports=1,
+        )
+        assert newer is not None
+        self.assertTrue(newer.exists())
+
+        stepped_back = verify.archive_report_summary(
+            self.store,
+            {"v": 1, "checks": [{"id": "older-clock", "status": "passed", "seconds": 1.0}]},
+            phase="verify",
+            label="verify-stepback",
+            tree=tree,
+            clean=True,
+            exit_code=0,
+            seconds=1.0,
+            ts="2026-12-28T01:00:00Z",
+            max_reports=1,
+        )
+        assert stepped_back is not None
+        self.assertTrue(stepped_back.exists(), "newly written summary must not be pruned on clock step-back")
+        self.assertFalse(newer.exists(), "older archived summary should be evicted to respect max_reports=1")
+        self.assertTrue(foreign_old.exists(), "foreign .json files must never be pruned")
+        self.assertTrue(foreign_base.exists(), "foreign .json files must never be pruned")
+        self.assertEqual([s["label"] for s in verify.read_report_summaries(self.store)], ["verify-stepback"])
+
+        # Symlinked reports/ directory is refused without writing through it.
+        sym_store = state.Store(config.Config(), directory=self.tmp / "sym-state")
+        sym_store.directory.mkdir(parents=True, exist_ok=True)
+        outside = self.tmp / "outside-reports"
+        outside.mkdir()
+        sym_store.reports_dir.symlink_to(outside)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            refused = verify.archive_report_summary(
+                sym_store,
+                {"v": 1, "checks": [{"id": "unit", "status": "passed", "seconds": 1.0}]},
+                phase="verify",
+                label="verify-sym",
+                tree=tree,
+                clean=True,
+                exit_code=0,
+                seconds=1.0,
+            )
+        self.assertIsNone(refused)
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_verify_cli_stays_green_when_reports_dir_is_unwritable_file(self) -> None:
+        import os
+        import subprocess
+
+        repo = self.tmp / "repo-unwritable-reports"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True, capture_output=True)
+        (repo / ".lanefather.toml").write_text(
+            'project = "best-effort-demo"\n'
+            '[[checks.steps]]\n'
+            'name = "ok"\n'
+            'command = ["python3", "-c", "pass"]\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+        bad_state = self.tmp / "bad-state"
+        bad_state.mkdir()
+        (bad_state / "reports").write_text("blocking file\n", encoding="utf-8")
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LANEFATHER_", "SLOTFATHER_"))}
+        env["PATH"] = path_without_slotfather(self.tmp, env.get("PATH", ""))
+        env["PYTHONPATH"] = str(PACKAGE)
+        env["LANEFATHER_STATE"] = str(bad_state)
+        env["LANEFATHER_REGISTRY"] = str(self.tmp / "projects.json")
+        env["LANEFATHER_EVENTS"] = str(self.tmp / "events.jsonl")
+
+        res = subprocess.run(
+            [sys.executable, "-m", "lanefather", "verify"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("warning", res.stderr.lower())
 
     def test_archive_report_summary_bounded_retention_prunes_oldest(self) -> None:
         tree = "b" * 40

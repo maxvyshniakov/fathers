@@ -253,7 +253,7 @@ class PromoteAndSyncTests(unittest.TestCase):
             'project = "demo"\n'
             '[[checks.steps]]\n'
             'name = "ok"\n'
-            'command = ["python3", "-c", "print(1)"]\n'
+            'command = ["python3", "-c", "import os, sys; sys.exit(0 if \'_LANEFATHER_SKIP_REPORT_ARCHIVE\' not in os.environ else 2)"]\n'
         )
         sha = self._commit({".lanefather.toml": cfg, "app.py": "x = 1\n"}, "builtin verify")
 
@@ -267,6 +267,46 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(summary["label"], f"promote-{sha[:10]}")
         self.assertEqual([c["id"] for c in summary["checks"]], ["ok"])
         self.assertEqual(summary["checks"][0]["status"], "passed")
+
+    def test_failed_promote_archives_summary_and_records_path_in_gate_event(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "report = pathlib.Path.cwd() / '.verify-tmp' / 'report.json'\n"
+            "report.parent.mkdir(parents=True, exist_ok=True)\n"
+            "payload = {'v': 1, 'jobs': 1, 'checks': [\n"
+            "    {'id': 'unit', 'status': 'failed', 'seconds': 1.25, 'failed_tests': ['tests/test_a.py::test_fail']},\n"
+            "]}\n"
+            "report.write_text(json.dumps(payload), encoding='utf-8')\n"
+            "print(f'Verification report: {report}')\n"
+            "sys.exit(1)\n"
+        )
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        sha = self._commit(
+            {".lanefather.toml": 'project = "demo"\n[checks]\nverify = "verify.sh"\n', "verify.sh": script},
+            "failing custom verifier",
+        )
+
+        res = self.run_cli("promote", sha, "--no-push")
+        self.assertNotEqual(res.returncode, 0)
+
+        archived_files = sorted((self.state / "reports").glob("*.json"))
+        self.assertEqual(len(archived_files), 1)
+        summary = json.loads(archived_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(summary["phase"], "gate")
+        self.assertEqual(summary["exit"], 1)
+        self.assertEqual(
+            summary["checks"],
+            [{"id": "unit", "status": "failed", "seconds": 1.25, "failed_tests": ["tests/test_a.py::test_fail"]}],
+        )
+
+        events_path = Path(self.env["LANEFATHER_EVENTS"])
+        events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        gate_events = [ev for ev in events if ev.get("kind") == "gate.finished"]
+        self.assertEqual(len(gate_events), 1)
+        self.assertEqual(gate_events[0]["details"]["report_summary"], str(archived_files[0]))
 
     def test_promote_refuses_open_findings_and_prints_rejected_follow_ups_once(self) -> None:
         _git(self.repo, "checkout", "dev")

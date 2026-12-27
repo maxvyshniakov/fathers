@@ -22,10 +22,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 ### Added
 
 - Archived per-check verification report summaries under `<state>/reports/` (fathers#329): whenever `lanefather verify`,
-  `lanefather promote`, or `lanefather perf` finishes a run that produces a verification report, a compact per-check
-  timing and status summary (`v: 1`, per-check `id`, `suite`, `status`, `seconds`, `timed_out`, `failed_tests`,
-  `blocked_by`) is written atomically under `<state>/reports/` with bounded retention (500 newest runs), so per-check
-  `runs × time` and failure-rate audits survive worktree cleanup.
+  `lanefather promote`, `lanefather perf`, or custom-verifier `lanefather hooks pre-push` finishes a run that produces
+  a verification report, a compact per-check timing and status summary (`v: 1`, per-check `id`, `suite`, `status`,
+  `seconds`, `timed_out`, `reused`, `failed_tests`, `blocked_by`) is written atomically under `<state>/reports/` with
+  bounded retention (500 newest runs), so per-check `runs × time` and failure-rate audits survive worktree cleanup.
 - `lanefather stamp review [REV] --report FILE [--label NAME] [--disposition [LABEL/]ID=VALUE]...` (fathers#316):
   records every `F*` and `W*` ID the reviewer's report names and stamps the tree only when each has a disposition,
   `fixed:<sha>` (a commit the stamped one contains), `ticket:<url>` (a GitHub issue of this repository or of one in

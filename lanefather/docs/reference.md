@@ -670,10 +670,15 @@ check, status, seconds, failed_tests, flake, cause?}`.
 - `cause: "infra"` marks a red run that timed out, and a flake whose red runs all did.
 - `verify` and `promote` print `lane: flake: <check> failed, then passed on the same tree <tree>: <tests>` at their end;
   `promote` reads the history, so it also names a flake of an earlier run whose stamp it used. Nothing files a ticket.
-- Each `lanefather verify`, `promote` batch-gate, or `perf` run that produces a verification report also archives a
-  compact per-check timing/status summary (`{v: 1, ts, phase, label, tree, clean, exit, seconds, checks: [{id, suite?,
-  status, seconds, timed_out?, failed_tests?, blocked_by?}], ...}`) atomically under `<state>/reports/`, keeping the
-  500 newest runs so per-check timing and failure rates survive worktree cleanup (fathers#329).
+- Each `lanefather verify`, `promote` batch-gate, `perf`, or custom-verifier `hooks pre-push` run that produces a
+  verification report also archives a compact per-check timing/status summary atomically under `<state>/reports/`
+  (best-effort: I/O errors warn on stderr without failing a green run), keeping the 500 newest archived files so
+  per-check timing and failure rates survive worktree cleanup (fathers#329). Schema (`v: 1`):
+  `{v, ts, phase, label, tree, clean, exit, seconds?, jobs?, sha?, mode?, log?, environment?, report_errors?, checks:
+  [{id, suite?, status, seconds?, timed_out?, reused?, failed_tests?, blocked_by?}]}` (malformed non-numeric `seconds`
+  are omitted rather than coerced; `jobs` prefers the report's granted count over the caller's request). Top-level
+  `seconds` for `gate`/`perf`/`pre-push` covers the full verifier invocation (including any Slotfather queue wait),
+  whereas direct `lanefather verify` starts timing after its Slotfather lease is granted.
 
 ### Recorded promote runs
 
