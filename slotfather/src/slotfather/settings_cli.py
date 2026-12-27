@@ -43,17 +43,18 @@ KNOBS = {"safety": ("Backfill margin", 0.5), "limit": ("Overtaking stops after",
          "aging_normal": ("Normal promoted after", 300), "warn_wait": ("Warn after waiting", 300),
          "reservation_timeout": ("Reservation timeout", 300),
          "memory_share": ("Memory admission share", 0.05),
-         "memory_default_mb": ("Default job peak memory", 512)}
+         "memory_default_mb": ("Default job peak memory", 512),
+         "load_gate": ("CPU load gate", 0.05)}
 UNITS = {"safety": "×", "overrun": "×", "limit": " s", "fallback": " s", "interactive": " s", "batch": " s",
          "yield_after": " s", "idle_after": " s", "idle_cpu": " cores", "interval": " s", "aging_batch": " s",
          "aging_normal": " s", "warn_wait": " s", "reservation_timeout": " s",
-         "memory_share": "", "memory_default_mb": " MB"}
+         "memory_share": "", "memory_default_mb": " MB", "load_gate": "×"}
 # The queue's settings in the panel's order (one flat list, owner, 2026-11-11)
 ORDER_FIELDS = ("order", "safety", "fallback", "overrun", "limit", "interactive", "batch", "aging_batch",
                 "aging_normal", "warn_wait", "reservation_timeout", "memory_share", "memory_default_mb",
-                "idle_cpu", "idle_after", "yield_after")
+                "load_gate", "idle_cpu", "idle_after", "yield_after")
 # 0 is off: shown as "never".
-NEVER = ("limit", "aging_batch", "aging_normal", "warn_wait", "reservation_timeout", "memory_share")
+NEVER = ("limit", "aging_batch", "aging_normal", "warn_wait", "reservation_timeout", "memory_share", "load_gate")
 DESCRIPTIONS = {
     "mode": "Shared by every client. Automatic: the lower of the CPU and memory budgets.",
     "amount.fixed": "Total slots for every client. Applies at the next grant; a shrink drains.",
@@ -72,6 +73,7 @@ DESCRIPTIONS = {
                            "its reservation and place. Zero disables the timeout.",
     "memory_share": "Share of RAM available to expected peak memory of concurrent leases (0 to 1); 0 disables.",
     "memory_default_mb": "Assumed peak memory (MB) for requests with no history.",
+    "load_gate": "Hold grants beside running leases at this multiple of the cores (1.5× in all); 0 disables.",
     "yield_after": "Before a yieldable holder is asked to yield; 0: nobody is asked.",
     "idle_cpu": "A lease below this for the idle time is idle (💤); 0: never.",
     "idle_after": "Below the idle cores this long: idle, and asked if it can yield.",

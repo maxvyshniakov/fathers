@@ -489,7 +489,7 @@ class KeyTests(PanelCase):
         self.assertEqual([INTERVAL, THEME, MODE] + [("slotfather", "order." + name) for name in (
             "order", "safety", "fallback", "overrun", "limit", "interactive", "batch", "aging_batch",
             "aging_normal", "warn_wait", "reservation_timeout", "memory_share", "memory_default_mb",
-            "idle_cpu", "idle_after", "yield_after")],
+            "load_gate", "idle_cpu", "idle_after", "yield_after")],
             [row.focus for row in settings_model.selectable(settings.panel, settings.context())])
         text = settings.text(idle(), height=60)
         for label, value in (("Capacity", "Automatic"), ("Queue order", "Backfill"), ("Backfill margin", "3×"),
@@ -1423,7 +1423,9 @@ class CompatibilityTests(unittest.TestCase):
         for section in slot_doc["sections"]:
             section["settings"] = [
                 row for row in section["settings"]
-                if row["key"] not in {"order.reservation_timeout", "order.memory_share", "order.memory_default_mb"}
+                if row["key"] not in {
+                    "order.reservation_timeout", "order.memory_share", "order.memory_default_mb", "order.load_gate"
+                }
             ]
             for row in section["settings"]:
                 if row["key"].startswith("order."):

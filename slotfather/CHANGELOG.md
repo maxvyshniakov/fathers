@@ -6,6 +6,9 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- `slotfather settings` now exposes `order.load_gate` ("CPU load gate", step `0.05`, unit `×`, `0` shown as `never`)
+  so Godfather's Settings panel can view, edit, and reset the sustained CPU load gate alongside `order.memory_share`.
+
 - Calibrated built-in CPU slot sizing and quiet/bounded wait ergonomics (fathers#306): `runtype.calibrated_profile()`
   provides built-in CPU expectations for structured multi-core command invocations (`test:storybook` ~5.0 cores,
   `typecheck` ~4.0 cores, `check:consumer` ~4.0 cores) and `lane-check` / `lanefather check` wrappers (~1.2 cores),

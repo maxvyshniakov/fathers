@@ -497,7 +497,7 @@ class GrantTests(SlotCase):
         self.assertNotIn("load_gate", json.loads((self.state / "order.json").read_text()),
                          "the default is not written: older clients refuse keys they do not know")
 
-    def test_settings_cli_refuses_load_gate_without_mutating_order_json(self) -> None:
+    def test_settings_cli_handles_load_gate_and_refuses_invalid_values(self) -> None:
         held = [{"count": 2, "label": "h", "since": SINCE, "granted": SINCE, "state": "held"}]
         self.assertIsNone(sf_schedule.Admission(
             [], held, 8, M, settings={**DEFAULTS, "load_gate": 1.0},
@@ -511,13 +511,18 @@ class GrantTests(SlotCase):
             [], held, 0, M, settings={**DEFAULTS, "load_gate": 1.0},
             host=sf_schedule.Host(averages=(50.0, 50.0, 50.0), cores=12),
         ).dashboard_room().load_block)
-        for argv in (("settings", "check", "order.load_gate", "2", "--json"),
-                     ("settings", "set", "order.load_gate", "2", "--json"),
-                     ("settings", "reset", "order.load_gate", "--json")):
+        for argv in (("settings", "check", "order.load_gate", "-1", "--json"),
+                     ("settings", "set", "order.load_gate", "-1", "--json")):
             res = self.tool(*argv)
             self.assertEqual(2, res.returncode, res.stderr)
             self.assertFalse(json.loads(res.stdout)["ok"])
         self.assertFalse((self.state / "order.json").exists())
+        saved = self.tool("settings", "set", "order.load_gate", "0.75", "--json")
+        self.assertEqual(0, saved.returncode, saved.stderr)
+        self.assertEqual(0.75, json.loads((self.state / "order.json").read_text())["load_gate"])
+        reset = self.tool("settings", "reset", "order.load_gate", "--json")
+        self.assertEqual(0, reset.returncode, reset.stderr)
+        self.assertNotIn("load_gate", json.loads((self.state / "order.json").read_text()))
 
 
 if __name__ == "__main__":

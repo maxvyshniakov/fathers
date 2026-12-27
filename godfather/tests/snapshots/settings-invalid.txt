@@ -27,8 +27,8 @@
 │    Reservation timeout       30m                                            ┃│
 │    Memory admission share    0.85                                           ┃│
 │    Default job peak memory   2048 MB                                        ┃│
-│    Idle when below           0.1 cores                                      ┃│
-│    Idle for                  5m                                              │
+│    CPU load gate             1×                                              │
+│    Idle when below           0.1 cores                                       │
 │                                                                              │
 │  ──────────────────────────────────────────────────────────────────────────  │
 │  Total slots for every client. Applies at the next grant; a shrink drains.   │

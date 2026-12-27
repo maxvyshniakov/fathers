@@ -38,7 +38,7 @@ class SettingsCliTests(SlotCase):
         self.assertEqual(["capacity.mode", "capacity.slots", "capacity.gib_per_slot", "order.order", "order.safety",
                           "order.fallback", "order.overrun", "order.limit", "order.interactive", "order.batch",
                           "order.aging_batch", "order.aging_normal", "order.warn_wait", "order.reservation_timeout",
-                          "order.memory_share", "order.memory_default_mb",
+                          "order.memory_share", "order.memory_default_mb", "order.load_gate",
                           "order.idle_cpu", "order.idle_after", "order.yield_after"], list(rows(document)))
         status = {row["label"]: row["value"] for row in document["status"]}
         self.assertEqual("4 total · 4 free · 0 held · 0 waiting", status["slots"])
@@ -73,6 +73,23 @@ class SettingsCliTests(SlotCase):
         self.assertIn(warning, self.tool("order", "--reservation-timeout", "0").stderr)
         reset = self.settings("reset", key, "--revision", rows(saved)[key]["revision"])
         self.assertEqual((row["default"], "default"), (rows(reset)[key]["value"], rows(reset)[key]["source"]))
+
+    def test_load_gate_uses_the_order_setting(self) -> None:
+        key = "order.load_gate"
+        row = rows(self.settings())[key]
+        self.assertEqual(("number", 1.0, 1.0, "default", "never", "×"),
+                         (row["type"], row["value"], row["default"], row["source"], row["zero"], row["unit"]))
+        self.assertTrue(self.settings("check", key, "0.75")["ok"])
+        self.assertFalse(self.settings("check", key, "-0.1", code=2)["ok"])
+        saved = self.settings("set", key, "0.75", "--revision", row["revision"])
+        self.assertEqual("Saved · CPU load gate 0.75×", saved["message"])
+        self.assertEqual((0.75, "saved"), (rows(saved)[key]["value"], rows(saved)[key]["source"]))
+        self.assertIn("load_gate", rows(saved)[key]["warning"])
+        disabled = self.settings("set", key, "0", "--revision", rows(saved)[key]["revision"])
+        self.assertEqual("Saved · CPU load gate never", disabled["message"])
+        self.assertEqual(0.0, rows(disabled)[key]["value"])
+        reset = self.settings("reset", key, "--revision", rows(disabled)[key]["revision"])
+        self.assertEqual((1.0, "default"), (rows(reset)[key]["value"], rows(reset)[key]["source"]))
         self.assertNotIn("warning", rows(reset)[key])
         self.assertFalse(any(item["label"] == "compatibility" for item in reset["status"]))
 
