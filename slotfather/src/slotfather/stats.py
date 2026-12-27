@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """slotfather-stats: request resource use and machine occupancy; `slotfather stats` runs it.
 
-  slotfather stats [--since WHEN] [--label GLOB] [--by both|label|kind|priority|ticket|family|meta.KEY] [--host HOST]
-                   [--top N] [--json]
+  slotfather stats [--since WHEN] [--label GLOB] [--by both|exact|label|kind|priority|ticket|family|derived|meta.KEY]
+                   [--host HOST] [--top N] [--json]
 
 Reads history.jsonl (one line per request that left the queue; version 2 lines carry what a `run` used) and
 machine.jsonl (samples of the machine while leases ran), each with its rotated .1 part. WHEN is an age (90m, 36h,
-7d) or a local date or time (2026-11-02, 2026-11-02T15:00); GLOB matches labels (fnmatch). Requests group by label
-and by command kind, the program and its first argument (`bun run-browser-checks.mjs`, `verify.sh --checks [95]`),
-or by one key of the lease metadata (`--by ticket` or `--by meta.KEY`; requests without that key group under "-"):
-per group the median and 90th percentile of wait and run, and the cores used per slot held, CPU seconds over wall
-seconds times slots. The machine part gives the share of sampled time the one-minute load stood over the cores
-(more runnable threads than cores) and under them, the CPU busy share, and how often a slot's worth of cores sat
-idle. The sweeps (sweep.jsonl, `slotfather sweep`) add what was found and stopped. `asks` compares, per label
-family, the slots asked with the cores used (runtype.py); `--by family` groups by it. `--host HOST` reads the history
-imported from HOST (`slotfather history import HOST`). It only reads; it lives apart from the queue and loads
-the slotfather beside it.
+7d) or a local date or time (2026-11-02, 2026-11-02T15:00); GLOB matches labels (fnmatch). By default (`--by both`),
+requests group by normalized family/phase (explicit `meta.family`/`meta.kind`, derived ` · ` labels with lane/ticket
+IDs stripped, else `runtype.family(label)`) and command kind (`bun run-browser-checks.mjs`, `verify.sh --checks [95]`);
+use `--by exact` for raw label × kind, `--by label` for raw labels, `--by family` for label/metadata family, or
+`--by ticket` / `--by meta.KEY` (requests without that key group under "-"). Per group: median and 90th percentile of
+wait and run, cores used per slot held (CPU seconds over wall seconds times slots), per-lease active-core percentiles
+(`active_cores_p10`/`p50`/`p90`), budget time (`under_budget_s`/`over_budget_s`), and peak RSS. The machine part
+gives the share of sampled time the one-minute load stood over the cores (more runnable threads than cores) and under
+them, the CPU busy share, and how often a slot's worth of cores sat idle. The sweeps (sweep.jsonl, `slotfather sweep`)
+add what was found and stopped. `asks` compares, per family, the slots asked with the cores used (runtype.py).
+`--host HOST` reads the history imported from HOST (`slotfather history import HOST`). It only reads; it lives apart
+from the queue and loads the slotfather beside it.
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ from . import state as _state
 GAP = 60.0  # seconds; a longer gap between machine samples means no lease ran, and counts as this long
 USAGE = (
     "usage: slotfather stats [--since WHEN] [--label GLOB] "
-    "[--by both|label|kind|priority|ticket|family|derived|meta.KEY] "
+    "[--by both|exact|label|kind|priority|ticket|family|derived|meta.KEY] "
     "[--host HOST] [--top N] [--json]\n"
     "       slotfather stats --trend [--project P] [--phase X] [--since WHEN] [--json]"
 )
@@ -86,6 +88,14 @@ def measured(item: dict[str, Any]) -> bool:
     return isinstance(item.get("cpu"), (int, float)) and bool(wall_of(item))
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return None
+
+
 def usage_of(items: list[dict[str, Any]]) -> dict[str, Any]:
     """Waits, runs and use of a set of requests."""
     ran = [i for i in items if i.get("granted") and isinstance(i.get("ran"), (int, float))]
@@ -96,12 +106,18 @@ def usage_of(items: list[dict[str, Any]]) -> dict[str, Any]:
     per_lease = [float(i["cpu"]) / (wall_of(i) or 1.0) for i in counted]
     peaks: list[float] = []
     for item, mean_cores in zip(counted, per_lease, strict=True):
-        raw_peak = item.get("cores_peak")
-        if isinstance(raw_peak, (int, float)) and not isinstance(raw_peak, bool) and math.isfinite(float(raw_peak)):
-            peak_val = float(raw_peak)
+        peak_val = _finite_number(item.get("cores_peak"))
+        if peak_val is not None:
             peaks.append(max(peak_val, mean_cores) if math.isfinite(mean_cores) else peak_val)
         elif math.isfinite(mean_cores):
             peaks.append(mean_cores)
+    p10_vals = [val for i in counted if (val := _finite_number(i.get("cores_p10"))) is not None and val >= 0]
+    p50_vals = [val for i in counted if (val := _finite_number(i.get("cores_p50"))) is not None and val >= 0]
+    p90_vals = [val for i in counted if (val := _finite_number(i.get("cores_p90"))) is not None and val >= 0]
+    under_vals = [val for i in counted if (val := _finite_number(i.get("under_budget_s"))) is not None and val >= 0]
+    over_vals = [val for i in counted if (val := _finite_number(i.get("over_budget_s"))) is not None and val >= 0]
+    rss_peaks = [val for i in counted if (val := _finite_number(i.get("rss_peak_mb"))) is not None and val >= 0]
+    rss_means = [val for i in counted if (val := _finite_number(i.get("rss_mean_mb"))) is not None and val >= 0]
     over_cores_runs = sum(_state.over_cores_facts(i) is not None for i in items)
     exit_nonzero = sum(i.get("outcome") == "released" and i.get("status") not in (0, None) for i in items)
     reaped_held = sum(
@@ -115,6 +131,9 @@ def usage_of(items: list[dict[str, Any]]) -> dict[str, Any]:
     left_count = sum(i.get("outcome") == "left" for i in items)
     refused_count = sum(i.get("outcome") == "refused" for i in items)
     reaped_total = reaped_held + reaped_waiting
+    active_p10 = percentile(p10_vals, 50)
+    active_p50 = percentile(p50_vals, 50)
+    active_p90 = percentile(p90_vals, 50)
     found: dict[str, Any] = {
         "requests": len(items),
         "released": sum(i.get("outcome") == "released" for i in items),
@@ -142,16 +161,17 @@ def usage_of(items: list[dict[str, Any]]) -> dict[str, Any]:
         "cores": round(cpu / wall, 2) if wall else None,
         "cores_p90": None if not per_lease else round(percentile(per_lease, 90) or 0.0, 2),
         "cores_peak": round(max(peaks), 2) if peaks else None,
+        "active_cores_p10": None if active_p10 is None else round(active_p10, 2),
+        "active_cores_p50": None if active_p50 is None else round(active_p50, 2),
+        "active_cores_p90": None if active_p90 is None else round(active_p90, 2),
+        "under_budget_s": round(sum(under_vals), 1) if under_vals else None,
+        "over_budget_s": round(sum(over_vals), 1) if over_vals else None,
         "cores_per_slot": round(cpu / slot_wall, 2) if slot_wall else None,
         "over_cores_runs": over_cores_runs,
-        "rss_peak_mb": max((i["rss_peak_mb"] for i in counted if isinstance(i.get("rss_peak_mb"), (int, float))),
-                           default=None),
-        "rss_peak_mb_p50": percentile([i.get("rss_peak_mb") for i in counted
-                                       if isinstance(i.get("rss_peak_mb"), (int, float))], 50),
-        "rss_peak_mb_p90": percentile([i.get("rss_peak_mb") for i in counted
-                                       if isinstance(i.get("rss_peak_mb"), (int, float))], 90),
-        "rss_mean_mb_p50": percentile([i.get("rss_mean_mb") for i in counted
-                                       if isinstance(i.get("rss_mean_mb"), (int, float))], 50),
+        "rss_peak_mb": max(rss_peaks, default=None),
+        "rss_peak_mb_p50": percentile(rss_peaks, 50),
+        "rss_peak_mb_p90": percentile(rss_peaks, 90),
+        "rss_mean_mb_p50": percentile(rss_means, 50),
     }
     return found
 
@@ -334,6 +354,29 @@ def sweeps(items: list[dict[str, Any]]) -> dict[str, Any]:
             "last_live": last.get("live")}
 
 
+def group_label(item: dict[str, Any]) -> str:
+    """Normalized label for default `--by both` grouping (fathers#328): explicit string `meta.family`/`meta.kind`,
+    else for a derived ` · ` label the parts without lane/ticket IDs (preserving distinct phases), else
+    `runtype.family(label)`."""
+    raw_meta = item.get("meta")
+    if isinstance(raw_meta, dict):
+        typed_meta = cast(dict[str, Any], raw_meta)
+        for key in ("family", "kind"):
+            val = typed_meta.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    raw_label = item.get("label")
+    label = raw_label if isinstance(raw_label, str) else ""
+    if " · " in label:
+        parts = [
+            part for part in label.split(" · ")
+            if not (part.startswith("lane ") or part.startswith("#"))
+        ]
+        if parts:
+            return " · ".join(parts)
+    return _runtype.family(label)
+
+
 def summarize(directory: Path | None = None, since: float | None = None, label: str | None = None,
               by: str = "both", moment: float | None = None, host: str | None = None) -> dict[str, Any]:
     """With `host`, the history another host's lines were imported into (`history import HOST`), its cores and
@@ -359,11 +402,15 @@ def summarize(directory: Path | None = None, since: float | None = None, label: 
     for item in items:
         if field:
             value = _entry.priority_of(item) if field == "priority" else _entry.ticket_of(item) \
-                if field == "ticket" else _runtype.family(item.get("label")) if field == "family" \
+                if field == "ticket" else _runtype.family_of(item) if field == "family" \
                 else item.get("label_derived") or item.get("label")
             key = (value, None)
         elif meta_key:
             key = (_entry.meta_of(item).get(meta_key), None)
+        elif by == "both":
+            key = (group_label(item), kind(item.get("cmd")))
+        elif by == "exact":
+            key = (item.get("label"), kind(item.get("cmd")))
         else:
             key = (item.get("label") if by != "kind" else None, kind(item.get("cmd")) if by != "label" else None)
         groups.setdefault(key, []).append(item)
@@ -486,6 +533,18 @@ def report(summary: dict[str, Any], top: int = 25) -> str:
                      f"({summary['cores']} cores / {summary['capacity']} slots = "
                      f"{summary['cores'] / summary['capacity']:.1f} per slot); the cores fill at "
                      f"{number(summary['fill_slots'])} slots of that use")
+        if o.get("active_cores_p50") is not None:
+            budget_part = ""
+            if o.get("under_budget_s") is not None or o.get("over_budget_s") is not None:
+                budget_part = (
+                    f" (under budget {span(o.get('under_budget_s'))}, "
+                    f"over budget {span(o.get('over_budget_s'))})"
+                )
+            lines.append(
+                f"active cores (median across measured leases): p10 {number(o.get('active_cores_p10'))} / "
+                f"p50 {number(o.get('active_cores_p50'))} / p90 {number(o.get('active_cores_p90'))}, "
+                f"peak {number(o.get('cores_peak'))} cores{budget_part}"
+            )
     else:
         lines.append("no request in range recorded its usage (history lines before version 2, or holders older "
                      "than this slotfather)")
@@ -552,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
             elif option == "--label" and argv:
                 label = argv.pop(0)
             elif option == "--by" and argv and (
-                argv[0] in ("both", "label", "kind", "priority", "ticket", "family", "derived") or (
+                argv[0] in ("both", "exact", "label", "kind", "priority", "ticket", "family", "derived") or (
                     argv[0].startswith("meta.") and argv[0][5:] not in ("class", "priority", "ticket")
                     and _config.META_KEY.fullmatch(argv[0][5:]))):
                 by = argv.pop(0)

@@ -33,16 +33,17 @@ def lease_cores(count: int, cores: int | None = None, total: int | None = None) 
     return max(1, math.floor(effective * max(1, machine) / max(1, capacity)))
 
 
-def cores_count(label: str, cores: float | str, *, command: str | None = None, quiet: bool = False) -> int:
+def cores_count(label: str, cores: float | str, *, command: str | None = None,
+                meta: Mapping[str, str] | None = None, quiet: bool = False) -> int:
     """`run --cores`' slot count: the slots that hold `cores` cores now, or for "auto" those that hold the median
-    use of `label`'s family (or a calibrated built-in profile, runtype.weight()), saying so on stderr unless
+    use of `label`/`meta`'s family (or a calibrated built-in profile, runtype.weight()), saying so on stderr unless
     `quiet`; one slot when that is unknown."""
     from . import runtype as _runtype
     if cores != "auto":
         width = _runtype.machine_width()
         return 1 if width is None else _runtype.slots_for(float(cores), *width)
     try:
-        found = _runtype.weight(_config.state_dir(), label, command=command)
+        found = _runtype.weight(_config.state_dir(), label, command=command, meta=meta)
     except Exception:
         return 1
     if not quiet:
@@ -179,7 +180,8 @@ def stop_group(
 
 
 def execute(argv: list[str], environment: dict[str, str], background: bool = False, marker: Path | None = None,
-            directory: Path | None = None, *, over_limit: float | None = None) -> tuple[int, dict[str, Any] | None]:
+            directory: Path | None = None, *, over_limit: float | None = None,
+            cores_budget: float | None = None) -> tuple[int, dict[str, Any] | None]:
     """Runs argv in its own process group with `environment` added and waits for it, forwarding SIGINT, SIGTERM and
     SIGHUP to the group and ending any remaining group members after the command exits (fathers#275): (its exit
     status, 128 + the signal when one ended it; what its process tree used, where measured). With `marker`, a held
@@ -240,7 +242,8 @@ def execute(argv: list[str], environment: dict[str, str], background: bool = Fal
             def carrying(pids: list[int]) -> set[int]:
                 return _process.carrying(pids, text)
             watch = _usage.Watch(_usage.TreeUsage(child.pid, started, carrying, attributed=attributed),
-                                 marker.parent.parent, entry=marker, over_limit=over_limit)
+                                 marker.parent.parent, entry=marker, over_limit=over_limit,
+                                 cores_budget=cores_budget)
         elif directory is not None:
             watch = _usage.Watch(_usage.TreeUsage(child.pid, started, attributed=attributed), directory)
         watch_started = False
@@ -305,11 +308,11 @@ def run(count: int | str, label: str, argv: list[str], wait: float | None = None
             if naming.get("hint") and not is_quiet:
                 print(f"slot: {naming['hint']}", file=sys.stderr, flush=True)
     if cores is not None and not nested:
-        count = cores_count(label, cores, command=command_str, quiet=is_quiet)
+        count = cores_count(label, cores, command=command_str, meta=meta, quiet=is_quiet)
     elif not counted and not nested:
         with contextlib.suppress(Exception):
             from . import runtype as _runtype
-            found_weight = _runtype.weight(_config.state_dir(), label, command=command_str)
+            found_weight = _runtype.weight(_config.state_dir(), label, command=command_str, meta=meta)
             if found_weight["source"] == "history":
                 count = int(found_weight["slots"])
             elif found_weight["source"] == "calibrated":
@@ -337,19 +340,26 @@ def run(count: int | str, label: str, argv: list[str], wait: float | None = None
     if count != "all" and lease.path is not None and not lease.inherited and not is_quiet:
         with contextlib.suppress(Exception):  # a hint must never cost the run
             from . import runtype as _runtype
-            found = _runtype.hint(lease.path.parent.parent, label, lease.count, command=command_str)
+            found = _runtype.hint(lease.path.parent.parent, label, lease.count, command=command_str, meta=meta)
             if found:
                 print(f"slot: {found}", file=sys.stderr, flush=True)
     with lease:
         marker = lease.path if lease.path is not None and not lease.inherited else None
         over_limit: float | None = None
-        if count != "all" and marker is not None:
+        cores_budget: float | None = None
+        if marker is not None:
             with contextlib.suppress(_config.SlotError):
                 capacity = _settings.total()
-                if capacity > 1 and 1 <= lease.count < capacity:
-                    over_limit = _config.CORES_OVER * (lease.count * _config.cores() / capacity)
+                machine_cores = _config.cores()
+                if capacity >= 1 and lease.count >= 1:
+                    effective_slots = capacity if count == "all" or lease.count >= capacity else lease.count
+                    cores_budget = effective_slots * machine_cores / capacity
+                    if count != "all" and capacity > 1 and lease.count < capacity:
+                        over_limit = _config.CORES_OVER * cores_budget
         child_env = lease.environment()
         child_env["SLOTFATHER_SLOTS"] = str(lease.count)
         child_env["SLOTFATHER_LEASE_CORES"] = str(lease_cores(lease.count))
-        lease.status, lease.usage = execute(argv, child_env, background, marker, over_limit=over_limit)
+        lease.status, lease.usage = execute(
+            argv, child_env, background, marker, over_limit=over_limit, cores_budget=cores_budget,
+        )
     return lease.status

@@ -61,7 +61,7 @@ class Estimates:
             found.append(("run_key", run_key))
         phase = (meta or {}).get("phase")
         if phase:
-            found.append(("family_phase", _runtype.family(label), phase))
+            found.append(("family_phase", _runtype.family_of(label, meta=meta), phase))
         return found + cls.keys(label, command)
 
     def add(self, label: str | None, command: str | None, ran: float, *, failed: bool = False) -> None:

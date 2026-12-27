@@ -36,8 +36,9 @@ Key fields on a `history.jsonl` record:
 - Built-in fields cannot be passed through metadata: `--class`, `meta.class`, `meta.priority`, and `meta.ticket` are rejected.
 
 **Core weight.** `run --cores C|auto` asks for the slots that C cores need, or for the median measured use of
-its label family, instead of `-n` ([core-weighted requests](scheduling.md#core-weighted-requests)); the history
-line's `count` is the slots it took. `advise [--cores C|auto]` adds `weight`:
+its family (`meta.family`, else `meta.kind`, else the normalized label prefix), instead of `-n`
+([core-weighted requests](scheduling.md#core-weighted-requests)); the history line's `count` is the slots it took.
+`advise [--meta K=V]... [--cores C|auto]` adds `weight`:
 
 - `slots`, `cores`, `source`: the slots that hold `cores` cores now, and where `cores` came from: `"declared"`
   (`--cores C`), `"history"` (the family's median measured use), `"calibrated"` (a built-in CPU-calibrated command
@@ -71,7 +72,7 @@ reports:
 
 - Set via repeatable `run --meta key=value` (library: `acquire(..., meta={...})`) for caller context (`lane`, `phase`, `model`, `session`, and custom tags).
 - Keys are lowercase (`a-z`, digits, `_ . -`), at most 32 characters; values are printable text of at most 200 characters; at most 16 keys (later keys replace earlier ones).
-- Stored on the queue entry and history line (`"meta": {...}`), displayed by `status`, `history`, and the dashboard details panel, and grouped via `stats --by meta.KEY`.
+- Stored on the queue entry and history line (`"meta": {...}`), displayed by `status`, `history`, and the dashboard details panel, and grouped via `stats --by meta.KEY`. `meta.family` (or `meta.kind`) also steers family grouping in `stats` and historical calibration/slot-sizing lookup in `run` and `advise --meta K=V`.
 - A nested `run` inheriting a lease runs under the outer lease's metadata and adds none of its own.
 
 ## `status --json`
