@@ -598,7 +598,7 @@ class RunUsageTests(SlotCase):
         self.assertEqual(["outer"], [item["label"] for item in self.history()])
 
     def test_real_run_and_all_slot_run_record_active_core_percentiles_and_budget_time(self) -> None:
-        script = '"$PY" -c "$BURN" 0.35; sleep 0.35'
+        script = '"$PY" -c "$BURN" 0.6'
         for extra_args, label in ((("-n", "1"), "partial-pct"), (("-n", "all"), "all-pct")):
             with self.subTest(label=label):
                 result = self.tool("run", *extra_args, "--label", label, "--", "sh", "-c", script)
