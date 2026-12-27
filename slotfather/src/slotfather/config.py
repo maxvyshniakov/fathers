@@ -164,6 +164,10 @@ ESTIMATE_RUNS = 20  # recent runs of a kind its estimate takes the median of
 # cores its slots hold: a one-slot browser check running three engines on a machine of 1.5 cores per slot.
 CORES_OVER = 1.5
 
+# A sample is "under budget" (fathers#328) when active cores fall below this share of the lease's core budget
+# (matches runtype.ASK_SHARE), surfacing tail starvation on bimodal runs.
+CORES_UNDER = 0.5
+
 # Burst over-cores warning thresholds (fathers#260): at least this many rate samples and seconds at >= CORES_OVER * held
 # so a single-sample blip stays silent while multi-second oversubscription bursts surface at release.
 OVER_CORES_MIN_SAMPLES = 2
@@ -177,7 +181,7 @@ ESTIMATE_BYTES = 1 << 20  # of the history's end (and of its rotated part) read 
 UNFINISHED = ("reaped", "left", "refused")
 
 
-ESTIMATES_VERSION = 5  # estimates.json: 5 prefers exit-0 runs over failed runs; older files are rebuilt
+ESTIMATES_VERSION = 6  # estimates.json: 6 normalizes hex-SHA families and meta.family/kind; older files are rebuilt
 
 
 HISTORY_MAX = 4 << 20  # bytes of history.jsonl; past it the file becomes history.jsonl.1, replacing the older one

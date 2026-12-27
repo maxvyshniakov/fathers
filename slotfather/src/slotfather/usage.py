@@ -5,6 +5,7 @@ from collections.abc import Callable
 import contextlib
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -155,16 +156,37 @@ class TreeUsage:
         return found
 
 
+def weighted_percentile(samples: list[tuple[float, float]], q: float) -> float | None:
+    """Time-weighted q-th percentile (0-100) over `(value, weight)` pairs with positive finite weights."""
+    ordered = sorted(
+        (val, weight) for val, weight in samples
+        if math.isfinite(val) and math.isfinite(weight) and weight > 0
+    )
+    if not ordered:
+        return None
+    total = sum(weight for _, weight in ordered)
+    if total <= 0:
+        return None
+    target = total * q / 100.0
+    cumulative = 0.0
+    for val, weight in ordered:
+        cumulative += weight
+        if cumulative >= target:
+            return val
+    return ordered[-1][0]
+
+
 class Watch(threading.Thread):
     """The holder's sampler: looks at the command's tree, first after SAMPLE_FIRST seconds and then half as long
     again each time up to SLOTFATHER_SAMPLE_MAX, and samples the machine when no holder has lately. A fault here
     never reaches the lease: the history then lacks what could not be measured."""
 
     def __init__(self, usage: TreeUsage, directory: Path, entry: Path | None = None,
-                 over_limit: float | None = None):
+                 over_limit: float | None = None, cores_budget: float | None = None):
         super().__init__(daemon=True, name="slotfather-watch")
         self.usage, self.directory, self.entry = usage, directory, entry
         self.over_limit = over_limit
+        self.cores_budget = cores_budget
         self.idle = _idle.Tracker()  # since when the tree has been low (#12), recorded beside the entry
         self.most = _config.sample_max()
         self.stopped = threading.Event()
@@ -177,8 +199,11 @@ class Watch(threading.Thread):
         self._high_water: float = 0.0
         self.cores_peak: float = 0.0
         self.rate_samples: int = 0
+        self._rate_series: list[tuple[float, float]] = []
         self.over_cores_samples: int = 0
         self.over_cores_s: float = 0.0
+        self.under_budget_s: float = 0.0
+        self.over_budget_s: float = 0.0
 
     def observe(self) -> None:
         """One look at the tree. The ps calls run outside the lock, so finish() never waits on a slow ps for it."""
@@ -206,7 +231,7 @@ class Watch(threading.Thread):
         """Records since when the command's tree has been low, by the queue's saved threshold, beside the entry,
         and tracks peak / over-cores CPU rate from the same sample (fathers#260)."""
         usage = cast(Any, self.usage)
-        if usage.last is None or (self.entry is None and self.over_limit is None):
+        if usage.last is None or (self.entry is None and self.over_limit is None and self.cores_budget is None):
             return
         with self.lock:
             moment = float(usage.last[0])
@@ -256,9 +281,15 @@ class Watch(threading.Thread):
                 self._prev_moment = moment
                 self.cores_peak = max(self.cores_peak, rate)
                 self.rate_samples += 1
+                self._rate_series.append((rate, elapsed))
                 if self.over_limit is not None and rate >= self.over_limit:
                     self.over_cores_samples += 1
                     self.over_cores_s += elapsed
+                if self.cores_budget is not None and self.cores_budget > 0:
+                    if rate < _config.CORES_UNDER * self.cores_budget:
+                        self.under_budget_s += elapsed
+                    elif rate > self.cores_budget:
+                        self.over_budget_s += elapsed
         if self.entry is None:
             return
         threshold = float(_settings.order_settings(self.directory, environment=False)["idle_cpu"])
@@ -302,6 +333,17 @@ class Watch(threading.Thread):
             if wall > 0 or self.rate_samples > 0:
                 mean_rate = float(found["cpu"]) / wall if wall > 0 else 0.0
                 found["cores_peak"] = round(max(self.cores_peak, mean_rate), 2)
+            if self._rate_series:
+                p10 = weighted_percentile(self._rate_series, 10)
+                p50 = weighted_percentile(self._rate_series, 50)
+                p90 = weighted_percentile(self._rate_series, 90)
+                if p10 is not None and p50 is not None and p90 is not None:
+                    found["cores_p10"] = round(p10, 2)
+                    found["cores_p50"] = round(p50, 2)
+                    found["cores_p90"] = round(p90, 2)
+                if self.cores_budget is not None and self.cores_budget > 0:
+                    found["under_budget_s"] = round(self.under_budget_s, 2)
+                    found["over_budget_s"] = round(self.over_budget_s, 2)
             if self.over_limit is not None and self.over_cores_samples > 0:
                 found["over_cores_s"] = round(self.over_cores_s, 2)
                 found["over_cores_samples"] = self.over_cores_samples

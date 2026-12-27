@@ -278,14 +278,16 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "advise",
-        "advise [--max N] [--exclusive] [--label L] [--cores C|auto] [--json] [-- COMMAND...]",
+        "advise [--max N] [--exclusive] [--label L] [--meta K=V]... [--cores C|auto] [--json] [-- COMMAND...]",
         "a recommended worker budget, as JSON",
         options=(
             OptionSpec(("--max",), metavar="N", help="upper bound on recommended workers"),
             OptionSpec(("--cores",), metavar="C|auto",
-                       help="cores the request uses, for its weight (default auto: its label family's measured use)"),
+                       help="cores the request uses, for its weight (default auto: its family's measured use)"),
             OptionSpec(("--exclusive",), help="ignore held slots (for an all-slot request)"),
             OptionSpec(("-l", "--label"), metavar="L", help="request label for estimate lookup"),
+            OptionSpec(("--meta",), metavar="K=V", multi=True,
+                       help="request metadata key=value for family/weight lookup (repeatable)"),
             OptionSpec(("--json",), help="print advice as JSON"),
         ),
     ),
@@ -902,13 +904,15 @@ def advise_command(values: dict[str, Any], positionals: list[str], after_dash: l
     if positionals:
         raise UsageError(f"unexpected argument {positionals[0]!r} for advise (use -- before COMMAND)", "advise")
     from . import query as _query
+    from .entry import parse_meta
     label, command = _resolve_request_label(values, after_dash)
+    meta = parse_meta(list(values.get("--meta") or []))
     maximum = parse_count(str(values["--max"])) if "--max" in values else None
     cores = parse_cores(str(values["--cores"]), "advise") if "--cores" in values else "auto"
     found = _query.advise(maximum, bool(values.get("--exclusive", False)), label=label, command=command)
     from . import runtype as _runtype
     found["weight"] = _runtype.weight(_config.state_dir(), label, None if cores == "auto" else float(cores),
-                                      command=command)
+                                      command=command, meta=meta)
     reply: dict[str, Any] = {"v": 1, **found} if "v" not in found else found
     print(json.dumps(reply, sort_keys=True))
     return 0

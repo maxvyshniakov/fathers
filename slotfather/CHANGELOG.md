@@ -6,6 +6,15 @@ Versions and release rules: [docs/agents/publishing.md](docs/agents/publishing.m
 
 ### Added
 
+- Family-based grouping and per-lease active-core percentiles (fathers#328): `runtype.family()` now strips pure-hex
+  SHA suffixes (7–40 hex chars, e.g. `promote-deadbeef` -> `promote`), and `runtype.family_of()` resolves explicit
+  `meta.family` / `meta.kind` before falling back to the normalized label prefix across `stats` (default `--by both`,
+  `--by family`, and `asks`), `advise` (which now accepts `--meta K=V`), and `run` (`--cores auto` and hints) so
+  calibration accumulates across SHA-suffixed labels. `usage.Watch` records time-weighted active-core percentiles
+  (`cores_p10`, `cores_p50`, `cores_p90`) and budget time (`under_budget_s`, `over_budget_s`) alongside `rss_peak_mb`
+  from its existing process-tree samples with zero extra subprocess calls, and `stats` aggregates them as
+  `active_cores_p10`/`p50`/`p90`, `under_budget_s`, and `over_budget_s`.
+
 - Runtime estimates (`estimates.py` and `runtype.py`) now prefer completed runs that exited `0` (or predate status
   recording), falling back to non-zero exits only when no successful runs exist for that kind, so fast failures no
   longer pull down gate and verify duration estimates.

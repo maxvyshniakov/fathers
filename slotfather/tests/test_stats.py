@@ -213,6 +213,69 @@ class StatsTests(SlotCase):
         self.assertEqual(6.0, mixed_by_label["sustained"]["cores_peak"])
         self.assertIn("over-cores runs: 1 of 2 measured, peak 6.0 cores", self.stats())
 
+    def test_stats_groups_sha_suffixed_labels_and_meta_family_across_shas(self) -> None:
+        self.write("history.jsonl", [
+            v2("promote-9521f814b0", "verify.sh --keep-going", 2, 0, 100, 400.0),
+            v2("promote-751bffb4ae", "verify.sh --keep-going", 2, 10, 200, 600.0),
+            v2("promote-deadbeef", "verify.sh --keep-going", 2, 20, 300, 900.0),
+            v2("promote-9521f814b0-install", "install-app.sh", 1, 0, 30, 30.0),
+            v2("promote-abc1234", "verify.sh --keep-going", 2, 5, 150, 450.0,
+               meta={"family": "batch-gate", "kind": "ignored-when-family-set"}),
+            v2("promote-def5678", "verify.sh --keep-going", 2, 5, 150, 450.0,
+               meta={"kind": "batch-gate"}),
+        ])
+        summary = json.loads(self.stats("--json"))
+        groups = {(g["label"], g["kind"]): g for g in summary["groups"]}
+        self.assertEqual(3, groups[("promote", "verify.sh --keep-going")]["requests"])
+        self.assertEqual(1, groups[("promote", "install-app.sh")]["requests"])
+        self.assertEqual(2, groups[("batch-gate", "verify.sh --keep-going")]["requests"])
+        by_family = json.loads(self.stats("--json", "--by", "family"))
+        self.assertEqual(
+            {"promote": 4, "batch-gate": 2},
+            {g["family"]: g["requests"] for g in by_family["groups"]},
+        )
+        asks = {row["family"]: row for row in summary["asks"]}
+        self.assertEqual(4, asks["promote"]["measured"])
+        self.assertEqual(2, asks["batch-gate"]["measured"])
+        # --by label still preserves raw ungrouped labels when explicitly requested
+        by_label = json.loads(self.stats("--json", "--by", "label"))
+        self.assertEqual(6, len(by_label["groups"]))
+
+    def test_stats_aggregates_active_core_percentiles_budget_seconds_and_rejects_bad_types(self) -> None:
+        self.write("history.jsonl", [
+            V1,
+            v2("promote-1111111", "verify.sh", 2, 0, 1440, 4320.0,
+               cores_peak=8.2, cores_p10=1.8, cores_p50=1.8, cores_p90=7.8,
+               under_budget_s=840.0, over_budget_s=120.0, rss_peak_mb=2048.0),
+            v2("promote-deadbeef", "verify.sh", 2, 0, 1200, 3600.0,
+               cores_peak=7.6, cores_p10=1.6, cores_p50=2.2, cores_p90=7.4,
+               under_budget_s=600.0, over_budget_s=60.0, rss_peak_mb=3072.0),
+            # Malformed boundary values must be ignored, never coerced
+            v2("promote-2222222", "verify.sh", 2, 0, 100, 200.0,
+               cores_p10=True, cores_p50="2.0", cores_p90=-1.0,
+               under_budget_s=False, over_budget_s="10", rss_peak_mb=True),
+        ])
+        summary = json.loads(self.stats("--json"))
+        overall = summary["overall"]
+        self.assertEqual(1.7, overall["active_cores_p10"])
+        self.assertEqual(2.0, overall["active_cores_p50"])
+        self.assertEqual(7.6, overall["active_cores_p90"])
+        self.assertEqual(1440.0, overall["under_budget_s"])
+        self.assertEqual(180.0, overall["over_budget_s"])
+        self.assertEqual(3072.0, overall["rss_peak_mb"])
+        text = self.stats()
+        self.assertIn(
+            "active cores (median across measured leases): p10 1.7 / p50 2.0 / p90 7.6, peak 8.2 cores "
+            "(under budget 24m00s, over budget 3m00s)",
+            text,
+        )
+        # Pre-#328 history without active-core percentiles stays compatible and omits the line
+        self.write("history.jsonl", [v2("plain", "make test", 1, 0, 100, 200.0)])
+        old_summary = json.loads(self.stats("--json"))
+        self.assertIsNone(old_summary["overall"]["active_cores_p50"])
+        self.assertIsNone(old_summary["overall"]["under_budget_s"])
+        self.assertNotIn("active cores", self.stats())
+
 
 class KindTests(unittest.TestCase):
     def test_commands_group_by_program_and_first_argument(self):

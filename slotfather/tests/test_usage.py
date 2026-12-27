@@ -423,6 +423,54 @@ class WatchTests(unittest.TestCase):
             self.assertEqual(1, found["over_cores_samples"])
             self.assertEqual(2.0, found["over_cores_s"])
 
+    def test_weighted_percentile_and_watch_bimodal_active_core_percentiles_and_budget_time(self) -> None:
+        self.assertIsNone(sf_usage.weighted_percentile([], 50))
+        self.assertIsNone(sf_usage.weighted_percentile([(1.0, 0.0), (float("nan"), 5.0)], 50))
+        # Bimodal: 10m (600s) at 7.8c followed by 14m (840s) at 1.8c
+        bimodal = [(7.8, 10.0)] * 60 + [(1.8, 10.0)] * 84
+        self.assertEqual(1.8, sf_usage.weighted_percentile(bimodal, 10))
+        self.assertEqual(1.8, sf_usage.weighted_percentile(bimodal, 50))
+        self.assertEqual(7.8, sf_usage.weighted_percentile(bimodal, 90))
+
+        # Watch records cores_p10/p50/p90, under_budget_s, over_budget_s, and rss_peak_mb even with over_limit=None
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            usage = sf_usage.TreeUsage(100, SINCE, uid=UID)
+            watch = sf_usage.Watch(usage, directory, entry=None, over_limit=None, cores_budget=8.0)
+            # 10s @ 9.0c (over budget > 8.0), 10s @ 7.5c (in budget), 30s @ 1.5c (under budget < 4.0)
+            tables = [
+                (SINCE + 0.0, {100: row(HOLDER, 0.0, rss=1024 * 512)}),
+                (SINCE + 10.0, {100: row(HOLDER, 90.0, rss=1024 * 2048)}),
+                (SINCE + 20.0, {100: row(HOLDER, 165.0, rss=1024 * 1024)}),
+                (SINCE + 50.0, {100: row(HOLDER, 210.0, rss=1024 * 512)}),
+            ]
+            with mock.patch.object(sf_platform, "children_cpu", return_value=0.0):
+                for moment, table in tables:
+                    usage.observe(moment, table)
+                    watch.record_idle()
+            rusage = mock.Mock(ru_utime=210.0, ru_stime=0.0, ru_maxrss=0)
+            watch.stopped.set()
+            found = watch.finish(rusage, 50.0)
+            assert found is not None
+            self.assertEqual(1.5, found["cores_p10"])
+            self.assertEqual(1.5, found["cores_p50"])
+            self.assertEqual(9.0, found["cores_p90"])
+            self.assertEqual(9.0, found["cores_peak"])
+            self.assertEqual(30.0, found["under_budget_s"])
+            self.assertEqual(10.0, found["over_budget_s"])
+            self.assertEqual(2048.0, found["rss_peak_mb"])
+            self.assertNotIn("over_cores_s", found)
+
+        # No rate samples -> omit active-core percentiles and budget seconds
+        with tempfile.TemporaryDirectory() as tmp:
+            usage = sf_usage.TreeUsage(100, SINCE, uid=UID)
+            watch = sf_usage.Watch(usage, pathlib.Path(tmp), entry=None, cores_budget=4.0)
+            watch.stopped.set()
+            found = watch.finish(mock.Mock(ru_utime=0.1, ru_stime=0.0, ru_maxrss=0), 0.2)
+            assert found is not None
+            for key in ("cores_p10", "cores_p50", "cores_p90", "under_budget_s", "over_budget_s"):
+                self.assertNotIn(key, found)
+
 
 class RunUsageTests(SlotCase):
     def setUp(self):

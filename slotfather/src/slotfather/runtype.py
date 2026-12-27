@@ -15,7 +15,7 @@ the plan change in that window where there is one.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import contextlib
 import datetime
 import fcntl
@@ -67,15 +67,36 @@ def kind(command: str | None) -> str:
     return " ".join(found)[:60]
 
 
+_HEX_SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
 def family(label: str | None) -> str:
-    """A label without its ticket or agent id: lane-636-measure and lane-640-smoke-skip are both lane,
-    agent-a17b708a4e705e421 is agent, sid-kit-wt-646 is sid-kit-wt."""
+    """A label without its ticket, SHA, or agent id: lane-636-measure and lane-640-smoke-skip are both lane,
+    promote-9521f814b0 and promote-deadbeef are both promote, agent-a17b708a4e705e421 is agent, sid-kit-wt-646
+    is sid-kit-wt."""
     label = (label or "").split(" · ")[0]  # a derived label (labels.py): its project, then the old rule
     words = label.split("-")
     for at, word in enumerate(words):
-        if at and any(c.isdigit() for c in word):
+        if at and (any(c.isdigit() for c in word) or _HEX_SHA.fullmatch(word)):
             return "-".join(words[:at])
     return label or ""
+
+
+def family_of(item: Mapping[str, Any] | str | None, *, meta: Mapping[str, str] | None = None) -> str:
+    """Resolve a request's calibration/stats family (fathers#328): explicit `meta.family`, then `meta.kind`,
+    falling back to the normalized label prefix (`family()`)."""
+    if isinstance(item, Mapping):
+        resolved_meta: Mapping[str, str] = _entry.meta_of(item) if meta is None else meta
+        raw_label = item.get("label")
+        label = raw_label if isinstance(raw_label, str) else None
+    else:
+        resolved_meta = meta or {}
+        label = item if isinstance(item, str) else None
+    for key in ("family", "kind"):
+        raw = resolved_meta.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return family(label)
 
 RECENT = 20  # runs of a key that make its expected run
 LEAST = 3  # fewer runs than this: the next, broader key
@@ -669,7 +690,7 @@ def family_row(name: str, items: list[dict[str, Any]], fallback: float) -> dict[
 def by_family(items: Iterable[dict[str, Any]], fallback: float) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in items:
-        groups.setdefault(family(item.get("label")), []).append(item)
+        groups.setdefault(family_of(item), []).append(item)
     rows = [family_row(name, members, fallback) for name, members in groups.items()]
     rows.sort(key=lambda r: (not (r["over_ask"] or r["under_ask"]), -r["measured"], r["family"]))
     return rows
@@ -684,16 +705,17 @@ def machine_width() -> tuple[float, int] | None:
         return None
 
 
-def learned(directory: Path, label: str | None, width: float) -> dict[str, Any] | None:
-    """family_row() of the last ASK_RECENT measured runs of `label`'s family (`width`: cores per slot where a line
-    lacks its own), or None with fewer than ASK_LEAST."""
-    name = family(label)
+def learned(directory: Path, label: str | None, width: float, *,
+            meta: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """family_row() of the last ASK_RECENT measured runs of `label`/`meta`'s family (`width`: cores per slot where a
+    line lacks its own), or None with fewer than ASK_LEAST."""
+    name = family_of(label, meta=meta)
     try:
         lines = _state.tail_objects(directory / "history.jsonl", ASK_TAIL)
     except OSError:
         return None
     recent = [item for item in lines
-              if family(item.get("label")) == name and used(item) is not None
+              if family_of(item) == name and used(item) is not None
               and isinstance(item.get("count"), int) and not isinstance(item.get("count"), bool)
               and item["count"] >= 1]
     recent = recent[-ASK_RECENT:]
@@ -702,7 +724,8 @@ def learned(directory: Path, label: str | None, width: float) -> dict[str, Any] 
     return family_row(name, recent, width)
 
 
-def hint(directory: Path, label: str, count: int, *, command: str | None = None) -> str | None:
+def hint(directory: Path, label: str, count: int, *, command: str | None = None,
+         meta: Mapping[str, str] | None = None) -> str | None:
     """One line for a request of `count` slots under `label` from its family's last ASK_RECENT measured runs (at
     least ASK_LEAST), or from a calibrated built-in profile when history has too few runs (fathers#306): a hint
     when expected use is at most ASK_SHARE of the cores `count` slots hold, in fewer slots; a warning when it is
@@ -711,7 +734,7 @@ def hint(directory: Path, label: str, count: int, *, command: str | None = None)
     if found is None:
         return None
     width, total = found
-    row = learned(directory, label, width)
+    row = learned(directory, label, width, meta=meta)
     asked = count * width
     if row is not None:
         name, needed, cores, high = row["family"], row["slots_needed"], row["cores_p50"], row["cores_p90"]
@@ -742,14 +765,14 @@ def hint(directory: Path, label: str, count: int, *, command: str | None = None)
 
 
 def weight(directory: Path, label: str | None, declared: float | None = None, *,
-           command: str | None = None) -> dict[str, Any]:
-    """The slots a request under `label` should ask for by the cores it uses (fathers#148, fathers#306): for
-    `declared` cores when given (`source` "declared"), else for its family's median measured use ("history"), else
+           command: str | None = None, meta: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """The slots a request under `label` should ask for by the cores it uses (fathers#148, fathers#306, fathers#328):
+    for `declared` cores when given (`source` "declared"), else for its family's median measured use ("history"), else
     for a matching built-in calibrated profile ("calibrated"), else one ("default"). With the family's measured
     runs, as family_row() gives them (`measured` 0 and nulls without)."""
     found = machine_width()
     width, total = found if found is not None else (float(_config.cores()), 1)
-    row = learned(directory, label, width)
+    row = learned(directory, label, width, meta=meta)
     if declared is not None:
         cores, source = float(declared), "declared"
     elif row is not None and row["cores_p50"] is not None:
@@ -760,7 +783,7 @@ def weight(directory: Path, label: str | None, declared: float | None = None, *,
         cores, source = None, "default"
     return {"slots": 1 if cores is None else slots_for(cores, width, total),
             "cores": None if cores is None else round(cores, 2), "source": source,
-            "cores_per_slot": round(width, 2), "family": family(label),
+            "cores_per_slot": round(width, 2), "family": family_of(label, meta=meta),
             "measured": row["measured"] if row else 0,
             **{key: row[key] if row else None for key in ("slots_p50", "cores_p50", "cores_p90", "slots_needed")},
             "over_ask": bool(row and row["over_ask"]), "under_ask": bool(row and row["under_ask"])}
