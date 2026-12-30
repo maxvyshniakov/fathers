@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tomllib
@@ -23,6 +23,7 @@ CONFIG_NAME = ".lanefather.toml"
 PRIORITIES = ("interactive", "normal", "batch")
 SLOT_PHASES = ("check", "gate", "perf")
 PRE_PUSH_DEFAULT_SLOTS = 2
+REPORT_FORMATS = ("junit", "vitest-json")
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,13 @@ class Tickets:
 
 
 @dataclass(frozen=True)
+class StepReport:
+    """The test report a verification step writes: its path in the worktree and one of `REPORT_FORMATS`."""
+    path: str
+    format: str
+
+
+@dataclass(frozen=True)
 class VerifyStep:
     """One declarative verification step from `[[checks.steps]]`."""
     name: str
@@ -64,6 +72,7 @@ class VerifyStep:
     timeout: float | None = None
     suite: str = ""
     per_push: bool = False
+    report: StepReport | None = None
 
 
 @dataclass(frozen=True)
@@ -257,7 +266,7 @@ TOP_KEYS = (
 DECLARATIVE_CHECK_KEYS = ("steps", "inert", "runner", "canary", "smoke", "slots", "worker_memory", "prepare")
 DECLARATIVE_ONLY_KEYS = tuple(k for k in DECLARATIVE_CHECK_KEYS if k != "slots")
 _STEP_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*$")
-_STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite", "per_push")
+_STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite", "per_push", "report")
 
 TABLE_KEYS = {
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
@@ -312,6 +321,24 @@ def _patterns(table: dict[str, Any], key: str, default: tuple[str, ...], section
     return found
 
 
+def _step_report(table: dict[str, Any], section: str) -> StepReport | None:
+    if "report" not in table:
+        return None
+    raw = table["report"]
+    if not isinstance(raw, dict):
+        raise LaneError(f"{CONFIG_NAME}: [{section}] report must be a table with path and format")
+    report = cast(dict[str, Any], raw)
+    _known(report, f"{section} report", ("path", "format"))
+    path = _nonempty(report, "path", "", f"{section} report")
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or not pure.parts or ".." in pure.parts or "\\" in path or not path.isprintable():
+        raise LaneError(f"{CONFIG_NAME}: [{section}] report path must be a file inside the worktree, not {path!r}")
+    kind = _string(report, "format", "")
+    if kind not in REPORT_FORMATS:
+        raise LaneError(f"{CONFIG_NAME}: [{section}] report format must be one of {', '.join(REPORT_FORMATS)}")
+    return StepReport(str(pure), kind)
+
+
 def _find_cycle(steps: list[VerifyStep]) -> list[str]:
     deps = {s.name: s.needs for s in steps}
     state: dict[str, int] = {}
@@ -349,6 +376,7 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
         raise LaneError(f"{CONFIG_NAME}: [checks] steps must be a non-empty array of tables, [[checks.steps]]")
     parsed: list[VerifyStep] = []
     seen_names: set[str] = set()
+    reports: dict[str, str] = {}
     for index, item in enumerate(cast(list[Any], raw)):
         if not isinstance(item, dict):
             raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] entry #{index + 1} must be a table")
@@ -386,9 +414,15 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
                 )
         else:
             suite = raw_name
+        report = _step_report(table, f"checks.steps:{raw_name}")
+        if report is not None:
+            other = reports.setdefault(_folded(report.path), raw_name)
+            if other != raw_name:
+                raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: report path {report.path!r} is also "
+                                f"the one of {other}; each step needs its own")
         parsed.append(VerifyStep(
             name=raw_name, command=command, inputs=inputs, needs=tuple(dict.fromkeys(needs)),
-            cheap=cheap, memory=memory, timeout=timeout, suite=suite, per_push=per_push,
+            cheap=cheap, memory=memory, timeout=timeout, suite=suite, per_push=per_push, report=report,
         ))
     if all(s.per_push for s in parsed):
         raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] needs a step without per_push: nothing else verifies a tree")
@@ -464,11 +498,13 @@ def _path_globs(gate: dict[str, Any], key: str, example: str) -> tuple[str, ...]
     return tuple(str(item) for item in items)
 
 
-def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
-    """The ledger file of each stamp kind, all three different files: a stamp of one kind is never another's.
+def _folded(name: str) -> str:
+    """A file name as macOS compares it (APFS): neither case nor Unicode composition tells two apart."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
-    Compared as macOS compares file names (APFS): neither case nor Unicode composition tells two files apart.
-    """
+
+def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
+    """The ledger file of each stamp kind, all three different files: a stamp of one kind is never another's."""
     files = {
         "stamp_file": _stamp_file(gate, "stamp_file", default.stamp_file),
         "review_stamp_file": _stamp_file(gate, "review_stamp_file", default.review_stamp_file),
@@ -476,7 +512,7 @@ def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
     }
     seen: dict[str, str] = {}
     for key, value in files.items():
-        folded = unicodedata.normalize("NFD", unicodedata.normalize("NFD", value).casefold())
+        folded = _folded(value)
         if folded in seen:
             other = seen[folded]
             raise LaneError(

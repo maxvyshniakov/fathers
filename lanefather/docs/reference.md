@@ -693,13 +693,33 @@ lanefather stamp review 5d6e7f8 \
 ### Verify history and flakes
 
 Each check of a `lanefather verify` or batch-gate run is a line in `<state>/verify-history.jsonl`: `{v: 1, ts, tree,
-check, status, seconds, failed_tests, flake, cause?}`.
+check, status, seconds, failed_tests, failed_tests_unknown?, flake, cause?}`.
 
 - `failed_tests` of a red check are the ones its report row gives, or else those its log names: the failure sections of
   Vitest, unittest, pytest, `node:test` (spec and TAP) and `bun test` are read, up to 50 names. A failure of another kind
   (a type error, a build) has none. The built-in runner writes them to `report.json` too, with `timed_out`.
+- A step that declares its test report has the names from that file, as `file > test name`, and not from its log
+  (fathers#331, capability `checks.steps.report`):
+
+  ```toml
+  [[checks.steps]]
+  name = "unit"
+  command = ["pnpm", "vitest", "run", "--reporter=default", "--reporter=json", "--outputFile.json=out/vitest.json"]
+  report = {path = "out/vitest.json", format = "vitest-json"}   # or "junit"
+  ```
+
+  `path` is relative to the repository top, stays inside the worktree and belongs to one step. Let Git ignore the file:
+  an untracked one makes the tree dirty, which is not stamped. Lanefather only reads it, and only after a red run.
+  `junit` takes the file from the `file` of the test case or its suite, followed by the case's `classname` when that is
+  another name (`tests/test_a.py > tests.test_a.TestX > test_b`); without a `file`, the `classname` stands for it, else
+  the suite's name. `vitest-json` reads Jest's `--json` output too.
+- `failed_tests: null` means that the names are unknown, and `failed_tests_unknown` says why: the declared file is
+  missing, unreadable, malformed, larger than 32 MiB, unchanged since before the step started (an earlier run's), or
+  names no failed test (a coverage threshold, an error outside the tests). A custom verifier's report row may give
+  `failed_tests_unknown` itself.
 - `flake: true` marks a check that passed on a clean tree where its last result was red; the row carries the
-  `failed_tests` of the red runs since the check last passed there. A cancelled, skipped, blocked or unrun check has no
+  `failed_tests` of the red runs since the check last passed there (`null` when none of them named one and one was
+  unknown). A cancelled, skipped, blocked or unrun check has no
   result: it neither makes a flake nor hides one.
 - `cause: "infra"` marks a red run that timed out, and a flake whose red runs all did.
 - `verify` and `promote` print `lane: flake: <check> failed, then passed on the same tree <tree>: <tests>` at their end;
@@ -709,8 +729,8 @@ check, status, seconds, failed_tests, flake, cause?}`.
   (best-effort: I/O errors warn on stderr without failing a green run), keeping the 500 newest archived files so
   per-check timing and failure rates survive worktree cleanup (fathers#329). Schema (`v: 1`):
   `{v, ts, phase, label, tree, clean, exit, seconds?, jobs?, sha?, mode?, log?, environment?, report_errors?, checks:
-  [{id, suite?, status, seconds?, timed_out?, reused?, failed_tests?, blocked_by?}]}` (malformed non-numeric `seconds`
-  are omitted rather than coerced; `jobs` prefers the report's granted count over the caller's request). Top-level
+  [{id, suite?, status, seconds?, timed_out?, reused?, failed_tests?, failed_tests_unknown?, blocked_by?}]}` (malformed
+  non-numeric `seconds` are omitted rather than coerced; `jobs` prefers the report's granted count over the caller's request). Top-level
   `seconds` for `gate`/`perf`/`pre-push` covers the full verifier invocation (including any Slotfather queue wait),
   whereas direct `lanefather verify` starts timing after its Slotfather lease is granted.
 

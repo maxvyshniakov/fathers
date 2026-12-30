@@ -68,6 +68,52 @@ class VerifyHistoryTests(unittest.TestCase):
         self.assertEqual(all_entries[2]["v"], 1)
         self.assertTrue(all_entries[2]["flake"])
 
+    def test_unknown_failing_tests_are_null_with_the_reason_never_an_empty_list(self) -> None:
+        tree = "d" * 40
+        reason = "out/junit.xml is missing"
+        unknown = {"id": "unit", "status": "failed", "failed_tests": None, "failed_tests_unknown": reason}
+        red = verify.record_verify_history(self.store, tree, [
+            unknown,
+            {"id": "lint", "status": "failed", "failed_tests": [], "failed_tests_unknown": 7},
+        ])
+        self.assertEqual((red[0]["failed_tests"], red[0]["failed_tests_unknown"]), (None, reason))
+        self.assertEqual(red[1]["failed_tests"], [])
+        self.assertNotIn("failed_tests_unknown", red[1])
+
+        green = {"id": "unit", "status": "passed"}
+        flake = verify.record_verify_history(self.store, tree, [green])[0]
+        self.assertEqual((flake["flake"], flake["failed_tests"], flake["failed_tests_unknown"]), (True, None, reason))
+        for entry in (flake, *verify.tree_flakes(self.store, {tree})):
+            self.assertIsNone(entry["failed_tests"])
+            self.assertTrue(verify.flake_line(entry).endswith(f": failing tests unknown: {reason}"))
+        # A pass that is no flake has no failing test, and a red run that names one makes the flake's names known.
+        plain = verify.record_verify_history(self.store, tree, [green])[0]
+        self.assertEqual(plain["failed_tests"], [])
+        self.assertNotIn("failed_tests_unknown", plain)
+        verify.record_verify_history(self.store, tree, [unknown])
+        verify.record_verify_history(self.store, tree, [{"id": "unit", "status": "failed", "failed_tests": ["t"]}])
+        named = verify.record_verify_history(self.store, tree, [green])[0]
+        self.assertEqual(named["failed_tests"], ["t"])
+        self.assertNotIn("failed_tests_unknown", named)
+
+        path = verify.archive_report_summary(
+            self.store, {"checks": [unknown]}, phase="verify", label="verify", tree=tree, clean=True, exit_code=1,
+            seconds=1.0,
+        )
+        assert path is not None
+        self.assertEqual(json.loads(path.read_text())["checks"], [unknown])
+
+    def test_an_archived_summary_calls_tests_unknown_on_red_rows_only(self) -> None:
+        statuses = ("failed", "error", "timed_out", "passed", "cancelled", "skipped", "blocked")
+        path = verify.archive_report_summary(
+            self.store, {"checks": [{"id": status, "status": status, "failed_tests_unknown": "r.xml is missing"}
+                                    for status in statuses]},
+            phase="verify", label="verify", tree="e" * 40, clean=True, exit_code=1, seconds=1.0,
+        )
+        assert path is not None
+        self.assertEqual([row["id"] for row in json.loads(path.read_text())["checks"] if "failed_tests" in row
+                          or "failed_tests_unknown" in row], ["failed", "error", "timed_out"])
+
     def test_red_green_green_flags_only_the_first_recovery_green_as_flake(self) -> None:
         tree = "c" * 40
         r1 = verify.record_verify_history(

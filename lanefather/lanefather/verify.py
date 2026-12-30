@@ -4,6 +4,8 @@ Appends one JSONL line per executed check to `<state>/verify-history.jsonl`:
   {"v": 1, "ts": "...", "tree": "...", "check": "...", "status": "passed|failed|...",
    "seconds": 1.23, "failed_tests": [...], "flake": false}
 
+`failed_tests` is null, with the reason in `failed_tests_unknown`, when the report a red step declares names none.
+
 When a check passes on a clean `tree` whose *most recent* prior result for the same `(tree, check)` was a failure,
 `"flake": true` is set on the new green record, with the `failed_tests` of the red runs before it. A cancelled, skipped,
 blocked or unrun check has no result: it neither makes a flake nor hides one. A red run that timed out has
@@ -98,9 +100,14 @@ def read_verify_history(store: state.Store) -> list[dict[str, Any]]:
     return entries
 
 
+def _unknown_tests(names: Sequence[str], reason: str) -> dict[str, Any]:
+    """The fields that say no name is known and why, instead of an empty list; none with a name or without a reason."""
+    return {"failed_tests": None, "failed_tests_unknown": reason} if reason and not names else {}
+
+
 def tree_flakes(store: state.Store, trees: Collection[str]) -> list[dict[str, Any]]:
-    """The recorded flakes of `trees`, the newest of each check, with `failed_tests` a list of names and `cause`
-    present only when it is a known one."""
+    """The recorded flakes of `trees`, the newest of each check, with `failed_tests` a list of names (None when
+    unknown, with the reason as `failed_tests_unknown`) and `cause` present only when it is a known one."""
     found: dict[str, dict[str, Any]] = {}
     for entry in read_verify_history(store):
         check, tree, tests = (entry.get(key) for key in ("check", "tree", "failed_tests"))
@@ -109,6 +116,8 @@ def tree_flakes(store: state.Store, trees: Collection[str]) -> list[dict[str, An
             continue
         names = failures.clean_names(cast(list[Any], tests)) if isinstance(tests, list) else []
         flake = {**entry, "failed_tests": names}
+        flake.pop("failed_tests_unknown", None)
+        flake.update(_unknown_tests(names, failures.unknown_reason(entry)))
         if flake.get("cause") != CAUSE_INFRA:
             flake.pop("cause", None)
         found[check] = flake
@@ -117,13 +126,15 @@ def tree_flakes(store: state.Store, trees: Collection[str]) -> list[dict[str, An
 
 def flake_line(entry: dict[str, Any]) -> str:
     """One line for a flake as `tree_flakes` or `record_verify_history` returns it."""
-    names: list[str] = entry["failed_tests"]
+    names: list[str] = entry["failed_tests"] or []
+    unknown = failures.unknown_reason(entry)
+    none = f"failing tests unknown: {unknown}" if unknown else "no failing test named in its log"
     shown = "; ".join(names[:_FLAKE_TESTS_SHOWN])
     if len(names) > _FLAKE_TESTS_SHOWN:
         shown += f"; ... {len(names) - _FLAKE_TESTS_SHOWN} more"
     how = "timed out (infra)" if entry.get("cause") == CAUSE_INFRA else "failed"
     return (f"lane: flake: {entry['check']} {how}, then passed on the same tree {entry['tree'][:10]}: "
-            f"{shown or 'no failing test named in its log'}")
+            f"{shown or none}")
 
 
 @dataclass
@@ -131,8 +142,10 @@ class _Red:
     """The red runs of one check on one tree since it last passed there."""
     tests: list[str] = field(default_factory=lambda: [])
     infra: bool = True
+    unknown: str = ""
 
-    def add(self, tests: Sequence[Any], infra: bool) -> None:
+    def add(self, tests: Sequence[Any], infra: bool, unknown: str) -> None:
+        self.unknown = unknown or self.unknown
         self.tests = failures.clean_names([*self.tests, *tests])
         self.infra = self.infra and infra
 
@@ -163,18 +176,18 @@ def record_verify_history(
         fcntl.flock(lock, fcntl.LOCK_EX)
         reds: dict[str, _Red] = {}
 
-        def note(check: str, status: str, tests: Sequence[Any], infra: bool) -> None:
+        def note(check: str, status: str, tests: Sequence[Any], infra: bool, unknown: str) -> None:
             if status == "passed":
                 reds.pop(check, None)
             elif status in RED_STATUSES:
-                reds.setdefault(check, _Red()).add(tests, infra)
+                reds.setdefault(check, _Red()).add(tests, infra, unknown)
 
         if detect_flakes:
             for existing in read_verify_history(store):
                 ex_check, ex_status, ex_tests = (existing.get(key) for key in ("check", "status", "failed_tests"))
                 if existing.get("tree") == recorded_tree and isinstance(ex_check, str) and isinstance(ex_status, str):
                     note(ex_check, ex_status, cast(list[Any], ex_tests) if isinstance(ex_tests, list) else [],
-                         existing.get("cause") == CAUSE_INFRA)
+                         existing.get("cause") == CAUSE_INFRA, failures.unknown_reason(existing))
         lines: list[str] = []
         for row in checks:
             check_id = row.get("id")
@@ -188,11 +201,12 @@ def record_verify_history(
             raw_failed = row.get("failed_tests")
             tests = failures.clean_names(cast(list[Any], raw_failed)) if isinstance(raw_failed, list) else []
             infra = status in RED_STATUSES and (status == "timed_out" or row.get("timed_out") is True)
+            unknown = failures.unknown_reason(row) if status in RED_STATUSES else ""
             red = reds.get(check_id) if status == "passed" else None
             if red is not None:
-                tests, infra = red.tests, red.infra
+                tests, infra, unknown = red.tests, red.infra, red.unknown
             if detect_flakes:
-                note(check_id, status, tests, infra)
+                note(check_id, status, tests, infra, unknown)
             entry: dict[str, Any] = {
                 "v": HISTORY_VERSION,
                 "ts": moment,
@@ -202,6 +216,7 @@ def record_verify_history(
                 "seconds": seconds,
                 "failed_tests": tests,
                 "flake": red is not None,
+                **_unknown_tests(tests, unknown),
             }
             if infra:
                 entry["cause"] = CAUSE_INFRA
@@ -279,6 +294,8 @@ def _compact_check_row(row: dict[str, Any]) -> dict[str, Any] | None:
         cleaned = failures.clean_names(cast(list[Any], raw_failed))
         if cleaned:
             compact["failed_tests"] = cleaned
+    if status in RED_STATUSES:
+        compact.update(_unknown_tests(compact.get("failed_tests", []), failures.unknown_reason(row)))
     raw_blocked = row.get("blocked_by")
     if isinstance(raw_blocked, list):
         blocked = [item for item in cast(list[Any], raw_blocked) if isinstance(item, str) and item]

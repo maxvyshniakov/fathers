@@ -88,6 +88,28 @@ class FailedTestsTests(unittest.TestCase):
         self.assertEqual(rows[1]["failed_tests"], ["own"])
         self.assertEqual([row.get("failed_tests") for row in rows[2:]], [None, None, [], None])
 
+    def test_a_row_that_says_its_tests_are_unknown_is_not_given_those_of_its_log(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="lanefather-failures-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        shutil.copy(RUNS / "pytest.txt", tmp / "red.log")
+        unknown: dict[str, Any] = {"status": "failed", "log": "red.log", "failed_tests": None,
+                                   "failed_tests_unknown": "r.xml is missing"}
+        no_reason: dict[str, Any] = {**unknown, "failed_tests_unknown": ""}
+        failures.name_failed_tests([unknown, no_reason], tmp)
+        self.assertIsNone(unknown["failed_tests"])
+        self.assertEqual(len(no_reason["failed_tests"]), 3)
+
+    def test_only_a_named_test_makes_the_reason_for_unknown_ones_moot(self) -> None:
+        why = "r.xml is missing"
+        for names, reason, expected in (
+            (None, why, why), ([], why, why), ([7], why, why), ([" "], why, why), ("bad", why, why), (True, why, why),
+            (["a"], why, ""), ([7, "a"], why, ""),
+            (None, 7, ""), (None, "", ""), (None, None, ""), (None, ["x"], ""),
+        ):
+            with self.subTest(failed_tests=names, reason=reason):
+                self.assertEqual(
+                    failures.unknown_reason({"failed_tests": names, "failed_tests_unknown": reason}), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
