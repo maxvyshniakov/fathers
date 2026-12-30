@@ -256,7 +256,7 @@ def main_base(cwd: str, remote: str = "origin", *, project: config.Config = conf
 
 def _has_perf_suite(project: config.Config) -> bool:
     if project.uses_builtin_verify:
-        return any(step.suite == "perf" for step in project.check_steps)
+        return any(step.suite == "perf" for step in project.tree_steps)
     return False
 
 

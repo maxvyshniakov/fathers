@@ -1,8 +1,8 @@
 """Promote and sync.
 
-`promote <sha>` runs the batch gate (if `<sha>`'s tree is not stamped), checks the review stamp when
-`[review] required = true` and that every recorded review finding has a disposition (unless `--skip-review <reason>` is
-given), and the UI review stamp when the commit changes
+`promote <sha>` runs the commit's `per_push` steps on the commits the remote lacks, runs the batch gate (if
+`<sha>`'s tree is not stamped), checks the review stamp when `[review] required = true` and that every recorded review
+finding has a disposition (unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes
 `[gate] ui_review_paths` (unless `--skip-ui-review <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
 promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps.
@@ -12,6 +12,7 @@ the remote lacks is refused unless `--drop-local` is passed (which saves a `back
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import datetime
 import json
@@ -426,6 +427,49 @@ def _check_ui_review_stamp(run: PromoteRun) -> None:
     print(f"lane: UI review stamp skipped ({run.skip_ui_review})")
 
 
+def _replaces_push_steps(run: PromoteRun, top: Path, tips: list[str], env: dict[str, str]) -> bool:
+    """Whether the checkout, or a branch tip this promote replaces, has `per_push` steps to miss."""
+    found = [run.store.project]
+    for tip in tips:
+        # An unreadable tip names no step; the review gates hold the unreadable commit that follows it.
+        with contextlib.suppress(LaneError):
+            found.append(hooks.commit_config(top, tip, run.store.project, env))
+    return any(project.push_steps for project in found)
+
+
+def _check_push_steps(run: PromoteRun) -> None:
+    """Run the commit's `per_push` steps on what each remote branch lacks, stamped tree or not.
+
+    The rule of `lanefather hooks pre-push` (`hooks.push_ranges`), which the `--no-verify` push does not run.
+    """
+    top = Path(git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd)
+    ranges = [(run.sha, tracking(run.cwd, run.remote, branch)[1] or "") for branch in run.branches]
+    env = hooks.clean_git_env()
+    try:
+        pending = hooks.push_ranges(top, run.store.project, ranges, run.remote, env)
+    except LaneError as error:
+        if not _replaces_push_steps(run, top, [tip for _, tip in ranges if tip], env):
+            return  # there are none to miss; the review gates below hold an unreadable config, with their skips
+        raise LaneError(f"promote refused: {error}; nothing moved") from None
+    if not pending:
+        return
+    try:
+        priority, source = slots.phase_priority("gate", project=run.store.project)
+        meta: dict[str, Any] = {**slots.priority_meta(priority, source), "phase": "gate", "sha": run.sha[:10]}
+        for pushed in pending:
+            queue = slots.queue_environment(
+                f"promote per-push {run.sha[:10]}", priority, project=pushed.project, **meta,
+            )
+            print(f"lane: per-push steps on {pushed.text()}", flush=True)
+            rc = hooks.run_push_steps(top, run.common, pushed, env, queue)
+            if rc >= 128:
+                raise SystemExit(rc)
+            if rc != 0:
+                raise LaneError(f"the per-push steps failed on {pushed.text()}")
+    except LaneError as error:
+        raise LaneError(f"promote refused: {error}; nothing moved") from None
+
+
 def _check_ship_refusal(run: PromoteRun) -> None:
     cfg = run.store.project
     if not run.ship or not cfg.ship_refuses:
@@ -518,6 +562,9 @@ def promote_sha(run: PromoteRun) -> int:
         print(f"lane: warning: {warning}", file=sys.stderr)
 
     _check_ship_refusal(run)
+
+    # Per-push steps before the batch gate: a stamp says nothing about them, and they are the cheaper refusal.
+    _check_push_steps(run)
 
     # Batch gate: verify & stamp tree if not already verified.
     if verified(run.cwd, run.common, run.sha, cfg):

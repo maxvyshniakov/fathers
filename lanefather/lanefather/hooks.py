@@ -6,11 +6,13 @@ Generates and maintains:
 
 `lanefather hooks pre-push` executes each pushed branch commit's verification in a clean detached worktree, with a
 zero-lease fast path for already-stamped trees. It first refuses a push that changes one of the pushed commit's
-`[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp.
+`[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp. The `per_push` steps run on every push, stamped
+tree or not, with the pushed commit range (fathers#330).
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass
 import json
 import os
@@ -315,13 +317,14 @@ def commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[st
         raise LaneError(f"cannot read {name} of {sha[:10]}: {error}") from None
 
 
-def _fork_point(root: Path, sha: str, remote: str, promoted: Sequence[str], env: Mapping[str, str]) -> str | None:
-    """The nearest commit `sha` shares with the promoted branches known for `remote`, else with `origin`'s.
+def _fork_point(root: Path, sha: str, remotes: Sequence[str], promoted: Sequence[str],
+                env: Mapping[str, str]) -> str | None:
+    """The nearest commit `sha` shares with the promoted branches known for the first of `remotes` that shares one.
 
     Nearest across all of them, not the first branch that shares any: a branch cut from `main` while `dev` is behind
     adds only its own commits to what the remote has.
     """
-    for name in dict.fromkeys((remote, "origin")):
+    for name in dict.fromkeys(remotes):
         tracking = [f"refs/remotes/{name}/{branch}" for branch in promoted]
         known = [ref for ref in tracking
                  if _git_clean(root, env, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")]
@@ -332,6 +335,21 @@ def _fork_point(root: Path, sha: str, remote: str, promoted: Sequence[str], env:
         if found:
             return found.splitlines()[0]
     return None
+
+
+def _push_base(
+    root: Path,
+    project: config.Config,
+    sha: str,
+    remote_sha: str,
+    remotes: Sequence[str],
+    env: Mapping[str, str],
+) -> str | None:
+    """What the remote has of `sha`: its ref's commit, or the fork point when the ref is new or its commit not here."""
+    remote_has = f"{remote_sha}^{{commit}}"
+    if _SHA_RE.fullmatch(remote_sha) and _git_clean(root, env, "cat-file", "-e", remote_has) is not None:
+        return remote_sha
+    return _fork_point(root, sha, remotes, project.promoted, env)
 
 
 def _pushed_paths(
@@ -350,12 +368,7 @@ def _pushed_paths(
     """
     if not _SHA_RE.fullmatch(sha):
         return None
-    base: str | None = None
-    remote_has = f"{remote_sha}^{{commit}}"
-    if _SHA_RE.fullmatch(remote_sha) and _git_clean(root, env, "cat-file", "-e", remote_has) is not None:
-        base = remote_sha
-    else:
-        base = _fork_point(root, sha, remote, project.promoted, env)
+    base = _push_base(root, project, sha, remote_sha, (remote, "origin"), env)
     if base:
         return _git_paths(root, env, "diff-tree", "-r", "--name-only", "-z", "--end-of-options", base, sha)
     return _git_paths(root, env, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", sha)
@@ -453,6 +466,53 @@ def _check_ui_review(
             file=sys.stderr,
         )
     return 1 if refused else 0
+
+
+@dataclass(frozen=True)
+class PushRange:
+    """The commits one push adds to a remote ref, for a commit whose config has `per_push` steps."""
+
+    sha: str
+    base: str | None
+    project: config.Config
+
+    def text(self) -> str:
+        return f"{self.base[:10]}..{self.sha[:10]}" if self.base else f"the whole history of {self.sha[:10]}"
+
+    def jobs(self) -> int:
+        """The slots its `per_push` steps can use: one each, within `[checks] slots`."""
+        steps = len(self.project.push_steps)
+        return min(steps, self.project.check_slots or steps)
+
+
+def push_ranges(
+    root: Path,
+    checkout: config.Config,
+    ranges: Sequence[tuple[str, str]],
+    remote: str,
+    env: Mapping[str, str],
+) -> list[PushRange]:
+    """The distinct commit ranges in `ranges` (`(sha, remote_sha)`) that `per_push` steps have to look at.
+
+    A push that adds no commit to its ref (a new branch at `origin/dev`, a move back) has none.
+
+    The one rule of the pre-push hook and `promote`; each commit's own `.lanefather.toml` decides, as in `ui_reviews`.
+    A base is only what `remote` itself is known to have, never what `origin` has: a commit can be private there and
+    new here. Raises `LaneError` when a config cannot be read.
+    """
+    found: list[PushRange] = []
+    seen: set[tuple[str, str | None]] = set()
+    for sha, remote_sha in ranges:
+        project = commit_config(root, sha, checkout, env)
+        if not project.uses_builtin_verify or not project.push_steps:
+            continue
+        base = _push_base(root, project, sha, remote_sha, (remote,), env)
+        if base and _git_clean(root, env, "merge-base", "--is-ancestor", sha, base) is not None:
+            continue
+        if (sha, base) not in seen:
+            seen.add((sha, base))
+            found.append(PushRange(sha, base, project))
+    return found
 
 
 def _prune_prepush_admin(common: str, *, target: Path | None = None) -> None:
@@ -562,10 +622,12 @@ def _lease_pre_push(
     stdin_text: str,
     remote_args: Sequence[str],
     env: Mapping[str, str],
+    per_push_jobs: int | None = None,
 ) -> int | None:
+    """Run the hook again under a lease. `per_push_jobs` sizes one that verifies no tree, so needs no tree's floor."""
     if slots.leased() or slots.command() is None:
         return None
-    requested = project.pre_push_slots
+    requested = project.pre_push_slots if per_push_jobs is None else per_push_jobs
     try:
         capacity = slots.total()
     except slots.Unavailable:
@@ -577,7 +639,7 @@ def _lease_pre_push(
         inner.extend(["--config", str(project.path)])
     inner.extend(["hooks", "pre-push", *remote_args])
     meta: dict[str, Any] = {"phase": "pre-push"}
-    if project.min_slots_floor:
+    if project.min_slots_floor and per_push_jobs is None:
         meta["min_slots"] = project.min_slots_floor
     wrapped = slots.wrap(
         requested,
@@ -623,18 +685,11 @@ def _lease_pre_push(
         signal.signal(signal.SIGHUP, prev_hup)
 
 
-def _verify_sha_in_worktree(
-    root: Path,
-    common: str,
-    project: config.Config,
-    sha: str,
-    target_refs: set[str],
-    env: Mapping[str, str],
-) -> int:
+@contextlib.contextmanager
+def _sha_worktree(root: Path, common: str, sha: str, env: Mapping[str, str]) -> Generator[Path, None, None]:
+    """A clean detached worktree of `sha`, removed afterwards, also on a signal."""
     _prune_prepush_admin(common)
     tmp = Path(tempfile.mkdtemp(prefix="lanefather-pre-push-"))
-    print(f"pre-push: verifying {sha[:10]} in clean worktree {tmp}", flush=True)
-    print("pre-push: skip once with git push --no-verify", flush=True)
 
     def _abort_signal(signum: int, _frame: FrameType | None) -> None:
         raise SystemExit(128 + signum)
@@ -651,9 +706,67 @@ def _verify_sha_in_worktree(
             text=True,
         )
         if added.returncode != 0:
-            print(f"pre-push: git worktree add failed: {added.stderr.strip()}", file=sys.stderr)
-            return 1
+            raise LaneError(f"git worktree add failed: {added.stderr.strip()}")
+        yield tmp
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGHUP, prev_hup)
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(tmp)],
+            cwd=root,
+            env=dict(env),
+            capture_output=True,
+        )
+        shutil.rmtree(tmp, ignore_errors=True)
+        _prune_prepush_admin(common, target=tmp)
 
+
+def _builtin_verify_argv(tmp: Path, tree_cfg: config.Config) -> list[str]:
+    argv: list[str] = [sys.executable, "-P", "-m", "lanefather"]
+    local_cfg = tmp / config.CONFIG_NAME
+    if local_cfg.is_file():
+        argv.extend(["--config", str(local_cfg)])
+    elif tree_cfg.path is not None:
+        argv.extend(["--config", str(tree_cfg.path)])
+    argv.append("verify")
+    return argv
+
+
+def run_push_steps(
+    root: Path,
+    common: str,
+    pushed: PushRange,
+    env: Mapping[str, str],
+    queue: Mapping[str, str] | None = None,
+) -> int:
+    """Run the `per_push` steps of `pushed` in a clean worktree of its head. 0 is green; a signal is 128 + its number.
+
+    They only read a tree as far as they need its files: no stamp is looked up or written. `queue` is the
+    `slots.queue_environment` of a caller that holds no lease. Raises `LaneError` when the worktree cannot be made.
+    """
+    with _sha_worktree(root, common, pushed.sha, env) as tmp:
+        argv = _builtin_verify_argv(tmp, pushed.project)
+        argv.extend(["--checks", ",".join(step.name for step in pushed.project.push_steps), "--keep-going",
+                     "--jobs", str(pushed.jobs())])
+        run_env = {**builtin_verify.python_module_env(env), **(queue or {})}
+        run_env[builtin_verify.PUSH_BASE_ENV] = pushed.base or "0" * len(pushed.sha)
+        run_env[builtin_verify.PUSH_HEAD_ENV] = pushed.sha
+        rc, received_sig = _run_subprocess_forwarding(argv, cwd=tmp, env=run_env)
+        return 128 + received_sig if received_sig is not None else rc
+
+
+def _verify_sha_in_worktree(
+    root: Path,
+    common: str,
+    project: config.Config,
+    sha: str,
+    target_refs: set[str],
+    env: Mapping[str, str],
+) -> int:
+    with _sha_worktree(root, common, sha, env) as tmp:
+        print(f"pre-push: verifying {sha[:10]} in clean worktree {tmp}", flush=True)
+        print("pre-push: skip once with git push --no-verify", flush=True)
         tree_cfg = builtin_verify.checkout_config(tmp, project)
         promoted_refs = {f"refs/heads/{b}" for b in tree_cfg.promoted}
         pushing_promoted = bool(target_refs & promoted_refs)
@@ -663,13 +776,7 @@ def _verify_sha_in_worktree(
 
         full_run = pushing_promoted or not merge_base
         if tree_cfg.uses_builtin_verify:
-            verify_argv: list[str] = [sys.executable, "-P", "-m", "lanefather"]
-            local_cfg = tmp / config.CONFIG_NAME
-            if local_cfg.is_file():
-                verify_argv.extend(["--config", str(local_cfg)])
-            elif tree_cfg.path is not None:
-                verify_argv.extend(["--config", str(tree_cfg.path)])
-            verify_argv.append("verify")
+            verify_argv = _builtin_verify_argv(tmp, tree_cfg)
             if not full_run and merge_base is not None:
                 verify_argv.extend(["--changed", "--base", merge_base, "--keep-going"])
             else:
@@ -718,18 +825,6 @@ def _verify_sha_in_worktree(
             print(f"\npre-push: verification failed on {sha[:10]}; nothing was pushed.", file=sys.stderr)
             return rc
         return 0
-    finally:
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGHUP, prev_hup)
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(tmp)],
-            cwd=root,
-            env=dict(env),
-            capture_output=True,
-        )
-        shutil.rmtree(tmp, ignore_errors=True)
-        _prune_prepush_admin(common, target=tmp)
 
 
 def run_pre_push(
@@ -763,6 +858,13 @@ def run_pre_push(
     if ui_rc != 0:
         return ui_rc
 
+    remote = remote_args[0] if remote_args else "origin"
+    try:
+        to_scan = push_ranges(root, local_project, parse_pushed_ranges(stdin_text), remote, cleaned)
+    except LaneError as error:
+        print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
+        return 1
+
     remaining: list[tuple[str, set[str]]] = []
     for sha, target_refs in pushed:
         checked = stamp.check_tree(str(root), common, sha, stamp_file=local_project.stamp_file,
@@ -772,17 +874,32 @@ def run_pre_push(
             continue
         remaining.append((sha, target_refs))
 
-    if not remaining:
+    if not remaining and not to_scan:
         return 0
 
-    leased_rc = _lease_pre_push(root, local_project, stdin_text, remote_args, cleaned)
+    per_push_jobs = None if remaining else max(pushed_range.jobs() for pushed_range in to_scan)
+    leased_rc = _lease_pre_push(root, local_project, stdin_text, remote_args, cleaned, per_push_jobs)
     if leased_rc is not None:
         return leased_rc
 
-    for sha, target_refs in remaining:
-        rc = _verify_sha_in_worktree(root, common, local_project, sha, target_refs, cleaned)
-        if rc != 0:
-            return rc
+    try:
+        for pushed_range in to_scan:
+            print(f"pre-push: per-push steps on {pushed_range.text()}", flush=True)
+            rc = run_push_steps(root, common, pushed_range, cleaned)
+            if rc >= 128:
+                print(f"\npre-push: interrupted (signal {rc - 128}); nothing was pushed.", file=sys.stderr)
+                return rc
+            if rc != 0:
+                print(f"\npre-push: per-push steps failed on {pushed_range.text()}; nothing was pushed.",
+                      file=sys.stderr)
+                return rc
+        for sha, target_refs in remaining:
+            rc = _verify_sha_in_worktree(root, common, local_project, sha, target_refs, cleaned)
+            if rc != 0:
+                return rc
+    except LaneError as error:
+        print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
+        return 1
     return 0
 
 

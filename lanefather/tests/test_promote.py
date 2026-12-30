@@ -450,6 +450,77 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(self._remote_dev(), screen)
         self.assertEqual(self._overrides(), [])
 
+    def test_promote_runs_per_push_steps_on_what_the_remote_lacks_even_when_stamped(self) -> None:
+        """fathers#330: the `--no-verify` push skips the hook, so promote itself scans the commits."""
+        _git(self.repo, "checkout", "dev")
+        scan = ("import os, subprocess, sys; sys.exit(chr(10) + '+TOKEN=' in subprocess.run(['git', 'log', '-p', "
+                "os.environ['LANEFATHER_PUSH_RANGE']], capture_output=True, text=True, check=True).stdout)")
+        base = self._commit({".lanefather.toml": (
+            '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
+            f'[[checks.steps]]\nname = "secrets"\nper_push = true\ncommand = ["python3", "-c", "{scan}"]\n'
+        ), "env.txt": "\n"}, "base")
+        first = self.run_cli("promote", base, "--json")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertTrue(json.loads(first.stdout)["pushed"])
+
+        self._commit({"env.txt": "TOKEN=1\n"}, "add")
+        cancelled = self._commit({"env.txt": "\n"}, "remove")
+        refused = self.run_cli("promote", cancelled)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"per-push steps failed on {base[:10]}..{cancelled[:10]}; nothing moved", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
+    PER_PUSH_CONFIG = (
+        '[checks]\nslots = 4\n'
+        '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
+        '[[checks.steps]]\nname = "secrets"\nper_push = true\ncommand = ["python3", "-c", "pass"]\n'
+    )
+
+    def test_ship_after_promote_scans_only_what_main_lacks(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        old_main = _git(self.repo, "rev-parse", "origin/main")
+        sha = self._commit({".lanefather.toml": self.PER_PUSH_CONFIG}, "base")
+        self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+
+        def scans(*args: str) -> list[str]:
+            res = self.run_cli("promote", sha, *args)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            return [line for line in res.stdout.splitlines() if "per-push steps on" in line]
+
+        self.assertEqual(scans("--ship"), [f"lane: per-push steps on {old_main[:10]}..{sha[:10]}"])
+        self.assertEqual(scans("--ship"), [])
+
+    def test_per_push_steps_of_a_promote_lease_their_own_count_at_gate_priority(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        sha = self._commit({".lanefather.toml": self.PER_PUSH_CONFIG}, "base")
+        self.assertEqual(self.run_cli("stamp", "record", sha).returncode, 0)
+        fake, log = self.tmp / "fake" / "slotfather", self.tmp / "leases.txt"
+        fake.parent.mkdir()
+        fake.write_text(
+            f'#!/bin/sh\n[ "$1" = run ] || exit 1\necho "$@" >> {shlex.quote(str(log))}\n'
+            'while [ "$1" != "--" ]; do shift; done\nshift\nSLOTFATHER_LEASE=1 exec "$@"\n', encoding="utf-8")
+        fake.chmod(0o755)
+        self.env["PATH"] = f"{fake.parent}{os.pathsep}{self.env['PATH']}"
+        res = self.run_cli("promote", sha)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        leases = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(leases), 1, leases)
+        self.assertRegex(leases[0], r"^run -n 1 .*--priority interactive ")
+
+    def test_unreadable_config_does_not_drop_the_per_push_steps_of_the_branch_it_replaces(self) -> None:
+        """The checkout has no per_push step, but dev does: the skips for the review gates do not cover its scan."""
+        plain = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "checkout", "dev")
+        base = self._commit({".lanefather.toml": self.PER_PUSH_CONFIG}, "base")
+        _git(self.repo, "push", "origin", "dev")
+        bad = self._commit({".lanefather.toml": "[review\n"}, "bad config")
+        _git(self.repo, "checkout", "--detach", plain)
+        self.assertEqual(self.run_cli("stamp", "record", bad).returncode, 0)
+        refused = self.run_cli("promote", bad, "--skip-review", "hotfix", "--skip-ui-review", "hotfix")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("promote refused: cannot read .lanefather.toml", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
     def test_ship_measures_ui_changes_against_main_too(self) -> None:
         """dev already has the screen (pushed without the gate), main does not: shipping still publishes it."""
         _git(self.repo, "checkout", "dev")

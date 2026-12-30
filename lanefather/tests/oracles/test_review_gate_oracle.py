@@ -140,6 +140,7 @@ class ReviewGate(RuleBasedStateMachine):
                         mock.patch.object(promote, "ahead_lines", return_value=[]),
                         mock.patch.object(promote, "_commit_config", side_effect=self._commit_config),
                         mock.patch.object(promote, "_check_ui_review_stamp", return_value=None),
+                        mock.patch.object(promote, "_check_push_steps", return_value=None),
                         mock.patch.object(promote.journal, "ledger", return_value=None)]
         for patch in self.patches:
             patch.start()

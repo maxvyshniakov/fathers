@@ -63,6 +63,7 @@ class VerifyStep:
     memory: float | None = None
     timeout: float | None = None
     suite: str = ""
+    per_push: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,16 @@ class Config:
     def uses_builtin_verify(self) -> bool:
         """Whether this project uses Lanefather's built-in declarative verify runner."""
         return bool(self.check_steps) and not self.verify_explicit
+
+    @property
+    def tree_steps(self) -> tuple[VerifyStep, ...]:
+        """The steps that verify a tree: what a full run runs and a verified-tree stamp covers."""
+        return tuple(step for step in self.check_steps if not step.per_push)
+
+    @property
+    def push_steps(self) -> tuple[VerifyStep, ...]:
+        """The `per_push` steps: they check the commits of one push, which no tree stamp speaks for."""
+        return tuple(step for step in self.check_steps if step.per_push)
 
     @property
     def min_slots_floor(self) -> int:
@@ -246,7 +257,7 @@ TOP_KEYS = (
 DECLARATIVE_CHECK_KEYS = ("steps", "inert", "runner", "canary", "smoke", "slots", "worker_memory", "prepare")
 DECLARATIVE_ONLY_KEYS = tuple(k for k in DECLARATIVE_CHECK_KEYS if k != "slots")
 _STEP_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*$")
-_STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite")
+_STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite", "per_push")
 
 TABLE_KEYS = {
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
@@ -359,6 +370,12 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
         cheap = table.get("cheap", False)
         if type(cheap) is not bool:
             raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: cheap must be a boolean")
+        per_push = table.get("per_push", False)
+        if type(per_push) is not bool:
+            raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: per_push must be a boolean")
+        if per_push and "inputs" in table:
+            raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: a per_push step takes no inputs: it runs on "
+                            "every push, since a path changed and changed back is in no diff")
         memory = _positive_float(table, "memory", f"checks.steps:{raw_name}")
         timeout = _positive_float(table, "timeout", f"checks.steps:{raw_name}")
         if "suite" in table:
@@ -371,8 +388,11 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
             suite = raw_name
         parsed.append(VerifyStep(
             name=raw_name, command=command, inputs=inputs, needs=tuple(dict.fromkeys(needs)),
-            cheap=cheap, memory=memory, timeout=timeout, suite=suite,
+            cheap=cheap, memory=memory, timeout=timeout, suite=suite, per_push=per_push,
         ))
+    if all(s.per_push for s in parsed):
+        raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] needs a step without per_push: nothing else verifies a tree")
+    per_push_names = {s.name for s in parsed if s.per_push}
     dependents: dict[str, list[str]] = {s.name: [] for s in parsed}
     in_degree: dict[str, int] = {s.name: 0 for s in parsed}
     for step in parsed:
@@ -381,6 +401,9 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
                 raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {step.name}: step cannot depend on itself")
             if dep not in seen_names:
                 raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {step.name}: needs unknown step {dep!r}")
+            if step.per_push != (dep in per_push_names):
+                raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {step.name}: needs {dep!r}, but a per_push step and "
+                                "one that verifies the tree never run together")
             dependents[dep].append(step.name)
             in_degree[step.name] += 1
     ready = [s.name for s in parsed if in_degree[s.name] == 0]
@@ -585,6 +608,10 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
     check_runner = _patterns(checks, "runner", default.check_runner, "checks") if "runner" in checks else ()
     check_canary = _step_refs(checks, "canary", step_names) if "canary" in checks else ()
     check_smoke = _step_refs(checks, "smoke", step_names) if "smoke" in checks else ()
+    for key, refs in (("canary", check_canary), ("smoke", check_smoke)):
+        for step in check_steps:
+            if step.per_push and step.name in refs:
+                raise LaneError(f"{CONFIG_NAME}: [checks] {key} cannot name the per_push step {step.name!r}")
     raw_check_slots = checks.get("slots")
     if raw_check_slots is not None and (type(raw_check_slots) is not int or raw_check_slots < 1):
         raise LaneError(f"{CONFIG_NAME}: [checks] slots must be a positive integer")
