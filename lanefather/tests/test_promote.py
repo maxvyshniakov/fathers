@@ -174,6 +174,24 @@ class PromoteAndSyncTests(unittest.TestCase):
         again = json.loads(self.run_cli("promote", sha, "--json").stdout)
         self.assertEqual([flake["check"] for flake in again["flakes"]], ["unit"])
 
+    def test_promote_json_says_why_the_tests_of_a_flake_are_unknown(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        marker = self.tmp / "ran-once"
+        cfg = (
+            'project = "demo"\n[[checks.steps]]\nname = "unit"\n'
+            f"command = ['sh', '-c', 'test -e \"{marker}\" || {{ touch \"{marker}\"; exit 1; }}']\n"
+            'report = {path = "out/junit.xml", format = "junit"}\n'
+        )
+        sha = self._commit({".lanefather.toml": cfg}, "feat")
+        self.assertEqual(self.run_cli("verify").returncode, 1)
+        self.assertEqual(self.run_cli("verify").returncode, 0)
+
+        promoted = self.run_cli("promote", sha, "--json")
+        self.assertEqual(promoted.returncode, 0, promoted.stdout + promoted.stderr)
+        self.assertEqual(json.loads(promoted.stdout)["flakes"], [{
+            "check": "unit", "cause": None, "failed_tests": None, "failed_tests_unknown": "out/junit.xml is missing",
+        }])
+
     def test_promote_flags_a_flake_of_a_custom_verifier_from_its_logs(self) -> None:
         _git(self.repo, "checkout", "dev")
         pytest_run = PACKAGE / "tests" / "fixtures" / "failing-runs" / "pytest.txt"

@@ -10,7 +10,7 @@ from itertools import pairwise
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, cast
 
 MAX_TESTS = 50
 MAX_NAME = 300
@@ -139,12 +139,17 @@ def _bun(lines: Sequence[str]) -> Iterator[str]:
 _READERS = (_vitest, _vitest_unhandled, _unittest, _pytest, _node_spec, _node_tap, _bun)
 
 
+def printable(name: str) -> str:
+    """`name` on one line, without control characters or space around it."""
+    return "".join(char if char.isprintable() else " " for char in name).strip()
+
+
 def clean_names(names: Sequence[Any]) -> list[str]:
     """The strings among `names`, each once, printable and of bounded length and number."""
     found: dict[str, None] = {}
     for name in names:
         if isinstance(name, str):
-            text = "".join(char if char.isprintable() else " " for char in name).strip()
+            text = printable(name)
             if text:
                 found.setdefault(text if len(text) <= MAX_NAME else text[:MAX_NAME - 1] + "…")
     return list(found)[:MAX_TESTS]
@@ -160,9 +165,12 @@ def relative_names(names: Sequence[str], root: Path) -> list[str]:
 
 
 def unknown_reason(row: dict[str, Any]) -> str:
-    """Why the failing tests of a red row are unknown (`failed_tests_unknown`), or "" when it does not say so."""
-    found = clean_names([row.get("failed_tests_unknown")])
-    return found[0] if found and not row.get("failed_tests") else ""
+    """Why the failing tests of a red row are unknown (`failed_tests_unknown`), or "" when it names one or gives no
+    reason."""
+    tests = row.get("failed_tests")
+    if isinstance(tests, list) and clean_names(cast(list[Any], tests)):
+        return ""
+    return next(iter(clean_names([row.get("failed_tests_unknown")])), "")
 
 
 def failed_tests(output: str, root: Path | None = None) -> list[str]:

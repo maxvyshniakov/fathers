@@ -103,6 +103,17 @@ class VerifyHistoryTests(unittest.TestCase):
         assert path is not None
         self.assertEqual(json.loads(path.read_text())["checks"], [unknown])
 
+    def test_an_archived_summary_calls_tests_unknown_on_red_rows_only(self) -> None:
+        statuses = ("failed", "error", "timed_out", "passed", "cancelled", "skipped", "blocked")
+        path = verify.archive_report_summary(
+            self.store, {"checks": [{"id": status, "status": status, "failed_tests_unknown": "r.xml is missing"}
+                                    for status in statuses]},
+            phase="verify", label="verify", tree="e" * 40, clean=True, exit_code=1, seconds=1.0,
+        )
+        assert path is not None
+        self.assertEqual([row["id"] for row in json.loads(path.read_text())["checks"] if "failed_tests" in row
+                          or "failed_tests_unknown" in row], ["failed", "error", "timed_out"])
+
     def test_red_green_green_flags_only_the_first_recovery_green_as_flake(self) -> None:
         tree = "c" * 40
         r1 = verify.record_verify_history(

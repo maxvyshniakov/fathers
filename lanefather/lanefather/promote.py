@@ -385,6 +385,9 @@ def _tree_flakes(run: PromoteRun) -> list[dict[str, Any]]:
     return verify.tree_flakes(run.store, {checked.tree, checked.matched_tree or checked.tree})
 
 
+_FLAKE_KEYS = ("check", "failed_tests", "failed_tests_unknown", "cause")
+
+
 def _print_flakes(run: PromoteRun) -> list[dict[str, Any]]:
     flakes = _tree_flakes(run)
     for entry in flakes:
@@ -626,8 +629,7 @@ def promote(args: Any, store: state.Store) -> int:
             "local_errors": run.local_errors,
             "steps_run": run.steps_run,
             "rejected_follow_ups": run.rejected_follow_ups,
-            "flakes": [{"check": entry["check"], "failed_tests": entry["failed_tests"],
-                        "cause": entry.get("cause")} for entry in flakes],
+            "flakes": [{"cause": None, **{key: entry[key] for key in _FLAKE_KEYS if key in entry}} for entry in flakes],
         }, sort_keys=True))
         return rc
     try:

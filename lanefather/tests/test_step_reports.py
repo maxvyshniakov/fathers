@@ -52,7 +52,21 @@ class StepReportTests(unittest.TestCase):
                 f'<testsuite name="B" file="b.php"><testcase name="two">{red}</testcase>'
                 f'<testcase name="three" file="c.php">{red}</testcase></testsuite>'
                 f'<testsuite name="C"><testcase name="four">{red}</testcase></testsuite></testsuite>',
-                ["a.php > one", "b.php > two", "c.php > three", "a.php > four"],
+                ["a.php > A > one", "b.php > two", "c.php > three", "a.php > four"],
+            ),
+            "a class beside its file, once": (
+                f'<testsuite><testcase file="t.py" classname="t.A" name="same">{red}</testcase>'
+                f'<testcase file="t.py" classname="t.B" name="same">{red}</testcase>'
+                f'<testcase file="t.py" classname="{self.root}/t.py" name="one">{red}</testcase>'
+                f'<testcase file="{self.root}/t.py" classname="t.py" name="two">{red}</testcase>'
+                f'<testcase file="t.py" classname="three" name="three">{red}</testcase></testsuite>',
+                ["t.py > t.A > same", "t.py > t.B > same", "t.py > one", "t.py > two", "t.py > three"],
+            ),
+            "blank fields count as absent, others are trimmed": (
+                f'<testsuite name=" s " file=" "><testcase file=" " classname="&#9;" name=" one ">{red}</testcase>'
+                f'<testcase file=" f " classname=" " name="two">{red}</testcase>'
+                f'<testcase classname=" c " name="three">{red}</testcase></testsuite>',
+                ["s > one", "f > two", "c > three"],
             ),
             "suite name, then nothing": (
                 f'<testsuites><testsuite name="s"><testcase name="one">{red}</testcase></testsuite>'
@@ -70,12 +84,14 @@ class StepReportTests(unittest.TestCase):
 
         report: dict[str, Any] = {"success": False, "testResults": [
             {"name": f"{os.path.realpath(self.root)}/src/a.test.ts", "status": "failed", "assertionResults": [
-                test("adds", "failed", "", "outer", "inner"), test("passes", "passed"), test("top", "failed")]},
+                test("adds", "failed", "", "outer", "inner"), test("passes", "passed"), test("top", "failed"),
+                test(" trimmed ", "failed", " ", " outer "), test(" ", "failed", "only its suite")]},
             {"name": f"{self.root}/src/b.test.ts", "status": "failed", "assertionResults": []},
             {"name": f"{self.root}/src/c.test.ts", "status": "passed", "assertionResults": [test("ok", "passed")]},
         ]}
         self.assertEqual(self.read(VITEST, json.dumps(report)), (
-            ["src/a.test.ts > outer > inner > adds", "src/a.test.ts > top", "src/b.test.ts"], ""))
+            ["src/a.test.ts > outer > inner > adds", "src/a.test.ts > top",
+             "src/a.test.ts > outer > trimmed", "src/a.test.ts > only its suite", "src/b.test.ts"], ""))
 
     def test_a_report_that_gives_no_names_gives_the_reason(self) -> None:
         def suite(**test: object) -> str:
@@ -88,6 +104,8 @@ class StepReportTests(unittest.TestCase):
             (JUNIT, '<?xml version="1.0" encoding="no-such"?><testsuite/>', "is malformed"),
             (JUNIT, "<html/>", "is not a JUnit report"),
             (JUNIT, "<testsuite><testcase><failure/></testcase></testsuite>", "has a failed test without a name"),
+            (JUNIT, '<testsuite><testcase file="f" name=" "><failure/></testcase></testsuite>',
+             "has a failed test without a name"),
             (JUNIT, '<testsuite><testcase name="a"/></testsuite>', "names no failed test"),
             (JUNIT, entity, "declares a document type"),
             (JUNIT, entity.encode("utf-16"), "declares a document type"),
@@ -98,6 +116,9 @@ class StepReportTests(unittest.TestCase):
             (VITEST, "{}", "has no list of objects as testResults"),
             (VITEST, '{"testResults": [7]}', "has no list of objects as testResults"),
             (VITEST, '{"testResults": [{"name": 7, "assertionResults": []}]}', "has a test file without a name"),
+            (VITEST, '{"testResults": [{"name": " ", "assertionResults": []}]}', "has a test file without a name"),
+            (VITEST, suite(title=""), "has a failed test without a name"),
+            (VITEST, suite(title=" ", ancestorTitles=["", " "]), "has a failed test without a name"),
             (VITEST, suite(title=7), "has a failed test without a name"),
             (VITEST, suite(title="t", ancestorTitles=["a", 7]), "has a failed test without a name"),
             (VITEST, '{"success": false, "testResults": []}', "names no failed test"),

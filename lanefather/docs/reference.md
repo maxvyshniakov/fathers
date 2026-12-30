@@ -676,8 +676,9 @@ check, status, seconds, failed_tests, failed_tests_unknown?, flake, cause?}`.
 
   `path` is relative to the repository top, stays inside the worktree and belongs to one step. Let Git ignore the file:
   an untracked one makes the tree dirty, which is not stamped. Lanefather only reads it, and only after a red run.
-  `junit` takes the file from the `file` of the test case or its suite, else the case's `classname`, else the suite's
-  name; `vitest-json` reads Jest's `--json` output too.
+  `junit` takes the file from the `file` of the test case or its suite, followed by the case's `classname` when that is
+  another name (`tests/test_a.py > tests.test_a.TestX > test_b`); without a `file`, the `classname` stands for it, else
+  the suite's name. `vitest-json` reads Jest's `--json` output too.
 - `failed_tests: null` means that the names are unknown, and `failed_tests_unknown` says why: the declared file is
   missing, unreadable, malformed, larger than 32 MiB, unchanged since before the step started (an earlier run's), or
   names no failed test (a coverage threshold, an error outside the tests). A custom verifier's report row may give

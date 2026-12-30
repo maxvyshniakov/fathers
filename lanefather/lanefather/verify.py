@@ -294,7 +294,8 @@ def _compact_check_row(row: dict[str, Any]) -> dict[str, Any] | None:
         cleaned = failures.clean_names(cast(list[Any], raw_failed))
         if cleaned:
             compact["failed_tests"] = cleaned
-    compact.update(_unknown_tests(compact.get("failed_tests", []), failures.unknown_reason(row)))
+    if status in RED_STATUSES:
+        compact.update(_unknown_tests(compact.get("failed_tests", []), failures.unknown_reason(row)))
     raw_blocked = row.get("blocked_by")
     if isinstance(raw_blocked, list):
         blocked = [item for item in cast(list[Any], raw_blocked) if isinstance(item, str) and item]

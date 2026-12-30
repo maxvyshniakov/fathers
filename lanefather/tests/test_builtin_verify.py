@@ -424,7 +424,7 @@ class SchedulerAndExecutionTests(BuiltinVerifyRepoCase):
                 pathlib.Path("out").mkdir(exist_ok=True)
                 pathlib.Path("out/junit.xml").write_text(
                     '<testsuite><testcase classname="src/a.test.ts" name="adds"><failure/></testcase></testsuite>')
-            print("FAILED log.py::from_the_log")
+            print("=== short test summary info ===\\nFAILED log.py::from_the_log")
             sys.exit("red" in mode)
             """
         step = """\
@@ -450,8 +450,13 @@ class SchedulerAndExecutionTests(BuiltinVerifyRepoCase):
         def run(said: str, check: str = "unit") -> dict[str, object]:
             mode.write_text(said, encoding="utf-8")
             with mock.patch.object(slots, "command", return_value=None):
-                run_in_process_streams(["verify", "--checks", check], self.repo, {**self.env, "MODE_FILE": str(mode)})
+                _code, out, _err = run_in_process_streams(
+                    ["verify", "--checks", check], self.repo, {**self.env, "MODE_FILE": str(mode)})
             row = json.loads(history.read_text(encoding="utf-8").splitlines()[-1])
+            if row["status"] == "failed":  # `report.json` says the same, though the log names a test
+                reported = json.loads(Path(out.split("Verification report: ")[1].splitlines()[0]).read_text())
+                for key in ("failed_tests", "failed_tests_unknown"):
+                    self.assertEqual(reported["checks"][0].get(key), row.get(key))
             return {key: row.get(key) for key in ("status", "failed_tests", "failed_tests_unknown", "flake")}
 
         def expect(status: str, names: list[str] | None, unknown: str | None = None, *, flake: bool = False) -> object:

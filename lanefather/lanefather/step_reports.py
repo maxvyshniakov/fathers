@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 from . import config, failures
 
 MAX_REPORT_BYTES = 32 * 1024 * 1024
+_TOO_LARGE = f"is larger than {MAX_REPORT_BYTES // (1024 * 1024)} MiB"
 _XML_CHUNK = 64 * 1024
 _FAILED = ("failure", "error")
 
@@ -57,8 +58,10 @@ def _read(root: Path, report: config.StepReport, before: FileState | None) -> by
                 raise _UnreadableError("is not a regular file")
             if _state(found) == before:
                 raise _UnreadableError("was not written by this run")
+            if found.st_size > MAX_REPORT_BYTES:
+                raise _UnreadableError(_TOO_LARGE)
             with os.fdopen(handle, "rb", closefd=False) as file:
-                data = file.read(MAX_REPORT_BYTES + 1)
+                data = file.read(MAX_REPORT_BYTES + 1)  # bounded: the file may still grow
         finally:
             os.close(handle)
     except FileNotFoundError:
@@ -66,7 +69,7 @@ def _read(root: Path, report: config.StepReport, before: FileState | None) -> by
     except OSError as error:
         raise _UnreadableError(f"cannot be read ({error.strerror})") from None
     if len(data) > MAX_REPORT_BYTES:
-        raise _UnreadableError(f"is larger than {MAX_REPORT_BYTES // (1024 * 1024)} MiB")
+        raise _UnreadableError(_TOO_LARGE)
     return data
 
 
@@ -76,7 +79,11 @@ class _NoDoctype(ElementTree.TreeBuilder):
         raise _UnreadableError("declares a document type")
 
 
-def _junit(data: bytes) -> Iterator[str]:
+def _attribute(element: ElementTree.Element, key: str) -> str:
+    return failures.printable(element.get(key, ""))
+
+
+def _junit(data: bytes, root: Path) -> Iterator[str]:
     parser = ElementTree.XMLParser(target=_NoDoctype())
     for start in range(0, len(data), _XML_CHUNK):
         parser.feed(data[start:start + _XML_CHUNK])
@@ -87,15 +94,16 @@ def _junit(data: bytes) -> Iterator[str]:
     while waiting:
         element, file, suite = waiting.pop()
         if element.tag in ("testsuites", "testsuite"):
-            file, suite = element.get("file") or file, element.get("name") or suite
+            file, suite = _attribute(element, "file") or file, _attribute(element, "name") or suite
             waiting.extend((child, file, suite) for child in reversed(element))
         elif element.tag == "testcase" and any(child.tag in _FAILED for child in element):
-            name = element.get("name")
+            given = [_attribute(element, "name"), _attribute(element, "file") or file, _attribute(element, "classname")]
+            name, own_file, owner = failures.relative_names(given, root)
             if not name:
                 raise _UnreadableError("has a failed test without a name")
-            where = element.get("file") or file or element.get("classname") or suite
-            # Vitest gives a file that does not load as a test named after it.
-            yield f"{where} > {name}" if where and where != name else name
+            # Runners repeat a part: Vitest has the file as `classname`, and as `name` when it does not load.
+            parts = dict.fromkeys([own_file, owner] if own_file else [owner or suite])
+            yield " > ".join([*(part for part in parts if part and part != name), name])
 
 
 def _objects(table: dict[str, Any], key: str) -> list[dict[str, Any]]:
@@ -105,13 +113,14 @@ def _objects(table: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return cast(list[dict[str, Any]], rows)
 
 
-def _vitest_json(data: bytes) -> Iterator[str]:
+def _vitest_json(data: bytes, _root: Path) -> Iterator[str]:
     parsed: Any = json.loads(data)
     if not isinstance(parsed, dict):
         raise _UnreadableError("is not a Vitest JSON report")
     for suite in _objects(cast(dict[str, Any], parsed), "testResults"):
-        file = suite.get("name")
-        if not isinstance(file, str) or not file:
+        raw_file = suite.get("name")
+        file = failures.printable(raw_file) if isinstance(raw_file, str) else ""
+        if not file:
             raise _UnreadableError("has a test file without a name")
         failed = [test for test in _objects(suite, "assertionResults") if test.get("status") == "failed"]
         for test in failed:
@@ -119,7 +128,10 @@ def _vitest_json(data: bytes) -> Iterator[str]:
             if not isinstance(title, str) or not isinstance(above, list) \
                     or not all(isinstance(part, str) for part in cast(list[Any], above)):
                 raise _UnreadableError("has a failed test without a name")
-            yield " > ".join(part for part in (file, *cast(list[str], above), title) if part)
+            named = [part for part in map(failures.printable, [*cast(list[str], above), title]) if part]
+            if not named:
+                raise _UnreadableError("has a failed test without a name")
+            yield " > ".join([file, *named])
         if not failed and suite.get("status") == "failed":  # it does not load, or a hook of it failed
             yield file
 
@@ -131,7 +143,7 @@ def failed_tests(root: Path, report: config.StepReport, before: FileState | None
     """The failed tests the report of a red step names, or none and the reason. `before` is its `file_state` from
     before the step started."""
     try:
-        found = list(_READERS[report.format](_read(root, report, before)))
+        found = list(_READERS[report.format](_read(root, report, before), root))
         names = failures.clean_names(failures.relative_names(found, root))
         if not names:
             raise _UnreadableError("names no failed test")
