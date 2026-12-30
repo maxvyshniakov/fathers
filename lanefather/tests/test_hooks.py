@@ -435,6 +435,50 @@ class PerPushStepTests(HooksTestCase):
         common = _git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
         self.assertTrue(stamp.check_tree(str(self.repo), common, head).verified)
 
+    def test_push_without_a_new_commit_scans_nothing(self) -> None:
+        head = self.write_files({"notes.txt": "x\n"}, "clean")
+        self.stamp(self.base)
+        self.stamp(head)
+        self.track(head)
+        for name, refs in {
+            "new branch at origin/dev": ("feat/x", head, ZERO),
+            "new branch behind origin/dev": ("feat/y", self.base, ZERO),
+            "force-push back to an older commit": ("dev", self.base, head),
+        }.items():
+            with self.subTest(name), mock.patch.object(hooks, "run_push_steps", return_value=1) as steps:
+                self.assertEqual(self.push(refs)[0], 0)
+                steps.assert_not_called()
+
+    def test_interrupted_steps_are_not_reported_as_failed(self) -> None:
+        with mock.patch.object(hooks, "run_push_steps", return_value=130):
+            rc, _, err = self.push(("dev", self.base, ZERO))
+        self.assertEqual(rc, 130)
+        self.assertIn("pre-push: interrupted (signal 2); nothing was pushed.", err)
+        self.assertNotIn("failed", err)
+
+    def test_stamped_push_leases_only_what_its_per_push_steps_use(self) -> None:
+        floor = "[checks.min_slots]\ndefault = 3\n[checks]\nslots = 4\n"
+        config_text = textwrap.dedent(self.CONFIG).replace("[checks]\n", floor, 1)
+        head = self.write_files({".lanefather.toml": config_text}, "slots")
+        leases: list[tuple[object, object]] = []
+
+        def fake_wrap(count: object, *_args: object, meta: object = None, **_kwargs: object) -> list[str]:
+            leases.append((count, meta))
+            return [sys.executable, "-c", "import sys; sys.stdin.read()"]
+
+        cfg = config.load(self.repo / ".lanefather.toml")
+        with (
+            mock.patch.object(slots, "command", return_value="/usr/bin/slotfather"),
+            mock.patch.object(slots, "leased", return_value=False),
+            mock.patch.object(slots, "total", return_value=8),
+            mock.patch.object(slots, "wrap", side_effect=fake_wrap),
+        ):
+            for _ in range(2):  # the tree has no stamp, then it has one
+                line = f"refs/heads/dev {head} refs/heads/dev {self.base}\n"
+                self.assertEqual(hooks.run_pre_push(line, ["origin", "url"], cfg, cwd=self.repo, env=self.env), 0)
+                self.stamp(head)
+        self.assertEqual(leases, [(4, {"phase": "pre-push", "min_slots": 3}), (1, {"phase": "pre-push"})])
+
 
 class UiReviewPrePushTests(HooksTestCase):
     """`[gate] ui_review_paths`: a push that changes a UI path needs a `ui-review` stamp for the pushed tree."""

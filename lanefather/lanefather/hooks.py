@@ -479,6 +479,11 @@ class PushRange:
     def text(self) -> str:
         return f"{self.base[:10]}..{self.sha[:10]}" if self.base else f"the whole history of {self.sha[:10]}"
 
+    def jobs(self) -> int:
+        """The slots its `per_push` steps can use: one each, within `[checks] slots`."""
+        steps = len(self.project.push_steps)
+        return min(steps, self.project.check_slots or steps)
+
 
 def push_ranges(
     root: Path,
@@ -488,6 +493,8 @@ def push_ranges(
     env: Mapping[str, str],
 ) -> list[PushRange]:
     """The distinct commit ranges in `ranges` (`(sha, remote_sha)`) that `per_push` steps have to look at.
+
+    A push that adds no commit to its ref (a new branch at `origin/dev`, a move back) has none.
 
     The one rule of the pre-push hook and `promote`; each commit's own `.lanefather.toml` decides, as in `ui_reviews`.
     A base is only what `remote` itself is known to have, never what `origin` has: a commit can be private there and
@@ -500,6 +507,8 @@ def push_ranges(
         if not project.uses_builtin_verify or not project.push_steps:
             continue
         base = _push_base(root, project, sha, remote_sha, (remote,), env)
+        if base and _git_clean(root, env, "merge-base", "--is-ancestor", sha, base) is not None:
+            continue
         if (sha, base) not in seen:
             seen.add((sha, base))
             found.append(PushRange(sha, base, project))
@@ -613,10 +622,12 @@ def _lease_pre_push(
     stdin_text: str,
     remote_args: Sequence[str],
     env: Mapping[str, str],
+    per_push_jobs: int | None = None,
 ) -> int | None:
+    """Run the hook again under a lease. `per_push_jobs` sizes one that verifies no tree, so needs no tree's floor."""
     if slots.leased() or slots.command() is None:
         return None
-    requested = project.pre_push_slots
+    requested = project.pre_push_slots if per_push_jobs is None else per_push_jobs
     try:
         capacity = slots.total()
     except slots.Unavailable:
@@ -628,7 +639,7 @@ def _lease_pre_push(
         inner.extend(["--config", str(project.path)])
     inner.extend(["hooks", "pre-push", *remote_args])
     meta: dict[str, Any] = {"phase": "pre-push"}
-    if project.min_slots_floor:
+    if project.min_slots_floor and per_push_jobs is None:
         meta["min_slots"] = project.min_slots_floor
     wrapped = slots.wrap(
         requested,
@@ -722,16 +733,23 @@ def _builtin_verify_argv(tmp: Path, tree_cfg: config.Config) -> list[str]:
     return argv
 
 
-def run_push_steps(root: Path, common: str, pushed: PushRange, env: Mapping[str, str]) -> int:
+def run_push_steps(
+    root: Path,
+    common: str,
+    pushed: PushRange,
+    env: Mapping[str, str],
+    queue: Mapping[str, str] | None = None,
+) -> int:
     """Run the `per_push` steps of `pushed` in a clean worktree of its head. 0 is green; a signal is 128 + its number.
 
-    They only read a tree as far as they need its files: no stamp is looked up or written. Raises `LaneError` when
-    the worktree cannot be made.
+    They only read a tree as far as they need its files: no stamp is looked up or written. `queue` is the
+    `slots.queue_environment` of a caller that holds no lease. Raises `LaneError` when the worktree cannot be made.
     """
     with _sha_worktree(root, common, pushed.sha, env) as tmp:
         argv = _builtin_verify_argv(tmp, pushed.project)
-        argv.extend(["--checks", ",".join(step.name for step in pushed.project.push_steps), "--keep-going"])
-        run_env = builtin_verify.python_module_env(env)
+        argv.extend(["--checks", ",".join(step.name for step in pushed.project.push_steps), "--keep-going",
+                     "--jobs", str(pushed.jobs())])
+        run_env = {**builtin_verify.python_module_env(env), **(queue or {})}
         run_env[builtin_verify.PUSH_BASE_ENV] = pushed.base or "0" * len(pushed.sha)
         run_env[builtin_verify.PUSH_HEAD_ENV] = pushed.sha
         rc, received_sig = _run_subprocess_forwarding(argv, cwd=tmp, env=run_env)
@@ -859,7 +877,8 @@ def run_pre_push(
     if not remaining and not to_scan:
         return 0
 
-    leased_rc = _lease_pre_push(root, local_project, stdin_text, remote_args, cleaned)
+    per_push_jobs = None if remaining else max(pushed_range.jobs() for pushed_range in to_scan)
+    leased_rc = _lease_pre_push(root, local_project, stdin_text, remote_args, cleaned, per_push_jobs)
     if leased_rc is not None:
         return leased_rc
 
@@ -867,6 +886,9 @@ def run_pre_push(
         for pushed_range in to_scan:
             print(f"pre-push: per-push steps on {pushed_range.text()}", flush=True)
             rc = run_push_steps(root, common, pushed_range, cleaned)
+            if rc >= 128:
+                print(f"\npre-push: interrupted (signal {rc - 128}); nothing was pushed.", file=sys.stderr)
+                return rc
             if rc != 0:
                 print(f"\npre-push: per-push steps failed on {pushed_range.text()}; nothing was pushed.",
                       file=sys.stderr)

@@ -626,8 +626,9 @@ per_push = true
 | `LANEFATHER_PUSH_BASE` | what the remote has: the remote ref's commit. For a new ref, or a remote commit this clone lacks, the nearest fork point off the promoted branches known for that remote (`refs/remotes/<remote>/<branch>`). All zeros without one |
 | `LANEFATHER_PUSH_RANGE` | `<base>..<head>`, or `<head>` alone (its whole history) when the base is zeros. Use this one: `..<head>` built from an empty base would be no commit at all |
 
-- **When**: `lanefather hooks pre-push` and `lanefather promote` run it on every push, before the tree is verified, also
-  when that tree is already stamped. A push of several refs runs it once for each distinct range. Unlike the UI review
+- **When**: `lanefather hooks pre-push` and `lanefather promote` run it on every push that adds a commit to its ref,
+  before the tree is verified, also when that tree is already stamped. A push of several refs runs it once for each
+  distinct range. With nothing else to verify, it leases one slot for each such step (at most `[checks] slots`). Unlike the UI review
   gate, a remote never borrows `origin`'s branches as its base: what is on a private `origin` may be new to a public
   remote. Tags and deletions are not looked at, as for verification. A red step refuses the push.
 - **Not part of the tree's verification**: `lanefather verify`, `--changed`, `--smoke`, `--suites` and their plans leave

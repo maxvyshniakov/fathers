@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from unittest import mock
 from support import path_without_slotfather, run_in_process_streams
 
 from lanefather import builtin_verify, config, slots, stamp, state
+from lanefather.errors import LaneError
 
 
 def _hermetic_env(tmp: Path, state_dir: Path) -> dict[str, str]:
@@ -104,6 +106,15 @@ class PerPushVerifyTests(BuiltinVerifyRepoCase):
                 rc, _, err = self.verify("--checks", "secrets", LANEFATHER_PUSH_BASE=base, LANEFATHER_PUSH_HEAD=head)
                 self.assertNotEqual(rc, 0)
                 self.assertIn("needs the pushed range", err)
+
+    def test_missing_range_leaves_no_signal_handler_and_no_run_directory(self) -> None:
+        cfg = config.load(self.repo / ".lanefather.toml")
+        store = state.Store(cfg, self.state_dir)
+        before = [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
+        with self.assertRaisesRegex(LaneError, "needs the pushed range"):
+            builtin_verify.run_steps(self.repo, cfg, store, cfg.push_steps, granted_jobs=1)
+        self.assertEqual([signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], before)
+        self.assertEqual(list(self.state_dir.glob("logs/verify-*")), [])
 
     def test_range_is_the_head_alone_when_the_remote_has_nothing(self) -> None:
         env = {"LANEFATHER_PUSH_BASE": "0" * 40, "LANEFATHER_PUSH_HEAD": self.head}

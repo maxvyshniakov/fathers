@@ -408,6 +408,8 @@ def run_steps(
     is_full: bool = False,
 ) -> tuple[int, Path, dict[str, Any]]:
     """Execute `selected` steps in `root` respecting DAG `needs`, `canary`, `cheap`, `worker_memory`, and `timeout`."""
+    child_env = step_env()
+    range_env = {**child_env, **push_env()} if any(s.per_push for s in selected) else child_env
     run_dir = _make_run_dir(store)
     report_path = run_dir / "report.json"
     lease_id = os.environ.get("SLOTFATHER_LEASE") or None
@@ -420,8 +422,6 @@ def run_steps(
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
     prev_int = signal.signal(signal.SIGINT, _on_signal)
     prev_hup = signal.signal(signal.SIGHUP, _on_signal)
-    child_env = step_env()
-    range_env = {**child_env, **push_env()} if any(s.per_push for s in selected) else child_env
     running: dict[str, _RunningStep] = {}
 
     try:

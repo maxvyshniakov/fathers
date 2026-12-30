@@ -12,6 +12,7 @@ the remote lacks is refused unless `--drop-local` is passed (which saves a `back
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import datetime
 import json
@@ -426,6 +427,16 @@ def _check_ui_review_stamp(run: PromoteRun) -> None:
     print(f"lane: UI review stamp skipped ({run.skip_ui_review})")
 
 
+def _replaces_push_steps(run: PromoteRun, top: Path, tips: list[str], env: dict[str, str]) -> bool:
+    """Whether the checkout, or a branch tip this promote replaces, has `per_push` steps to miss."""
+    found = [run.store.project]
+    for tip in tips:
+        # An unreadable tip names no step; the review gates hold the unreadable commit that follows it.
+        with contextlib.suppress(LaneError):
+            found.append(hooks.commit_config(top, tip, run.store.project, env))
+    return any(project.push_steps for project in found)
+
+
 def _check_push_steps(run: PromoteRun) -> None:
     """Run the commit's `per_push` steps on what each remote branch lacks, stamped tree or not.
 
@@ -437,13 +448,20 @@ def _check_push_steps(run: PromoteRun) -> None:
     try:
         pending = hooks.push_ranges(top, run.store.project, ranges, run.remote, env)
     except LaneError as error:
-        if not run.store.project.push_steps:
-            return  # this project has none to miss; the review gates below hold an unreadable config, with their skips
+        if not _replaces_push_steps(run, top, [tip for _, tip in ranges if tip], env):
+            return  # there are none to miss; the review gates below hold an unreadable config, with their skips
         raise LaneError(f"promote refused: {error}; nothing moved") from None
+    if not pending:
+        return
     try:
+        priority, source = slots.phase_priority("gate", project=run.store.project)
+        meta: dict[str, Any] = {**slots.priority_meta(priority, source), "phase": "gate", "sha": run.sha[:10]}
         for pushed in pending:
+            queue = slots.queue_environment(
+                f"promote per-push {run.sha[:10]}", priority, project=pushed.project, **meta,
+            )
             print(f"lane: per-push steps on {pushed.text()}", flush=True)
-            rc = hooks.run_push_steps(top, run.common, pushed, env)
+            rc = hooks.run_push_steps(top, run.common, pushed, env, queue)
             if rc >= 128:
                 raise SystemExit(rc)
             if rc != 0:
