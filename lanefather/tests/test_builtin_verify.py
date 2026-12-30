@@ -416,6 +416,68 @@ class SchedulerAndExecutionTests(BuiltinVerifyRepoCase):
         self.assertTrue(all(row["status"] == "passed" and row["v"] == 1 for row in rows))
         self.assertEqual(pp_file.read_text(encoding="utf-8"), "")
 
+    def test_a_red_step_records_the_failed_tests_of_its_report_and_says_when_they_are_unknown(self) -> None:
+        script = """\
+            import os, pathlib, sys
+            mode = pathlib.Path(os.environ["MODE_FILE"]).read_text()
+            if "write" in mode:
+                pathlib.Path("out").mkdir(exist_ok=True)
+                pathlib.Path("out/junit.xml").write_text(
+                    '<testsuite><testcase classname="src/a.test.ts" name="adds"><failure/></testcase></testsuite>')
+            print("FAILED log.py::from_the_log")
+            sys.exit("red" in mode)
+            """
+        step = """\
+                    [[checks.steps]]
+                    name = "%s"
+                    command = ["%s", "unit.py"]
+                    timeout = 20
+                    report = {path = "%s", format = "junit"}
+"""
+        self.write_files(
+            {
+                ".lanefather.toml": 'project = "reported"\n' + textwrap.dedent(
+                    step % ("unit", sys.executable, "out/junit.xml")
+                    + step % ("gone", "/nonexistent-lanefather-step", "out/gone.xml")),
+                ".gitignore": "out/\n",
+                "unit.py": script,
+            },
+            "init",
+        )
+        mode = self.tmp / "mode"
+        history = Path(self.env["LANEFATHER_STATE"]) / "verify-history.jsonl"
+
+        def run(said: str, check: str = "unit") -> dict[str, object]:
+            mode.write_text(said, encoding="utf-8")
+            with mock.patch.object(slots, "command", return_value=None):
+                run_in_process_streams(["verify", "--checks", check], self.repo, {**self.env, "MODE_FILE": str(mode)})
+            row = json.loads(history.read_text(encoding="utf-8").splitlines()[-1])
+            return {key: row.get(key) for key in ("status", "failed_tests", "failed_tests_unknown", "flake")}
+
+        def expect(status: str, names: list[str] | None, unknown: str | None = None, *, flake: bool = False) -> object:
+            return {"status": status, "failed_tests": names, "failed_tests_unknown": unknown, "flake": flake}
+
+        named = ["src/a.test.ts > adds"]
+        self.assertEqual(run("red"), expect("failed", None, "out/junit.xml is missing"))
+        self.assertEqual(run("red write"), expect("failed", named))
+        # The file of the run before is still there: its names are not this run's.
+        self.assertEqual(run("red"), expect("failed", None, "out/junit.xml was not written by this run"))
+        self.assertTrue((self.repo / "out" / "junit.xml").is_file())
+        self.assertEqual(run("green"), expect("passed", named, flake=True))
+        self.assertEqual(run("green"), expect("passed", []))
+        self.assertEqual(run("red", "gone"), expect("failed", None, "out/gone.xml is missing"))
+
+    def test_a_timed_out_step_keeps_the_names_its_report_already_has(self) -> None:
+        xml = '<testsuite><testcase classname="a" name="b"><error/></testcase></testsuite>'
+        cfg = config.parse({"checks": {"steps": [{
+            "name": "hang", "command": ["sh", "-c", f"echo '{xml}' > r.xml; exec sleep 60"], "timeout": 1,
+            "report": {"path": "r.xml", "format": "junit"},
+        }]}})
+        _rc, _path, report = builtin_verify.run_steps(
+            self.repo, cfg, state.Store(cfg, directory=self.state_dir), cfg.check_steps, granted_jobs=1
+        )
+        self.assertEqual((report["checks"][0]["timed_out"], report["checks"][0]["failed_tests"]), (True, ["a > b"]))
+
 
 if __name__ == "__main__":
     unittest.main()

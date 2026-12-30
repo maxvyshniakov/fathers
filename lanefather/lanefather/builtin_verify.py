@@ -25,7 +25,7 @@ from types import FrameType
 from typing import IO, Any, cast
 import uuid
 
-from . import config, failures, gitops, slots, stamp, state
+from . import config, failures, gitops, slots, stamp, state, step_reports
 from .errors import LaneError, LaneUsageError
 from .globs import matches_any, normalize_relpath
 
@@ -308,6 +308,7 @@ class _RunningStep:
     log_path: Path
     started: float
     memory: float
+    report_before: step_reports.FileState | None = None
 
 
 def _run_prepare(
@@ -365,6 +366,18 @@ def _step_result_row(
         "log": log,
         "blocked_by": list(blocked_by) if blocked_by else [],
     }
+
+
+def _name_reported_tests(
+    row: dict[str, Any], step: config.VerifyStep, root: Path, before: step_reports.FileState | None
+) -> dict[str, Any]:
+    """`row` of a red step with the failed tests its declared report names, or with why they are unknown."""
+    if step.report is not None:
+        names, unknown = step_reports.failed_tests(root, step.report, before)
+        row["failed_tests"] = names or None
+        if unknown:
+            row["failed_tests_unknown"] = unknown
+    return row
 
 
 def _make_run_dir(store: state.Store) -> Path:
@@ -500,6 +513,7 @@ def run_steps(
                         continue
                     log_path = run_dir / _safe_log_name(step.name, used_log_names)
                     handle = open(log_path, "wb")  # noqa: SIM115 - closed when child exits or on error
+                    before = step_reports.file_state(root, step.report) if step.report is not None else None
                     try:
                         proc = subprocess.Popen(
                             list(step.command),
@@ -513,7 +527,9 @@ def run_steps(
                         handle.write(f"failed to start {step.command[0]}: {error}\n".encode())
                         handle.close()
                         pending.pop(step.name)
-                        results[step.name] = _step_result_row(step, "failed", 0.0, str(log_path))
+                        results[step.name] = _name_reported_tests(
+                            _step_result_row(step, "failed", 0.0, str(log_path)), step, root, before
+                        )
                         failed_or_blocked.add(step.name)
                         print(f"[FAIL] {step.name} (0.0s)", flush=True)
                         if not keep_going:
@@ -527,6 +543,7 @@ def run_steps(
                         log_path=log_path,
                         started=time.monotonic(),
                         memory=step_mem,
+                        report_before=before,
                     )
                     running_mem += step_mem
                     print(f"Running check: {step.name}", flush=True)
@@ -555,6 +572,7 @@ def run_steps(
                         passed.add(name)
                         print(f"[PASS] {name} ({elapsed:.1f}s)", flush=True)
                     else:
+                        _name_reported_tests(results[name], active.step, root, active.report_before)
                         failed_or_blocked.add(name)
                         print(f"[FAIL] {name} ({elapsed:.1f}s)", flush=True)
                         if not keep_going:
@@ -564,8 +582,9 @@ def run_steps(
                     _kill_process_group(active.proc)
                     active.handle.write(f"\nlanefather verify: timed out after {active.step.timeout:g}s\n".encode())
                     active.handle.close()
-                    results[name] = _step_result_row(
-                        active.step, "failed", elapsed, str(active.log_path), timed_out=True
+                    results[name] = _name_reported_tests(
+                        _step_result_row(active.step, "failed", elapsed, str(active.log_path), timed_out=True),
+                        active.step, root, active.report_before,
                     )
                     del running[name]
                     failed_or_blocked.add(name)

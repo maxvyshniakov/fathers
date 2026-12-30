@@ -64,6 +64,30 @@ class ConfigTests(unittest.TestCase):
                 }
             })
 
+    def test_a_step_declares_its_test_report_as_a_path_in_the_worktree_and_a_format(self) -> None:
+        def parse(*reports: object) -> config.Config:
+            return config.parse({"checks": {"steps": [
+                {"name": f"s{n}", "command": ["true"], "report": report} for n, report in enumerate(reports)
+            ]}})
+
+        cfg = parse({"path": "./out//junit.xml", "format": "junit"}, {"path": "out/v.json", "format": "vitest-json"})
+        self.assertEqual([step.report for step in cfg.check_steps], [
+            config.StepReport("out/junit.xml", "junit"), config.StepReport("out/v.json", "vitest-json"),
+        ])
+        self.assertIsNone(config.parse({"checks": {"steps": [{"name": "a", "command": ["true"]}]}})
+                          .check_steps[0].report)
+        for bad in (
+            "out/junit.xml", None, ["junit"], {}, {"path": "a.xml"}, {"format": "junit"},
+            {"path": 3, "format": "junit"}, {"path": "a.xml", "format": True}, {"path": "a.xml", "format": "tap"},
+            {"path": "a.xml", "format": "junit", "glob": "x"},
+            *({"path": path, "format": "junit"} for path in ("", " ", ".", "/tmp/a.xml", "../a.xml", "a/../../b", "a\0b",
+                                                             "a\\b")),
+        ):
+            with self.subTest(report=bad), self.assertRaises(LaneError):
+                parse(bad)
+        with self.assertRaisesRegex(LaneError, "each step needs its own"):
+            parse({"path": "out/a.xml", "format": "junit"}, {"path": "./Out/A.xml", "format": "junit"})
+
     def test_unknown_keys_refused_and_legacy_sections_tolerated(self) -> None:
         with self.assertRaises(LaneError):
             config.parse({"promote": {"afer": ["echo"]}})

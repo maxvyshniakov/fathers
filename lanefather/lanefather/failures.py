@@ -150,14 +150,27 @@ def clean_names(names: Sequence[Any]) -> list[str]:
     return list(found)[:MAX_TESTS]
 
 
+def relative_names(names: Sequence[str], root: Path) -> list[str]:
+    """`names`, those that start with a path below `root` given relative to it."""
+    tops = {f"{root}{os.sep}", f"{os.path.realpath(root)}{os.sep}"}
+    found = list(names)
+    for top in sorted(tops, key=len, reverse=True):
+        found = [name.removeprefix(top) for name in found]
+    return found
+
+
+def unknown_reason(row: dict[str, Any]) -> str:
+    """Why the failing tests of a red row are unknown (`failed_tests_unknown`), or "" when it does not say so."""
+    found = clean_names([row.get("failed_tests_unknown")])
+    return found[0] if found and not row.get("failed_tests") else ""
+
+
 def failed_tests(output: str, root: Path | None = None) -> list[str]:
     """The failing tests `output` names, in its order; a path below `root` is given relative to it."""
     lines = [line.rstrip() for line in _ANSI.sub("", output).split("\n")]
     names = [name for read in _READERS for name in read(lines)]
     if root is not None:
-        tops = {f"{root}{os.sep}", f"{os.path.realpath(root)}{os.sep}"}
-        for top in sorted(tops, key=len, reverse=True):
-            names = [name.removeprefix(top) for name in names]
+        names = relative_names(names, root)
     return clean_names(names)
 
 
@@ -181,9 +194,10 @@ def read_log(path: Path) -> str:
 
 
 def name_failed_tests(rows: Sequence[dict[str, Any]], root: Path) -> None:
-    """Give each failed row of a report without `failed_tests` the ones its `log` names (relative to `root`)."""
+    """Give each failed row of a report without `failed_tests` the ones its `log` names (relative to `root`), unless
+    it says that they are unknown."""
     for row in rows:
         log = row.get("log")
         if row.get("status") in ("failed", "error", "timed_out") and not row.get("failed_tests") \
-                and isinstance(log, str) and log:
+                and not unknown_reason(row) and isinstance(log, str) and log:
             row["failed_tests"] = failed_tests(read_log(root / log), root)

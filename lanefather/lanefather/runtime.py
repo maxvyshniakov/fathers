@@ -24,6 +24,7 @@ CAPABILITIES = (
     "review.dispositions",
     "ui-review-tree.stamp",
     "verify.history",
+    "checks.steps.report",
 )
 DASHBOARD = 1
 

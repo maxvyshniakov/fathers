@@ -21,6 +21,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- A `[[checks.steps]]` entry can declare the test report it writes, `report = {path = "out/junit.xml", format =
+  "junit"}` (or `"vitest-json"`), and a red run of the step records the tests that file names in `failed_tests` of
+  `verify-history.jsonl` and `report.json`, as `file > test name` (fathers#331). When the file is missing, malformed,
+  left by an earlier run or names no failed test, `failed_tests` is `null` and `failed_tests_unknown` says why; it is
+  never `[]`. Capability `checks.steps.report`; an older Lanefather refuses the key as unknown.
 - Archived per-check verification report summaries under `<state>/reports/` (fathers#329): whenever `lanefather verify`,
   `lanefather promote`, `lanefather perf`, or custom-verifier `lanefather hooks pre-push` finishes a run that produces
   a verification report, a compact per-check timing and status summary (`v: 1`, per-check `id`, `suite`, `status`,
