@@ -450,6 +450,26 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(self._remote_dev(), screen)
         self.assertEqual(self._overrides(), [])
 
+    def test_promote_runs_per_push_steps_on_what_the_remote_lacks_even_when_stamped(self) -> None:
+        """fathers#330: the `--no-verify` push skips the hook, so promote itself scans the commits."""
+        _git(self.repo, "checkout", "dev")
+        scan = ("import os, subprocess, sys; sys.exit(chr(10) + '+TOKEN=' in subprocess.run(['git', 'log', '-p', "
+                "os.environ['LANEFATHER_PUSH_RANGE']], capture_output=True, text=True, check=True).stdout)")
+        base = self._commit({".lanefather.toml": (
+            '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
+            f'[[checks.steps]]\nname = "secrets"\nper_push = true\ncommand = ["python3", "-c", "{scan}"]\n'
+        ), "env.txt": "\n"}, "base")
+        first = self.run_cli("promote", base, "--json")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertTrue(json.loads(first.stdout)["pushed"])
+
+        self._commit({"env.txt": "TOKEN=1\n"}, "add")
+        cancelled = self._commit({"env.txt": "\n"}, "remove")
+        refused = self.run_cli("promote", cancelled)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"per-push steps failed on {base[:10]}..{cancelled[:10]}; nothing moved", refused.stderr)
+        self.assertEqual(self._remote_dev(), base)
+
     def test_ship_measures_ui_changes_against_main_too(self) -> None:
         """dev already has the screen (pushed without the gate), main does not: shipping still publishes it."""
         _git(self.repo, "checkout", "dev")

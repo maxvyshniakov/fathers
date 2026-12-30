@@ -64,6 +64,35 @@ class ConfigTests(unittest.TestCase):
                 }
             })
 
+    def test_per_push_steps_stay_apart_from_the_steps_that_verify_a_tree(self) -> None:
+        def parse(scan: dict[str, object], **checks: object) -> config.Config:
+            lint: dict[str, object] = {"name": "lint", "command": ["ruff"]}
+            return config.parse({"checks": {"steps": [lint, {"name": "scan", "command": ["gitleaks"], **scan}], **checks}})
+
+        cfg = parse({"per_push": True})
+        self.assertEqual([s.name for s in cfg.tree_steps], ["lint"])
+        self.assertEqual([s.name for s in cfg.push_steps], ["scan"])
+        self.assertEqual(parse({}).push_steps, ())
+
+        refused: list[tuple[dict[str, object], dict[str, object], str]] = [
+            ({"per_push": 1}, {}, "per_push must be a boolean"),
+            ({"per_push": "true"}, {}, "per_push must be a boolean"),
+            ({"per_push": True, "inputs": ["src/**"]}, {}, "takes no inputs"),
+            ({"per_push": True, "needs": ["lint"]}, {}, "never run together"),
+            ({"per_push": True}, {"canary": ["scan"]}, "canary cannot name"),
+            ({"per_push": True}, {"smoke": ["scan"]}, "smoke cannot name"),
+        ]
+        for scan, checks, message in refused:
+            with self.subTest(scan=scan, checks=checks), self.assertRaisesRegex(LaneError, message):
+                parse(scan, **checks)
+        with self.assertRaisesRegex(LaneError, "never run together"):
+            config.parse({"checks": {"steps": [
+                {"name": "scan", "command": ["gitleaks"], "per_push": True},
+                {"name": "lint", "command": ["ruff"], "needs": ["scan"]},
+            ]}})
+        with self.assertRaisesRegex(LaneError, "without per_push"):
+            config.parse({"checks": {"steps": [{"name": "scan", "command": ["gitleaks"], "per_push": True}]}})
+
     def test_unknown_keys_refused_and_legacy_sections_tolerated(self) -> None:
         with self.assertRaises(LaneError):
             config.parse({"promote": {"afer": ["echo"]}})

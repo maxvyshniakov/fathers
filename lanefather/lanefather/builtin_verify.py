@@ -34,6 +34,10 @@ _POLL_INTERVAL = 0.02
 _KILL_GRACE_SECONDS = 5.0
 _ADDED_PYTHONPATH_ENV = "_LANEFATHER_ADDED_PYTHONPATH"
 SKIP_REPORT_ARCHIVE_ENV = "_LANEFATHER_SKIP_REPORT_ARCHIVE"
+PUSH_BASE_ENV = "LANEFATHER_PUSH_BASE"
+PUSH_HEAD_ENV = "LANEFATHER_PUSH_HEAD"
+PUSH_RANGE_ENV = "LANEFATHER_PUSH_RANGE"
+_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 def checkout_config(root: Path, fallback: config.Config) -> config.Config:
@@ -57,10 +61,14 @@ def python_module_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 
 
 def step_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return an environment for child steps with any Lanefather-injected internal variables stripped."""
+    """Return an environment for child steps with any Lanefather-injected internal variables stripped.
+
+    The pushed range goes too: a step whose result stamps a tree must not depend on one push (`push_env` adds it back).
+    """
     out = dict(os.environ if env is None else env)
     added = out.pop(_ADDED_PYTHONPATH_ENV, "")
-    out.pop(SKIP_REPORT_ARCHIVE_ENV, None)
+    for name in (SKIP_REPORT_ARCHIVE_ENV, PUSH_BASE_ENV, PUSH_HEAD_ENV, PUSH_RANGE_ENV):
+        out.pop(name, None)
     if added and "PYTHONPATH" in out:
         parts = [p for p in out["PYTHONPATH"].split(os.pathsep) if p and p != added]
         if parts:
@@ -68,6 +76,20 @@ def step_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
         else:
             out.pop("PYTHONPATH", None)
     return out
+
+
+def push_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The pushed range a `per_push` step reads, from the `LANEFATHER_PUSH_BASE` and `LANEFATHER_PUSH_HEAD` in `env`.
+
+    A base of zeros, as Git writes it, means the remote is known to have none of the commits. `LANEFATHER_PUSH_RANGE`
+    is then the head alone, which `git log` reads as its whole history: `..<head>` would silently be no commit at all.
+    """
+    source = os.environ if env is None else env
+    base, head = source.get(PUSH_BASE_ENV, ""), source.get(PUSH_HEAD_ENV, "")
+    if not _OID_RE.fullmatch(base) or not _OID_RE.fullmatch(head) or not head.strip("0"):
+        raise LaneError(f"verify: a per_push step needs the pushed range: set {PUSH_BASE_ENV} (zeros when the remote "
+                        f"has none of it) and {PUSH_HEAD_ENV} to full commit ids")
+    return {PUSH_BASE_ENV: base, PUSH_HEAD_ENV: head, PUSH_RANGE_ENV: f"{base}..{head}" if base.strip("0") else head}
 
 
 def _matches_any(patterns: Sequence[str], path: str) -> bool:
@@ -155,7 +177,7 @@ def build_plan(
     include_working_tree: bool = False,
 ) -> dict[str, Any]:
     """Compute the Lanefather check-contract plan JSON for declarative `[[checks.steps]]`."""
-    steps = project.check_steps
+    steps = project.tree_steps
     if smoke:
         smoke_ids = set(smoke_step_names(project))
         rows = [
@@ -399,12 +421,14 @@ def run_steps(
     prev_int = signal.signal(signal.SIGINT, _on_signal)
     prev_hup = signal.signal(signal.SIGHUP, _on_signal)
     child_env = step_env()
+    range_env = {**child_env, **push_env()} if any(s.per_push for s in selected) else child_env
     running: dict[str, _RunningStep] = {}
 
     try:
         start_snapshot = stamp.snapshot(str(root)) if is_full else None
 
-        if project.check_prepare and selected:
+        # `prepare` readies the tree; a per_push step reads commits, also of a tree that is already verified.
+        if project.check_prepare and any(not s.per_push for s in selected):
             prep_log = run_dir / "prepare.log"
             prep_rc = _run_prepare(
                 root, project.check_prepare, prep_log, received_signal=received_signal, child_env=child_env
@@ -504,7 +528,7 @@ def run_steps(
                         proc = subprocess.Popen(
                             list(step.command),
                             cwd=root,
-                            env=child_env,
+                            env=range_env if step.per_push else child_env,
                             stdout=handle,
                             stderr=subprocess.STDOUT,
                             start_new_session=True,
@@ -768,12 +792,12 @@ def command(args: Any, store: state.Store) -> int:
                 "capabilities": list(CAPABILITIES),
             }
         elif suite_names:
-            known_suites = {s.suite for s in project.check_steps}
+            known_suites = {s.suite for s in project.tree_steps}
             unknown_s = [s for s in suite_names if s not in known_suites]
             if unknown_s:
                 raise LaneError(f"verify: unknown suite(s): {', '.join(unknown_s)}")
             chosen_suites = set(suite_names)
-            chosen_set = {s.name for s in project.check_steps if s.suite in chosen_suites}
+            chosen_set = {s.name for s in project.tree_steps if s.suite in chosen_suites}
             rows = [
                 {
                     "id": s.name,
@@ -806,7 +830,7 @@ def command(args: Any, store: state.Store) -> int:
                     "producer": False,
                     "depends_on": list(s.needs),
                 }
-                for s in project.check_steps
+                for s in project.tree_steps
             ]
             suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
             plan_doc = {
@@ -835,12 +859,12 @@ def command(args: Any, store: state.Store) -> int:
         selected = [s for s in project.check_steps if s.name in chosen_set]
     elif suite_names:
         mode = "suites"
-        known_suites = {s.suite for s in project.check_steps}
+        known_suites = {s.suite for s in project.tree_steps}
         unknown_s = [s for s in suite_names if s not in known_suites]
         if unknown_s:
             raise LaneError(f"verify: unknown suite(s): {', '.join(unknown_s)}")
         chosen_suites = set(suite_names)
-        selected = [s for s in project.check_steps if s.suite in chosen_suites]
+        selected = [s for s in project.tree_steps if s.suite in chosen_suites]
     elif has_smoke:
         mode = "smoke"
         smoke_ids = set(smoke_step_names(project))
@@ -853,8 +877,10 @@ def command(args: Any, store: state.Store) -> int:
     else:
         mode = "full"
         is_full = True
-        selected = list(project.check_steps)
+        selected = list(project.tree_steps)
 
+    if any(s.per_push for s in selected):
+        push_env()  # refuse a missing range before waiting for a slot
     active_store = state.Store(project) if project is not store.project else store
     archive_label = "verify" if mode == "full" else f"verify-{mode}"
 
@@ -925,11 +951,17 @@ def command(args: Any, store: state.Store) -> int:
     from . import verify as _verify
     checks_rows = report.get("checks")
     if isinstance(checks_rows, list) and checks_rows:
+        rows = cast(list[dict[str, Any]], checks_rows)
+        push_names = {s.name for s in selected if s.per_push}
         recorded = _verify.record_verify_history(
             active_store,
             start_tree if is_clean else _verify.DIRTY_TREE,
-            cast(list[dict[str, Any]], checks_rows),
+            [row for row in rows if row["id"] not in push_names],
             clean=is_clean,
+        )
+        # A per_push result belongs to its commits: squashing a secret away leaves the tree as it was, and is no flake.
+        _verify.record_verify_history(
+            active_store, _verify.DIRTY_TREE, [row for row in rows if row["id"] in push_names], clean=False,
         )
         for entry in recorded:
             if entry["flake"]:

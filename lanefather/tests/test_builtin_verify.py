@@ -69,6 +69,59 @@ class BuiltinVerifyRepoCase(unittest.TestCase):
         return _git(self.repo, self.env, "rev-parse", "HEAD")
 
 
+class PerPushVerifyTests(BuiltinVerifyRepoCase):
+    """fathers#330: `per_push` steps run only when named, with a range, and say nothing about the tree."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.flag = self.tmp / "red"
+        self.head = self.write_files({".lanefather.toml": f"""\
+            [[checks.steps]]
+            name = "lint"
+            command = ["python3", "-c", "pass"]
+            inputs = ["src/**"]
+
+            [[checks.steps]]
+            name = "secrets"
+            command = ["python3", "-c", "import pathlib, sys; sys.exit(pathlib.Path({str(self.flag)!r}).exists())"]
+            per_push = true
+            """})
+
+    def verify(self, *args: str, **env: str) -> tuple[int, str, str]:
+        return run_in_process_streams(["verify", *args], self.repo, {**self.env, **env})
+
+    def test_no_plan_selects_them_and_a_named_one_needs_a_range(self) -> None:
+        cfg = config.load(self.repo / ".lanefather.toml")
+        self.write_files({"other/new.txt": "x\n"}, "a path no step owns")
+        plan = builtin_verify.build_plan(self.repo, cfg, base=self.head)
+        self.assertEqual(plan["unowned"], ["other/new.txt"], "a per_push step owns no path")
+        self.assertEqual([row["id"] for row in plan["checks"]], ["lint"])
+        self.assertEqual(self.verify("--plan")[1].strip(), "lint")
+
+        zero = "0" * 40
+        for base, head in (("", ""), ("", self.head), (zero, zero), ("dev", self.head)):
+            with self.subTest(base=base, head=head):
+                rc, _, err = self.verify("--checks", "secrets", LANEFATHER_PUSH_BASE=base, LANEFATHER_PUSH_HEAD=head)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("needs the pushed range", err)
+
+    def test_range_is_the_head_alone_when_the_remote_has_nothing(self) -> None:
+        env = {"LANEFATHER_PUSH_BASE": "0" * 40, "LANEFATHER_PUSH_HEAD": self.head}
+        self.assertEqual(builtin_verify.push_env(env)["LANEFATHER_PUSH_RANGE"], self.head)
+        env["LANEFATHER_PUSH_BASE"] = "a" * 40
+        self.assertEqual(builtin_verify.push_env(env)["LANEFATHER_PUSH_RANGE"], f"{'a' * 40}..{self.head}")
+
+    def test_red_then_green_on_one_tree_is_no_flake(self) -> None:
+        """Squashing a cancelled secret away leaves the tree as it was, and the second push is green for a reason."""
+        env = {"LANEFATHER_PUSH_BASE": "0" * 40, "LANEFATHER_PUSH_HEAD": self.head}
+        self.flag.touch()
+        self.assertEqual(self.verify("--checks", "secrets", **env)[0], 1)
+        self.flag.unlink()
+        rc, out, _ = self.verify("--checks", "secrets", **env)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("flake", out)
+
+
 class PlanAndSelectionTests(BuiltinVerifyRepoCase):
     def test_changed_plan_inert_runner_unowned_and_needs_closure(self) -> None:
         base = self.write_files(

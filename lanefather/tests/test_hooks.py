@@ -337,6 +337,105 @@ class HooksTests(HooksTestCase):
 ZERO = "0" * 40
 
 
+class PerPushStepTests(HooksTestCase):
+    """fathers#330: a `per_push` step sees every commit a push adds, whatever the pushed tree or its stamp says."""
+
+    # Fails on a commit of the range that adds the word, as a secret scanner does; notes each range it was given.
+    SCAN = """\
+        import os, pathlib, subprocess, sys
+        with open(os.environ["SCAN_LOG"], "a") as log:
+            print(os.environ["LANEFATHER_PUSH_BASE"], os.environ["LANEFATHER_PUSH_HEAD"], file=log)
+        patch = subprocess.run(["git", "log", "-p", "--format=%H", os.environ["LANEFATHER_PUSH_RANGE"]],
+                               capture_output=True, text=True, check=True).stdout
+        sys.exit("\\n+TOKEN=" in patch)
+        """
+    CONFIG = """\
+        [checks]
+        prepare = ["python3", "-c", "import os, pathlib; pathlib.Path(os.environ['PREPARED']).touch()"]
+
+        [[checks.steps]]
+        name = "tree"
+        command = ["python3", "-c", "import os, sys; sys.exit('LANEFATHER_PUSH_HEAD' in os.environ)"]
+
+        [[checks.steps]]
+        name = "secrets"
+        command = ["python3", "scan.py"]
+        per_push = true
+        """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.scan_log = self.tmp / "scans.txt"
+        self.prepared = self.tmp / "prepared"
+        self.env.update(SCAN_LOG=str(self.scan_log), PREPARED=str(self.prepared))
+        self.base = self.write_files({".lanefather.toml": self.CONFIG, "scan.py": self.SCAN}, "base")
+
+    def track(self, sha: str, ref: str = "origin/dev") -> None:
+        _git(self.repo, self.env, "update-ref", f"refs/remotes/{ref}", sha)
+
+    def cancelled(self) -> str:
+        """A secret added and taken out again: the last tree is that of the commit before."""
+        self.write_files({"env.txt": "TOKEN=1\n"}, "add")
+        (self.repo / "env.txt").unlink()
+        return self.write_files({}, "remove")
+
+    def stamp(self, sha: str) -> None:
+        common = _git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        stamp.add(common, _git(self.repo, self.env, "rev-parse", f"{sha}^{{tree}}"), sha)
+
+    def push(self, *refs: tuple[str, str, str], remote: str = "origin") -> tuple[int, list[list[str]], str]:
+        """The exit code, the ranges scanned by this push, and stderr."""
+        self.scan_log.write_text("", encoding="utf-8")
+        err = io.StringIO()
+        text = "".join(f"refs/heads/{name} {sha} refs/heads/{name} {old}\n" for name, sha, old in refs)
+        cfg = config.load(self.repo / ".lanefather.toml")
+        with (
+            mock.patch.object(slots, "command", return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = hooks.run_pre_push(text, [remote, "file:///remote"], cfg, cwd=self.repo, env=self.env)
+        return rc, [line.split() for line in self.scan_log.read_text(encoding="utf-8").splitlines()], err.getvalue()
+
+    def test_cancelled_secret_is_refused_though_its_tree_is_stamped(self) -> None:
+        self.stamp(self.base)
+        head = self.cancelled()
+        rc, scans, err = self.push(("dev", head, self.base))
+        self.assertEqual((rc, scans), (1, [[self.base, head]]))
+        self.assertIn(f"per-push steps failed on {self.base[:10]}..{head[:10]}; nothing was pushed", err)
+        self.assertFalse(self.prepared.exists(), "a scan of commits needs no prepared tree")
+
+        # Commits the remote already has are not scanned again.
+        after = self.write_files({"notes.txt": "x\n"}, "clean")
+        self.stamp(after)
+        self.assertEqual(self.push(("dev", after, head))[:2], (0, [[head, after]]))
+
+    def test_new_branch_is_scanned_from_its_fork_point_and_wholly_without_one(self) -> None:
+        self.track(self.base)
+        head = self.cancelled()
+        self.assertEqual(self.push(("feat/x", head, ZERO))[:2], (1, [[self.base, head]]))
+        # A remote commit this clone lacks (somebody else's push) falls back to the fork point too.
+        self.assertEqual(self.push(("feat/x", head, "1" * 40))[:2], (1, [[self.base, head]]))
+        # What origin has, another remote may lack: a private history must not count as published there.
+        self.track(head)
+        self.assertEqual(self.push(("feat/x", head, ZERO), remote="public")[:2], (1, [[ZERO, head]]))
+
+    def test_each_pushed_ref_gets_its_own_range_and_equal_ones_run_once(self) -> None:
+        middle = self.cancelled()
+        head = self.write_files({"notes.txt": "x\n"}, "clean")
+        self.stamp(head)
+        rc, scans, _ = self.push(("dev", head, middle), ("copy", head, middle), ("main", head, self.base))
+        self.assertEqual((rc, scans), (1, [[middle, head], [self.base, head]]))
+        self.assertEqual(self.push(("dev", ZERO, head))[:2], (0, []), "a deletion pushes no commit")
+
+    def test_unstamped_push_scans_then_verifies_and_stamps_without_the_range(self) -> None:
+        head = self.write_files({"notes.txt": "x\n"}, "clean")
+        self.assertEqual(self.push(("dev", head, self.base))[:2], (0, [[self.base, head]]))
+        self.assertTrue(self.prepared.exists())
+        common = _git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        self.assertTrue(stamp.check_tree(str(self.repo), common, head).verified)
+
+
 class UiReviewPrePushTests(HooksTestCase):
     """`[gate] ui_review_paths`: a push that changes a UI path needs a `ui-review` stamp for the pushed tree."""
 

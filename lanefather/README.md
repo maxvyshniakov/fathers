@@ -50,6 +50,12 @@ name = "test"
 command = ["pytest"]
 needs = ["lint"]
 
+# Runs on every push, on each commit it adds: docs/reference.md, "Per-push steps".
+[[checks.steps]]
+name = "secrets"
+command = ["sh", "-c", "gitleaks git --redact --log-opts=\"$LANEFATHER_PUSH_RANGE\""]
+per_push = true
+
 [gate]
 md_source = ["release-notes/**"]
 

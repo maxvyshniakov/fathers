@@ -21,6 +21,13 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `per_push = true` on a `[[checks.steps]]` entry (fathers#330) runs it once for each commit range a push adds, so a
+  secret scanner sees a secret that one commit of the push adds and a later one removes. `lanefather hooks pre-push`
+  and `lanefather promote` run it also when the tree is already stamped, with `LANEFATHER_PUSH_BASE`,
+  `LANEFATHER_PUSH_HEAD` and `LANEFATHER_PUSH_RANGE` (for `git log` or `gitleaks git --log-opts`). A new branch is
+  measured from its fork point off the promoted branches of that remote, and wholly without one. Plain, `--changed`,
+  `--smoke` and `--suites` runs leave such a step out; repositories without one behave as before. Capability
+  `checks.per-push`.
 - Archived per-check verification report summaries under `<state>/reports/` (fathers#329): whenever `lanefather verify`,
   `lanefather promote`, `lanefather perf`, or custom-verifier `lanefather hooks pre-push` finishes a run that produces
   a verification report, a compact per-check timing and status summary (`v: 1`, per-check `id`, `suite`, `status`,

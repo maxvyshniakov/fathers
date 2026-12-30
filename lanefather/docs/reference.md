@@ -444,6 +444,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[review]` `start` | `"manual"` or `"auto"`: whether `land` and `promote` start background reviews or print the `review` command instead (`LANEFATHER_REVIEW_START` overrides; unset falls back to machine setting `review.start`, default `"manual"`) |
 | `[review]` `panel`, `panel_required` | the review panel (fathers#151): two or more model aliases of the models file that review every lane at once; `panel_required = true` holds the gate while a member gave no answer ([Reviewer configuration](#reviewer-configuration)) |
 | `[review.classes]` `none`, `evidence`, `full`, `double`, `max_lines`, `max_files`, `audit_every` | risk-based review classes decided at `start --review` (stored as `review_class` on the lane record) and checked at `land` (fathers#252): path globs per class (`double` and `steering` checked first, then `evidence`/`none`, then `full`), diff size bounds (`max_lines`, `max_files`; binary files escalate `none`/`evidence` when `max_lines` is set), and 1-in-N (`audit_every`, default `5`, `0` disables) non-blocking post-hoc audit sampling of `none`/`evidence` lanes at `promote` (emitting `review.audit_alert` on P0/P1 findings) |
+| `[[checks.steps]]` `per_push` | `true` runs the step on the commits of each push instead of on a tree ([below](#per-push-steps)) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
 | `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"required"` by default, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`, or `"optional"` to opt out; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
@@ -606,6 +607,38 @@ ui_review_paths = ["apps/web/**", "packages/ui"]
   gate and the review stamp and before anything is pushed (also with `--no-push`): the commit is compared with
   `<remote>/dev`, and with `<remote>/main` too on `--ship`. `--skip-ui-review <reason>` promotes anyway and records
   the reason as an `override` event when there was something to override; `--skip-review` does not cover the screens.
+
+### Per-push steps
+
+A tree check cannot see a secret that one commit adds and a later commit of the same push removes. A step with
+`per_push = true` reads the pushed commits instead (capability `checks.per-push`, fathers#330):
+
+```toml
+[[checks.steps]]
+name = "secrets"
+command = ["sh", "-c", "gitleaks git --redact --log-opts=\"$LANEFATHER_PUSH_RANGE\""]
+per_push = true
+```
+
+| Variable | Value |
+| --- | --- |
+| `LANEFATHER_PUSH_HEAD` | the pushed commit; the step runs in a clean worktree of it |
+| `LANEFATHER_PUSH_BASE` | what the remote has: the remote ref's commit. For a new ref, or a remote commit this clone lacks, the nearest fork point off the promoted branches known for that remote (`refs/remotes/<remote>/<branch>`). All zeros without one |
+| `LANEFATHER_PUSH_RANGE` | `<base>..<head>`, or `<head>` alone (its whole history) when the base is zeros. Use this one: `..<head>` built from an empty base would be no commit at all |
+
+- **When**: `lanefather hooks pre-push` and `lanefather promote` run it on every push, before the tree is verified, also
+  when that tree is already stamped. A push of several refs runs it once for each distinct range. Unlike the UI review
+  gate, a remote never borrows `origin`'s branches as its base: what is on a private `origin` may be new to a public
+  remote. Tags and deletions are not looked at, as for verification. A red step refuses the push.
+- **Not part of the tree's verification**: `lanefather verify`, `--changed`, `--smoke`, `--suites` and their plans leave
+  it out, the verified-tree stamp does not cover it, and its verify-history rows have `tree: "dirty"` (a secret squashed
+  away leaves the same tree, which is no flake). `[checks] prepare` does not run for it.
+- **By hand or in CI**: `lanefather verify --checks secrets` with `LANEFATHER_PUSH_BASE` and `LANEFATHER_PUSH_HEAD` set
+  to full commit ids; without them it is refused.
+- **Refused in the config**: `inputs` on such a step (a path changed and changed back is in no diff), naming it in
+  `canary` or `smoke`, `needs` between it and a step that verifies the tree, and a `[[checks.steps]]` list with no
+  other kind of step. A custom `[checks] verify` gets no range.
+- **Whose rules**: the pushed commit's own `.lanefather.toml`, as for the [UI review stamp](#ui-review-stamp).
 
 ### Review findings and dispositions
 

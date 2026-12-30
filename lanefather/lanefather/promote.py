@@ -1,8 +1,8 @@
 """Promote and sync.
 
-`promote <sha>` runs the batch gate (if `<sha>`'s tree is not stamped), checks the review stamp when
-`[review] required = true` and that every recorded review finding has a disposition (unless `--skip-review <reason>` is
-given), and the UI review stamp when the commit changes
+`promote <sha>` runs the commit's `per_push` steps on the commits the remote lacks, runs the batch gate (if
+`<sha>`'s tree is not stamped), checks the review stamp when `[review] required = true` and that every recorded review
+finding has a disposition (unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes
 `[gate] ui_review_paths` (unless `--skip-ui-review <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
 promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps.
@@ -426,6 +426,32 @@ def _check_ui_review_stamp(run: PromoteRun) -> None:
     print(f"lane: UI review stamp skipped ({run.skip_ui_review})")
 
 
+def _check_push_steps(run: PromoteRun) -> None:
+    """Run the commit's `per_push` steps on what each remote branch lacks, stamped tree or not.
+
+    The rule of `lanefather hooks pre-push` (`hooks.push_ranges`), which the `--no-verify` push does not run.
+    """
+    top = Path(git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd)
+    ranges = [(run.sha, tracking(run.cwd, run.remote, branch)[1] or "") for branch in run.branches]
+    env = hooks.clean_git_env()
+    try:
+        pending = hooks.push_ranges(top, run.store.project, ranges, run.remote, env)
+    except LaneError as error:
+        if not run.store.project.push_steps:
+            return  # this project has none to miss; the review gates below hold an unreadable config, with their skips
+        raise LaneError(f"promote refused: {error}; nothing moved") from None
+    try:
+        for pushed in pending:
+            print(f"lane: per-push steps on {pushed.text()}", flush=True)
+            rc = hooks.run_push_steps(top, run.common, pushed, env)
+            if rc >= 128:
+                raise SystemExit(rc)
+            if rc != 0:
+                raise LaneError(f"the per-push steps failed on {pushed.text()}")
+    except LaneError as error:
+        raise LaneError(f"promote refused: {error}; nothing moved") from None
+
+
 def _check_ship_refusal(run: PromoteRun) -> None:
     cfg = run.store.project
     if not run.ship or not cfg.ship_refuses:
@@ -518,6 +544,9 @@ def promote_sha(run: PromoteRun) -> int:
         print(f"lane: warning: {warning}", file=sys.stderr)
 
     _check_ship_refusal(run)
+
+    # Per-push steps before the batch gate: a stamp says nothing about them, and they are the cheaper refusal.
+    _check_push_steps(run)
 
     # Batch gate: verify & stamp tree if not already verified.
     if verified(run.cwd, run.common, run.sha, cfg):
