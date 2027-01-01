@@ -16,7 +16,7 @@ from .gitops import main_checkout
 VERSION = 1
 REFRESH = 600
 FORGET = 7 * 86400
-READ_ONLY = ("capabilities", "status", "settings", "changelog", "help", "version")
+READ_ONLY = ("capabilities", "status", "settings", "changelog", "help", "version", "tickets")
 
 
 def path() -> Path:

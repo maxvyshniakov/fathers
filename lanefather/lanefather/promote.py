@@ -1,9 +1,10 @@
 """Promote and sync.
 
-`promote <sha>` runs the commit's `per_push` steps on the commits the remote lacks, runs the batch gate (if
-`<sha>`'s tree is not stamped), checks the review stamp when `[review] required = true` and that every recorded review
-finding has a disposition (unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes
-`[gate] ui_review_paths` (unless `--skip-ui-review <reason>` is given), runs the perf suite on `--ship`,
+`promote <sha>` checks that the pushed commits name an outcome for each ticket (`[tickets] outcomes`), runs the
+commit's `per_push` steps on the commits the remote lacks, runs the batch gate (if `<sha>`'s tree is not stamped),
+checks the review stamp when `[review] required = true` and that every recorded review finding has a disposition
+(unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes `[gate] ui_review_paths`
+(unless `--skip-ui-review <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
 promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps.
 
@@ -473,6 +474,53 @@ def _check_push_steps(run: PromoteRun) -> None:
         raise LaneError(f"promote refused: {error}; nothing moved") from None
 
 
+def _ticket_config(run: PromoteRun) -> config.Config:
+    """The promoted commit's config; the checkout's when it is unreadable, which the review gates hold."""
+    try:
+        return _commit_config(run)
+    except LaneError:
+        return run.store.project
+
+
+def _ticket_outcomes(run: PromoteRun, branch: str) -> hooks.TicketOutcomes:
+    top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
+    upstream = tracking(run.cwd, run.remote, branch)[1] or ""
+    return hooks.ticket_outcomes(Path(top), run.common, _ticket_config(run), run.sha, f"refs/heads/{branch}",
+                                 upstream, run.remote, hooks.clean_git_env())
+
+
+def _check_tickets(run: PromoteRun) -> None:
+    """Refuse a push whose commits mention a ticket without an outcome, or close an umbrella ticket.
+
+    The rule of `lanefather hooks pre-push` (`hooks.ticket_outcomes`), which the `--no-verify` push does not run.
+    """
+    rule = _ticket_config(run).tickets
+    deprecation = rule.deprecation()
+    if deprecation:
+        print(f"lane: warning: {deprecation}", file=sys.stderr)
+    if rule.outcomes == "off" or (run.no_push and not has_remote(run.cwd, run.remote)):
+        return
+    for branch in run.branches:
+        checked = _ticket_outcomes(run, branch)
+        if checked.problem is None:
+            continue
+        if checked.mode == "required":
+            raise LaneError(f"promote refused: {checked.problem}")
+        print(f"lane: warning: {checked.problem}", file=sys.stderr)
+
+
+def _ticket_summary(run: PromoteRun) -> str | None:
+    """The line to print once the push is through; read before it, since the push moves the tracking refs."""
+    if run.no_push:
+        return None
+    default = github.default_branch(run.cwd, run.remote)
+    reached = default in run.branches
+    branch = default if default and reached else run.branches[0]
+    with contextlib.suppress(LaneError):  # a summary never holds a push
+        return github.outcome_summary(_ticket_outcomes(run, branch).found, default, reached=reached)
+    return None
+
+
 def _check_ship_refusal(run: PromoteRun) -> None:
     cfg = run.store.project
     if not run.ship or not cfg.ship_refuses:
@@ -566,6 +614,9 @@ def promote_sha(run: PromoteRun) -> int:
 
     _check_ship_refusal(run)
 
+    # Ticket outcomes first: they read only commit messages, and the remedy changes no tree.
+    _check_tickets(run)
+
     # Per-push steps before the batch gate: a stamp says nothing about them, and they are the cheaper refusal.
     _check_push_steps(run)
 
@@ -590,7 +641,10 @@ def promote_sha(run: PromoteRun) -> int:
     prev_main = main_base(run.cwd, run.remote, project=cfg) if run.ship else None
 
     # Atomic push + local branch fast-forward under landing lock.
+    summary = _ticket_summary(run)
     _publish_refs(run)
+    if run.pushed and summary:
+        print(f"lane: {summary}")
 
     # Post-promote hooks & release comments.
     if run.pushed:

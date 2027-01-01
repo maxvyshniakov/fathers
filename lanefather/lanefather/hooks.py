@@ -7,7 +7,8 @@ Generates and maintains:
 `lanefather hooks pre-push` executes each pushed branch commit's verification in a clean detached worktree, with a
 zero-lease fast path for already-stamped trees. It first refuses a push that changes one of the pushed commit's
 `[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp. The `per_push` steps run on every push, stamped
-tree or not, with the pushed commit range (fathers#330).
+tree or not, with the pushed commit range (fathers#330). With `[tickets] outcomes`, it also reads the pushed commits'
+messages first: each ticket they mention needs an outcome.
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ from typing import IO, Any
 from fathers_common.atomic import atomic_write
 from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
 
-from . import builtin_verify, config, failures, gitops, slots, stamp, state, verify
+from . import builtin_verify, config, failures, github, gitops, slots, stamp, state, verify
 from .errors import LaneError, LaneUsageError
 
 VERSION = 1
@@ -469,6 +470,73 @@ def _check_ui_review(
 
 
 @dataclass(frozen=True)
+class TicketOutcomes:
+    """What the commits one push adds to a branch say about their tickets, and what is wrong with that."""
+
+    found: github.Outcomes
+    mode: str
+    problem: str | None
+
+
+def ticket_outcomes(
+    root: Path,
+    common: str,
+    project: config.Config,
+    sha: str,
+    remote_ref: str,
+    remote_sha: str,
+    remote: str,
+    env: Mapping[str, str],
+) -> TicketOutcomes:
+    """The ticket outcomes of pushing `sha` to `remote_ref`, by the `[tickets]` rules of `project`; no network.
+
+    The one rule of the pre-push hook and `promote`. The range starts where `_push_base` says; without a base it is
+    the whole history.
+    """
+    base = _push_base(root, project, sha, remote_sha, (remote, "origin"), env)
+    branch = remote_ref.removeprefix("refs/heads/")
+    if not base:
+        span = f"the whole history of {sha[:7]}"
+    elif base == remote_sha and branch:
+        span = f"{remote}/{branch}..{sha[:7]}"
+    else:
+        span = f"{base[:7]}..{sha[:7]}"
+    own = github.repository(common, project.tickets, env)
+    found = github.outcomes(github.commit_messages(str(root), base, sha, env), own)
+    default = github.default_branch(str(root), remote, env) or github.default_branch(str(root), "origin", env)
+    problem = github.outcome_problem(found, project.tickets, own, span, default or "the default branch")
+    return TicketOutcomes(found, project.tickets.outcomes, problem)
+
+
+def _check_ticket_outcomes(
+    root: Path,
+    common: str,
+    checkout: config.Config,
+    stdin_text: str,
+    remote_args: Sequence[str],
+    env: Mapping[str, str],
+) -> int:
+    """Refuse (1) a push that mentions a ticket without an outcome when the pushed `[tickets] outcomes` requires one."""
+    remote = remote_args[0] if remote_args else "origin"
+    refused = False
+    try:
+        for sha, remote_ref, remote_sha in dict.fromkeys(_pushed_lines(stdin_text)):
+            project = commit_config(root, sha, checkout, env)
+            if project.tickets.outcomes == "off":
+                continue
+            checked = ticket_outcomes(root, common, project, sha, remote_ref, remote_sha, remote, env)
+            if checked.problem is None:
+                continue
+            refuses = checked.mode == "required"
+            refused = refused or refuses
+            print(f"pre-push {'refused' if refuses else 'warning'}: {checked.problem}", file=sys.stderr)
+    except LaneError as error:
+        print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
+        return 1
+    return 1 if refused else 0
+
+
+@dataclass(frozen=True)
 class PushRange:
     """The commits one push adds to a remote ref, for a commit whose config has `per_push` steps."""
 
@@ -857,6 +925,9 @@ def run_pre_push(
     ui_rc = _check_ui_review(root, common, local_project, stdin_text, remote_args, cleaned)
     if ui_rc != 0:
         return ui_rc
+    tickets_rc = _check_ticket_outcomes(root, common, local_project, stdin_text, remote_args, cleaned)
+    if tickets_rc != 0:
+        return tickets_rc
 
     remote = remote_args[0] if remote_args else "origin"
     try:
@@ -927,6 +998,9 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
 
     if action == "sync":
         result = sync_hooks(root, local_project, check=check, force=force)
+        deprecation = local_project.tickets.deprecation()
+        if check and deprecation:
+            print(f"hooks: warning: {deprecation}", file=sys.stderr)
         if as_json:
             print(json.dumps(result))
         elif check:

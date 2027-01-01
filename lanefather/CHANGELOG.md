@@ -21,6 +21,16 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- `[tickets] outcomes = "off" | "warn" | "required"`: `lanefather promote` and `lanefather hooks pre-push` check, before
+  the batch gate and without the network, that the commits a push adds say `Fixes #N` or `Refs #N` for each ticket they
+  mention, and that none closes an `umbrella` ticket. The refusal prints the `git commit --allow-empty` that settles it;
+  the tree stays the same, so its stamps still hold. Off by default. Capability `tickets.outcomes`; an older Lanefather
+  refuses the key as unknown.
+- `lanefather promote` prints one line after the push with the tickets it closes, now or when the default branch
+  receives it, and those that stay open.
+- `lanefather tickets [--check] [--json]` reports where commits and open GitHub issues disagree (`fixed_but_open`,
+  `refs_without_note`, `missing_checklist`, `checklist_complete_but_open`, `waiting_for_release`), each with a `gh`
+  command. It changes nothing.
 - `per_push = true` on a `[[checks.steps]]` entry (fathers#330) runs it once for each commit range a push adds, so a
   secret scanner sees a secret that one commit of the push adds and a later one removes. `lanefather hooks pre-push`
   and `lanefather promote` run it also when the tree is already stamped, with `LANEFATHER_PUSH_BASE`,
@@ -712,6 +722,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   `--force-reason` overrides and is logged. An unmarked P3 finding still keeps its lane open until it is marked.
 - Lanefather lives in the fathers repository with Slotfather, Junkfather and Godfather: `python3 install.py
   lanefather` from its root installs it, and its documentation links point there.
+
+### Deprecated
+
+- `[tickets]` `integrated_label`, `land_comment` and `fixes_trailer` have done nothing since `land` was removed.
+  `promote` and `hooks sync --check` print one warning that names them; a later version refuses them.
 
 ### Fixed
 

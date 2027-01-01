@@ -31,6 +31,7 @@ lanefather smoke <id> [--rerun [--slots N] | --accept REASON] [--json]   post-me
 lanefather keep <id> [--off]              auto-done and done --finished leave the lane
 lanefather gc [--dry-run] [--json]         merged idle worktrees, unused branches, gone lanes, orphan scratch and old logs
 lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--skip-review REASON] [--skip-ui-review REASON] [--json]
+lanefather tickets [--check] [--json]     where commits and open GitHub issues disagree (read-only)
 lanefather sync [--drop-local]
 lanefather perf <sha>
 lanefather shipped <version> --since REF [--head REF]    comment a published version on the issues it fixes
@@ -459,7 +460,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[admission]` `cap` | this repository's lane cap (fathers#149), a positive whole number. First set wins: `LANEFATHER_CAP`, then `[admission] cap`, then the cap derived from the machine; an invalid `LANEFATHER_CAP` warns and falls back to the next. An exported `LANEFATHER_CAP` overrides every project's cap. The cap counts the planned and active lanes of this repository only; `LANEFATHER_GLOBAL_CAP`, when set, is a ceiling over every project's lanes in the state directory together. A fix lane (`review --fix-lane`) registers outside both (fathers#45); after that it counts like any other lane. |
 | `[done]` `auto` | `true` by default: a lane that becomes finished runs `done` by itself, and start below the disk minimum runs it on finished lanes ([Finishing lanes](#finishing-lanes)) |
 | `[done]` `stop_inside` | `done`, `drop` and `gc` have Spawnfather stop the processes left working in what they remove (no terminal's or agent session's); unset, it follows `[hooks] process_scan` |
-| `[tickets]` | the ticket lifecycle below; every rule is off without it |
+| `[tickets]` | the outcome each pushed ticket needs, and release comments ([below](#ticket-outcomes)) |
 | `[hooks]` `process_scan` | deprecated (fathers#171): no longer loaded; when set and `[done] stop_inside` is not, it turns `stop_inside` on with a warning |
 | `[hooks.project]` | named project policy scripts run by `project-hook NAME -- ARGS` in the installed interpreter |
 
@@ -795,49 +796,67 @@ This feature advertises `promote.step-leases`; older engines reject the unknown
 configuration key. Machine budgets and command costs belong in the project
 adapter. Lane lifetime admission is separate from these execution leases.
 
-### The ticket lifecycle
-
-Opt-in rules for a lane registered with `--ticket N`, so the issue shows its land before it reaches `main`:
+### Ticket outcomes
 
 ```toml
 [tickets]
-integrated_label = true   # after a green post-merge smoke: label the issue `integrated`, created when missing
-land_comment = true       # ...and comment the merge, its branch, whether origin has it, the checks and the preview
-fixes_trailer = true      # the landing merge's message ends with `Fixes #N` per completed ticket, `Refs #N` per
-                          # partial one: GitHub closes each completed ticket when it reaches main
+outcomes = "required"     # "off" (default), "warn" or "required": each ticket a push mentions needs an outcome
+umbrella = [347, "owner/repo#97"]  # optional; umbrella tickets: no commit closes them, no release comments on them
 release_comment = true    # promote --ship and `shipped`: comment main's SHA or the version on each fixed issue
-                          # and remove its `integrated` label
-preview = "https://preview.example.com/{short}"   # optional; {sha} {short} {branch} {ticket} {lane}; {ticket}
-                                                  # is the primary ticket
 repo = "owner/name"       # optional; default: origin's GitHub repository
-umbrella = [347, "owner/repo#97"]  # optional; umbrella/epic tickets that never close, never get `integrated`,
-                                   # and never get release comments (fathers#64)
 ```
 
-The rules cover every ticket of the lane's [accepted scope](#accepted-scope). The merge ends with one line per
-ticket, in scope order: `Fixes #N` for a ticket it completes, `Refs #N` for a partial or umbrella ticket (`Fixes
-owner/repo#N` and `Refs owner/repo#N` for [another repository's](#accepted-scope)); a ticket that a given
-`land -m` message already names on a `Fixes` or `Refs` line of its own keeps that line. The default title names
-every ticket: `Merge lane/<id> (#A, #B)`. After a green smoke, land labels each completed ticket `integrated` and
-comments on every ticket (`ticket.marked`, one event per ticket); a partial or umbrella ticket's comment says the
-issue stays open and is not labelled. `lanefather land <id> --partial [--remaining TEXT]` marks every ticket of the
-lane partial for that land (emitting `Refs #N`, skipping `integrated`, recording `partial: true` and optional
-`remaining` on `landed`, and noting `remaining: <TEXT>` in the land comment); follow-up `--fix-of` lanes inherit
-partial scope from a partially landed parent. Before the merge, land warns about a lane commit, or a given message,
-that says `Fixes #N` for a partial or umbrella ticket, since GitHub closes the ticket anyway when that commit reaches
-`main` (`ticket.trailer_conflict`); a commit that already says `Refs #N` does not warn, and the land goes on.
+`lanefather promote` and `lanefather hooks pre-push` read the messages of the commits a push adds to a branch
+(`<remote>/<branch>..<sha>`; a new branch is measured from its fork point off the promoted branches, and wholly
+without one), before the batch gate and without the network. `--ship` checks the range of each branch it moves. The
+pushed commit's own `.lanefather.toml` decides. Capability `tickets.outcomes`.
 
-`integrated` means done and landed in the integration branch, not yet on `main` or released. A merge origin does not
-have yet (a remote-tracking branch, as last fetched, that contains it) is said to be local only and is not linked. A
-red smoke leaves the issue unmarked for the fix's land. The issues a release closes are those a `Fixes #N` line in
-the shipped range names: origin's `main` before the push to the SHA for `promote --ship`, `--since` to `--head` for
-`lanefather shipped <version>`, which a project's release process runs after it publishes, skipping any umbrella
-ticket and any ticket whose `Fixes` commits in that range all lie inside partial lanes (a completing lane or
-external commit with `Fixes #N` in the same range overrides the partial skip). Each closed issue loses its
-`integrated` label, which no longer holds once it is released. `gh` runs without a
-prompt with `--repo`; a failure warns and goes to the ledger and never fails the land, promote or release. `start`
-and `next --start` warn about a lane registered with `--ticket none` while any rule is on, and `done` does not count
-land's comment as the lane's evidence. The capability is `tickets.lifecycle`.
+| In a commit message | Outcome |
+| --- | --- |
+| `Fixes #N`, `Closes #N`, `Resolves #N` (any case, GitHub's other forms such as `fixed`, or a colon) | done: GitHub closes it when the commit reaches the default branch. Refused for an `umbrella` ticket |
+| `Refs #N`, `Refs #N, #M` | partial work or context: it stays open |
+| `#N`, `(#N)` | none: another commit of the same push has to name one |
+| `Fixes #1, #2` | done for `#1` only, as on GitHub; `#2` has none |
+| `PR #N`, `pull request #N`, `other#N`, `owner/other#N` | not a ticket of this repository |
+
+`Fixes` wins over `Refs` for the same ticket in one push. `"required"` refuses; `"warn"` prints the same text and goes
+on. The remedy needs no rewrite: `git commit --allow-empty -m "chore(tickets): outcomes" -m "Refs #334"` keeps the
+tree, so its verified, review and UI review stamps still hold. `Fixes` on an umbrella ticket does need one, since
+GitHub acts on that commit whatever a later one says.
+
+After a push, promote prints what becomes of the tickets it named, also with `outcomes = "off"`:
+
+```
+lane: tickets: closes #350 #351 (dev) · stays open #363: comment what remains
+lane: tickets: closes when main receives it: #16 · stays open #363: comment what remains
+```
+
+The first is a push to the default branch (`refs/remotes/<remote>/HEAD`), the second one to another branch.
+
+The issues a release comments on are those a `Fixes #N` line in the shipped range names, umbrella tickets left out:
+origin's `main` before the push to the SHA for `promote --ship`, `--since` to `--head` for `lanefather shipped
+<version>`, which a project's release process runs after it publishes. `gh` runs without a prompt with `--repo`; a
+failure warns and never fails the promote or release.
+
+`integrated_label`, `land_comment` and `fixes_trailer` configured the removed `land` command and do nothing. They are
+still accepted; `promote` and `hooks sync --check` print one warning that names them. Delete them.
+
+#### `lanefather tickets [--check] [--json]`
+
+Reports where the commits on `origin`'s promoted branches, as last fetched, and the open GitHub issues disagree. It
+reads through `gh` and changes nothing; each finding comes with a `gh` command to run, with `<...>` to fill in.
+
+| Signal | When | `--check` |
+| --- | --- | --- |
+| `fixed_but_open` | `Fixes #N` is on the default branch and the issue was not reopened after that commit | fails |
+| `refs_without_note` | `Refs #N` is on the everyday branch (`[promote] branches[0]`), with no comment or body edit since the latest such commit | fails |
+| `missing_checklist` | the issue is labelled `audit` or is an umbrella ticket, and its body has no task list | fails |
+| `checklist_complete_but_open` | every item of its task list is checked | fails |
+| `waiting_for_release` | `Fixes #N` is on the everyday branch, not yet on the default one | passes |
+
+A ticket with a standing `Fixes` is not asked for a `Refs` note, and one waiting for a release is not reported for its
+complete checklist. "Since" compares with the commit's committer date. `--check` exits 1 when a signal that fails was
+found; the command also exits 1 when `gh` or Git cannot answer. JSON: [api.md](api.md#lanefather-tickets---check---json).
 
 ### The check contract
 

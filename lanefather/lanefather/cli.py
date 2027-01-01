@@ -81,6 +81,8 @@ COMMANDS: dict[str, Command] = {
     "perf": Command("run the perf suite on a SHA, alone on the machine", "<sha> [--remote NAME]", "1a2b3c4"),
     "shipped": Command("comment a published version on the issues it fixes",
                        "<version> --since REF [--head REF]", "v1.4.0 --since v1.3.0"),
+    "tickets": Command("report where commits and open GitHub issues disagree; changes neither",
+                       "[--check] [--json]", "--check"),
     "gc": Command("delegate worktree garbage collection to spawnfather gc", "[--dry-run] [--json]", "--dry-run"),
     "settings": Command("this machine's settings: show, check, set, reset",
                         "[check|set|reset KEY [VALUE]] [--all] [--revision R] [--json]",
@@ -95,7 +97,7 @@ COMMANDS: dict[str, Command] = {
 
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("verify & hooks", ("verify", "stamp", "hooks")),
-    ("release", ("promote", "sync", "perf", "shipped")),
+    ("release", ("promote", "sync", "perf", "shipped", "tickets")),
     ("system", ("gc", "settings", "status", "capabilities", "changelog", "help", "version")),
 )
 
@@ -235,6 +237,12 @@ def build_parser() -> _Parser:
     p.add_argument("version", nargs="?")
     p.add_argument("--since")
     p.add_argument("--head", default="HEAD")
+
+    # tickets
+    p = sub.add_parser("tickets", add_help=False)
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--check", action="store_true")
+    p.add_argument("--json", action="store_true")
 
     # gc
     p = sub.add_parser("gc", add_help=False)
@@ -387,6 +395,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.version or not args.since:
                 raise LaneUsageError("shipped requires <version> and --since REF")
             return github.shipped(args, store)
+        if cmd == "tickets":
+            return github.tickets(args, store)
         return _usage_fail(f"unknown command {cmd!r}")
     except LaneUsageError as error:
         return _usage_fail(str(error), cmd)

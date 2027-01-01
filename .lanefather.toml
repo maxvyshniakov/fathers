@@ -16,10 +16,8 @@ slot_env = "FATHERS_SLOT"
 provider = "slotfather"
 
 [tickets]
-# Release comments on shipped commits if enabled.
-integrated_label = true
-land_comment = true
-fixes_trailer = true
+# Each ticket a push mentions says `Fixes #N` or `Refs #N` (docs/agents/issue-tracker.md).
+outcomes = "required"
 
 [[promote.install]]
 name = "install"

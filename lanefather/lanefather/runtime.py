@@ -26,6 +26,7 @@ CAPABILITIES = (
     "verify.history",
     "checks.per-push",
     "checks.steps.report",
+    "tickets.outcomes",
 )
 DASHBOARD = 1
 

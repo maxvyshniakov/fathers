@@ -24,6 +24,8 @@ PRIORITIES = ("interactive", "normal", "batch")
 SLOT_PHASES = ("check", "gate", "perf")
 PRE_PUSH_DEFAULT_SLOTS = 2
 REPORT_FORMATS = ("junit", "vitest-json")
+TICKET_OUTCOMES = ("off", "warn", "required")
+DEAD_TICKET_KEYS = ("integrated_label", "land_comment", "fixes_trailer")
 
 
 @dataclass(frozen=True)
@@ -46,11 +48,20 @@ class Step:
 
 @dataclass(frozen=True)
 class Tickets:
-    """Release-comment ticket rules (`[tickets]`)."""
+    """Ticket rules (`[tickets]`): the outcome gate of a push, and release comments."""
+    outcomes: str = "off"
     release_comment: bool = False
     preview: str = ""
     repo: str = ""
     umbrella: tuple[str, ...] = ()
+    dead_keys: tuple[str, ...] = ()
+
+    def deprecation(self) -> str | None:
+        """One warning for every key that configured the removed `land` command, or None without one."""
+        if not self.dead_keys:
+            return None
+        return (f"{CONFIG_NAME} [tickets] {', '.join(self.dead_keys)}: no longer used since `land` was removed; "
+                "delete them, a later version refuses them as unknown")
 
 
 @dataclass(frozen=True)
@@ -274,7 +285,7 @@ TABLE_KEYS = {
     "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "ui_review_stamp_file", "ui_review_paths",
              "md_source", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
-    "tickets": ("integrated_label", "land_comment", "fixes_trailer", "release_comment", "preview", "repo", "umbrella"),
+    "tickets": ("outcomes", "release_comment", "preview", "repo", "umbrella", *DEAD_TICKET_KEYS),
     "slots": ("priority",),
     "review": ("required", "dispositions", "ticket_repos", "blocks", "panel", "panel_required", "classes", "start"),
 }
@@ -582,6 +593,9 @@ def _umbrella(table: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _tickets(table: dict[str, Any]) -> Tickets:
+    outcomes = table.get("outcomes", "off")
+    if not isinstance(outcomes, str) or outcomes not in TICKET_OUTCOMES:
+        raise LaneError(f"{CONFIG_NAME}: [tickets] outcomes must be one of {', '.join(TICKET_OUTCOMES)}")
     release_comment = table.get("release_comment", False)
     if type(release_comment) is not bool:
         raise LaneError(f"{CONFIG_NAME}: [tickets] release_comment must be a boolean")
@@ -589,10 +603,12 @@ def _tickets(table: dict[str, Any]) -> Tickets:
     if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise LaneError(f"{CONFIG_NAME}: [tickets] repo must be owner/name")
     return Tickets(
+        outcomes=outcomes,
         release_comment=release_comment,
         preview=_string(table, "preview", ""),
         repo=repo,
         umbrella=_umbrella(table),
+        dead_keys=tuple(key for key in DEAD_TICKET_KEYS if key in table),
     )
 
 

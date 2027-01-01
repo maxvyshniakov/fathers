@@ -7,8 +7,8 @@
 - Labels: `pkg:slotfather`, `pkg:lanefather`, `pkg:spawnfather`, `pkg:tokenfather`, `pkg:godfather` for the package; `bug`,
   `enhancement`, `documentation`, `accessibility` for the kind. Cross-package tickets carry no `pkg:` label.
 - States: in progress is a claim comment naming the lane branch; `question` means waiting on the owner; blocked is a
-  `Blocked by #N` line in the body (or `**Order.** After #N`); `integrated` means landed on the integration branch,
-  not yet on `main` (Lanefather sets it, [orchestration](orchestration.md)).
+  `Blocked by #N` line in the body (or `**Order.** After #N`). `lanefather tickets` lists what landed on `dev` and
+  waits for `main` (`waiting_for_release`).
 - Titles: `<package>: <the outcome>` in lower case (`spawnfather: typed entries and Pyright strict`); `fathers:` or
   the area (`CI:`) for the repository. Bodies: `**Problem.**`, `**Change.**`, `**Done when**`, and `**Order.**` when
   another ticket comes first; link other tickets as `maxvyshniakov/fathers#N`.

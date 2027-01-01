@@ -14,6 +14,7 @@ change, a removed or changed one changes `v`.
 | `lanefather stats --json` | people, dashboards | below |
 | `lanefather findings <sha> --json` | Repo-Kit's `release:publish` | below |
 | `lanefather changelog --json` | Godfather's what's new | below |
+| `lanefather tickets --json` | people, agents, CI | below |
 | `lanefather version --json` | people, agents, scripts | below |
 | `lanefather review <id> [--show] --json` | agents, scripts | below |
 | `lanefather start\|check\|land\|promote\|done\|smoke --json` | agents, scripts | below |
@@ -109,6 +110,19 @@ stdout (progress and diagnostics go to stderr; fathers#130):
   `--recover`, `--audit`) reject `--json` with exit 2.
 - `lanefather version --json`: `{"v": 1, "tool": "lanefather", "version", "commit", "checkout"}` (works without a
   project configuration; `commit` is `null` and `checkout` is `true` in a checkout).
+
+## `lanefather tickets [--check] --json`
+
+```json
+{"v": 1, "repository": "owner/name", "default_branch": "main", "everyday_branch": "dev", "ok": false,
+ "findings": [{"signal": "fixed_but_open", "fails": true, "number": 350, "title": "...",
+               "url": "https://github.com/owner/name/issues/350", "detail": "...",
+               "commit": "<sha>|null", "command": "gh issue close 350 ..."}]}
+```
+
+`signal` is one of the five of the [reference](reference.md#ticket-outcomes); `fails` is false only for
+`waiting_for_release`. `ok` is false when a finding fails, and only then does `--check` exit 1 with a JSON answer: when
+`gh` or Git cannot answer it exits 1 with an error on stderr and nothing on stdout.
 
 ## The check contract
 

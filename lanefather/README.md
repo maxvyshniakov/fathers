@@ -26,6 +26,10 @@ barrier + `pre-push` gate), and atomic branch promotion (`dev` / `main`). Standa
   Run the configured `perf` suite on `<sha>`.
 - `lanefather shipped <version> --since REF [--head REF]`
   Comment `<version>` on issues fixed in `REF..HEAD` when `[tickets] release_comment = true`.
+- `lanefather tickets [--check] [--json]`
+  Report where commits and open GitHub issues disagree, with a `gh` command for each; it changes nothing. With
+  `[tickets] outcomes = "required"`, `promote` and the `pre-push` gate refuse a push that mentions `#N` without
+  `Fixes #N` or `Refs #N` ([reference](docs/reference.md#ticket-outcomes)).
 - `lanefather gc [--dry-run] [--json]`
   Delegate worktree garbage collection to `spawnfather gc`.
 - `lanefather settings | status | capabilities | changelog | version | help`
@@ -61,6 +65,9 @@ md_source = ["release-notes/**"]
 
 [review]
 required = true
+
+[tickets]
+outcomes = "required"
 
 [[promote.install]]
 name = "install"

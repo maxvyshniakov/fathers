@@ -24,10 +24,8 @@ slot_env = "PACKAGE_KIT_SLOT"
 [admission]
 provider = "slotfather"
 
-# Issue lifecycle: label `integrated` after a green post-merge smoke, comment the land,
-# close via "Fixes #N" when the merge reaches main, comment the published version.
+# Each ticket a push mentions says "Fixes #N" or "Refs #N"; umbrella tickets never close from a commit.
 [tickets]
-integrated_label = true
-land_comment = true
-fixes_trailer = false  # off until lanefather#26 (umbrella tickets, --partial lands)
+outcomes = "required"
+umbrella = [72, 77, 183]
 release_comment = true
