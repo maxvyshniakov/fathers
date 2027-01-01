@@ -26,6 +26,8 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   neighbour. The gate now takes this lease itself, also for a `[checks] verify` script, so `--slots N` is exactly N
   where such a script used to cap it. The `jobs` of `gate.finished` is the granted number. Without Slotfather's
   `slot-range` the count is fixed as before.
+- A verify run of phase `check` leases `--yieldable`, so a waiting promote can ask it for its slots; the verifier has to
+  answer the request. Gate and perf runs stay non-yieldable.
 - `[tickets] outcomes = "off" | "warn" | "required"`: `lanefather promote` and `lanefather hooks pre-push` check, before
   the batch gate and without the network, that the commits a push adds say `Fixes #N` or `Refs #N` for each ticket they
   mention, and that none closes an `umbrella` ticket. The refusal prints the `git commit --allow-empty` that settles it;

@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from support import path_without_slotfather
 
@@ -178,7 +181,6 @@ class VerifyHistoryTests(unittest.TestCase):
 
     def test_dirty_working_tree_fix_is_not_flagged_as_same_tree_flake(self) -> None:
         import os
-        import subprocess
         import sys
 
         repo = self.tmp / "repo"
@@ -264,8 +266,6 @@ class VerifyHistoryTests(unittest.TestCase):
         )
 
     def test_run_verify_ignores_non_string_id_and_status_in_report(self) -> None:
-        import subprocess
-
         repo = self.tmp / "repo-non-string"
         repo.mkdir()
         subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
@@ -313,8 +313,6 @@ class VerifyHistoryTests(unittest.TestCase):
         })
 
     def test_run_verify_exit_zero_with_malformed_row_does_not_stamp(self) -> None:
-        import subprocess
-
         cases: list[tuple[str, dict[str, object]]] = [
             ("non-string-id", {"v": 1, "checks": [{"id": 123, "status": "blocked"}]}),
             ("non-string-status", {"v": 1, "checks": [{"id": "unit", "status": 99}]}),
@@ -349,6 +347,30 @@ class VerifyHistoryTests(unittest.TestCase):
                 self.assertIn("malformed verification report", str(outcome.stamp["reason"]))
                 checked = stamp.check_tree(str(repo), gitops.common_dir(repo), "HEAD", stamp_file=project.stamp_file)
                 self.assertFalse(checked.verified, f"{name} must not write a verified-tree stamp")
+
+    def test_only_a_lane_check_lease_is_yieldable(self) -> None:
+        repo, bin_dir, calls = self.tmp / "repo-yield", self.tmp / "fake", self.tmp / "calls.jsonl"
+        repo.mkdir()
+        bin_dir.mkdir()
+        shutil.copy(Path(__file__).parent / "fixtures" / "slotfather", bin_dir / "slotfather")
+        (repo / ".lanefather.toml").write_text(
+            'project = "yield"\n[[checks.steps]]\nname = "ok"\ncommand = ["true"]\n', encoding="utf-8")
+        for args in (["init", "-b", "main"], ["add", "."],
+                     ["-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        store = state.Store(config.load(repo / ".lanefather.toml"), directory=self.tmp / "yield-state")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SLOTFATHER_")}
+        env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", FAKE_SLOTFATHER_LOG=str(calls))
+        for phase, priority, yieldable in (("check", "normal", True), ("gate", "interactive", False),
+                                           ("perf", "batch", False)):
+            with self.subTest(phase=phase), mock.patch.dict(os.environ, env, clear=True):
+                calls.unlink(missing_ok=True)
+                outcome = verify.run_verify(repo, label="test", phase=phase, store=store)
+                self.assertEqual(outcome.exit, 0, outcome.log.read_text(encoding="utf-8"))
+                rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+                (run,) = [row["args"] for row in rows if row["command"] == "run"]
+                self.assertEqual(run[run.index("--priority") + 1], priority)
+                self.assertEqual("--yieldable" in run[:run.index("--")], yieldable)
 
     def test_archive_report_summary_compacts_fields_and_enforces_strict_types(self) -> None:
         tree = "a" * 40
@@ -536,8 +558,6 @@ class VerifyHistoryTests(unittest.TestCase):
 
     def test_verify_cli_stays_green_when_reports_dir_is_unwritable_file(self) -> None:
         import os
-        import subprocess
-
         repo = self.tmp / "repo-unwritable-reports"
         repo.mkdir()
         subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
@@ -603,8 +623,6 @@ class VerifyHistoryTests(unittest.TestCase):
 
     def test_verify_cli_archives_summary_and_strips_internal_env(self) -> None:
         import os
-        import subprocess
-
         repo = self.tmp / "repo-verify-archive"
         repo.mkdir()
         subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)

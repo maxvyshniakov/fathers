@@ -512,7 +512,7 @@ def run_verify(
 
     With `min_jobs`, the run is leased here for `min_jobs` to `jobs` slots and the verifier's `--jobs` is the number
     granted: a verifier that leases for itself reads `--jobs` before its lease, and may cap it. Without, the verifier
-    leases."""
+    leases. Only a lane check's lease is yieldable."""
     root = Path(cwd)
     project = builtin_verify.checkout_config(root, store.project)
     log_path = store.log_path(label)
@@ -522,7 +522,8 @@ def run_verify(
     priority, source = slots.phase_priority(phase, project=project)
     slot_meta: dict[str, Any] = {**slots.priority_meta(priority, source), "phase": phase, **(meta or {})}
     env = gitops.normalize_tmpdir(dict(os.environ))
-    env.update(slots.queue_environment(label, priority=priority, project=project, **slot_meta))
+    yieldable = phase == "check"
+    env.update(slots.queue_environment(label, priority=priority, yieldable=yieldable, project=project, **slot_meta))
 
     if project.uses_builtin_verify:
         argv: list[str] = [sys.executable, "-P", "-m", "lanefather"]
@@ -545,7 +546,7 @@ def run_verify(
     argv.append("--keep-going")
     if jobs is not None and min_jobs is not None:
         argv = slots.wrap(jobs, label, ["sh", "-c", _GRANTED_JOBS, "sh", str(min_jobs), str(jobs), *argv],
-                          meta=slot_meta, priority=priority, min_count=min_jobs)
+                          meta=slot_meta, priority=priority, yieldable=yieldable, min_count=min_jobs)
     elif jobs is not None and jobs > 0:
         argv.extend(["--jobs", str(jobs)])
 
