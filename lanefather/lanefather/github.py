@@ -39,7 +39,11 @@ _PR_BEFORE = re.compile(r"(?i)\b(?:PRs?|pull\s+requests?)\s+$")
 _COMMA_RE = re.compile(r"\s*,\s*")
 _LOOK_BEHIND = 200  # longer than any keyword or owner/name before a number; keeps a long line linear
 _TASK_RE = re.compile(r"(?m)^[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+\[([ xX])\](?=\s|$)")
-_FENCE_RE = re.compile(r"(?ms)^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)")
+_FENCE_RE = re.compile(r"([ \t]*)(`{3,}(?=[^`]*$)|~{3,})")
+_CODE_SPAN_RE = re.compile(r"(?s)(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)*?(?<!`)\1(?!`)")
+_IN_URL_RE = re.compile(r"://[^\s,;()<>\[\]\"'`]*$")
+_FOREIGN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
+_COLOR_DIGITS = (6, 8)  # `#333333`, `#10182880`: a CSS color, not a ticket, unless a keyword precedes it
 
 
 def gh_command(project: config.Config | None = None) -> str:
@@ -109,30 +113,70 @@ def _is_umbrella(repo_part: str | None, number: str, rule: config.Tickets, defau
     return False
 
 
+def _blank(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def without_fences(text: str) -> str:
+    """`text` with its fenced code blocks blanked, every other character at its place (CommonMark's fence rules)."""
+    lines: list[str] = []
+    fence = ""
+    indent = 0
+    for line in text.split("\n"):
+        if fence:
+            bare = line.strip()
+            deep = len(line) - len(line.lstrip()) > indent + 3
+            closes = len(bare) >= len(fence) and not bare.strip(fence[0]) and not deep
+            lines.append(_blank(line))
+            fence = "" if closes else fence
+        elif opened := _FENCE_RE.match(line):
+            indent, fence = len(opened.group(1)), opened.group(2)
+            lines.append(_blank(line))
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _without_code(text: str) -> str:
+    return _CODE_SPAN_RE.sub(lambda span: _blank(span.group()), without_fences(text))
+
+
 def mentions(message: str, own: str | None = None) -> list[tuple[str, str]]:
-    """Each ticket of this repository `message` names, as `("fixes" | "refs" | "bare", number)` in order.
+    """Each ticket `message` names, in order: `("fixes" | "refs" | "bare", number)` for one of this repository, and
+    `("foreign", "owner/other#N")` for one a closing word closes elsewhere.
 
     A closing word covers the one number after it, as on GitHub; `Refs` covers a comma-separated list. Pull requests
-    (`PR #N`) and other trackers (`owner/other#N`, `other#N`) are left out; `own` (`owner/name`) is not another one.
+    (`PR #N`), URLs and other mentions of other trackers are left out; `own` (`owner/name`) is not another one. A
+    keyword counts inside code too, since GitHub closes from there; a number without one does not.
     """
     found: list[tuple[str, str]] = []
+    prose = _without_code(message)
     listed_to: int | None = None  # where the last item of a `Refs` list ends
     for match in _TICKET_RE.finditer(message):
         start = match.start()
         window = message[max(0, start - _LOOK_BEHIND):start]
         prefix_match = _PREFIX_RE.search(window)
         prefix = prefix_match.group() if prefix_match else ""
-        local = not prefix or bool(own and prefix.lower() == own.lower())
+        named = not prefix or bool(own and prefix.lower() == own.lower())
         before = window[:len(window) - len(prefix)]
         in_list = listed_to is not None and bool(_COMMA_RE.fullmatch(message[listed_to:start - len(prefix)]))
         refs = in_list or bool(_REFS_BEFORE.search(before))
         listed_to = match.end() if refs else None
-        if not local and (prefix[-1].isalnum() or prefix[-1] in "_&"):
-            continue
-        if _PR_BEFORE.search(before):
-            continue
-        kind = "refs" if refs else "fixes" if _FIXES_BEFORE.search(before) else "bare"
-        found.append((kind, match.group(1)))
+        closing = bool(_FIXES_BEFORE.search(before))
+        number = match.group(1)
+        if closing and not named and _FOREIGN_RE.fullmatch(prefix):
+            found.append(("foreign", f"{prefix}#{number}"))
+        elif named and (refs or closing):
+            found.append(("refs" if refs else "fixes", number))
+        elif (
+            # `#5/#6` and `-#5` name a ticket; `docs/#5`, `other#5` and `&#39;` do not.
+            (named or not (re.search(r"[^\W\d]|[0-9&]$", prefix)))
+            and not _IN_URL_RE.search(window)
+            and not _PR_BEFORE.search(before)
+            and len(number) not in _COLOR_DIGITS
+            and prose[start] == "#"
+        ):
+            found.append(("bare", number))
     return found
 
 
@@ -144,12 +188,13 @@ class CommitMessage:
 
 
 def commit_messages(
-    cwd: str, base: str | None, head: str, env: Mapping[str, str] | None = None,
+    cwd: str, base: str | None, head: str, env: Mapping[str, str] | None = None, *, without: Sequence[str] = (),
 ) -> list[CommitMessage]:
-    """The commits of `base..head` (all of `head`'s history without a base), newest first."""
+    """The commits of `base..head` (all of `head`'s history without a base) that no ref of `without` has."""
     span = f"{base}..{head}" if base else head
     proc = subprocess.run(
-        ["git", "log", "--no-show-signature", "--no-color", "--format=%H %cI%n%B%x00", "--end-of-options", span, "--"],
+        ["git", "log", "--no-show-signature", "--no-color", "--format=%H %cI%n%B%x00", "--end-of-options", span,
+         *(f"^{ref}" for ref in without), "--"],
         cwd=cwd, env=dict(env) if env is not None else None, capture_output=True,
     )
     if proc.returncode:
@@ -169,11 +214,13 @@ def _commit_map() -> dict[str, list[CommitMessage]]:
 
 @dataclass(frozen=True)
 class Outcomes:
-    """The tickets a commit range names, each with the commits that name it so, newest first."""
+    """The tickets a commit range names, each with the commits that name it so, newest first. `foreign` has those of
+    other repositories it closes, as `owner/other#N`."""
 
     fixes: dict[str, list[CommitMessage]] = field(default_factory=_commit_map)
     refs: dict[str, list[CommitMessage]] = field(default_factory=_commit_map)
     bare: dict[str, list[CommitMessage]] = field(default_factory=_commit_map)
+    foreign: dict[str, list[CommitMessage]] = field(default_factory=_commit_map)
 
     @property
     def unnamed(self) -> dict[str, list[CommitMessage]]:
@@ -188,7 +235,7 @@ class Outcomes:
 
 def outcomes(messages: Sequence[CommitMessage], own: str | None) -> Outcomes:
     found = Outcomes()
-    maps = {"fixes": found.fixes, "refs": found.refs, "bare": found.bare}
+    maps = {"fixes": found.fixes, "refs": found.refs, "bare": found.bare, "foreign": found.foreign}
     for commit in messages:
         for kind, number in dict.fromkeys(mentions(commit.text, own)):
             maps[kind].setdefault(number, []).append(commit)
@@ -213,12 +260,17 @@ def outcome_problem(found: Outcomes, rule: config.Tickets, own: str | None, span
         lines.append(f"  {f'Refs #{(closable or unnamed)[0]}':<{width}}   work or context; stays open")
         lines.append(f'  no rewrite needed: git commit --allow-empty -m "chore(tickets): outcomes" {remedy}')
         parts.append("\n".join(lines))
-    for number in sorted((n for n in found.fixes if _is_umbrella(None, n, rule, own)), key=int):
-        shas = ", ".join(commit.sha[:10] for commit in found.fixes[number])
+    closed = [(f"#{n}", found.fixes[n]) for n in sorted(found.fixes, key=int) if _is_umbrella(None, n, rule, own)]
+    for ref, naming in sorted(found.foreign.items()):
+        repo_part, _, number = ref.partition("#")
+        if _is_umbrella(repo_part, number, rule, own):
+            closed.append((ref, naming))
+    for ref, naming in closed:
+        shas = ", ".join(commit.sha[:10] for commit in naming)
         parts.append(
-            f"{span} says Fixes #{number} ({shas}), but #{number} is an umbrella ticket and stays open\n"
-            f"  reword to Refs #{number}: GitHub closes it when that commit reaches {default}, later commits or not"
-            f"\n  or, when the umbrella itself is done, drop {number} from [tickets] umbrella"
+            f"{span} says Fixes {ref} ({shas}), but {ref} is an umbrella ticket and stays open\n"
+            f"  reword to Refs {ref}: GitHub closes it when that commit reaches {default}, later commits or not"
+            f"\n  or, when the umbrella itself is done, drop {ref} from [tickets] umbrella"
         )
     return "\n".join(parts) or None
 
@@ -434,7 +486,7 @@ def open_issues(repo: str, project: config.Config) -> tuple[str | None, list[Iss
 
 def checklist(body: str) -> tuple[int, int]:
     """The checked and all items of a body's Markdown task list, outside code fences."""
-    marks = _TASK_RE.findall(_FENCE_RE.sub("", body.replace("\r\n", "\n")))
+    marks = _TASK_RE.findall(without_fences(body.replace("\r\n", "\n")))
     return sum(mark != " " for mark in marks), len(marks)
 
 
@@ -487,7 +539,8 @@ def findings(
                     latest.sha,
                 ))
         checked, items = checklist(issue.body)
-        if not items and (umbrella or "audit" in issue.labels):
+        fixed = landed or waiting  # its `Fixes` closes it: the finding above is the one to settle
+        if not items and (umbrella or ("audit" in issue.labels and not fixed)):
             why = "an umbrella ticket" if umbrella else "labelled audit"
             # Edit only after a good read: a failed one would replace the whole body.
             read = _gh(repo, "view", number, "--json", "body", "--jq", ".body")
@@ -495,7 +548,7 @@ def findings(
                 "missing_checklist", issue, f"it is {why} without a task list",
                 f"body=$({read}) && {_gh(repo, 'edit', number)} --body \"$body\"$'\\n\\n- [ ] <first open item>'",
             ))
-        elif items and checked == items and not waiting:
+        elif items and checked == items and not fixed:
             found.append(Finding(
                 "checklist_complete_but_open", issue, f"all {items} checklist items are done, but it is open",
                 _gh(repo, "close", number, "--comment", "Every checklist item is done."),
@@ -512,7 +565,7 @@ def tickets(args: Any, store: state.Store) -> int:
     if not repo:
         raise LaneError(f"tickets: origin is no GitHub repository; set [tickets] repo in {config.CONFIG_NAME}")
     answered, issues = open_issues(repo, project)
-    default = default_branch(cwd) or answered
+    default = answered or default_branch(cwd)  # the local origin/HEAD outlives a changed default branch
     if not default:
         raise LaneError(f"tickets: {repo} has no default branch")
     everyday = project.promoted[0]

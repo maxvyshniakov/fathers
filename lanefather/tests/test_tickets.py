@@ -24,7 +24,7 @@ project = "demo"
 [tickets]
 {tickets}
 repo = "owner/demo"
-umbrella = [72]
+umbrella = [72, "owner/other#97"]
 [[checks.steps]]
 name = "count"
 command = ["python3", "-c", "import os; open(os.environ['GATE_RUNS'], 'a').write('x')"]
@@ -51,9 +51,17 @@ class GrammarTests(unittest.TestCase):
             ("#5/#6", [(bare, "5"), (bare, "6")]),
             ("prefixes #5", [(bare, "5")]),
             ("PR #5, pull request #6, Merge pull request #7 from x", []),
-            ("other#5, owner/other#6, Fixes owner/other#7, fathers#8", []),
+            ("other#5, owner/other#6, fathers#8", []),
+            ("Fixes owner/other#7", [("foreign", "owner/other#7")]),
             ("Fixes owner/demo#5, Owner/Demo#6", [(fixes, "5"), (bare, "6")]),
             ("https://ci.example/run#5 &#39; #123abc #0 # 5", []),
+            ("color #123456, #333333; #10182880", []),
+            ("Fixes #123456, #1234567", [(fixes, "123456"), (bare, "1234567")]),
+            ("https://example.com/docs/#5 https://example.com/sec-#5 <https://example.com/a:1/#5> docs/#5", []),
+            ("see https://example.com/docs, #5", [(bare, "5")]),
+            ("`#5` and ``a ` #6`` and `Fixes #1, #2`, #3", [(fixes, "1"), (bare, "3")]),
+            ("a\n```sh\n#5\n```\n#6", [(bare, "6")]),
+            ("a stray ` here #5\n\nand ` there", [(bare, "5")]),
             ("no ticket", []),
         ]
         for text, expected in cases:
@@ -66,6 +74,10 @@ class GrammarTests(unittest.TestCase):
             ("* [X] a\n  1. [x] b", (2, 2)),
             ("```\n- [ ] sample\n```\n", (0, 0)),
             ("- [link](x)\ntext [x]", (0, 0)),
+            ("```Fixes #1``` is refused.\n\n- [ ] a\n", (0, 1)),
+            ("````md\n```\n- [ ] sample\n```\n````\n- [x] a", (1, 1)),
+            ("~~~ a`b\n- [ ] sample\n```\n~~~~  \n- [x] a", (1, 1)),
+            ("```\n- [ ] sample\n``` not closed", (0, 0)),
             ("", (0, 0)),
         ]
         for body, expected in cases:
@@ -201,6 +213,29 @@ class PromoteTests(TicketCase):
         self.assertIn(f"says Fixes #72 ({sha[:10]}), but #72 is an umbrella ticket", err)
         self.assertEqual(self.gate_runs(), 0)
 
+    def test_fixes_on_an_umbrella_of_another_repository_is_refused(self) -> None:
+        sha = self.change("feat: all", "Fixes owner/other#97, fixes owner/other#98")
+        _, err = self.promote(sha, ok=False)
+        self.assertIn(f"says Fixes owner/other#97 ({sha[:10]}), but owner/other#97 is an umbrella ticket", err)
+        self.assertNotIn("other#98", err)
+
+    def test_ship_judges_only_commits_dev_does_not_have(self) -> None:
+        for default in ("main", "dev"):
+            with self.subTest(default=default):
+                self.default(default)
+                self.change("feat: legacy (#5)", "Fixes #72")
+                self.git("push", "-q", "origin", "HEAD:dev")
+                published = self.git("rev-parse", "HEAD")
+                fresh = self.change("feat: new (#6)")
+                _, err = self.promote(fresh, "--ship", ok=False)
+                self.assertIn("mentions #6 (1 commit) without", err)
+                self.assertNotIn("#72", err)
+                self.assertNotEqual(self.remote_tip("main"), published)
+                self.git("reset", "-q", "--hard", published)
+                _, err = self.promote(published, "--ship")
+                self.assertNotIn("reaches dev", err)
+                self.assertEqual(self.remote_tip("main"), published)
+
     def test_warn_prints_and_goes_on_and_off_says_nothing(self) -> None:
         self.configure('outcomes = "warn"')
         warned = self.change("feat: a (#5)")
@@ -226,8 +261,8 @@ class PromoteTests(TicketCase):
         self.assertNotIn("lane: tickets", out)
 
     def test_dead_keys_give_one_warning_in_promote_and_hooks_sync_check(self) -> None:
-        self.configure("integrated_label = true\nland_comment = false\nfixes_trailer = true")
-        named = "[tickets] integrated_label, land_comment, fixes_trailer: no longer used"
+        self.configure('integrated_label = true\nland_comment = false\nfixes_trailer = true\npreview = "x"')
+        named = "[tickets] integrated_label, land_comment, fixes_trailer, preview: no longer used"
         out, err = self.promote(self.change("feat: a"))
         self.assertEqual((out + err).count(named), 1, err)
         self.assertEqual((out + err).count("no longer used"), 1)
@@ -263,6 +298,30 @@ class PrePushTests(TicketCase):
         self.assertIn("mentions #5 (1 commit) without", output)
         self.assertNotIn("#4", output)
 
+    def test_rebased_branch_is_not_blamed_for_commits_of_dev(self) -> None:
+        self.git("checkout", "-q", "-b", "topic")
+        old = self.commit("feat: mine", "Refs #5")
+        self.git("push", "-q", "origin", "topic")
+        self.git("checkout", "-q", "dev")
+        self.change("feat: legacy (#4)")
+        self.git("push", "-q", "origin", "dev")
+        self.git("checkout", "-q", "topic")
+        self.git("rebase", "-q", "--empty=keep", "dev")
+        code, output = self.push(self.git("rev-parse", "HEAD"), "topic", old)
+        self.assertEqual(code, 0, output)
+        self.git("merge", "-q", "--no-ff", "-m", "Merge dev", "origin/dev")
+        code, output = self.push(self.change("feat: more (#6)"), "topic", old)
+        self.assertEqual(code, 1, output)
+        self.assertIn("mentions #6 (1 commit) without", output)
+        self.assertNotIn("#4", output)
+
+    def test_follow_up_push_of_a_branch_keeps_the_outcomes_of_the_first(self) -> None:
+        self.git("checkout", "-q", "-b", "topic")
+        first = self.change("feat: a", "Refs #5")
+        self.git("push", "-q", "origin", "topic")
+        code, output = self.push(self.change("feat: b (#5)"), "topic", first)
+        self.assertEqual(code, 0, output)
+
     def test_a_commit_message_that_is_not_utf8_is_read(self) -> None:
         tree = self.git("rev-parse", "HEAD^{tree}")
         raw = (f"tree {tree}\nparent {self.git('rev-parse', 'HEAD')}\nauthor T <t@e> 1 +0000\n"
@@ -289,11 +348,11 @@ def _node(number: int, **fields: Any) -> dict[str, Any]:
 
 
 class ReportTests(TicketCase):
-    def answer(self, *pages: list[dict[str, Any]]) -> None:
+    def answer(self, *pages: list[dict[str, Any]], default: str = "main") -> None:
         """A `gh` that answers page by page, logs its arguments and refuses anything but the GraphQL read."""
         for index, nodes in enumerate(pages):
             more = index + 1 < len(pages)
-            page = {"data": {"repository": {"defaultBranchRef": {"name": "main"}, "issues": {
+            page = {"data": {"repository": {"defaultBranchRef": {"name": default}, "issues": {
                 "pageInfo": {"hasNextPage": more, "endCursor": str(index + 1)}, "nodes": nodes}}}}
             (self.tmp / f"page-{index}.json").write_text(json.dumps(page), encoding="utf-8")
         gh = self.tmp / "gh"
@@ -355,6 +414,18 @@ class ReportTests(TicketCase):
         self.assertEqual(code, 0)
         self.assertTrue(report["ok"])
         self.assertEqual([item["signal"] for item in report["findings"]], ["waiting_for_release"])
+
+    def test_a_fixed_issue_is_reported_once_whatever_its_checklist(self) -> None:
+        self.land("Fixes #1, fixes #2", branches=("dev", "main"))
+        self.land("Fixes #3", branches=("dev",))
+        self.answer([_node(1, body="- [x] all"), _node(2, labels=["audit"]), _node(3, labels=["audit"])])
+        self.assertEqual(self.signals(), [("fixed_but_open", 1), ("fixed_but_open", 2), ("waiting_for_release", 3)])
+
+    def test_the_default_branch_github_names_wins_over_a_stale_local_one(self) -> None:
+        self.land("Fixes #1", branches=("dev",))
+        self.answer([_node(1)], default="dev")
+        self.assertEqual(self.report()[1]["default_branch"], "dev")
+        self.assertEqual(self.signals(), [("fixed_but_open", 1)])
 
     def test_a_reopen_or_a_note_after_the_commit_settles_it(self) -> None:
         self.land("Fixes #1, fixes #7, fixes #72", "Refs #2, #3, #4", branches=("dev", "main"))

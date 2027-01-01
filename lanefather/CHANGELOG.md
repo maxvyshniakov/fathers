@@ -725,7 +725,7 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Deprecated
 
-- `[tickets]` `integrated_label`, `land_comment` and `fixes_trailer` have done nothing since `land` was removed.
+- `[tickets]` `integrated_label`, `land_comment`, `fixes_trailer` and `preview` have done nothing since `land` was removed.
   `promote` and `hooks sync --check` print one warning that names them; a later version refuses them.
 
 ### Fixed

@@ -807,9 +807,9 @@ repo = "owner/name"       # optional; default: origin's GitHub repository
 ```
 
 `lanefather promote` and `lanefather hooks pre-push` read the messages of the commits a push adds to a branch
-(`<remote>/<branch>..<sha>`; a new branch is measured from its fork point off the promoted branches, and wholly
-without one), before the batch gate and without the network. `--ship` checks the range of each branch it moves. The
-pushed commit's own `.lanefather.toml` decides. Capability `tickets.outcomes`.
+(`<remote>/<branch>..<sha>` for a promoted branch), before the batch gate and without the network. Any other branch is
+read as a whole on every push, from its fork point off the promoted branches, also after a rebase. Commits a promoted
+branch of the remote already has are left out: `--ship` does not judge again what `dev` has. The pushed commit's own `.lanefather.toml` decides. Capability `tickets.outcomes`.
 
 | In a commit message | Outcome |
 | --- | --- |
@@ -817,7 +817,8 @@ pushed commit's own `.lanefather.toml` decides. Capability `tickets.outcomes`.
 | `Refs #N`, `Refs #N, #M` | partial work or context: it stays open |
 | `#N`, `(#N)` | none: another commit of the same push has to name one |
 | `Fixes #1, #2` | done for `#1` only, as on GitHub; `#2` has none |
-| `PR #N`, `pull request #N`, `other#N`, `owner/other#N` | not a ticket of this repository |
+| `PR #N`, `pull request #N`, `other#N`, `owner/other#N`, a URL | not a ticket of this repository; `Fixes owner/other#N` is refused when `umbrella` lists it |
+| `#N` in a code span or fence, `#123456`, `#10182880` (6 or 8 digits: a color) | not a ticket without a keyword. Three digits (`#333`) are one |
 
 `Fixes` wins over `Refs` for the same ticket in one push. `"required"` refuses; `"warn"` prints the same text and goes
 on. The remedy needs no rewrite: `git commit --allow-empty -m "chore(tickets): outcomes" -m "Refs #334"` keeps the
@@ -838,7 +839,7 @@ origin's `main` before the push to the SHA for `promote --ship`, `--since` to `-
 <version>`, which a project's release process runs after it publishes. `gh` runs without a prompt with `--repo`; a
 failure warns and never fails the promote or release.
 
-`integrated_label`, `land_comment` and `fixes_trailer` configured the removed `land` command and do nothing. They are
+`integrated_label`, `land_comment`, `fixes_trailer` and `preview` configured the removed `land` command and do nothing. They are
 still accepted; `promote` and `hooks sync --check` print one warning that names them. Delete them.
 
 #### `lanefather tickets [--check] [--json]`
@@ -854,8 +855,7 @@ reads through `gh` and changes nothing; each finding comes with a `gh` command t
 | `checklist_complete_but_open` | every item of its task list is checked | fails |
 | `waiting_for_release` | `Fixes #N` is on the everyday branch, not yet on the default one | passes |
 
-A ticket with a standing `Fixes` is not asked for a `Refs` note, and one waiting for a release is not reported for its
-complete checklist. "Since" compares with the commit's committer date. `--check` exits 1 when a signal that fails was
+A ticket with a standing `Fixes` is not asked for a `Refs` note or reported for its checklist as well. "Since" compares with the commit's committer date. `--check` exits 1 when a signal that fails was
 found; the command also exits 1 when `gh` or Git cannot answer. JSON: [api.md](api.md#lanefather-tickets---check---json).
 
 ### The check contract

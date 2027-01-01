@@ -25,7 +25,7 @@ SLOT_PHASES = ("check", "gate", "perf")
 PRE_PUSH_DEFAULT_SLOTS = 2
 REPORT_FORMATS = ("junit", "vitest-json")
 TICKET_OUTCOMES = ("off", "warn", "required")
-DEAD_TICKET_KEYS = ("integrated_label", "land_comment", "fixes_trailer")
+DEAD_TICKET_KEYS = ("integrated_label", "land_comment", "fixes_trailer", "preview")
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,6 @@ class Tickets:
     """Ticket rules (`[tickets]`): the outcome gate of a push, and release comments."""
     outcomes: str = "off"
     release_comment: bool = False
-    preview: str = ""
     repo: str = ""
     umbrella: tuple[str, ...] = ()
     dead_keys: tuple[str, ...] = ()
@@ -285,7 +284,7 @@ TABLE_KEYS = {
     "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "ui_review_stamp_file", "ui_review_paths",
              "md_source", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
-    "tickets": ("outcomes", "release_comment", "preview", "repo", "umbrella", *DEAD_TICKET_KEYS),
+    "tickets": ("outcomes", "release_comment", "repo", "umbrella", *DEAD_TICKET_KEYS),
     "slots": ("priority",),
     "review": ("required", "dispositions", "ticket_repos", "blocks", "panel", "panel_required", "classes", "start"),
 }
@@ -605,7 +604,6 @@ def _tickets(table: dict[str, Any]) -> Tickets:
     return Tickets(
         outcomes=outcomes,
         release_comment=release_comment,
-        preview=_string(table, "preview", ""),
         repo=repo,
         umbrella=_umbrella(table),
         dead_keys=tuple(key for key in DEAD_TICKET_KEYS if key in table),

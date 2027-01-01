@@ -318,6 +318,12 @@ def commit_config(root: Path, sha: str, fallback: config.Config, env: Mapping[st
         raise LaneError(f"cannot read {name} of {sha[:10]}: {error}") from None
 
 
+def _promoted_refs(root: Path, remote: str, promoted: Sequence[str], env: Mapping[str, str]) -> list[str]:
+    """The tracking refs of `remote`'s promoted branches this clone has."""
+    tracking = [f"refs/remotes/{remote}/{branch}" for branch in promoted]
+    return [ref for ref in tracking if _git_clean(root, env, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")]
+
+
 def _fork_point(root: Path, sha: str, remotes: Sequence[str], promoted: Sequence[str],
                 env: Mapping[str, str]) -> str | None:
     """The nearest commit `sha` shares with the promoted branches known for the first of `remotes` that shares one.
@@ -326,9 +332,7 @@ def _fork_point(root: Path, sha: str, remotes: Sequence[str], promoted: Sequence
     adds only its own commits to what the remote has.
     """
     for name in dict.fromkeys(remotes):
-        tracking = [f"refs/remotes/{name}/{branch}" for branch in promoted]
-        known = [ref for ref in tracking
-                 if _git_clean(root, env, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")]
+        known = _promoted_refs(root, name, promoted, env)
         if not known:
             continue
         # `merge-base A B C` is the best ancestor A shares with a merge of B and C: the nearest one of either.
@@ -471,7 +475,7 @@ def _check_ui_review(
 
 @dataclass(frozen=True)
 class TicketOutcomes:
-    """What the commits one push adds to a branch say about their tickets, and what is wrong with that."""
+    """What the commits one push adds to a branch say about their tickets, and what is wrong with the new ones."""
 
     found: github.Outcomes
     mode: str
@@ -490,21 +494,26 @@ def ticket_outcomes(
 ) -> TicketOutcomes:
     """The ticket outcomes of pushing `sha` to `remote_ref`, by the `[tickets]` rules of `project`; no network.
 
-    The one rule of the pre-push hook and `promote`. The range starts where `_push_base` says; without a base it is
-    the whole history.
+    The one rule of the pre-push hook and `promote`. A promoted branch gets what `_push_base` says; any other branch
+    is judged as a whole, from its fork point, however often it was pushed or rebased. Commits a promoted branch of the
+    remote already has are published: `problem` leaves them out, since no later commit or reword can change them.
     """
-    base = _push_base(root, project, sha, remote_sha, (remote, "origin"), env)
+    remotes = (remote, "origin")
     branch = remote_ref.removeprefix("refs/heads/")
+    base = None if branch in project.promoted else _fork_point(root, sha, remotes, project.promoted, env)
+    base = base or _push_base(root, project, sha, remote_sha, remotes, env)
+    published = [ref for name in dict.fromkeys(remotes) for ref in _promoted_refs(root, name, project.promoted, env)]
     if not base:
         span = f"the whole history of {sha[:7]}"
-    elif base == remote_sha and branch:
+    elif base == remote_sha and branch in project.promoted:
         span = f"{remote}/{branch}..{sha[:7]}"
     else:
         span = f"{base[:7]}..{sha[:7]}"
     own = github.repository(common, project.tickets, env)
     found = github.outcomes(github.commit_messages(str(root), base, sha, env), own)
+    fresh = github.outcomes(github.commit_messages(str(root), base, sha, env, without=published), own)
     default = github.default_branch(str(root), remote, env) or github.default_branch(str(root), "origin", env)
-    problem = github.outcome_problem(found, project.tickets, own, span, default or "the default branch")
+    problem = github.outcome_problem(fresh, project.tickets, own, span, default or "the default branch")
     return TicketOutcomes(found, project.tickets.outcomes, problem)
 
 
