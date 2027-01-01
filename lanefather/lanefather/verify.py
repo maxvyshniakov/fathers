@@ -45,6 +45,15 @@ _ARCHIVED_REPORT_RE = re.compile(r"^\d{8}T\d{6}_\d{6}Z-.+-[0-9a-f]{8}\.json$")
 REPORT_LINE = re.compile(r"^\s*Verification report:\s*(.+?)\s*$", re.MULTILINE)
 STAMPED = re.compile(r"Verified tree ([0-9a-f]{40,64}) stamped\.")
 NOT_STAMPED = re.compile(r"Verified tree not stamped:\s*(.+)")
+GRANTED = re.compile(r"^lane: verifying with (\d+) jobs$", re.MULTILINE)
+# Runs "$@" with `--jobs`: the slots of the lease it is in, at most $2; $1 without a lease.
+_GRANTED_JOBS = """min=$1 max=$2; shift 2
+jobs=${SLOTFATHER_SLOTS:-$min}
+if [ "$jobs" -gt "$max" ]; then jobs=$max; fi
+echo "lane: verifying with $jobs jobs"
+exec "$@" --jobs "$jobs"
+"""
+_STOP_SECONDS = 10.0
 checkout_config = builtin_verify.checkout_config
 
 
@@ -240,6 +249,7 @@ class Outcome:
     started: str
     report_errors: list[str] = field(default_factory=lambda: [])
     report_summary: Path | None = None
+    jobs: int | None = None
 
 
 def _summary_stamp(ts: str | None) -> tuple[str, str]:
@@ -469,6 +479,22 @@ def parse_report_checks(
     return checks_rows, failed_checks, blocked_checks, errors
 
 
+def _run_captured(argv: Sequence[str], root: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """`subprocess.run` with captured output, but an interrupted run is asked to stop before it is killed: a killed
+    `slotfather run` cannot pass the signal on to the verifier, which has a session of its own."""
+    with subprocess.Popen(argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            stdout, stderr = proc.communicate()
+        except BaseException:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=_STOP_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
 def run_verify(
     cwd: str | Path,
     *,
@@ -476,12 +502,17 @@ def run_verify(
     phase: str,
     store: state.Store,
     jobs: int | None = None,
+    min_jobs: int | None = None,
     suites: Sequence[str] = (),
     meta: dict[str, Any] | None = None,
     banner: str | None = None,
 ) -> Outcome:
     """Run verification (built-in or configured script) in `cwd`, capturing logs, stamping clean full runs, and
-    recording verify-history."""
+    recording verify-history.
+
+    With `min_jobs`, the run is leased here for `min_jobs` to `jobs` slots and the verifier's `--jobs` is the number
+    granted: a verifier that leases for itself reads `--jobs` before its lease, and may cap it. Without, the verifier
+    leases."""
     root = Path(cwd)
     project = builtin_verify.checkout_config(root, store.project)
     log_path = store.log_path(label)
@@ -512,7 +543,10 @@ def run_verify(
     if suites:
         argv.extend(["--suites", ",".join(suites)])
     argv.append("--keep-going")
-    if jobs is not None and jobs > 0:
+    if jobs is not None and min_jobs is not None:
+        argv = slots.wrap(jobs, label, ["sh", "-c", _GRANTED_JOBS, "sh", str(min_jobs), str(jobs), *argv],
+                          meta=slot_meta, priority=priority, min_count=min_jobs)
+    elif jobs is not None and jobs > 0:
         argv.extend(["--jobs", str(jobs)])
 
     start_tree, start_state = stamp.snapshot(str(root))
@@ -520,12 +554,16 @@ def run_verify(
     started = _utc_now()
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True)
+        proc = _run_captured(argv, root, env)
     except OSError as error:
         raise LaneError(f"failed to run verify command {argv[0]}: {error}") from None
     seconds = time.monotonic() - t0
     combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
     log_path.write_text(combined, encoding="utf-8")
+
+    granted = GRANTED.search(proc.stdout) if min_jobs is not None else None
+    if granted:
+        jobs = int(granted.group(1))
 
     _, report = report_of(combined)
     stamp_info = stamp_of(combined)
@@ -596,4 +634,5 @@ def run_verify(
         started=started,
         report_errors=report_errors,
         report_summary=summary_path,
+        jobs=jobs,
     )

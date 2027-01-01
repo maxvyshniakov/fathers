@@ -8,9 +8,11 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from support import path_without_slotfather
@@ -889,6 +891,93 @@ class PromoteAndSyncTests(unittest.TestCase):
         rest_out, err = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 0, waiting_line + rest_out + err)
         self.assertIn("verified while this promote waited", rest_out)
+
+    def _slot_gate(self, *args: str, config_text: str = "", **fake: str) -> tuple[list[str], str, dict[str, object]]:
+        """Promote a commit with a custom verifier through the fake queue: the slots each `slotfather run` asked for,
+        the `--jobs` the verifier got, and the details of the `gate.finished` event."""
+        seen, calls = self.tmp / "jobs.txt", self.tmp / "calls.jsonl"
+        for stale in (seen, calls, Path(self.env["LANEFATHER_EVENTS"])):
+            stale.unlink(missing_ok=True)
+        bin_dir = self.tmp / "fake"
+        bin_dir.mkdir(exist_ok=True)
+        shutil.copy(PACKAGE / "tests" / "fixtures" / "slotfather", bin_dir / "slotfather")
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+        self.env = {k: v for k, v in self.env.items() if not k.startswith("FAKE_SLOTFATHER_")}
+        self.env.update({f"FAKE_SLOTFATHER_{key}": value for key, value in fake.items()}, FAKE_SLOTFATHER_LOG=str(calls))
+        script = f'#!/bin/sh\necho "$@" > {shlex.quote(str(seen))}\n'
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        sha = self._commit({".lanefather.toml": f'project = "demo"\n[checks]\nverify = "verify.sh"\n{config_text}',
+                            "verify.sh": script, "nonce": str(time.monotonic_ns())}, "gate slots")
+        res = self.run_cli("promote", sha, "--no-push", *args)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
+        runs = [row["args"] for row in rows if row["command"] == "run"]
+        for run in runs:
+            self.assertEqual(run[run.index("--priority") + 1], "interactive")
+            self.assertNotIn("--yieldable", run)
+        events = [json.loads(line) for line in Path(self.env["LANEFATHER_EVENTS"]).read_text("utf-8").splitlines()]
+        details = [event["details"] for event in events if event.get("kind") == "gate.finished"]
+        self.assertEqual(len(details), 1)
+        return [run[run.index("-n") + 1] for run in runs], seen.read_text(encoding="utf-8").strip(), details[0]
+
+    def test_batch_gate_takes_the_free_slots_and_hands_the_verifier_what_it_got(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cases: list[tuple[str, tuple[str, ...], str, dict[str, str], str, int]] = [
+            ("idle", (), "", {"RANGE": "1"}, "2-4", 4),
+            ("two slots held", (), "", {"RANGE": "1", "HELD": "2"}, "2-4", 2),
+            ("--slots pins", ("--slots", "3"), "", {"RANGE": "1"}, "3", 3),
+            ("[checks] slots is the most", (), "slots = 3\n", {"RANGE": "1"}, "2-3", 3),
+            ("[checks] slots = 1", (), "slots = 1\n", {"RANGE": "1"}, "1", 1),
+            ("no slot-range", (), "", {}, "2", 2),
+        ]
+        for name, args, config_text, fake, asked, granted in cases:
+            with self.subTest(case=name):
+                runs, argv, details = self._slot_gate(*args, config_text=config_text, **fake)
+                self.assertEqual(runs, [asked])
+                self.assertEqual(argv, f"--keep-going --jobs {granted}")
+                self.assertEqual(details["jobs"], granted)
+
+    def test_batch_gate_under_an_outer_lease_runs_with_the_slots_it_holds(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        self.env.update(SLOTFATHER_LEASE="outer", SLOTFATHER_SLOTS="3")
+        runs, argv, details = self._slot_gate(RANGE="1")
+        self.assertEqual(runs, [])
+        self.assertEqual(argv, "--keep-going --jobs 3")
+        self.assertEqual(details["jobs"], 3)
+
+    def test_terminated_promote_stops_the_verifier_its_lease_runs(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        bin_dir, stopped = self.tmp / "fake", self.tmp / "stopped"
+        leased, ready = self.tmp / "leased", self.tmp / "ready"
+        bin_dir.mkdir()
+        # Like the real one, this slotfather runs its command in a session of its own and forwards SIGTERM to it.
+        (bin_dir / "slotfather").write_text(
+            "#!/usr/bin/env python3\nimport os, signal, subprocess, sys\n"
+            "if sys.argv[1] != 'run':\n    sys.exit(1)\n"
+            "child = subprocess.Popen(sys.argv[sys.argv.index('--') + 1:], start_new_session=True)\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os.killpg(child.pid, signal.SIGTERM))\n"
+            f"open({str(leased)!r}, 'w').close()\nsys.exit(child.wait())\n", encoding="utf-8")
+        (bin_dir / "slotfather").chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+        script = (f"#!/usr/bin/env python3\nimport pathlib, signal, sys\ndef stop(*_):\n"
+                  f"    pathlib.Path({str(stopped)!r}).touch()\n    sys.exit(1)\n"
+                  f"signal.signal(signal.SIGTERM, stop)\nopen({str(ready)!r}, 'w').close()\nsignal.pause()\n")
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        sha = self._commit({".lanefather.toml": 'project = "demo"\n[checks]\nverify = "verify.sh"\n',
+                            "verify.sh": script}, "stoppable gate")
+        proc = subprocess.Popen([sys.executable, "-m", "lanefather", "promote", sha, "--no-push"], cwd=self.repo,
+                                env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 30
+        while not (leased.exists() and ready.exists()):
+            self.assertLess(time.monotonic(), deadline, "the gate did not start its verifier under a lease")
+            time.sleep(0.05)
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=30), 128 + signal.SIGTERM)
+        self.assertTrue(stopped.exists(), "the verifier outlived the promote that started it")
 
 
 if __name__ == "__main__":

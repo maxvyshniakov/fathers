@@ -21,6 +21,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- The batch gate of `lanefather promote` leases 2 slots up to `[checks] slots` (4 when unset) instead of a fixed count,
+  and passes the number it was granted to the verifier as `--jobs`: it uses an idle machine and still starts beside a
+  neighbour. The gate now takes this lease itself, also for a `[checks] verify` script, so `--slots N` is exactly N
+  where such a script used to cap it. The `jobs` of `gate.finished` is the granted number. Without Slotfather's
+  `slot-range` the count is fixed as before.
 - `[tickets] outcomes = "off" | "warn" | "required"`: `lanefather promote` and `lanefather hooks pre-push` check, before
   the batch gate and without the network, that the commits a push adds say `Fixes #N` or `Refs #N` for each ticket they
   mention, and that none closes an `umbrella` ticket. The refusal prints the `git commit --allow-empty` that settles it;

@@ -957,11 +957,11 @@ history (`history.py`). The post-merge smoke (`land`, `recheck`, `smoke --rerun`
 and a minimum of 1 (fathers#255), so a smoke launched while the machine is busy still takes the slots that are free
 when its lease is granted instead of the one slot `advise` named at launch; its `<id>.post-merge.json` records
 `jobs_decision.advised_jobs` (when lower than the maximum), `min_jobs`, `max_jobs` and `granted`. The batch gate
-(`promote`) keeps a floor of 2 slots on multi-slot machines (fathers#257), clamping to 1 on a 1-slot machine and
-honouring explicit `--slots` / `--jobs`. Instead of freezing a full gate at `--jobs 1` when transient peer leases
-occupy the machine, it queues for 2 slots at the gate's priority (`interactive` by default) with no lease timeout
-(pass `--jobs 1` or `--slots 1` to override). When Slotfather does not advertise `slot-range`, the command arguments
-and receipts stay unchanged, aside from the batch gate's 2-slot floor on multi-slot machines.
+(`promote`) takes its lease itself, around the verifier, for 2 slots up to `[checks] slots` (4 when unset), and passes
+the number granted as `--jobs`: an idle machine gives it 4, a neighbour that holds 2 of 4 does not make it wait. It
+queues at the gate's priority (`interactive` by default) with no lease timeout; `--slots N` asks for exactly N. The
+minimum stays 2 when `[checks.min_slots]` is higher. When Slotfather does not advertise `slot-range`, the command
+arguments and receipts of the other runs stay unchanged, and the batch gate leases `[checks] slots`, or 2.
 
 During any quiet verify run (no complete output line for `LANEFATHER_VERIFY_HEARTBEAT` seconds, default `30`, `0` or
 `off` to disable), the shared verify runner emits bounded heartbeat lines naming the state (`queued` when waiting in

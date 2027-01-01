@@ -17,6 +17,7 @@ from . import config, journal, slots, stamp, state, verify
 from .errors import LaneError
 from .gitops import common_dir, git
 
+GATE_MIN_SLOTS, GATE_MAX_SLOTS = 2, 4
 _HEX_OID_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _GATE_WORKTREE_RE = re.compile(r"^gate-[0-9a-f]{7,40}-(\d+)$")
 
@@ -164,12 +165,25 @@ def bisect_list(
     return green, merges[::-1], direct[::-1]
 
 
+def gate_slots(project: config.Config, pinned: int | None) -> tuple[int, int]:
+    """The fewest and the most slots a batch gate leases: `pinned` (`--slots`) exactly, else from 2 to `[checks] slots`
+    or 4, so that it starts beside a neighbour and takes an idle machine. Fixed without Slotfather's `slot-range`."""
+    if pinned:
+        return pinned, pinned
+    if not slots.supports_range():
+        fixed = project.check_slots or GATE_MIN_SLOTS
+        return fixed, fixed
+    most = project.check_slots or GATE_MAX_SLOTS
+    return min(GATE_MIN_SLOTS, most), most
+
+
 def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
     short = _short_oid(sha)
     wt = gate_worktree(store, common, sha)
     label = f"promote-{short}"
-    job_count = jobs or store.project.check_slots or 2
-    slots.warn_outer_lease("promote", job_count, prog=store.prog)
+    least, most = gate_slots(store.project, jobs)
+    job_range = str(most) if least == most else f"{least}-{most}"
+    slots.warn_outer_lease("promote", least, prog=store.prog)
     prev_handlers: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
         def _on_terminate(signum: int, _frame: Any) -> None:
@@ -191,9 +205,10 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
             label=label,
             phase="gate",
             store=store,
-            jobs=job_count,
+            jobs=most,
+            min_jobs=least,
             meta={"sha": short},
-            banner=f"lane: batch gate on {short} in {wt} with {job_count} jobs (log {{log}})",
+            banner=f"lane: batch gate on {short} in {wt} with {job_range} jobs (log {{log}})",
         )
     finally:
         for sig, prev in prev_handlers.items():
@@ -204,7 +219,7 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
     green = outcome.exit == 0 and stamped and not outcome.blocked_checks and not outcome.report_errors
     gate_details: dict[str, Any] = {
         "status": "green" if green else "red",
-        "jobs": job_count,
+        "jobs": outcome.jobs,
         "seconds": round(outcome.seconds, 2),
         "stamped": bool(green),
         "failed_checks": outcome.failed_checks,
@@ -213,7 +228,7 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
     if outcome.report_summary is not None:
         gate_details["report_summary"] = str(outcome.report_summary)
     journal.ledger(
-        f"promote-gate {sha} {'green' if green else 'red'} jobs={job_count} seconds={outcome.seconds:.0f}"
+        f"promote-gate {sha} {'green' if green else 'red'} jobs={outcome.jobs} seconds={outcome.seconds:.0f}"
         f"{' stamped' if green else ''}",
         kind="gate.finished",
         level="info" if green else "error",
