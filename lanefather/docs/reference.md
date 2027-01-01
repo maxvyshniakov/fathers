@@ -445,6 +445,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[review]` `start` | `"manual"` or `"auto"`: whether `land` and `promote` start background reviews or print the `review` command instead (`LANEFATHER_REVIEW_START` overrides; unset falls back to machine setting `review.start`, default `"manual"`) |
 | `[review]` `panel`, `panel_required` | the review panel (fathers#151): two or more model aliases of the models file that review every lane at once; `panel_required = true` holds the gate while a member gave no answer ([Reviewer configuration](#reviewer-configuration)) |
 | `[review.classes]` `none`, `evidence`, `full`, `double`, `max_lines`, `max_files`, `audit_every` | risk-based review classes decided at `start --review` (stored as `review_class` on the lane record) and checked at `land` (fathers#252): path globs per class (`double` and `steering` checked first, then `evidence`/`none`, then `full`), diff size bounds (`max_lines`, `max_files`; binary files escalate `none`/`evidence` when `max_lines` is set), and 1-in-N (`audit_every`, default `5`, `0` disables) non-blocking post-hoc audit sampling of `none`/`evidence` lanes at `promote` (emitting `review.audit_alert` on P0/P1 findings) |
+| `[[checks.steps]]` `not_with` | names of steps this one never runs beside; no prerequisite, unlike `needs` ([below](#steps-that-never-run-together)) |
 | `[[checks.steps]]` `per_push` | `true` runs the step on the commits of each push instead of on a tree ([below](#per-push-steps)) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
@@ -641,6 +642,31 @@ per_push = true
   `canary` or `smoke`, `needs` between it and a step that verifies the tree, and a `[[checks.steps]]` list with no
   other kind of step. A custom `[checks] verify` gets no range.
 - **Whose rules**: the pushed commit's own `.lanefather.toml`, as for the [UI review stamp](#ui-review-stamp).
+
+### Steps that never run together
+
+`not_with` keeps two steps apart that would disturb each other, such as browser journeys with short waits and a
+database suite that loads the machine (capability `checks.steps.not-with`, fathers#332):
+
+```toml
+[[checks.steps]]
+name = "e2e"
+command = ["pnpm", "playwright", "test"]
+needs = ["build"]
+not_with = ["test-pg"]
+```
+
+- **Both ways**: naming the other step on one side is enough; on both it means the same.
+- **Not a prerequisite**: neither waits for the other to pass. With `--keep-going` a red `test-pg` does not block `e2e`,
+  and `--changed`, `--smoke`, `--checks` and `--suites` select one without the other.
+- **Order**: of two ready steps the first goes first, as without `not_with`: `canary`, then `cheap`, then the order of
+  the file. The scheduler passes over a step whose partner is running and starts the ready steps behind it while slots
+  and `worker_memory` allow, so a held step may wait for several partners in a row; each step still runs.
+- **Plans**: `verify --plan` adds a line `never together: test-pg, e2e` for each such pair it selects. With `--json`
+  each row of `checks` has `not_with`, the steps of the same plan it never runs beside, read from both sides. A plan
+  gives no times and no order.
+- **Refused in the config**: an unknown step, the step itself, and a step that `needs` already keeps apart, directly or
+  through other steps.
 
 ### Review findings and dispositions
 
@@ -861,7 +887,7 @@ found; the command also exits 1 when `gh` or Git cannot answer. JSON: [api.md](a
 ### The check contract
 
 ```
-<verify> --changed --base B --plan --json   {full, paths, unowned, checks: [{id, suite, paths, producer}], suites, reasons, capabilities?}
+<verify> --changed --base B --plan --json   {full, paths, unowned, checks: [{id, suite, paths, producer, not_with?}], suites, reasons, capabilities?}
 <verify> --checks A,B [--base B] [--only T1,T2] [--no-reuse] | --suites S --keep-going --jobs N
                                              prints `Verification report: <report.json>`
 <verify> --keep-going --jobs N               the full gate; prints `Verified tree <tree> stamped`

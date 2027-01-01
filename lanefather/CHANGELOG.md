@@ -31,6 +31,12 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 - `lanefather tickets [--check] [--json]` reports where commits and open GitHub issues disagree (`fixed_but_open`,
   `refs_without_note`, `missing_checklist`, `checklist_complete_but_open`, `waiting_for_release`), each with a `gh`
   command. It changes nothing.
+- `not_with = ["<step>"]` on a `[[checks.steps]]` entry (fathers#332): the two steps never run at the same time,
+  whichever of them names the other. Unlike `needs` it is no prerequisite: a red step does not block the other under
+  `--keep-going`, and `--changed` selects one without the other. `lanefather verify --plan` prints `never together: a, b`
+  for such a pair, and the rows of `--plan --json` have `not_with`. An unknown step, the step itself and a step that
+  `needs` already keeps apart are refused. Capability `checks.steps.not-with`; an older Lanefather refuses the key as
+  unknown.
 - `per_push = true` on a `[[checks.steps]]` entry (fathers#330) runs it once for each commit range a push adds, so a
   secret scanner sees a secret that one commit of the push adds and a later one removes. `lanefather hooks pre-push`
   and `lanefather promote` run it also when the tree is already stamped, with `LANEFATHER_PUSH_BASE`,

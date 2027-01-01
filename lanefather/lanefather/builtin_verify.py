@@ -4,6 +4,7 @@ Repositories without a custom `verify.sh` declare their verification steps direc
 This module implements (its path globs are `lanefather.globs`, with character classes):
 - Changed-path planning (`build_plan`) with `inert`, `runner`, fail-closed `unowned`, and transitive `needs` closure
 - Parallel DAG execution with wave-0 `canary` barrier, `cheap`-first ordering, `worker_memory` admission throttling,
+  `not_with` exclusion between steps (fathers#332),
   per-step process-group timeouts, optional `prepare` command, Slotfather self-leasing, `report.json` output, and
   verified-tree stamping on full runs.
 """
@@ -151,6 +152,44 @@ def _needs_closure(steps: Sequence[config.VerifyStep], initial: Iterable[str]) -
     return selected
 
 
+def _exclusions(steps: Sequence[config.VerifyStep]) -> dict[str, set[str]]:
+    """For each of `steps`, those of them it never runs beside: `not_with`, read from either side."""
+    excluded: dict[str, set[str]] = {step.name: set() for step in steps}
+    for step in steps:
+        for other in step.not_with:
+            if other in excluded:
+                excluded[step.name].add(other)
+                excluded[other].add(step.name)
+    return excluded
+
+
+def _plan_rows(
+    steps: Sequence[config.VerifyStep], step_paths: Mapping[str, Sequence[str]] | None = None
+) -> list[dict[str, Any]]:
+    """The plan's row for each of `steps`, which names only steps of the same plan."""
+    excluded = _exclusions(steps)
+    return [
+        {
+            "id": step.name,
+            "suite": step.suite,
+            "paths": list(step_paths[step.name]) if step_paths is not None else [],
+            "producer": False,
+            "depends_on": [dep for dep in step.needs if dep in excluded],
+            "not_with": [other.name for other in steps if other.name in excluded[step.name]],
+        }
+        for step in steps
+    ]
+
+
+def _plan_text(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The checks of a plan on one line, then one line for each pair of them that never runs together."""
+    names = [str(row["id"]) for row in rows]
+    lines = [" ".join(names) if names else "(no checks selected)"]
+    for index, row in enumerate(rows):
+        lines.extend(f"never together: {row['id']}, {other}" for other in names[index + 1:] if other in row["not_with"])
+    return "\n".join(lines)
+
+
 def smoke_step_names(project: config.Config) -> list[str]:
     """Configured `[checks] smoke` step names with transitive `needs` closure, in step definition order."""
     if not project.check_smoke:
@@ -180,17 +219,7 @@ def build_plan(
     steps = project.tree_steps
     if smoke:
         smoke_ids = set(smoke_step_names(project))
-        rows = [
-            {
-                "id": s.name,
-                "suite": s.suite,
-                "paths": [],
-                "producer": False,
-                "depends_on": list(s.needs),
-            }
-            for s in steps
-            if s.name in smoke_ids
-        ]
+        rows = _plan_rows([s for s in steps if s.name in smoke_ids])
         suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
         return {
             "full": False,
@@ -235,17 +264,7 @@ def build_plan(
         direct = {s.name for s in steps if step_paths[s.name]}
         selected = _needs_closure(steps, direct)
 
-    rows = [
-        {
-            "id": s.name,
-            "suite": s.suite,
-            "paths": list(step_paths[s.name]),
-            "producer": False,
-            "depends_on": list(s.needs),
-        }
-        for s in steps
-        if s.name in selected
-    ]
+    rows = _plan_rows([s for s in steps if s.name in selected], step_paths)
     suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
     full_why = list(unowned or paths)
     reasons: dict[str, list[str]] = {}
@@ -420,7 +439,7 @@ def run_steps(
     keep_going: bool = False,
     is_full: bool = False,
 ) -> tuple[int, Path, dict[str, Any]]:
-    """Execute `selected` steps in `root` respecting DAG `needs`, `canary`, `cheap`, `worker_memory`, and `timeout`."""
+    """Run `selected` steps in `root` within `needs`, `not_with`, `canary`, `cheap`, `worker_memory` and `timeout`."""
     child_env = step_env()
     range_env = {**child_env, **push_env()} if any(s.per_push for s in selected) else child_env
     run_dir = _make_run_dir(store)
@@ -464,6 +483,7 @@ def run_steps(
         active_names = {s.name for s in selected}
         step_index = {s.name: idx for idx, s in enumerate(selected)}
         active_needs = {s.name: [d for d in s.needs if d in active_names] for s in selected}
+        excluded = _exclusions(selected)
         # Close canary set over transitive `needs` within active steps so a canary never deadlocks waiting on a
         # non-canary prerequisite.
         canary_set = _needs_closure(selected, set(project.check_canary) & active_names)
@@ -510,7 +530,8 @@ def run_steps(
                     step = pending.pop(name)
                     results[name] = _step_result_row(step, "cancelled", 0.0, "")
 
-            # 3. Launch ready steps under canary, cheap, slot, and memory gates.
+            # 3. Launch ready steps under canary, cheap, slot, exclusion, and memory gates. A step that one of the last
+            # two holds back is passed over, not waited for, and neither holds a step back while nothing runs.
             if not stop_dispatching and pending and len(running) < granted_jobs:
                 canary_active = any(name in canary_set for name in pending) or any(
                     name in canary_set for name in running
@@ -532,6 +553,8 @@ def run_steps(
                 for step in ready:
                     if len(running) >= granted_jobs:
                         break
+                    if not excluded[step.name].isdisjoint(running):
+                        continue
                     step_mem = step.memory if step.memory is not None else default_step_mem
                     if running and mem_cap is not None and (running_mem + step_mem > mem_cap + 1e-9):
                         continue
@@ -789,17 +812,7 @@ def command(args: Any, store: state.Store) -> int:
             if unknown:
                 raise LaneError(f"verify: unknown check(s): {', '.join(unknown)}")
             chosen_set = set(check_ids)
-            rows = [
-                {
-                    "id": s.name,
-                    "suite": s.suite,
-                    "paths": [],
-                    "producer": False,
-                    "depends_on": [d for d in s.needs if d in chosen_set],
-                }
-                for s in project.check_steps
-                if s.name in chosen_set
-            ]
+            rows = _plan_rows([s for s in project.check_steps if s.name in chosen_set])
             suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
             plan_doc: dict[str, Any] = {
                 "full": False,
@@ -817,17 +830,7 @@ def command(args: Any, store: state.Store) -> int:
                 raise LaneError(f"verify: unknown suite(s): {', '.join(unknown_s)}")
             chosen_suites = set(suite_names)
             chosen_set = {s.name for s in project.tree_steps if s.suite in chosen_suites}
-            rows = [
-                {
-                    "id": s.name,
-                    "suite": s.suite,
-                    "paths": [],
-                    "producer": False,
-                    "depends_on": [d for d in s.needs if d in chosen_set],
-                }
-                for s in project.check_steps
-                if s.name in chosen_set
-            ]
+            rows = _plan_rows([s for s in project.check_steps if s.name in chosen_set])
             suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
             plan_doc = {
                 "full": False,
@@ -841,16 +844,7 @@ def command(args: Any, store: state.Store) -> int:
         elif has_changed or has_smoke:
             plan_doc = build_plan(root, project, base=args.base, smoke=has_smoke, include_working_tree=False)
         else:
-            rows = [
-                {
-                    "id": s.name,
-                    "suite": s.suite,
-                    "paths": [],
-                    "producer": False,
-                    "depends_on": list(s.needs),
-                }
-                for s in project.tree_steps
-            ]
+            rows = _plan_rows(project.tree_steps)
             suites = list(dict.fromkeys(str(r["suite"]) for r in rows))
             plan_doc = {
                 "full": True,
@@ -864,8 +858,7 @@ def command(args: Any, store: state.Store) -> int:
         if args.json:
             print(json.dumps(plan_doc))
         else:
-            names = [str(r["id"]) for r in plan_doc["checks"]]
-            print(" ".join(names) if names else "(no checks selected)")
+            print(_plan_text(plan_doc["checks"]))
         return 0
 
     is_full = False

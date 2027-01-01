@@ -6,6 +6,7 @@ and `[env]` aliases.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import os
@@ -77,6 +78,7 @@ class VerifyStep:
     command: tuple[str, ...]
     inputs: tuple[str, ...] = ("**",)
     needs: tuple[str, ...] = ()
+    not_with: tuple[str, ...] = ()
     cheap: bool = False
     memory: float | None = None
     timeout: float | None = None
@@ -276,7 +278,9 @@ TOP_KEYS = (
 DECLARATIVE_CHECK_KEYS = ("steps", "inert", "runner", "canary", "smoke", "slots", "worker_memory", "prepare")
 DECLARATIVE_ONLY_KEYS = tuple(k for k in DECLARATIVE_CHECK_KEYS if k != "slots")
 _STEP_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*$")
-_STEP_KEYS = ("name", "command", "inputs", "needs", "cheap", "memory", "timeout", "suite", "per_push", "report")
+_STEP_KEYS = (
+    "name", "command", "inputs", "needs", "not_with", "cheap", "memory", "timeout", "suite", "per_push", "report",
+)
 
 TABLE_KEYS = {
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
@@ -378,6 +382,36 @@ def _find_cycle(steps: list[VerifyStep]) -> list[str]:
     return [steps[0].name, steps[0].name]
 
 
+def _needs_chain(steps: Mapping[str, VerifyStep], start: str, end: str) -> list[str]:
+    """The step names from `start` to `end` along `needs`, or none when `start` does not need `end`."""
+    trails = [[start]]
+    seen = {start}
+    for trail in trails:
+        for dep in steps[trail[-1]].needs:
+            if dep == end:
+                return [*trail, dep]
+            if dep not in seen:
+                seen.add(dep)
+                trails.append([*trail, dep])
+    return []
+
+
+def _check_not_with(steps: Sequence[VerifyStep]) -> None:
+    """Refuse a `not_with` on an unknown step, on the step itself, or on one a `needs` chain already keeps apart."""
+    by_name = {step.name: step for step in steps}
+    for step in steps:
+        where = f"{CONFIG_NAME}: [[checks.steps]] {step.name}"
+        for other in step.not_with:
+            if other == step.name:
+                raise LaneError(f"{where}: not_with cannot name the step itself")
+            if other not in by_name:
+                raise LaneError(f"{where}: not_with unknown step {other!r}")
+            chain = _needs_chain(by_name, step.name, other) or _needs_chain(by_name, other, step.name)
+            if chain:
+                raise LaneError(f"{where}: not_with {other!r} adds nothing: needs already keeps them apart "
+                                f"({' -> '.join(chain)}); delete one of the two")
+
+
 def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
     if "steps" not in checks:
         return ()
@@ -405,6 +439,9 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
         needs = _strings(table, "needs", ())
         if any(not dep or not _STEP_NAME_RE.fullmatch(dep) for dep in needs):
             raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: needs entries must be valid step names")
+        not_with = _strings(table, "not_with", ())
+        if any(not _STEP_NAME_RE.fullmatch(other) for other in not_with):
+            raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: not_with entries must be valid step names")
         cheap = table.get("cheap", False)
         if type(cheap) is not bool:
             raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: cheap must be a boolean")
@@ -432,7 +469,8 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
                                 f"the one of {other}; each step needs its own")
         parsed.append(VerifyStep(
             name=raw_name, command=command, inputs=inputs, needs=tuple(dict.fromkeys(needs)),
-            cheap=cheap, memory=memory, timeout=timeout, suite=suite, per_push=per_push, report=report,
+            not_with=tuple(dict.fromkeys(not_with)), cheap=cheap, memory=memory, timeout=timeout, suite=suite,
+            per_push=per_push, report=report,
         ))
     if all(s.per_push for s in parsed):
         raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] needs a step without per_push: nothing else verifies a tree")
@@ -462,6 +500,7 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
     if visited < len(parsed):
         cycle = _find_cycle(parsed)
         raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] dependency cycle: {' -> '.join(cycle)}")
+    _check_not_with(parsed)
     return tuple(parsed)
 
 

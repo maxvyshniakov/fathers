@@ -93,6 +93,37 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(LaneError, "without per_push"):
             config.parse({"checks": {"steps": [{"name": "scan", "command": ["gitleaks"], "per_push": True}]}})
 
+    def test_not_with_names_other_known_steps_that_no_needs_chain_keeps_apart(self) -> None:
+        def parse(**extra: dict[str, object]) -> config.Config:
+            return config.parse({"checks": {"steps": [
+                {"name": name, "command": ["true"], **extra.get(name, {})} for name in ("build", "pg", "web", "e2e")
+            ]}})
+
+        one_side = parse(e2e={"needs": ["build"], "not_with": ["pg", "pg"]})
+        self.assertEqual([s.not_with for s in one_side.check_steps], [(), (), (), ("pg",)])
+        both_sides = parse(e2e={"not_with": ["pg"]}, pg={"not_with": ["e2e"]})
+        self.assertEqual([s.not_with for s in both_sides.check_steps], [(), ("e2e",), (), ("pg",)])
+        parse(e2e={"needs": ["build"], "not_with": ["pg"]}, pg={"needs": ["build"]})  # a shared need joins nothing
+
+        chain: dict[str, dict[str, object]] = {"web": {"needs": ["pg"]}, "e2e": {"needs": ["web"]}}
+        refused: list[tuple[dict[str, dict[str, object]], str]] = [
+            ({"e2e": {"not_with": 3}}, "not_with must be a string or a list of strings"),
+            ({"e2e": {"not_with": [""]}}, "e2e: not_with entries must be valid step names"),
+            ({"e2e": {"not_with": ["e2e"]}}, "e2e: not_with cannot name the step itself"),
+            ({"e2e": {"not_with": ["nope"]}}, "e2e: not_with unknown step 'nope'"),
+            ({"e2e": {"needs": ["pg"], "not_with": ["pg"]}},
+             r"e2e: not_with 'pg' .*needs already keeps them apart \(e2e -> pg\)"),
+            ({"e2e": {"needs": ["pg"]}, "pg": {"not_with": ["e2e"]}},
+             r"pg: not_with 'e2e' .*needs already keeps them apart \(e2e -> pg\)"),
+            ({**chain, "e2e": {"needs": ["web"], "not_with": ["pg"]}},
+             r"e2e: not_with 'pg' .*needs already keeps them apart \(e2e -> web -> pg\)"),
+            ({**chain, "pg": {"not_with": ["e2e"]}},
+             r"pg: not_with 'e2e' .*needs already keeps them apart \(e2e -> web -> pg\)"),
+        ]
+        for extra, message in refused:
+            with self.subTest(extra=extra), self.assertRaisesRegex(LaneError, message):
+                parse(**extra)
+
     def test_a_step_declares_its_test_report_as_a_path_in_the_worktree_and_a_format(self) -> None:
         def parse(*reports: object) -> config.Config:
             return config.parse({"checks": {"steps": [

@@ -52,6 +52,7 @@ class StatusAndSettingsTests(unittest.TestCase):
         self.assertEqual(cap_data["policy"]["ui_review_paths"], [])
         self.assertIn("verify.history", cap_data["capabilities"])
         self.assertIn("checks.steps.report", cap_data["capabilities"])
+        self.assertIn("checks.steps.not-with", cap_data["capabilities"])
 
         ver = self.run_cli("version", "--json")
         self.assertEqual(ver.returncode, 0, ver.stderr)
