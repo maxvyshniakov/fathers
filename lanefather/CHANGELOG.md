@@ -736,6 +736,8 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather verify` without `--keep-going` starts no further step once a step's command cannot be started (a missing
+  executable); before, the other steps that were ready at that moment still started.
 - `lanefather.events.event()` now sets `actor.type` (`"process"`, or `"agent"` with `name`/`session` when an agent
   session environment variable is set, plus `via` from `GODFATHER_ACTOR`), matching Godfather's v1 event schema;
   lines written since the core shrink lacked `actor.type` and were skipped by Godfather as `invalid`.

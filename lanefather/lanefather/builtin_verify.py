@@ -581,6 +581,7 @@ def run_steps(
                         print(f"[FAIL] {step.name} (0.0s)", flush=True)
                         if not keep_going:
                             stop_dispatching = True
+                            break
                         continue
                     pending.pop(step.name)
                     running[step.name] = _RunningStep(

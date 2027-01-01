@@ -189,6 +189,14 @@ class NotWithSchedulingTests(unittest.TestCase):
         self.assertEqual(machine.spans, {"pg": (0.0, 3.0), "e2e": (3.0, 4.0)})
         self.assertEqual(status, {"pg": "timed out", "e2e": "passed"})
 
+    def test_fail_fast_starts_nothing_after_a_step_whose_command_is_missing(self) -> None:
+        steps: list[dict[str, object]] = [{"name": "before"}, {"name": "gone"}, {"name": "after"}]
+        machine, status = self.run_steps(steps, missing=["gone"], keep_going=False)
+        self.assertEqual(list(machine.spans), ["before"])
+        self.assertEqual(status, {"before": "passed", "gone": "failed", "after": "cancelled"})
+        _, status = self.run_steps(steps, missing=["gone"])
+        self.assertEqual(status, {"before": "passed", "gone": "failed", "after": "passed"})
+
     def test_any_mix_of_limits_keeps_each_limit_the_order_and_never_waits_without_a_reason(self) -> None:
         for seed in range(600):
             with self.subTest(seed=seed):
