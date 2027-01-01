@@ -5,10 +5,8 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
-import threading
 from typing import Any
 
 from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
@@ -167,53 +165,44 @@ def bisect_list(
 
 def gate_slots(project: config.Config, pinned: int | None) -> tuple[int, int]:
     """The fewest and the most slots a batch gate leases: `pinned` (`--slots`) exactly, else from 2 to `[checks] slots`
-    or 4, so that it starts beside a neighbour and takes an idle machine. Fixed without Slotfather's `slot-range`."""
+    or 4, so that it starts beside a neighbour and takes an idle machine. Never fewer than the highest
+    `[checks.min_slots]`, and a fixed count without Slotfather's `slot-range`."""
     if pinned:
         return pinned, pinned
     if not slots.supports_range():
-        fixed = project.check_slots or GATE_MIN_SLOTS
-        return fixed, fixed
-    most = project.check_slots or GATE_MAX_SLOTS
-    return min(GATE_MIN_SLOTS, most), most
+        return project.pre_push_slots, project.pre_push_slots
+    most = max(project.check_slots or GATE_MAX_SLOTS, project.min_slots_floor)
+    return min(max(GATE_MIN_SLOTS, project.min_slots_floor), most), most
 
 
 def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
     short = _short_oid(sha)
-    wt = gate_worktree(store, common, sha)
     label = f"promote-{short}"
-    least, most = gate_slots(store.project, jobs)
-    job_range = str(most) if least == most else f"{least}-{most}"
-    slots.warn_outer_lease("promote", least, prog=store.prog)
-    prev_handlers: dict[int, Any] = {}
-    if threading.current_thread() is threading.main_thread():
-        def _on_terminate(signum: int, _frame: Any) -> None:
-            raise SystemExit(128 + signum)
-
-        for sig_name in ("SIGTERM", "SIGHUP"):
-            sig = getattr(signal, sig_name, None)
-            if sig is not None:
-                prev_handlers[sig] = signal.signal(sig, _on_terminate)
-    try:
-        tree_cfg = verify.checkout_config(wt, store.project)
-        if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit and not (wt / tree_cfg.verify).is_file():
-            tree = git(cwd, "rev-parse", sha + "^{tree}")
-            stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
-            print(f"lane: no verifier configured in {short}; stamped tree {tree[:10]}")
-            return
-        outcome = verify.run_verify(
-            wt,
-            label=label,
-            phase="gate",
-            store=store,
-            jobs=most,
-            min_jobs=least,
-            meta={"sha": short},
-            banner=f"lane: batch gate on {short} in {wt} with {job_range} jobs (log {{log}})",
-        )
-    finally:
-        for sig, prev in prev_handlers.items():
-            signal.signal(sig, prev)
-        remove_gate_worktree(common, wt)
+    with verify.exit_on_signal():
+        wt = gate_worktree(store, common, sha)
+        try:
+            tree_cfg = verify.checkout_config(wt, store.project)
+            if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit \
+                    and not (wt / tree_cfg.verify).is_file():
+                tree = git(cwd, "rev-parse", sha + "^{tree}")
+                stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
+                print(f"lane: no verifier configured in {short}; stamped tree {tree[:10]}")
+                return
+            least, most = gate_slots(tree_cfg, jobs)
+            job_range = str(most) if least == most else f"{least}-{most}"
+            slots.warn_outer_lease("promote", least, prog=store.prog)
+            outcome = verify.run_verify(
+                wt,
+                label=label,
+                phase="gate",
+                store=store,
+                jobs=most,
+                min_jobs=least,
+                meta={"sha": short},
+                banner=f"lane: batch gate on {short} in {wt} with {job_range} jobs (log {{log}})",
+            )
+        finally:
+            remove_gate_worktree(common, wt)
 
     stamped = bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project)
     green = outcome.exit == 0 and stamped and not outcome.blocked_checks and not outcome.report_errors
@@ -285,7 +274,7 @@ def perf_suite(
     tree = git(cwd, "rev-parse", sha + "^{tree}")
     lock_name = f"perf-{short}"
     waiting = f"lane: waiting for another perf run of {short} (lock {store.directory / f'.{lock_name}.lock'})"
-    with store.locked(lock_name, waiting):
+    with store.locked(lock_name, waiting), verify.exit_on_signal():
         tmp = Path(tempfile.mkdtemp(prefix="lanefather-perf-"))
         main = Path(common).parent if Path(common).name == ".git" else Path(common)
         try:

@@ -25,9 +25,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   and passes the number it was granted to the verifier as `--jobs`: it uses an idle machine and still starts beside a
   neighbour. The gate now takes this lease itself, also for a `[checks] verify` script, so `--slots N` is exactly N
   where such a script used to cap it. The `jobs` of `gate.finished` is the granted number. Without Slotfather's
-  `slot-range` the count is fixed as before.
-- A verify run of phase `check` leases `--yieldable`, so a waiting promote can ask it for its slots; the verifier has to
-  answer the request. Gate and perf runs stay non-yieldable.
+  `slot-range` the count is fixed. The promoted commit's `.lanefather.toml` decides, and the gate never asks for fewer
+  slots than its highest `[checks.min_slots]`.
+- `<slot_env>_WAIT` (seconds) bounds how long the batch gate and the built-in verifier wait for their lease.
+- `lanefather verify` leases `--yieldable` and gives its slots up between steps when a run of a higher class, such as a
+  promote, waits for them. Batch gate, perf and pre-push leases are not yieldable.
 - `[tickets] outcomes = "off" | "warn" | "required"`: `lanefather promote` and `lanefather hooks pre-push` check, before
   the batch gate and without the network, that the commits a push adds say `Fixes #N` or `Refs #N` for each ticket they
   mention, and that none closes an `umbrella` ticket. The refusal prints the `git commit --allow-empty` that settles it;
@@ -743,6 +745,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- An interrupted `lanefather promote` or `lanefather perf` (Ctrl-C, SIGTERM, SIGHUP) stops everything its verifier
+  started, waits up to 30 s for it to end and removes its worktree. A script's children used to run on under an outer
+  lease or without Slotfather, and `perf` left its worktree.
 - `lanefather verify` without `--keep-going` starts no further step once a step's command cannot be started (a missing
   executable); before, the other steps that were ready at that moment still started.
 - `lanefather.events.event()` now sets `actor.type` (`"process"`, or `"agent"` with `name`/`session` when an agent

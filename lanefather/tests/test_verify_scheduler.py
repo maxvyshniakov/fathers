@@ -82,7 +82,7 @@ class NotWithSchedulingTests(unittest.TestCase):
             mock.patch.object(builtin_verify, "subprocess", SimpleNamespace(Popen=machine.popen, STDOUT=None)),
             mock.patch.object(builtin_verify, "time", clock),
             mock.patch.object(builtin_verify, "_kill_process_group", machine.kill),
-            mock.patch.object(builtin_verify, "_kill_process_groups"),  # never a signal to a real process
+            mock.patch.object(builtin_verify, "kill_process_groups"),  # never a signal to a real process
             contextlib.redirect_stdout(io.StringIO()),
         ):
             _rc, _path, report = builtin_verify.run_steps(

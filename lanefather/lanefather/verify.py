@@ -14,7 +14,7 @@ false-positive same-tree flake flags.
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Generator, Sequence
 import contextlib
 from dataclasses import dataclass, field
 import datetime
@@ -24,9 +24,13 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from types import FrameType
 from typing import Any, cast
 import uuid
 
@@ -46,14 +50,20 @@ REPORT_LINE = re.compile(r"^\s*Verification report:\s*(.+?)\s*$", re.MULTILINE)
 STAMPED = re.compile(r"Verified tree ([0-9a-f]{40,64}) stamped\.")
 NOT_STAMPED = re.compile(r"Verified tree not stamped:\s*(.+)")
 GRANTED = re.compile(r"^lane: verifying with (\d+) jobs$", re.MULTILINE)
-# Runs "$@" with `--jobs`: the slots of the lease it is in, at most $2; $1 without a lease.
-_GRANTED_JOBS = """min=$1 max=$2; shift 2
-jobs=${SLOTFATHER_SLOTS:-$min}
+# Runs "$@" with `--jobs`: the slots of the lease it is in (as `slots.lease_count` reads them), at most $2; else $1.
+_GRANTED_JOBS = """jobs=$1 max=$2; shift 2
+if [ -n "$SLOTFATHER_LEASE" ]; then
+  for held in "$SLOTFATHER_SLOTS" "$SLOTFATHER_COUNT"; do
+    case $held in ""|*[!0-9]*) continue ;; esac
+    if [ "$held" -gt 0 ]; then jobs=$held; break; fi
+  done
+fi
 if [ "$jobs" -gt "$max" ]; then jobs=$max; fi
 echo "lane: verifying with $jobs jobs"
 exec "$@" --jobs "$jobs"
 """
-_STOP_SECONDS = 10.0
+# A verifier stops its own steps first (5 s and more, then SIGKILL), and `slotfather run` the rest of its group.
+_STOP_SECONDS = 30.0
 checkout_config = builtin_verify.checkout_config
 
 
@@ -479,20 +489,44 @@ def parse_report_checks(
     return checks_rows, failed_checks, blocked_checks, errors
 
 
-def _run_captured(argv: Sequence[str], root: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """`subprocess.run` with captured output, but an interrupted run is asked to stop before it is killed: a killed
-    `slotfather run` cannot pass the signal on to the verifier, which has a session of its own."""
-    with subprocess.Popen(argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+@contextlib.contextmanager
+def exit_on_signal() -> Generator[None]:
+    """Make the first SIGINT, SIGTERM or SIGHUP a `SystemExit`, so that what this block started and made is cleaned up,
+    and ignore later ones: a second would end that cleanup half done. Only the main thread can."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    received: list[int] = []
+
+    def stop(signum: int, _frame: FrameType | None) -> None:
+        if not received:
+            received.append(signum)
+            os.write(2, f"lane: stopping on signal {signum}; the verifier gets up to {_STOP_SECONDS:g} s\n".encode())
+            raise SystemExit(128 + signum)
+
+    previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _run_captured(argv: Sequence[str], root: Path, env: dict[str, str]) -> tuple[int, str, str]:
+    """Run `argv` in a process group of its own: its exit code, stdout and stderr. An interrupted run stops the group,
+    and lets `slotfather run` pass the signal on and wait for the verifier, which has a session of its own."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(argv, cwd=root, env=env, stdout=out, stderr=err, start_new_session=True)
         try:
-            stdout, stderr = proc.communicate()
+            proc.wait()
         except BaseException:
-            proc.terminate()
-            try:
-                proc.communicate(timeout=_STOP_SECONDS)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            builtin_verify.kill_process_groups([proc], grace=_STOP_SECONDS)
             raise
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        texts: list[str] = []
+        for stream in (out, err):
+            stream.seek(0)
+            texts.append(stream.read().decode("utf-8", errors="replace"))
+        return proc.returncode, texts[0], texts[1]
 
 
 def run_verify(
@@ -512,7 +546,7 @@ def run_verify(
 
     With `min_jobs`, the run is leased here for `min_jobs` to `jobs` slots and the verifier's `--jobs` is the number
     granted: a verifier that leases for itself reads `--jobs` before its lease, and may cap it. Without, the verifier
-    leases. Only a lane check's lease is yieldable."""
+    leases."""
     root = Path(cwd)
     project = builtin_verify.checkout_config(root, store.project)
     log_path = store.log_path(label)
@@ -522,8 +556,7 @@ def run_verify(
     priority, source = slots.phase_priority(phase, project=project)
     slot_meta: dict[str, Any] = {**slots.priority_meta(priority, source), "phase": phase, **(meta or {})}
     env = gitops.normalize_tmpdir(dict(os.environ))
-    yieldable = phase == "check"
-    env.update(slots.queue_environment(label, priority=priority, yieldable=yieldable, project=project, **slot_meta))
+    env.update(slots.queue_environment(label, priority=priority, project=project, **slot_meta))
 
     if project.uses_builtin_verify:
         argv: list[str] = [sys.executable, "-P", "-m", "lanefather"]
@@ -544,9 +577,10 @@ def run_verify(
     if suites:
         argv.extend(["--suites", ",".join(suites)])
     argv.append("--keep-going")
+    wait = slots.queue_wait(project)
     if jobs is not None and min_jobs is not None:
         argv = slots.wrap(jobs, label, ["sh", "-c", _GRANTED_JOBS, "sh", str(min_jobs), str(jobs), *argv],
-                          meta=slot_meta, priority=priority, yieldable=yieldable, min_count=min_jobs)
+                          wait=wait, meta=slot_meta, priority=priority, min_count=min_jobs)
     elif jobs is not None and jobs > 0:
         argv.extend(["--jobs", str(jobs)])
 
@@ -555,14 +589,16 @@ def run_verify(
     started = _utc_now()
     t0 = time.monotonic()
     try:
-        proc = _run_captured(argv, root, env)
+        returncode, stdout, stderr = _run_captured(argv, root, env)
     except OSError as error:
         raise LaneError(f"failed to run verify command {argv[0]}: {error}") from None
     seconds = time.monotonic() - t0
-    combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
+    combined = stdout + (("\n" + stderr) if stderr else "")
     log_path.write_text(combined, encoding="utf-8")
 
-    granted = GRANTED.search(proc.stdout) if min_jobs is not None else None
+    granted = GRANTED.search(stdout) if min_jobs is not None else None
+    if min_jobs is not None and granted is None and wait is not None and returncode == slots.TIMED_OUT:
+        raise LaneError(f"no slots for {label} within {wait:g} s ({project.slot_env}_WAIT); nothing was verified")
     if granted:
         jobs = int(granted.group(1))
 
@@ -589,7 +625,7 @@ def run_verify(
         is_full
         and not project.uses_builtin_verify
         and project.stamp_tool in ("", stamp.BUILTIN)
-        and proc.returncode == 0
+        and returncode == 0
         and not failed_checks
         and not blocked_checks
         and not stamp_info["stamped"]
@@ -616,7 +652,7 @@ def run_verify(
             label=label,
             tree=start_tree if is_clean_unchanged else DIRTY_TREE,
             clean=is_clean_unchanged,
-            exit_code=proc.returncode,
+            exit_code=returncode,
             seconds=seconds,
             jobs=jobs,
             sha=raw_sha if isinstance(raw_sha, str) and raw_sha else None,
@@ -625,7 +661,7 @@ def run_verify(
         )
 
     return Outcome(
-        exit=proc.returncode,
+        exit=returncode,
         seconds=seconds,
         log=log_path,
         stamp=stamp_info,

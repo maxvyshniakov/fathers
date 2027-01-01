@@ -33,6 +33,7 @@ from .globs import matches_any, normalize_relpath
 CAPABILITIES: tuple[str, ...] = ("base",)
 _POLL_INTERVAL = 0.02
 _KILL_GRACE_SECONDS = 5.0
+YIELD_ENV = "SLOTFATHER_YIELD"
 _ADDED_PYTHONPATH_ENV = "_LANEFATHER_ADDED_PYTHONPATH"
 SKIP_REPORT_ARCHIVE_ENV = "_LANEFATHER_SKIP_REPORT_ARCHIVE"
 PUSH_BASE_ENV = "LANEFATHER_PUSH_BASE"
@@ -65,10 +66,11 @@ def step_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return an environment for child steps with any Lanefather-injected internal variables stripped.
 
     The pushed range goes too: a step whose result stamps a tree must not depend on one push (`push_env` adds it back).
+    So does the yield request: only the runner that holds the lease knows when none of its steps runs.
     """
     out = dict(os.environ if env is None else env)
     added = out.pop(_ADDED_PYTHONPATH_ENV, "")
-    for name in (SKIP_REPORT_ARCHIVE_ENV, PUSH_BASE_ENV, PUSH_HEAD_ENV, PUSH_RANGE_ENV):
+    for name in (SKIP_REPORT_ARCHIVE_ENV, YIELD_ENV, PUSH_BASE_ENV, PUSH_HEAD_ENV, PUSH_RANGE_ENV):
         out.pop(name, None)
     if added and "PYTHONPATH" in out:
         parts = [p for p in out["PYTHONPATH"].split(os.pathsep) if p and p != added]
@@ -293,7 +295,7 @@ def _safe_log_name(name: str, used: set[str]) -> str:
     return candidate
 
 
-def _kill_process_groups(procs: Sequence[subprocess.Popen[bytes]], *, grace: float = _KILL_GRACE_SECONDS) -> None:
+def kill_process_groups(procs: Sequence[subprocess.Popen[bytes]], *, grace: float = _KILL_GRACE_SECONDS) -> None:
     """Terminate all process groups in `procs` with SIGTERM, share one `grace` period, then SIGKILL every group."""
     if not procs:
         return
@@ -338,7 +340,7 @@ def _kill_process_groups(procs: Sequence[subprocess.Popen[bytes]], *, grace: flo
 
 def _kill_process_group(proc: subprocess.Popen[bytes], *, grace: float = _KILL_GRACE_SECONDS) -> None:
     """Terminate `proc`'s process group (including grandchildren) with SIGTERM, then SIGKILL after `grace`."""
-    _kill_process_groups([proc], grace=grace)
+    kill_process_groups([proc], grace=grace)
 
 
 @dataclass
@@ -429,6 +431,29 @@ def _make_run_dir(store: state.Store) -> Path:
     return run_dir
 
 
+def _yield_slots(received_signal: list[int]) -> bool:
+    """Give the lease's slots to the waiter that asked and wait until they are back. False when a signal ended the wait
+    or the lease is gone."""
+    print("verify: a waiting run asked for this lease's slots; yielding between steps", flush=True)
+    try:
+        proc = subprocess.Popen(["slotfather", "yield"])
+    except OSError as error:
+        print(f"verify: slotfather yield failed ({error}); stopping", flush=True)
+        return False
+    try:
+        while (rc := proc.poll()) is None:
+            if received_signal:
+                return False
+            time.sleep(_POLL_INTERVAL)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait()
+    if rc:
+        print(f"verify: slotfather yield failed (exit {rc}); the lease is gone, stopping", flush=True)
+    return rc == 0
+
+
 def run_steps(
     root: Path,
     project: config.Config,
@@ -439,7 +464,11 @@ def run_steps(
     keep_going: bool = False,
     is_full: bool = False,
 ) -> tuple[int, Path, dict[str, Any]]:
-    """Run `selected` steps in `root` within `needs`, `not_with`, `canary`, `cheap`, `worker_memory` and `timeout`."""
+    """Run `selected` steps in `root` within `needs`, `not_with`, `canary`, `cheap`, `worker_memory` and `timeout`.
+
+    Under a yieldable lease whose slots a waiter asked for, no step starts until the running ones have ended and the
+    lease has yielded and is held again."""
+    yield_request = os.environ.get(YIELD_ENV, "")
     child_env = step_env()
     range_env = {**child_env, **push_env()} if any(s.per_push for s in selected) else child_env
     run_dir = _make_run_dir(store)
@@ -517,7 +546,7 @@ def run_steps(
                 stop_dispatching = True
                 if running:
                     active_list = list(running.values())
-                    _kill_process_groups([a.proc for a in active_list])
+                    kill_process_groups([a.proc for a in active_list])
                     now_sig = time.monotonic()
                     for active in active_list:
                         active.handle.close()
@@ -530,9 +559,17 @@ def run_steps(
                     step = pending.pop(name)
                     results[name] = _step_result_row(step, "cancelled", 0.0, "")
 
-            # 3. Launch ready steps under canary, cheap, slot, exclusion, and memory gates. A step that one of the last
+            # 3. Answer a yield request once nothing runs; until then it holds the next steps back.
+            yield_asked = bool(yield_request) and bool(pending) and os.path.exists(yield_request)
+            if yield_asked and not running:
+                if not _yield_slots(received_signal):
+                    stop_dispatching = True
+                    continue
+                yield_asked = False
+
+            # 4. Launch ready steps under canary, cheap, slot, exclusion, and memory gates. A step that one of the last
             # two holds back is passed over, not waited for, and neither holds a step back while nothing runs.
-            if not stop_dispatching and pending and len(running) < granted_jobs:
+            if not stop_dispatching and not yield_asked and pending and len(running) < granted_jobs:
                 canary_active = any(name in canary_set for name in pending) or any(
                     name in canary_set for name in running
                 )
@@ -603,7 +640,7 @@ def run_steps(
                     )
                 continue
 
-            # 4. Poll running steps and enforce per-step timeouts.
+            # 5. Poll running steps and enforce per-step timeouts.
             progressed = False
             now = time.monotonic()
             for name in list(running):
@@ -685,7 +722,7 @@ def run_steps(
         return exit_code, report_path, report
     finally:
         if running:
-            _kill_process_groups([a.proc for a in running.values()])
+            kill_process_groups([a.proc for a in running.values()])
             for active in running.values():
                 with contextlib.suppress(OSError):
                     active.handle.close()
@@ -724,7 +761,8 @@ def _lease_self(
                 meta = cast(dict[str, Any], parsed)
         except ValueError:
             pass
-    yieldable = bool(os.environ.get(f"{prefix}_YIELDABLE"))
+    # `slots.queue_environment` of a gate or perf run says no; a run nobody sized or queued for is a lane check.
+    yieldable = os.environ.get(f"{prefix}_YIELDABLE", "1") == "1"
     raw_min = os.environ.get(f"{prefix}_MIN_JOBS", "")
     min_jobs = int(raw_min) if raw_min.isdigit() and int(raw_min) > 0 else None
 
@@ -736,6 +774,7 @@ def _lease_self(
         requested_slots,
         label,
         inner,
+        wait=slots.queue_wait(project),
         meta=meta,
         priority=priority,
         yieldable=yieldable,

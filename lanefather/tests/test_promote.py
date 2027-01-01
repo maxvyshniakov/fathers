@@ -923,6 +923,7 @@ class PromoteAndSyncTests(unittest.TestCase):
 
     def test_batch_gate_takes_the_free_slots_and_hands_the_verifier_what_it_got(self) -> None:
         _git(self.repo, "checkout", "dev")
+        floor = '[checks.min_slots]\n"verify:unit" = {}\n'
         cases: list[tuple[str, tuple[str, ...], str, dict[str, str], str, int]] = [
             ("idle", (), "", {"RANGE": "1"}, "2-4", 4),
             ("two slots held", (), "", {"RANGE": "1", "HELD": "2"}, "2-4", 2),
@@ -930,6 +931,10 @@ class PromoteAndSyncTests(unittest.TestCase):
             ("[checks] slots is the most", (), "slots = 3\n", {"RANGE": "1"}, "2-3", 3),
             ("[checks] slots = 1", (), "slots = 1\n", {"RANGE": "1"}, "1", 1),
             ("no slot-range", (), "", {}, "2", 2),
+            ("[checks.min_slots] raises the fewest", (), floor.format(3), {"RANGE": "1", "HELD": "2"}, "3-4", 3),
+            ("[checks.min_slots] above 4", (), floor.format(5), {"RANGE": "1", "TOTAL": "8"}, "5", 5),
+            ("[checks.min_slots] without slot-range", (), floor.format(3), {}, "3", 3),
+            ("--slots below [checks.min_slots]", ("--slots", "1"), floor.format(3), {"RANGE": "1"}, "1", 1),
         ]
         for name, args, config_text, fake, asked, granted in cases:
             with self.subTest(case=name):
@@ -940,44 +945,135 @@ class PromoteAndSyncTests(unittest.TestCase):
 
     def test_batch_gate_under_an_outer_lease_runs_with_the_slots_it_holds(self) -> None:
         _git(self.repo, "checkout", "dev")
-        self.env.update(SLOTFATHER_LEASE="outer", SLOTFATHER_SLOTS="3")
-        runs, argv, details = self._slot_gate(RANGE="1")
-        self.assertEqual(runs, [])
-        self.assertEqual(argv, "--keep-going --jobs 3")
-        self.assertEqual(details["jobs"], 3)
+        clean = dict(self.env)
+        for name, held, granted in (
+            ("slots", {"SLOTFATHER_LEASE": "outer", "SLOTFATHER_SLOTS": "3", "SLOTFATHER_COUNT": "4"}, 3),
+            ("count alone", {"SLOTFATHER_LEASE": "outer", "SLOTFATHER_COUNT": "3"}, 3),
+            ("slots is no number", {"SLOTFATHER_LEASE": "outer", "SLOTFATHER_SLOTS": "all", "SLOTFATHER_COUNT": "3"}, 3),
+            ("slots is zero", {"SLOTFATHER_LEASE": "outer", "SLOTFATHER_SLOTS": "0"}, 2),
+        ):
+            with self.subTest(case=name):
+                self.env = {**clean, **held}
+                runs, argv, details = self._slot_gate(RANGE="1")
+                self.assertEqual(runs, [])
+                self.assertEqual(argv, f"--keep-going --jobs {granted}")
+                self.assertEqual(details["jobs"], granted)
+
+    def test_batch_gate_ignores_slots_left_in_the_environment_without_a_lease(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        self.env["SLOTFATHER_SLOTS"] = "4"
+        runs, argv, _ = self._slot_gate(RANGE="1", BYPASS="1")
+        self.assertEqual(runs, ["2-4"])
+        # The fake, as SLOTFATHER_POLICY=bypass, hands out no lease: the fewest slots is what the gate may count on.
+        self.assertEqual(argv, "--keep-going --jobs 2")
+
+    def test_batch_gate_reads_the_slots_of_the_promoted_commit(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        runs, _, _ = self._slot_gate(config_text="slots = 3\n", RANGE="1")
+        self.assertEqual(runs, ["2-3"])
+        promoted = _git(self.repo, "rev-parse", "HEAD")
+        self._commit({".lanefather.toml": 'project = "demo"\n[checks]\nverify = "verify.sh"\nslots = 1\n'}, "checkout")
+        calls = self.tmp / "calls.jsonl"
+        calls.unlink()
+        (self.repo / ".git" / "verified-trees").unlink()  # the first gate stamped the tree
+        res = self.run_cli("promote", promoted, "--no-push")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+        (run,) = [row["args"] for row in rows if row["command"] == "run"]
+        self.assertEqual(run[run.index("-n") + 1], "2-3")
+
+    def test_batch_gate_gives_up_after_the_wait_of_the_slot_environment(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        self.env["DEMO_SLOT_WAIT"] = "45"
+        self._slot_gate(config_text='slot_env = "DEMO_SLOT"\n', RANGE="1")
+        rows = [json.loads(line) for line in (self.tmp / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        (run,) = [row["args"] for row in rows if row["command"] == "run"]
+        self.assertEqual(run[run.index("--wait") + 1], "45")
+
+        self.env["FAKE_SLOTFATHER_BUSY"] = "1"
+        res = self.run_cli("promote", self._commit({"app.py": "2\n"}, "busy"), "--no-push")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("within 45 s (DEMO_SLOT_WAIT); nothing was verified", res.stderr)
+
+    def _stoppable(self, name: str) -> tuple[str, Path, Path, Path]:
+        """A Python program that runs until SIGTERM and then drains until it may go: its source, and the files it makes
+        when it runs, drains and has ended, where removing `drains` lets it go."""
+        runs, drains, ended = (self.tmp / f"{name}-{what}" for what in ("runs", "drains", "ended"))
+        source = (
+            "#!/usr/bin/env python3\nimport pathlib, signal, sys, time\n"
+            f"runs, drains, ended = map(pathlib.Path, {[str(runs), str(drains), str(ended)]!r})\n"
+            "def stop(*_):\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    drains.touch()\n"
+            "    while drains.exists():\n        time.sleep(0.02)\n"
+            "    ended.touch()\n    sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, stop)\nsignal.signal(signal.SIGALRM, signal.SIG_DFL)\nsignal.alarm(60)\n"
+            "runs.touch()\nwhile True:\n    signal.pause()\n")
+        return source, runs, drains, ended
+
+    def _wait_for(self, path: Path, why: str) -> None:
+        deadline = time.monotonic() + 30
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, why)
+            time.sleep(0.02)
+
+    def _terminate(self, command: str, sha: str, *args: str, program: tuple[str, Path, Path, Path]) -> None:
+        """Run `command`, stop it twice while its verifier runs and drains, and see it wait for the verifier to end and
+        leave no worktree behind."""
+        _, runs, drains, ended = program
+        temp = self.tmp / "temp"
+        temp.mkdir()
+        proc = subprocess.Popen([sys.executable, "-m", "lanefather", command, sha, *args], cwd=self.repo,
+                                env={**self.env, "TMPDIR": str(temp)}, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self._wait_for(runs, "the verifier did not start")
+        proc.terminate()
+        self._wait_for(drains, "the verifier was not asked to stop")
+        proc.terminate()
+        drains.unlink()
+        self.assertEqual(proc.wait(timeout=30), 128 + signal.SIGTERM)
+        self.assertTrue(ended.exists(), "the verifier outlived the command that started it")
+        self.assertEqual(len(_git(self.repo, "worktree", "list").splitlines()), 1)
+        self.assertEqual(list(temp.glob("lanefather-perf-*")), [])
+
+    def _custom_gate(self, script: str) -> str:
+        _git(self.repo, "checkout", "dev")
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        return self._commit({".lanefather.toml": 'project = "demo"\n[checks]\nverify = "verify.sh"\n',
+                             "verify.sh": script}, "stoppable gate")
 
     def test_terminated_promote_stops_the_verifier_its_lease_runs(self) -> None:
-        _git(self.repo, "checkout", "dev")
-        bin_dir, stopped = self.tmp / "fake", self.tmp / "stopped"
-        leased, ready = self.tmp / "leased", self.tmp / "ready"
+        program = self._stoppable("verifier")
+        bin_dir = self.tmp / "fake"
         bin_dir.mkdir()
         # Like the real one, this slotfather runs its command in a session of its own and forwards SIGTERM to it.
         (bin_dir / "slotfather").write_text(
             "#!/usr/bin/env python3\nimport os, signal, subprocess, sys\n"
             "if sys.argv[1] != 'run':\n    sys.exit(1)\n"
-            "child = subprocess.Popen(sys.argv[sys.argv.index('--') + 1:], start_new_session=True)\n"
             "signal.signal(signal.SIGTERM, lambda *_: os.killpg(child.pid, signal.SIGTERM))\n"
-            f"open({str(leased)!r}, 'w').close()\nsys.exit(child.wait())\n", encoding="utf-8")
+            "child = subprocess.Popen(sys.argv[sys.argv.index('--') + 1:], start_new_session=True)\n"
+            "sys.exit(child.wait())\n", encoding="utf-8")
         (bin_dir / "slotfather").chmod(0o755)
         self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
-        script = (f"#!/usr/bin/env python3\nimport pathlib, signal, sys\ndef stop(*_):\n"
-                  f"    pathlib.Path({str(stopped)!r}).touch()\n    sys.exit(1)\n"
-                  f"signal.signal(signal.SIGTERM, stop)\nopen({str(ready)!r}, 'w').close()\nsignal.pause()\n")
-        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
-        (self.repo / "verify.sh").chmod(0o755)
-        sha = self._commit({".lanefather.toml": 'project = "demo"\n[checks]\nverify = "verify.sh"\n',
-                            "verify.sh": script}, "stoppable gate")
-        proc = subprocess.Popen([sys.executable, "-m", "lanefather", "promote", sha, "--no-push"], cwd=self.repo,
-                                env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
-        deadline = time.monotonic() + 30
-        while not (leased.exists() and ready.exists()):
-            self.assertLess(time.monotonic(), deadline, "the gate did not start its verifier under a lease")
-            time.sleep(0.05)
-        proc.terminate()
-        self.assertEqual(proc.wait(timeout=30), 128 + signal.SIGTERM)
-        self.assertTrue(stopped.exists(), "the verifier outlived the promote that started it")
+        self._terminate("promote", self._custom_gate(program[0]), "--no-push", program=program)
+
+    def test_terminated_promote_under_an_outer_lease_stops_what_a_script_started(self) -> None:
+        program = self._stoppable("child")
+        child = self.tmp / "child.py"
+        child.write_text(program[0], encoding="utf-8")
+        self.env.update(SLOTFATHER_LEASE="outer", SLOTFATHER_SLOTS="2")
+        sha = self._custom_gate(f"#!/bin/sh\npython3 {shlex.quote(str(child))}\nexit $?\n")
+        self._terminate("promote", sha, "--no-push", program=program)
+
+    def test_terminated_perf_stops_its_steps_and_removes_its_worktree(self) -> None:
+        program = self._stoppable("perf")
+        _git(self.repo, "checkout", "dev")
+        sha = self._commit({"perf.py": program[0], ".lanefather.toml": 'project = "demo"\n[[checks.steps]]\n'
+                            'name = "speed"\nsuite = "perf"\ncommand = ["python3", "perf.py"]\n'}, "perf")
+        self._terminate("perf", sha, program=program)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -131,6 +132,63 @@ class PerPushVerifyTests(BuiltinVerifyRepoCase):
         rc, out, _ = self.verify("--checks", "secrets", **env)
         self.assertEqual(rc, 0)
         self.assertNotIn("flake", out)
+
+
+class LeaseTests(BuiltinVerifyRepoCase):
+    """`lanefather verify` outside a lease takes one, and hands its slots over between steps when asked."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.log, self.request = self.tmp / "log.jsonl", self.tmp / "request"
+        bin_dir = self.tmp / "fake"
+        bin_dir.mkdir()
+        shutil.copy(Path(__file__).parent / "fixtures" / "slotfather", bin_dir / "slotfather")
+        self.env.update(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}", FAKE_SLOTFATHER_LOG=str(self.log),
+                        FAKE_SLOTFATHER_YIELD=str(self.request))
+        # The steps write to the fake's log, so that it holds one order. `asked` ends with the request standing while
+        # `beside` still runs; `later` is ready and has a free slot from then on.
+        (self.repo / "step.py").write_text(textwrap.dedent(f"""\
+            import json, os, pathlib, sys, time
+            name, request = sys.argv[1], pathlib.Path({str(self.request)!r})
+            while name == "beside" and not request.exists():
+                time.sleep(0.02)
+            if name == "beside":
+                time.sleep(0.1)
+            with open({str(self.log)!r}, "a") as log:
+                log.write(json.dumps({{"command": name, "yield": os.environ.get("SLOTFATHER_YIELD")}}) + "\\n")
+            if name == "asked":
+                request.touch()
+            """), encoding="utf-8")
+        steps = "".join(f'[[checks.steps]]\nname = "{name}"\ncommand = ["python3", "step.py", "{name}"]\n'
+                        for name in ("asked", "beside", "later"))
+        self.write_files({".lanefather.toml": '[checks]\nslot_env = "DEMO_SLOT"\n' + steps})
+
+    def verify(self, **env: str) -> tuple[int, str, list[dict[str, Any]]]:
+        self.log.unlink(missing_ok=True)
+        self.request.unlink(missing_ok=True)
+        rc, out, err = run_in_process_streams(["verify", "--jobs", "2", "--keep-going"], self.repo, {**self.env, **env})
+        return rc, out + err, [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_slots_are_yielded_once_the_running_steps_ended_and_before_the_next_starts(self) -> None:
+        rc, output, calls = self.verify()
+        self.assertEqual(rc, 0, output)
+        self.assertEqual([call["command"] for call in calls], ["run", "asked", "beside", "yield", "later"])
+        self.assertIn("--yieldable", calls[0]["args"])
+        self.assertIsNone(calls[1]["yield"], "a step must not answer the request of the lease it runs under")
+
+    def test_a_lost_lease_starts_no_further_step(self) -> None:
+        rc, output, calls = self.verify(FAKE_SLOTFATHER_YIELD_EXIT="2")
+        self.assertEqual(rc, 1, output)
+        self.assertEqual([call["command"] for call in calls], ["run", "asked", "beside", "yield"])
+        self.assertIn("slotfather yield failed (exit 2)", output)
+
+    def test_a_caller_that_says_no_or_a_bounded_wait_reaches_the_lease(self) -> None:
+        # What `slots.queue_environment` hands a per-push or perf run of the gate.
+        rc, output, calls = self.verify(DEMO_SLOT_YIELDABLE="", DEMO_SLOT_WAIT="90")
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("--yieldable", calls[0]["args"])
+        self.assertEqual(calls[0]["args"][calls[0]["args"].index("--wait") + 1], "90")
+        self.assertNotIn("yield", [call["command"] for call in calls])
 
 
 class PlanAndSelectionTests(BuiltinVerifyRepoCase):

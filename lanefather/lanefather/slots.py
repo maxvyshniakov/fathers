@@ -160,6 +160,12 @@ def queue_environment(label: str, priority: str = "normal", yieldable: bool = Fa
     return env
 
 
+def queue_wait(project: config.Config) -> float | None:
+    """Seconds a run waits for its lease before it gives up (`<slot_env>_WAIT`), or None: as long as it takes."""
+    value = os.environ.get(f"{project.slot_env}_WAIT", "").strip()
+    return float(value) if value.isdigit() and int(value) > 0 else None
+
+
 def ask(*args: str) -> str:
     found = command()
     if found is None:

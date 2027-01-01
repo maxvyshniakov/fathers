@@ -959,9 +959,15 @@ when its lease is granted instead of the one slot `advise` named at launch; its 
 `jobs_decision.advised_jobs` (when lower than the maximum), `min_jobs`, `max_jobs` and `granted`. The batch gate
 (`promote`) takes its lease itself, around the verifier, for 2 slots up to `[checks] slots` (4 when unset), and passes
 the number granted as `--jobs`: an idle machine gives it 4, a neighbour that holds 2 of 4 does not make it wait. It
-queues at the gate's priority (`interactive` by default) with no lease timeout; `--slots N` asks for exactly N. The
-minimum stays 2 when `[checks.min_slots]` is higher. When Slotfather does not advertise `slot-range`, the command
-arguments and receipts of the other runs stay unchanged, and the batch gate leases `[checks] slots`, or 2.
+queues at the gate's priority (`interactive` by default) until it is granted, or gives up after `<slot_env>_WAIT`
+seconds. It never asks for fewer slots than the highest `[checks.min_slots]`; `--slots N` asks for exactly N. The
+promoted commit's own `.lanefather.toml` decides. When Slotfather does not advertise `slot-range`, the command arguments
+and receipts of the other runs stay unchanged, and the batch gate leases `[checks] slots`, or 2, or that floor.
+
+`lanefather verify` outside a lease takes one that is yieldable: when a run of a higher class waits for its slots, it
+starts no further step, lets the running ones end, hands the slots over with `slotfather yield` and goes on when it holds
+them again. `<slot_env>_YIELDABLE` set to anything but `1` turns that off; the leases of the batch gate, the perf suite and
+the pre-push hook are not yieldable. It gives up after `<slot_env>_WAIT` seconds too.
 
 During any quiet verify run (no complete output line for `LANEFATHER_VERIFY_HEARTBEAT` seconds, default `30`, `0` or
 `off` to disable), the shared verify runner emits bounded heartbeat lines naming the state (`queued` when waiting in

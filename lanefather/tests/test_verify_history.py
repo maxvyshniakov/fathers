@@ -348,7 +348,7 @@ class VerifyHistoryTests(unittest.TestCase):
                 checked = stamp.check_tree(str(repo), gitops.common_dir(repo), "HEAD", stamp_file=project.stamp_file)
                 self.assertFalse(checked.verified, f"{name} must not write a verified-tree stamp")
 
-    def test_only_a_lane_check_lease_is_yieldable(self) -> None:
+    def test_gate_and_perf_leases_are_not_yieldable(self) -> None:
         repo, bin_dir, calls = self.tmp / "repo-yield", self.tmp / "fake", self.tmp / "calls.jsonl"
         repo.mkdir()
         bin_dir.mkdir()
@@ -361,8 +361,7 @@ class VerifyHistoryTests(unittest.TestCase):
         store = state.Store(config.load(repo / ".lanefather.toml"), directory=self.tmp / "yield-state")
         env = {k: v for k, v in os.environ.items() if not k.startswith("SLOTFATHER_")}
         env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", FAKE_SLOTFATHER_LOG=str(calls))
-        for phase, priority, yieldable in (("check", "normal", True), ("gate", "interactive", False),
-                                           ("perf", "batch", False)):
+        for phase, priority in (("gate", "interactive"), ("perf", "batch")):
             with self.subTest(phase=phase), mock.patch.dict(os.environ, env, clear=True):
                 calls.unlink(missing_ok=True)
                 outcome = verify.run_verify(repo, label="test", phase=phase, store=store)
@@ -370,7 +369,7 @@ class VerifyHistoryTests(unittest.TestCase):
                 rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
                 (run,) = [row["args"] for row in rows if row["command"] == "run"]
                 self.assertEqual(run[run.index("--priority") + 1], priority)
-                self.assertEqual("--yieldable" in run[:run.index("--")], yieldable)
+                self.assertNotIn("--yieldable", run)
 
     def test_archive_report_summary_compacts_fields_and_enforces_strict_types(self) -> None:
         tree = "a" * 40
