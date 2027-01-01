@@ -6,7 +6,7 @@ and `[env]` aliases.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 import os
@@ -382,34 +382,23 @@ def _find_cycle(steps: list[VerifyStep]) -> list[str]:
     return [steps[0].name, steps[0].name]
 
 
-def _needs_chain(steps: Mapping[str, VerifyStep], start: str, end: str) -> list[str]:
-    """The step names from `start` to `end` along `needs`, or none when `start` does not need `end`."""
-    trails = [[start]]
-    seen = {start}
-    for trail in trails:
-        for dep in steps[trail[-1]].needs:
-            if dep == end:
-                return [*trail, dep]
-            if dep not in seen:
-                seen.add(dep)
-                trails.append([*trail, dep])
-    return []
-
-
 def _check_not_with(steps: Sequence[VerifyStep]) -> None:
-    """Refuse a `not_with` on an unknown step, on the step itself, or on one a `needs` chain already keeps apart."""
-    by_name = {step.name: step for step in steps}
+    """Refuse a `not_with` on an unknown step, on the step itself, or on one a direct `needs` already keeps apart.
+
+    A pair joined only through other steps may say it: `verify --checks` can select the two without what joins them.
+    """
+    needs = {step.name: step.needs for step in steps}
     for step in steps:
         where = f"{CONFIG_NAME}: [[checks.steps]] {step.name}"
         for other in step.not_with:
             if other == step.name:
                 raise LaneError(f"{where}: not_with cannot name the step itself")
-            if other not in by_name:
+            if other not in needs:
                 raise LaneError(f"{where}: not_with unknown step {other!r}")
-            chain = _needs_chain(by_name, step.name, other) or _needs_chain(by_name, other, step.name)
-            if chain:
-                raise LaneError(f"{where}: not_with {other!r} adds nothing: needs already keeps them apart "
-                                f"({' -> '.join(chain)}); delete one of the two")
+            for one, dep in ((step.name, other), (other, step.name)):
+                if dep in needs[one]:
+                    raise LaneError(f"{where}: not_with {other!r} adds nothing: {one} needs {dep}, which already "
+                                    "keeps them apart")
 
 
 def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:

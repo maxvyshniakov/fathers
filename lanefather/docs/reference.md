@@ -665,8 +665,11 @@ not_with = ["test-pg"]
 - **Plans**: `verify --plan` adds a line `never together: test-pg, e2e` for each such pair it selects. With `--json`
   each row of `checks` has `not_with`, the steps of the same plan it never runs beside, read from both sides. A plan
   gives no times and no order.
-- **Refused in the config**: an unknown step, the step itself, and a step that `needs` already keeps apart, directly or
-  through other steps.
+- **Refused in the config**: an unknown step, the step itself, and a pair where one names the other in `needs`, which
+  already keeps them apart. A pair joined only through other steps may say it: `--checks` and `--suites` do not add
+  what a step needs, so they can select the two without the steps between them, and then only `not_with` counts.
+- **Per-push steps**: allowed between a [per-push step](#per-push-steps) and one that verifies the tree. It matters only
+  in a run that names both, `verify --checks e2e,secrets`; no other run has the two together.
 
 ### Review findings and dispositions
 

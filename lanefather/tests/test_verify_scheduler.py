@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import textwrap
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -24,25 +25,36 @@ from lanefather import builtin_verify, config, state
 
 
 class _Machine:
-    """Stands in for `subprocess` and `time` in the scheduler: a step named X runs for `seconds[X]` virtual seconds."""
+    """Stands in for the processes and the clock of the scheduler: a step named X runs for `seconds[X]` virtual
+    seconds, and one in `missing` has no executable. `spans` has the started steps in the order they started."""
 
-    def __init__(self, seconds: Mapping[str, float], red: Sequence[str] = ()) -> None:
+    def __init__(self, steps: Sequence[config.VerifyStep], seconds: Mapping[str, float], red: Sequence[str],
+                 missing: Sequence[str]) -> None:
         self.now = 0.0
         self.seconds = seconds
+        self.timeouts = {step.name: step.timeout for step in steps if step.timeout is not None}
         self.red = red
+        self.missing = missing
         self.spans: dict[str, tuple[float, float]] = {}
         self.idle: list[float] = []
 
     def popen(self, command: Sequence[str], **_: object) -> SimpleNamespace:
         name = command[0]
+        if name in self.missing:
+            raise FileNotFoundError(name)
         end = self.now + self.seconds.get(name, 1.0)
         self.spans[name] = (self.now, end)
-        return SimpleNamespace(pid=0, poll=lambda: None if self.now < end else int(name in self.red))
+        return SimpleNamespace(name=name, poll=lambda: None if self.now < end else int(name in self.red))
 
     def sleep(self, _: float) -> None:
-        """The scheduler waits: nothing more can start until the next step ends."""
+        """The scheduler waits: go on to the next moment a step ends or reaches its timeout."""
         self.idle.append(self.now)
-        self.now = min(end for _, end in self.spans.values() if end > self.now)
+        moments = [end for _, end in self.spans.values()]
+        moments += [start + self.timeouts[name] for name, (start, _) in self.spans.items() if name in self.timeouts]
+        self.now = min(moment for moment in moments if moment > self.now)
+
+    def kill(self, process: SimpleNamespace) -> None:
+        self.spans[process.name] = (self.spans[process.name][0], self.now)
 
     def running(self, moment: float) -> set[str]:
         return {name for name, (start, end) in self.spans.items() if start <= moment < end}
@@ -59,22 +71,25 @@ class NotWithSchedulingTests(unittest.TestCase):
 
     def run_steps(
         self, steps: Sequence[dict[str, object]], *, jobs: int = 4, seconds: Mapping[str, float] | None = None,
-        red: Sequence[str] = (), only: Sequence[str] = (), **checks: object,
+        red: Sequence[str] = (), missing: Sequence[str] = (), only: Sequence[str] = (), keep_going: bool = True,
+        **checks: object,
     ) -> tuple[_Machine, dict[str, str]]:
         cfg = config.parse({"checks": {"steps": [{"command": [step["name"]], **step} for step in steps], **checks}})
-        machine = _Machine(seconds or {}, red)
         selected = [step for step in cfg.check_steps if not only or step.name in only]
+        machine = _Machine(selected, seconds or {}, red, missing)
+        clock = SimpleNamespace(monotonic=lambda: machine.now, sleep=machine.sleep)
         with (
             mock.patch.object(builtin_verify, "subprocess", SimpleNamespace(Popen=machine.popen, STDOUT=None)),
-            mock.patch.object(builtin_verify, "time", SimpleNamespace(monotonic=lambda: machine.now,
-                                                                      sleep=machine.sleep)),
+            mock.patch.object(builtin_verify, "time", clock),
+            mock.patch.object(builtin_verify, "_kill_process_group", machine.kill),
+            mock.patch.object(builtin_verify, "_kill_process_groups"),  # never a signal to a real process
             contextlib.redirect_stdout(io.StringIO()),
         ):
             _rc, _path, report = builtin_verify.run_steps(
                 self.tmp, cfg, state.Store(cfg, directory=self.tmp / "state"), selected,
-                granted_jobs=jobs, keep_going=True,
+                granted_jobs=jobs, keep_going=keep_going,
             )
-        return machine, {row["id"]: row["status"] for row in report["checks"]}
+        return machine, {row["id"]: "timed out" if row["timed_out"] else row["status"] for row in report["checks"]}
 
     def test_excluded_steps_take_turns_in_listed_order_whichever_side_names_the_other(self) -> None:
         for first, second in (("pg", "e2e"), ("e2e", "pg")):
@@ -127,48 +142,131 @@ class NotWithSchedulingTests(unittest.TestCase):
             "pg": (0.0, 1.0), "small": (0.0, 1.0), "e2e": (1.0, 2.0), "big": (2.0, 3.0),
         })
 
-    def test_any_mix_of_limits_runs_every_step_keeps_each_limit_and_never_waits_without_a_reason(self) -> None:
-        for seed in range(300):
-            rng = random.Random(seed)
-            names = [f"s{n}" for n in range(rng.randint(2, 7))]
-            needs = {name: {dep for dep in names[:at] if rng.random() < 0.2} for at, name in enumerate(names)}
-            above: dict[str, set[str]] = {}
-            for name in names:
-                above[name] = needs[name].union(*(above[dep] for dep in needs[name]))
-            excluded = {(one, other) for one, other in itertools.combinations(names, 2)
-                        if one not in above[other] and rng.random() < 0.4}
-            memory = {name: rng.choice([0.5, 1.0, 2.0, 5.0]) for name in names}
-            red = [name for name in names if rng.random() < 0.15]
-            jobs = rng.randint(1, 4)
-            steps: list[dict[str, object]] = []
-            for name in names:
-                named = [other for one, other in excluded if one == name and seed % 2]
-                named += [one for one, other in excluded if other == name and not seed % 2]
-                steps.append({"name": name, "needs": sorted(needs[name]), "not_with": sorted(named),
-                              "memory": memory[name], "cheap": rng.random() < 0.3})
-            rng.shuffle(steps)
+    def test_steps_joined_only_through_an_unselected_step_take_turns(self) -> None:
+        chain: list[dict[str, object]] = [
+            {"name": "pg"}, {"name": "seed", "needs": ["pg"]}, {"name": "e2e", "needs": ["seed"], "not_with": ["pg"]},
+        ]
+        machine, _ = self.run_steps(chain, only=["pg", "e2e"])
+        self.assertEqual(machine.spans, {"pg": (0.0, 1.0), "e2e": (1.0, 2.0)})
+        machine, _ = self.run_steps(chain)
+        self.assertEqual(list(machine.spans), ["pg", "seed", "e2e"])
+
+    def test_the_two_sides_and_the_two_ends_of_a_diamond_take_turns(self) -> None:
+        diamond: list[dict[str, object]] = [
+            {"name": "build", "not_with": ["report"]}, {"name": "pg", "needs": ["build"]},
+            {"name": "e2e", "needs": ["build"], "not_with": ["pg"]}, {"name": "report", "needs": ["pg", "e2e"]},
+        ]
+        machine, _ = self.run_steps(diamond)
+        self.assertEqual(machine.spans, {
+            "build": (0.0, 1.0), "pg": (1.0, 2.0), "e2e": (2.0, 3.0), "report": (3.0, 4.0),
+        })
+        machine, _ = self.run_steps(diamond, only=["build", "report"])
+        self.assertEqual(machine.spans, {"build": (0.0, 1.0), "report": (1.0, 2.0)})
+
+    def test_a_canary_goes_before_the_cheap_step_it_excludes(self) -> None:
+        machine, _ = self.run_steps(
+            [{"name": "pg", "cheap": True}, {"name": "e2e", "not_with": ["pg"]}], canary=["e2e"],
+        )
+        self.assertEqual(machine.spans, {"e2e": (0.0, 1.0), "pg": (1.0, 2.0)})
+
+    def test_the_barrier_holds_until_both_of_two_canaries_that_take_turns_have_ended(self) -> None:
+        machine, _ = self.run_steps(
+            [{"name": "lint", "cheap": True}, {"name": "pg"}, {"name": "e2e", "not_with": ["pg"]}],
+            canary=["pg", "e2e"],
+        )
+        self.assertEqual(machine.spans, {"pg": (0.0, 1.0), "e2e": (1.0, 2.0), "lint": (2.0, 3.0)})
+
+    def test_fail_fast_cancels_the_step_that_waits_for_the_red_one(self) -> None:
+        machine, status = self.run_steps(
+            [{"name": "pg"}, {"name": "e2e", "not_with": ["pg"]}], red=["pg"], keep_going=False,
+        )
+        self.assertEqual((list(machine.spans), status), (["pg"], {"pg": "failed", "e2e": "cancelled"}))
+
+    def test_a_step_runs_after_the_one_it_excludes_timed_out(self) -> None:
+        machine, status = self.run_steps(
+            [{"name": "pg", "timeout": 3.0}, {"name": "e2e", "not_with": ["pg"]}], seconds={"pg": 9.0},
+        )
+        self.assertEqual(machine.spans, {"pg": (0.0, 3.0), "e2e": (3.0, 4.0)})
+        self.assertEqual(status, {"pg": "timed out", "e2e": "passed"})
+
+    def test_any_mix_of_limits_keeps_each_limit_the_order_and_never_waits_without_a_reason(self) -> None:
+        for seed in range(600):
             with self.subTest(seed=seed):
-                machine, status = self.run_steps(
-                    steps, jobs=jobs, red=red, seconds={name: float(rng.randint(1, 5)) for name in names},
-                    worker_memory=1.0,
-                )
-                for name in names:
-                    stopped = any(status[dep] != "passed" for dep in needs[name])
-                    self.assertEqual(status[name], "blocked" if stopped else "failed" if name in red else "passed")
-                for moment in machine.idle:
-                    running = machine.running(moment)
-                    used = sum(memory[name] for name in running)
-                    self.assertLessEqual(len(running), jobs)
-                    self.assertTrue(len(running) == 1 or used <= jobs)
-                    self.assertFalse([pair for pair in excluded if running.issuperset(pair)])
-                    for name, (start, _end) in machine.spans.items():
-                        if start <= moment or any(machine.spans[dep][1] > moment for dep in needs[name]):
-                            continue
-                        partners = {other for pair in excluded if name in pair for other in pair} - {name}
-                        self.assertTrue(
-                            len(running) == jobs or used + memory[name] > jobs or partners & running,
-                            f"{name} waits at {moment} beside {running} for nothing",
-                        )
+                self.check_mix(random.Random(seed))
+
+    def check_mix(self, rng: random.Random) -> None:
+        names = [f"s{n}" for n in range(rng.randint(2, 7))]
+        needs = {name: {dep for dep in names[:at] if rng.random() < 0.2} for at, name in enumerate(names)}
+        excluded = [pair for pair in itertools.combinations(names, 2)
+                    if pair[0] not in needs[pair[1]] and rng.random() < 0.4]
+        declared: dict[str, list[str]] = {name: [] for name in names}
+        for one, other in excluded:
+            side = rng.choice(["one", "other", "both"])
+            if side != "other":
+                declared[one].append(other)
+            if side != "one":
+                declared[other].append(one)
+        memory = {name: rng.choice([None, 0.5, 1.0, 2.0, 5.0]) for name in names}
+        cheap = {name: rng.random() < 0.3 for name in names}
+        listed = rng.sample(names, len(names))
+        steps: list[dict[str, object]] = []
+        for name in listed:
+            step: dict[str, object] = {"name": name, "needs": sorted(needs[name]), "not_with": declared[name],
+                                       "cheap": cheap[name]}
+            steps.append(step if memory[name] is None else {**step, "memory": memory[name]})
+        only = [name for name in names if rng.random() < 0.7] if rng.random() < 0.5 else names
+        only = only or names
+        named_canaries = [name for name in names if rng.random() < 0.15] if rng.random() < 0.5 else []
+        capped = rng.random() < 0.7
+        checks: dict[str, Any] = {"canary": named_canaries} if named_canaries else {}
+        if capped:
+            checks["worker_memory"] = 1.0
+        red = [name for name in names if rng.random() < 0.15]
+        jobs = rng.randint(1, 4)
+        machine, status = self.run_steps(
+            steps, jobs=jobs, red=red, only=only, seconds={name: float(rng.randint(1, 5)) for name in names}, **checks,
+        )
+
+        wanted = {name: [dep for dep in names if dep in needs[name] and dep in only] for name in only}
+        canaries = {name for name in named_canaries if name in only}
+        for name in reversed(only):  # a step is listed in `names` after all it needs
+            if name in canaries:
+                canaries.update(wanted[name])
+        over: dict[str, float] = {}  # when each step ended, or was blocked
+        for name in only:
+            bad = [dep for dep in wanted[name] if status[dep] != "passed"]
+            self.assertEqual(status[name], "blocked" if bad else "failed" if name in red else "passed")
+            self.assertEqual(name in machine.spans, not bad)
+            over[name] = min(over[dep] for dep in bad) if bad else machine.spans[name][1]
+        started = list(machine.spans)
+
+        def held(name: str, running: set[str]) -> bool:
+            """Whether a limit keeps `name`, which is ready, from starting beside `running`."""
+            used = sum(memory[other] or 1.0 for other in running)
+            return (len(running) >= jobs
+                    or (capped and bool(running) and used + (memory[name] or 1.0) > jobs)
+                    or any(name in pair and running.intersection(pair) for pair in excluded))
+
+        def ready(moment: float) -> list[str]:
+            """The steps that may start at `moment` but for the limits, in the order they should be tried."""
+            barrier = any(over[name] > moment for name in canaries)
+            free = [name for name in started if all(over[dep] <= moment for dep in wanted[name])
+                    and (name in canaries or not barrier)]
+            return sorted(free, key=lambda name: (name not in canaries, not cheap[name], listed.index(name)))
+
+        for at, name in enumerate(started):
+            moment = machine.spans[name][0]
+            running = machine.running(moment).intersection(started[:at])
+            self.assertFalse(held(name, running), f"{name} starts at {moment} beside {running}")
+            order = ready(moment)
+            self.assertIn(name, order, f"{name} starts at {moment} before its turn")
+            for earlier in order[:order.index(name)]:
+                self.assertTrue(earlier in started[:at] or held(earlier, running), f"{name} starts before {earlier}")
+        for moment in machine.idle:
+            for name in ready(moment):
+                running = machine.running(moment)
+                self.assertTrue(machine.spans[name][0] <= moment or held(name, running),
+                                f"{name} waits at {moment} beside {running} for nothing")
 
 
 class NotWithCommandTests(BuiltinVerifyRepoCase):
@@ -206,6 +304,12 @@ class NotWithCommandTests(BuiltinVerifyRepoCase):
             inputs = ["extension/**"]
             needs = ["build"]
             not_with = ["pg"]
+
+            [[checks.steps]]
+            name = "history"
+            command = ["python3", {script}, "0"]
+            per_push = true
+            not_with = ["e2e"]
             """})
 
     def verify(self, *args: str) -> tuple[int, str, str]:
@@ -223,6 +327,14 @@ class NotWithCommandTests(BuiltinVerifyRepoCase):
             "Running check: build", "[PASS] build", "Running check: pg", "[FAIL] pg", "Running check: e2e",
             "[PASS] e2e",
         ])
+
+    def test_a_per_push_step_named_with_a_tree_step_takes_turns_with_it(self) -> None:
+        self.env.update(LANEFATHER_PUSH_BASE="0" * 40, LANEFATHER_PUSH_HEAD=self.base)
+        rc, out, err = self.verify("--jobs", "2", "--checks", "e2e,history")
+        self.assertEqual(rc, 0, err)
+        said = [line.split(" (")[0] for line in out.splitlines() if line.startswith(("Running", "["))]
+        self.assertEqual(said, ["Running check: e2e", "[PASS] e2e", "Running check: history", "[PASS] history"])
+        self.assertEqual(self.plan("--checks", "e2e,history"), {"e2e": ["history"], "history": ["e2e"]})
 
     def test_every_plan_names_the_pair_on_both_steps_and_only_when_it_holds_both(self) -> None:
         both = {"build": [], "pg": ["e2e"], "e2e": ["pg"]}

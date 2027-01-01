@@ -34,8 +34,8 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 - `not_with = ["<step>"]` on a `[[checks.steps]]` entry (fathers#332): the two steps never run at the same time,
   whichever of them names the other. Unlike `needs` it is no prerequisite: a red step does not block the other under
   `--keep-going`, and `--changed` selects one without the other. `lanefather verify --plan` prints `never together: a, b`
-  for such a pair, and the rows of `--plan --json` have `not_with`. An unknown step, the step itself and a step that
-  `needs` already keeps apart are refused. Capability `checks.steps.not-with`; an older Lanefather refuses the key as
+  for such a pair, and the rows of `--plan --json` have `not_with`. An unknown step, the step itself and a pair where
+  one names the other in `needs` are refused. Capability `checks.steps.not-with`; an older Lanefather refuses the key as
   unknown.
 - `per_push = true` on a `[[checks.steps]]` entry (fathers#330) runs it once for each commit range a push adds, so a
   secret scanner sees a secret that one commit of the push adds and a later one removes. `lanefather hooks pre-push`
