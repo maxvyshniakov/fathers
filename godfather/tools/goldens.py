@@ -72,6 +72,8 @@ SCREENS = {  # name: (width, height, overlay); what's new's filter after a colon
     # DETAILS' spawns
     "procs-156x43": (156, 43, "procs:spawns"), "procs-100x40": (100, 40, "procs:spawns"),
     "procs-overview-156x43": (156, 43, "procs:overview"),
+    # fathers#340: LANES LOG naming the projects that are red or unstable, over Lanefather's status
+    "lanes-log-156x43": (156, 43, "lanes:lanefather"), "lanes-log-100x40": (100, 40, "lanes:lanefather"),
     # fathers#152: each log the title switches to, wide and at 100 columns (76 draws no EVENTS)
     **{f"mixed-{name}-{width}x{height}": (width, height, f"mixed:{tool}")
        for name, tool in (("lanes", "lanefather"), ("procs", "spawnfather"), ("all", "all"))
@@ -256,9 +258,10 @@ def write_mixed() -> None:
 
 def write_lanes() -> None:
     """tests/fixtures/lanes/: the mixed scene with Lanefather's `status --json` (fathers#85): Straylight with four
-    lanes and a red batch gate, data-grid with a lane of the same id as one of Straylight's, sid-kit whose config is
-    gone. The first lease names its lane and Straylight's state directory; the last waiter only its lane, from inside
-    that lane's worktree; the second names a lane of no project here. Lanefather advertises no `show`."""
+    lanes and a red batch gate, data-grid with an unstable full run and a lane of the same id as one of Straylight's,
+    sid-kit whose config is gone. The first lease names its lane and Straylight's state directory; the last waiter only
+    its lane, from inside that lane's worktree; the second names a lane of no project here. Lanefather advertises no
+    `show`."""
     import shutil
 
     shutil.rmtree(LANES, ignore_errors=True)
@@ -304,6 +307,8 @@ def write_lanes() -> None:
                   {"project": "data-grid", "state_dir": grid, "config": "/fixture/data-grid/.lanefather.toml",
                    "repository": "maxvyshniakov/data-grid", "cap": 2, "cap_source": "derived", "active": 1,
                    "planned": 0, "gate": {"sha": "0a1b2c3d", "status": "green", "at": "2026-11-04T07:00:00Z"},
+                   "full_run": {"result": {"status": "unstable", "sha": "0a1b2c3d", "at": "2026-11-04T07:40:00Z",
+                                           "failed_checks": ["e2e"]}},
                    "lanes": [dict(lane("644-build-once", "active", "red", False, "not started", 0, 0,
                                        "2026-11-04T09:30:00Z", 3, ticket="88"),
                                   worktree="/fixture/data-grid/worktrees/644-build-once")], "damaged": []},
@@ -433,7 +438,7 @@ def render(name: str, theme: str | None) -> str:
         folder, overlay = LOCKS, None
     page = "overview"
     if overlay and overlay.startswith("lanes:"):  # fathers#85
-        folder, page, overlay = LANES, "lanes" if overlay == "lanes:page" else "overview", None
+        folder, found_filter, overlay = LANES, events.Filter(overlay.partition(":")[2]), None
     if overlay and overlay.startswith("procs:"):  # fathers#86
         folder, page, overlay = PROCS, overlay.partition(":")[2], None
     if overlay and overlay.startswith("mixed"):

@@ -452,6 +452,16 @@
       "status": "green",
       "at": "2026-11-04T07:00:00Z"
      },
+     "full_run": {
+      "result": {
+       "status": "unstable",
+       "sha": "0a1b2c3d",
+       "at": "2026-11-04T07:40:00Z",
+       "failed_checks": [
+        "e2e"
+       ]
+      }
+     },
      "lanes": [
       {
        "id": "644-build-once",

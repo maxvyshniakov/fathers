@@ -155,23 +155,26 @@ def full_result(status: str, **extra: Any) -> dict[str, Any]:
 
 class LanefatherSummaryTests(unittest.TestCase):
     def test_red_and_unstable_come_from_the_gate_and_the_full_run_of_any_project(self) -> None:
-        cases: list[tuple[str, list[dict[str, Any]], tuple[bool, bool]]] = [
-            ("an older Lanefather has no full_run", [{"project": "old", "state_dir": "/state/old"}], (False, False)),
-            ("never ran", [lane_project()], (False, False)),
-            ("no result yet", [lane_project(full_run={**full_result("red"), "result": None})], (False, False)),
-            ("green", [lane_project(full_run=full_result("green"))], (False, False)),
-            ("red full run", [lane_project(), lane_project(full_run=full_result("red"))], (True, False)),
-            ("taken, not fixed", [lane_project(full_run=full_result("red", taken={"by": "ann"}))], (True, False)),
-            ("unstable", [lane_project(full_run=full_result("unstable"))], (False, True)),
-            ("one of each", [lane_project(full_run=full_result(name)) for name in ("unstable", "red")], (True, True)),
-            ("red gate", [lane_project("red", full_result("green"))], (True, False)),
-            ("unreadable state", [lane_project(full_run={"error": "broken"})], (False, False)),
-            ("unreadable project", [lane_project(full_run=full_result("red"), error="gone")], (False, False)),
+        cases: list[tuple[str, list[dict[str, Any]], tuple[list[str], list[str]]]] = [
+            ("an older Lanefather has no full_run", [{"project": "old", "state_dir": "/state/old"}], ([], [])),
+            ("never ran", [lane_project()], ([], [])),
+            ("no result yet", [lane_project(full_run={**full_result("red"), "result": None})], ([], [])),
+            ("green", [lane_project(full_run=full_result("green"))], ([], [])),
+            ("red full run", [lane_project(project="ok"), lane_project(full_run=full_result("red"))], (["demo"], [])),
+            ("taken, not fixed", [lane_project(full_run=full_result("red", taken={"by": "ann"}))], (["demo"], [])),
+            ("unstable", [lane_project(full_run=full_result("unstable"))], ([], ["demo"])),
+            ("one of each", [lane_project(full_run=full_result(name), project=name) for name in ("unstable", "red")],
+             (["red"], ["unstable"])),
+            ("red gate", [lane_project("red", full_result("green"))], (["demo"], [])),
+            ("red gate, unstable full run", [lane_project("red", full_result("unstable"))], (["demo"], [])),
+            ("unreadable state may say red", [lane_project(full_run={"error": "broken"})], (["demo"], [])),
+            ("unreadable project", [lane_project(full_run=full_result("red"), error="gone")], ([], [])),
         ]
         for name, projects, expected in cases:
             with self.subTest(case=name):
                 found = lanefather.summary(lanefather.decode({"v": 1, "projects": projects}))
                 self.assertEqual(expected, (found["red"], found["unstable"]))
+        self.assertEqual({"red": [], "unstable": []}, lanefather.summary(None))
 
 
 if __name__ == "__main__":

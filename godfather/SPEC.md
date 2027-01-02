@@ -131,7 +131,8 @@ full pages one key away.
     - `f` cycles the source filter (all, then each present source); `/` edits a text filter matched against kind,
       subject, label and detail; Esc in the field clears it. The active filter shows in EVENTS' top border.
     - From fathers#152 (owner, 2026-11-16) EVENTS shows one log at a time and its title is the switch: `SLOTS LOG`,
-      `LANES LOG`, `SPAWNS LOG`, `TOKENS LOG` (with today's rollup in its top border when `today.requests > 0`,
+      `LANES LOG` (with the projects that are red or unstable in its top border, fathers#340), `SPAWNS LOG`,
+      `TOKENS LOG` (with today's rollup in its top border when `today.requests > 0`,
       fathers#269) for each present tool, then `FULL LOG` (never the default) where there are several;
       ← → while EVENTS has the focus, `f`, or a click on the title cycle it, `❮ SLOTS LOG ❯` where there is room.
       Each log has its own columns (SLOTS: time, slots, label, waited, outcome, pid; LANES: time, event, lane,

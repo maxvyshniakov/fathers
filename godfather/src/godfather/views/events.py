@@ -21,6 +21,7 @@ from collections.abc import Mapping
 import datetime
 from typing import Any, cast
 
+from ..adapters import lanefather as _lanefather
 from ..adapters import tokenfather as _tokenfather
 from ..events import ALL, SWITCH_FLASH, Filter, Model, shown_rows, view_of, views
 from ..layout import Rect
@@ -68,9 +69,10 @@ def source_style(tag: str) -> str:
     return SOURCE_STYLES.get(tag, "dim")
 
 
-def filter_note(model: Model, found: Filter, tokens: Mapping[str, Any] | None = None) -> list[Part]:
-    """The top border's note after the title: why there are no events, `raw`, the text filter (`"710"`), and today's
-    Tokenfather rollup on TOKENS LOG."""
+def filter_note(model: Model, found: Filter, tokens: Mapping[str, Any] | None = None,
+                lanes: Mapping[str, Any] | None = None) -> list[Part]:
+    """The top border's note after the title: why there are no events, `raw`, the text filter (`"710"`), today's
+    Tokenfather rollup on TOKENS LOG, and the projects whose `dev` is red or unstable on LANES LOG."""
     parts: list[Part] = []
     if model.get("events_note"):
         parts.append((str(model["events_note"]), "warn"))
@@ -83,6 +85,12 @@ def filter_note(model: Model, found: Filter, tokens: Mapping[str, Any] | None = 
         if summary:
             parts += [(" · ", "dim")] if parts else []
             parts.append((summary, "dim"))
+    if view_of(model, found) == "lanefather":
+        health = _lanefather.summary(lanes)
+        for word, style in (("red", "bad"), ("unstable", "warn")):
+            if health[word]:
+                parts += [(" · ", "dim")] if parts else []
+                parts.append((f"{word}: {', '.join(health[word])}", style))
     return parts
 
 
@@ -268,7 +276,7 @@ def row_values(view: str, row: dict[str, Any], marks: _common.Marks, moment: dat
 
 def draw_events(canvas: Canvas, rect: Rect, model: Model, moment: datetime.datetime | None = None,
                 found: Filter | None = None, selected: int | None = None,
-                tokens: Mapping[str, Any] | None = None) -> None:
+                tokens: Mapping[str, Any] | None = None, lanes: Mapping[str, Any] | None = None) -> None:
     """EVENTS: the log the title names, newest first, in its columns. Scrolled down, what arrived since is counted
     in its bottom border (Home goes back to it); the text field, while it is open, takes that place. `selected` is
     the row its cursor is on while DETAILS shows it (fathers#152), marked as QUEUE's selected row is."""
@@ -284,7 +292,7 @@ def draw_events(canvas: Canvas, rect: Rect, model: Model, moment: datetime.datet
     title = switch_title(model, view, rect.width, "accent" if panel.focused else "frame", canvas.glow)
     table.header(panel, "")
     after = draw_title(panel, table, title, len(views(model)) > 1)
-    note = filter_note(model, found, tokens)
+    note = filter_note(model, found, tokens, lanes)
     if note:
         border_note(panel, table, note, after)
     skipped = skipped_note(model)

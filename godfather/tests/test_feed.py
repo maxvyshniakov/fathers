@@ -454,6 +454,31 @@ class LogViewTests(unittest.TestCase):
         self.assertIn("❮ SPAWNS LOG ❯", lines[0])
         self.assertRegex(self.body(lines)[0], r"owned +vite dev +ttl 2h00m +90412")
 
+    def test_lanes_log_names_the_projects_that_are_red_or_unstable(self) -> None:
+        """fathers#340: a standing note, after what hides rows; the other logs have none."""
+        from godfather.adapters import lanefather
+
+        def project(name: str, **full_run: Any) -> dict[str, Any]:
+            return {"project": name, "state_dir": f"/state/{name}", "lanes": [], "full_run": full_run}
+
+        lanes = lanefather.decode({"v": 1, "projects": [
+            project("Straylight", result={"status": "red"}), project("sid-kit", error="broken"),
+            project("data-grid", result={"status": "unstable"}), project("nomlex", result={"status": "green"})]})
+        model = {"events": rows_of(mixed(), TAGS), "sources": SOURCES}
+
+        def top(view: str, text: str = "", snapshot: Any = lanes) -> tuple[Any, str]:
+            canvas = self.tool.Canvas(140, 12)
+            self.tool.draw_events(canvas, Rect(0, 0, 12, 140), model, NOW, self.tool.Filter(view, text), lanes=snapshot)
+            return canvas, canvas.render(False).splitlines()[0]
+
+        canvas, line = top("lanefather")
+        self.assertIn("red: Straylight, sid-kit · unstable: data-grid", line)
+        self.assertEqual(["bad", "warn"], [canvas.cells[0][line.index(word)][1] for word in ("red:", "unstable:")])
+        self.assertIn('"710" · red: Straylight', top("lanefather", "710")[1])
+        for view, snapshot in (("slotfather", lanes), ("all", lanes), ("lanefather", None)):
+            with self.subTest(view=view):
+                self.assertNotRegex(top(view, snapshot=snapshot)[1], "red:|unstable:")
+
     def test_all_log_is_time_type_and_one_sentence(self) -> None:
         canvas, lines = self.draw(120, self.tool.Filter("all"))
         self.assertIn("❮ FULL LOG ❯", lines[0])

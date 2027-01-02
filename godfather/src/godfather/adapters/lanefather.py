@@ -127,13 +127,13 @@ def decode(snapshot: Any) -> Lanes:
         found_gate: Gate | None = {"status": _decoding.text(gate.get("status")),
                                       "sha": _decoding.text(gate.get("sha")),
                                       "at": parse_time(gate.get("at"))} if gate else None
-        result = _decoding.as_object(_decoding.as_object(item.get("full_run")).get("result"))
-        full_run: FullRun | None = {"status": _decoding.text(result.get("status")),
-                                    "sha": _decoding.text(result.get("sha")),
-                                    "at": parse_time(result.get("at"))} if result else None
+        raw_run = _decoding.as_object(item.get("full_run"))
+        result = _decoding.as_object(raw_run.get("result"))
+        full_run: FullRun | None = {
+            "status": _decoding.text(result.get("status")),
+            "error": str(raw_run["error"]) if "error" in raw_run else None} if raw_run else None
         project.update(cap=cap if isinstance(cap, int) else None, active=_decoding.whole(item.get("active")),
-                       planned=_decoding.whole(item.get("planned")), gate=found_gate,
-                       full_run=full_run)
+                       planned=_decoding.whole(item.get("planned")), gate=found_gate, full_run=full_run)
         lanes: list[Lane] = []
         for value in _decoding.as_list(item.get("lanes")):
             lane = _decoding.as_object(value)
@@ -159,23 +159,19 @@ def find(decoded: Decoded, key: Any) -> Lane | None:
     return next((lane for lane in lanes(decoded) if lane["key"] == tuple(key or ())), None)
 
 
-def reviewing(lane: Lane) -> bool:
-    """A lane whose review runs or has findings not resolved yet."""
-    return lane["review"]["status"] == "running" or lane["review"]["open"] > 0
-
-
-def summary(decoded: Decoded) -> dict[str, Any]:
-    """The lanes summary in SLOTS' bottom border: lanes active and planned, reviews, whether any project's newest
-    batch gate or full run is red (also once somebody took it), and whether any full run is unstable."""
-    readable = [project for project in projects(decoded) if "error" not in project]
-    found = lanes(decoded)
-    gates = [(project.get("gate") or {}).get("status") for project in readable]
-    full_runs = [(project.get("full_run") or {}).get("status") for project in readable]
-    return {"active": sum(project.get("active", 0) for project in readable),
-            "planned": sum(project.get("planned", 0) for project in readable),
-            "reviews": sum(1 for lane in found if reviewing(lane)),
-            "red": "red" in gates or "red" in full_runs,
-            "unstable": "unstable" in full_runs}
+def summary(decoded: Decoded) -> dict[str, list[str]]:
+    """What LANES LOG's top border says of `dev`: the projects that are red, by their newest batch gate or full run
+    (also once somebody took it, or when Lanefather cannot read the state, which may say red), and the others whose
+    newest full run is unstable."""
+    found: dict[str, list[str]] = {"red": [], "unstable": []}
+    for project in projects(decoded):
+        full_run = project.get("full_run")
+        statuses = {(project.get("gate") or {}).get("status"), full_run["status"] if full_run else None}
+        if "red" in statuses or (full_run and full_run["error"] is not None):
+            found["red"].append(project["project"])
+        elif "unstable" in statuses:
+            found["unstable"].append(project["project"])
+    return found
 
 
 # The joins (SPEC 19): never by a lane id alone across projects

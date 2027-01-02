@@ -152,7 +152,8 @@ def draw_panels(canvas: Canvas, model: Model, selected: int, cwd: str | None, fa
         if name == "requests":
             _queue.draw_requests(canvas, rect, model, selected, moment)
         elif name == "events":
-            _events.draw_events(canvas, rect, model, moment, events_filter, event, readable(tools, "tokenfather"))
+            _events.draw_events(canvas, rect, model, moment, events_filter, event, readable(tools, "tokenfather"),
+                                readable(tools, "lanefather"))
         elif name == "details" and event is not None:
             rows = newest_first(model, events_filter or Filter())
             _details.draw_event_detail(canvas, rect, rows[event] if 0 <= event < len(rows) else None, moment)
