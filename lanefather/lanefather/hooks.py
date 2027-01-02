@@ -946,9 +946,11 @@ def run_pre_push(
         return 1
 
     remaining: list[tuple[str, set[str]]] = []
+    released = {f"refs/heads/{branch}" for branch in local_project.released}
     for sha, target_refs in pushed:
         checked = stamp.check_tree(str(root), common, sha, stamp_file=local_project.stamp_file,
-                                   md_source=local_project.md_source, env=cleaned)
+                                   md_source=local_project.md_source,
+                                   platform=stamp.PLATFORM if target_refs & released else None, env=cleaned)
         if checked.verified:
             print(f"pre-push: {sha[:10]} already verified (stamped)", flush=True)
             continue

@@ -71,13 +71,28 @@ def stamped_trees(common: str, project: config.Config = config.DEFAULT) -> set[s
     return stamp.stamped_trees(common, stamp_file=project.stamp_file)
 
 
-def verified(cwd: str, common: str, sha: str, project: config.Config = config.DEFAULT) -> bool:
+def find_stamp(cwd: str, common: str, sha: str, project: config.Config, *, full: bool) -> stamp.CheckResult:
+    """The stamp that spares `sha` a gate. `full` is the rule of the released branches: a full run on this platform.
+    The first promoted branch also takes a full run from elsewhere, or a short gate."""
+    found = stamp.check_tree(cwd, common, sha, stamp_file=project.stamp_file, md_source=project.md_source,
+                             platform=stamp.PLATFORM if full else None)
+    if full or found.verified:
+        return found
+    short = stamp.check_tree(cwd, common, sha, stamp_file=config.FAST_STAMP_FILE, md_source=project.md_source)
+    return short if short.verified else found
+
+
+def verified(
+    cwd: str, common: str, sha: str, project: config.Config = config.DEFAULT, *, full: bool = True
+) -> bool:
+    """Whether `sha` needs no gate, by the rule of `find_stamp`."""
     if project.stamp_tool in ("", stamp.BUILTIN):
-        return stamp.check_tree(
-            cwd, common, sha, stamp_file=project.stamp_file, md_source=project.md_source
-        ).verified
-    if git(cwd, "rev-parse", sha + "^{tree}") in stamped_trees(common, project):
-        return True
+        return find_stamp(cwd, common, sha, project, full=full).verified
+    tree = git(cwd, "rev-parse", sha + "^{tree}")
+    made_on = {entry.platform for entry in stamp.read_entries(common, stamp_file=project.stamp_file)
+               if entry.tree == tree}
+    if made_on:  # only a stamp from elsewhere is no answer to `full`, and the tool may not tell it apart
+        return not full or not made_on.isdisjoint({None, stamp.PLATFORM})
     top = git(cwd, "rev-parse", "--show-toplevel")
     script = Path(top) / project.stamp_tool
     if not (Path(top) / project.pre_push_hook).is_file() or not script.is_file():
@@ -85,12 +100,12 @@ def verified(cwd: str, common: str, sha: str, project: config.Config = config.DE
     return subprocess.run([str(script), "check", sha], cwd=top, capture_output=True).returncode == 0
 
 
-def verified_why(store: state.Store, cwd: str, sha: str) -> str:
+def verified_why(store: state.Store, cwd: str, sha: str, *, full: bool = True) -> str:
     tree = git(cwd, "rev-parse", sha + "^{tree}")
     if store.project.stamp_tool in ("", stamp.BUILTIN):
-        checked = stamp.check_tree(
-            cwd, common_dir(cwd), sha, stamp_file=store.project.stamp_file, md_source=store.project.md_source
-        )
+        checked = find_stamp(cwd, common_dir(cwd), sha, store.project, full=full)
+        if checked.ledger is not None and checked.ledger.name == config.FAST_STAMP_FILE:
+            return f"tree {tree[:10]} passed the short gate"
         if checked.verified and checked.match == "md-only" and checked.matched_tree is not None:
             return f"tree {tree[:10]} matches stamped tree {checked.matched_tree[:10]} (.md-only)"
     return f"tree {tree[:10]} is stamped"
@@ -175,7 +190,11 @@ def gate_slots(project: config.Config, pinned: int | None) -> tuple[int, int]:
     return min(max(GATE_MIN_SLOTS, project.min_slots_floor), most), most
 
 
-def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
+def run_batch_gate(
+    store: state.Store, cwd: str, common: str, sha: str, jobs: int | None, *, full: bool = True
+) -> None:
+    """Verify `sha` in a clean worktree and stamp its tree: with everything, or unless `full` with the commit's own
+    `[checks] fast`, when it has one."""
     short = _short_oid(sha)
     label = f"promote-{short}"
     with verify.exit_on_signal():
@@ -188,6 +207,8 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
                 stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
                 print(f"lane: no verifier configured in {short}; stamped tree {tree[:10]}")
                 return
+            fast = not full and bool(tree_cfg.check_fast)
+            name = "short gate" if fast else "batch gate"
             least, most = gate_slots(tree_cfg, jobs)
             job_range = str(most) if least == most else f"{least}-{most}"
             slots.warn_outer_lease("promote", least, prog=store.prog)
@@ -198,16 +219,18 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
                 store=store,
                 jobs=most,
                 min_jobs=least,
+                fast=fast,
                 meta={"sha": short},
-                banner=f"lane: batch gate on {short} in {wt} with {job_range} jobs (log {{log}})",
+                banner=f"lane: {name} on {short} in {wt} with {job_range} jobs (log {{log}})",
             )
         finally:
             remove_gate_worktree(common, wt)
 
-    stamped = bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project)
+    stamped = bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project, full=not fast)
     green = outcome.exit == 0 and stamped and not outcome.blocked_checks and not outcome.report_errors
     gate_details: dict[str, Any] = {
         "status": "green" if green else "red",
+        "gate": "short" if fast else "full",
         "jobs": outcome.jobs,
         "seconds": round(outcome.seconds, 2),
         "stamped": bool(green),
@@ -217,8 +240,8 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
     if outcome.report_summary is not None:
         gate_details["report_summary"] = str(outcome.report_summary)
     journal.ledger(
-        f"promote-gate {sha} {'green' if green else 'red'} jobs={outcome.jobs} seconds={outcome.seconds:.0f}"
-        f"{' stamped' if green else ''}",
+        f"promote-{'short-' if fast else ''}gate {sha} {'green' if green else 'red'} jobs={outcome.jobs} "
+        f"seconds={outcome.seconds:.0f}{' stamped' if green else ''}",
         kind="gate.finished",
         level="info" if green else "error",
         subject={"type": "commit", "id": sha},
@@ -226,27 +249,31 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
         store=store,
     )
     if green:
-        print(f"lane: batch gate green in {outcome.seconds:.0f} s; verified tree stamped")
+        told = f"{' or '.join(store.project.released)} still needs the full gate" if fast else "verified tree stamped"
+        print(f"lane: {name} green in {outcome.seconds:.0f} s; {told}")
         return
     failed = ", ".join(outcome.failed_checks) or "(see the log)"
     blocked = f"; blocked checks: {', '.join(outcome.blocked_checks)}" if outcome.blocked_checks else ""
     malformed = f"; malformed report: {'; '.join(outcome.report_errors)}" if outcome.report_errors else ""
     print(
-        f"lane: batch gate red on {sha[:10]} after {outcome.seconds:.0f} s; "
+        f"lane: {name} red on {sha[:10]} after {outcome.seconds:.0f} s; "
         f"failed checks: {failed}{blocked}{malformed}  {outcome.log}"
     )
-    raise LaneError(f"promote refused: the batch gate did not stamp {sha[:10]}; nothing moved")
+    raise LaneError(f"promote refused: the {name} did not stamp {sha[:10]}; nothing moved")
 
 
-def batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
+def batch_gate(
+    store: state.Store, cwd: str, common: str, sha: str, jobs: int | None, *, full: bool = True
+) -> None:
+    """`run_batch_gate`, one at a time for a commit, unless another run stamped the tree as `full` asks meanwhile."""
     short = _short_oid(sha)
     lock_name = f"promote-{short}"
     waiting = f"lane: waiting for another promote of {short} (lock {store.directory / f'.{lock_name}.lock'})"
     with store.locked(lock_name, waiting):
-        if verified(cwd, common, sha, store.project):
+        if verified(cwd, common, sha, store.project, full=full):
             print(f"lane: {short}'s tree was verified while this promote waited; no batch gate needed")
             return
-        run_batch_gate(store, cwd, common, sha, jobs)
+        run_batch_gate(store, cwd, common, sha, jobs, full=full)
 
 
 def main_base(cwd: str, remote: str = "origin", *, project: config.Config = config.DEFAULT) -> str | None:

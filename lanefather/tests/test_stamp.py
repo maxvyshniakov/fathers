@@ -53,6 +53,30 @@ class StampUnitTests(unittest.TestCase):
         self.repo = _init_repo(self.tmp / "repo")
         self.common = Path(_run_git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
 
+    def test_a_stamp_names_its_platform_and_an_older_row_counts_as_made_here(self) -> None:
+        sha, tree = _commit_files(self.repo, {"app.py": "1\n"}, "first")
+        token = "a" * 32
+        ledger = self.common / "verified-trees"
+        stamp.add(self.common, tree, sha, "2027-01-02T00:00:00Z")
+        stamp.add(self.common, tree, sha, "2027-01-02T00:00:01Z", token=token)
+        rows = ledger.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(rows, [f"{tree} {sha} 2027-01-02T00:00:00Z {stamp.PLATFORM}",
+                                f"{tree} {sha} 2027-01-02T00:00:01Z {token} {stamp.PLATFORM}"])
+        self.assertRegex(stamp.PLATFORM, r"^[a-z0-9]+-(arm64|x64|\w+)$")
+        self.assertEqual([entry.format_row() for entry in stamp.read_entries(self.common)], rows)
+        stamp.abort(self.common, token)
+        self.assertEqual(ledger.read_text(encoding="utf-8").splitlines(), rows[:1])
+
+        _, docs = _commit_files(self.repo, {"NOTES.md": "n\n"}, "docs")
+        for tail, here in (("", True), (f" {token}", True), (f" {stamp.PLATFORM}", True), (" plan9-mips", False),
+                           (f" {token} plan9-mips", False)):
+            ledger.write_text(f"{tree} {sha} 2027-01-02T00:00:00Z{tail}\n", encoding="utf-8")
+            for rev in (tree, docs):  # the stamped tree, and Markdown on top of it
+                with self.subTest(tail=tail, rev=rev):
+                    self.assertTrue(stamp.check_tree(str(self.repo), self.common, rev).verified)
+                    self.assertEqual(stamp.check_tree(str(self.repo), self.common, rev, platform=stamp.PLATFORM).verified,
+                                     here)
+
     def test_record_and_exact_match_and_amend_invariance(self) -> None:
         sha1, tree1 = _commit_files(self.repo, {"app.py": "print('hi')\n"}, "initial")
         before = stamp.check_tree(str(self.repo), self.common, "HEAD")
@@ -269,6 +293,7 @@ class StampUnitTests(unittest.TestCase):
         """macOS opens `Seen` and `seen` as one file, and two names that differ in Unicode composition likewise."""
         for names, keys in (
             ({"stamp_file": "seen", "review_stamp_file": "seen"}, "review_stamp_file .* stamp_file"),
+            ({"stamp_file": "Fast-Verified-Trees"}, "stamp_file .* short gate"),
             ({"stamp_file": "Reviewed-Trees"}, "review_stamp_file .* stamp_file"),
             ({"review_stamp_file": "VERIFIED-trees"}, "review_stamp_file .* stamp_file"),
             ({"review_ui_stamp_file": "Verified-Trees"}, "review_ui_stamp_file .* stamp_file"),
@@ -413,6 +438,23 @@ class StampCLITests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_kind_full_answers_for_a_full_stamp_made_here(self) -> None:
+        sha, tree = _commit_files(self.repo, {"app.py": "1\n"}, "first")
+        ledger = self.repo / ".git" / "verified-trees"
+        for row, verified in (("", False), (f"{tree} {sha} 2027-01-02T00:00:00Z plan9-mips\n", False),
+                              (f"{tree} {sha} 2027-01-02T00:00:00Z\n", True)):
+            with self.subTest(row=row):
+                ledger.write_text(row, encoding="utf-8")
+                res = self.run_cli("stamp", "check", sha, "--kind", "full", "--json")
+                self.assertEqual(res.returncode, 0 if verified else 1, res.stderr)
+                data = json.loads(res.stdout)
+                self.assertEqual((data["v"], data["kind"], data["verified"], data["platform"], data["reviewed"]),
+                                 (1, "full", verified, stamp.PLATFORM, None))
+        for args in (("record",), ("list",), ("review",), ("check", "--review"),
+                     ("check", "--file", config.FAST_STAMP_FILE)):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cli("stamp", *args, "--kind", "full").returncode, 2)
 
     def test_cli_record_check_list_and_json(self) -> None:
         sha1, tree1 = _commit_files(self.repo, {"main.py": "print(1)\n"}, "initial")

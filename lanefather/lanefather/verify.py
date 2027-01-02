@@ -538,11 +538,14 @@ def run_verify(
     jobs: int | None = None,
     min_jobs: int | None = None,
     suites: Sequence[str] = (),
+    fast: bool = False,
     meta: dict[str, Any] | None = None,
     banner: str | None = None,
 ) -> Outcome:
     """Run verification (built-in or configured script) in `cwd`, capturing logs, stamping clean full runs, and
     recording verify-history.
+
+    `fast` runs only the `[checks] fast` of the checkout, which must have one, and stamps the ledger of short gates.
 
     With `min_jobs`, the run is leased here for `min_jobs` to `jobs` slots and the verifier's `--jobs` is the number
     granted: a verifier that leases for itself reads `--jobs` before its lease, and may cap it. Without, the verifier
@@ -574,8 +577,10 @@ def run_verify(
             raise LaneError(f"verify command not found: {verify_script}")
         argv = [str(verify_script)]
 
-    if suites:
-        argv.extend(["--suites", ",".join(suites)])
+    if fast and project.uses_builtin_verify:
+        argv.extend(["--checks", ",".join(builtin_verify.fast_step_names(project))])
+    elif fast or suites:
+        argv.extend(["--suites", ",".join(project.check_fast if fast else suites)])
     argv.append("--keep-going")
     wait = slots.queue_wait(project)
     if jobs is not None and min_jobs is not None:
@@ -614,7 +619,11 @@ def run_verify(
         and bool(stamp.TREE_RE.fullmatch(start_tree))
     )
 
-    is_full = not suites
+    if fast:
+        stamp_info = {"stamped": False, "tree": None, "reason": "the short gate is red"}
+    # Who stamps a green run: the built-in verifier and a custom stamp tool stamp their own full ones.
+    stamps_here = fast or (not suites and not project.uses_builtin_verify
+                           and project.stamp_tool in ("", stamp.BUILTIN))
     if report_errors:
         stamp_info = {
             "stamped": False,
@@ -622,16 +631,16 @@ def run_verify(
             "reason": f"malformed verification report ({'; '.join(report_errors)})",
         }
     elif (
-        is_full
-        and not project.uses_builtin_verify
-        and project.stamp_tool in ("", stamp.BUILTIN)
+        stamps_here
         and returncode == 0
         and not failed_checks
         and not blocked_checks
         and not stamp_info["stamped"]
     ):
         common = gitops.common_dir(root)
-        ok, reason, entry = stamp.finish(str(root), common, start_snap, stamp_file=project.stamp_file)
+        ok, reason, entry = stamp.finish(
+            str(root), common, start_snap, stamp_file=config.FAST_STAMP_FILE if fast else project.stamp_file
+        )
         if ok and entry is not None:
             stamp_info = {"stamped": True, "tree": entry.tree, "reason": None}
         else:
@@ -656,6 +665,7 @@ def run_verify(
             seconds=seconds,
             jobs=jobs,
             sha=raw_sha if isinstance(raw_sha, str) and raw_sha else None,
+            mode="fast" if fast else None,
             log=log_path,
             report_errors=report_errors,
         )

@@ -892,6 +892,157 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, waiting_line + rest_out + err)
         self.assertIn("verified while this promote waited", rest_out)
 
+    def _fast_repo(self, fast: str = 'fast = ["types"]\n') -> str:
+        """A commit on dev whose steps write their names to `ran.txt`; its short gate is `types` and what that needs."""
+        _git(self.repo, "checkout", "dev")
+        steps = "".join(
+            f'[[checks.steps]]\nname = "{name}"\nsuite = "{suite}"\n{more}'
+            f"command = ['sh', '-c', 'echo {name} >> \"{self.tmp}/ran.txt\"; test ! -e \"{self.tmp}/red-{name}\"']\n"
+            for name, suite, more in (("install", "setup", ""), ("types", "static", 'needs = ["install"]\n'),
+                                      ("browser", "browser", "")))
+        return self._commit({".lanefather.toml": f'project = "demo"\n[checks]\nslots = 1\n{fast}{steps}'}, "feat")
+
+    def _ran(self) -> list[str]:
+        """The steps run since the last call."""
+        path = self.tmp / "ran.txt"
+        names = path.read_text(encoding="utf-8").split() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return names
+
+    def _has_full_stamp(self, sha: str) -> bool:
+        res = self.run_cli("stamp", "check", sha, "--kind", "full", "--json")
+        self.assertEqual(res.returncode, 0 if json.loads(res.stdout)["verified"] else 1)
+        return res.returncode == 0
+
+    def _remote_main(self) -> str:
+        return _git(self.bare, "rev-parse", "refs/heads/main")
+
+    def test_short_gate_opens_dev_and_only_the_full_one_opens_main(self) -> None:
+        sha = self._fast_repo()
+        old_main = self._remote_main()
+        short = self.run_cli("promote", sha)
+        self.assertEqual(short.returncode, 0, short.stdout + short.stderr)
+        self.assertEqual(self._ran(), ["install", "types"])
+        self.assertEqual((self._remote_dev(), self._remote_main()), (sha, old_main))
+        self.assertIn("short gate green", short.stdout)
+        self.assertFalse(self._has_full_stamp(sha))
+        self.assertEqual(self.run_cli("stamp", "check", sha).returncode, 1)
+
+        # The short stamp spares dev a second short gate, also under new Markdown, and never answers for main.
+        docs = self._commit({"NOTES.md": "notes\n"}, "docs")
+        again = self.run_cli("promote", docs)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("gate skipped", again.stdout)
+        self.assertEqual(self._ran(), [])
+        ship = self.run_cli("promote", docs, "--ship")
+        self.assertEqual(ship.returncode, 0, ship.stdout + ship.stderr)
+        self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+        self.assertEqual(self._remote_main(), docs)
+        self.assertTrue(self._has_full_stamp(docs))
+
+        events = [json.loads(line) for line in (self.tmp / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([event["details"]["gate"] for event in events if event.get("kind") == "gate.finished"],
+                         ["short", "full"])
+
+    def test_red_checks_hold_dev_in_the_short_gate_and_main_in_the_full_one(self) -> None:
+        sha = self._fast_repo()
+        before = self._remote_dev(), self._remote_main()
+        (self.tmp / "red-types").touch()
+        red = self.run_cli("promote", sha)
+        self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+        self.assertIn("the short gate did not stamp", red.stderr)
+        self.assertEqual((self._remote_dev(), self._remote_main()), before)
+        self.assertFalse((self.repo / ".git" / config.FAST_STAMP_FILE).exists())
+
+        (self.tmp / "red-types").unlink()
+        (self.tmp / "red-browser").touch()
+        self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+        ship = self.run_cli("promote", sha, "--ship")
+        self.assertEqual(ship.returncode, 1, ship.stdout + ship.stderr)
+        self.assertEqual((self._remote_dev(), self._remote_main()), (sha, before[1]))
+
+    def test_short_gate_of_a_verify_script_runs_its_suites_and_is_not_its_full_run(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        script = f'#!/bin/sh\necho "$@" >> {shlex.quote(str(self.tmp / "argv.txt"))}\n'
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        cfg = 'project = "demo"\n[checks]\nverify = "verify.sh"\nfast = ["verify", "docs"]\n'
+        sha = self._commit({".lanefather.toml": cfg, "verify.sh": script}, "feat")
+        for args, full in (((), False), (("--ship",), True)):
+            res = self.run_cli("promote", sha, *args)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(self._has_full_stamp(sha), full)
+        self.assertEqual((self.tmp / "argv.txt").read_text(encoding="utf-8").splitlines(),
+                         ["--suites verify,docs --keep-going --jobs 2", "--keep-going --jobs 2"])
+
+    def test_full_stamp_of_another_platform_opens_dev_but_not_main(self) -> None:
+        for fast in ('fast = ["types"]\n', ""):
+            with self.subTest(fast=fast):
+                sha = self._fast_repo(fast + f"# {time.monotonic_ns()}\n")
+                tree = _git(self.repo, "rev-parse", f"{sha}^{{tree}}")
+                (self.repo / ".git" / "verified-trees").write_text(
+                    f"{tree} {sha} 2027-01-02T00:00:00Z plan9-mips\n", encoding="utf-8")
+                self.assertFalse(self._has_full_stamp(sha))
+                self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+                self.assertEqual(self._ran(), [])
+                self.assertEqual(self.run_cli("promote", sha, "--ship").returncode, 0)
+                self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+                self.assertTrue(self._has_full_stamp(sha))
+
+    def test_ship_of_a_commit_dev_has_passed_moves_main_alone(self) -> None:
+        older = self._fast_repo()
+        self.assertEqual(self.run_cli("promote", older).returncode, 0)
+        newer = self._commit({"app.py": "x = 2\n"}, "newer")
+        self.assertEqual(self.run_cli("promote", newer).returncode, 0)
+        self._ran()
+
+        ship = self.run_cli("promote", older, "--ship", "--json")
+        self.assertEqual(ship.returncode, 0, ship.stdout + ship.stderr)
+        self.assertEqual(json.loads(ship.stdout)["branches"], ["main"])
+        self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+        self.assertEqual((self._remote_dev(), self._remote_main()), (newer, older))
+        self.assertEqual(_git(self.repo, "rev-parse", "dev", "main").split(), [newer, older])
+
+        # Main never goes back, and dev alone is still not moved to a commit it has passed.
+        self.assertEqual(self.run_cli("promote", newer, "--ship").returncode, 0)
+        for args in (("--ship",), ()):
+            back = self.run_cli("promote", older, *args)
+            self.assertEqual(back.returncode, 1, back.stdout)
+            self.assertIn("is not a fast-forward of", back.stderr)
+        self.assertEqual((self._remote_dev(), self._remote_main()), (newer, newer))
+
+    def test_without_fast_a_ship_of_a_commit_dev_has_passed_is_refused(self) -> None:
+        older = self._fast_repo(fast="")
+        self.assertEqual(self.run_cli("promote", older).returncode, 0)
+        self.assertTrue(self._has_full_stamp(older))
+        self.assertEqual(self.run_cli("promote", self._commit({"app.py": "x = 2\n"}, "newer")).returncode, 0)
+        refused = self.run_cli("promote", older, "--ship")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("is not a fast-forward of origin/dev", refused.stderr)
+
+    def test_ship_that_waited_for_a_short_gate_of_its_commit_still_runs_the_full_one(self) -> None:
+        sha = self._fast_repo()
+        store = state.Store(config.Config(state_dir=str(self.state)), directory=self.state)
+        with store.locked(f"promote-{sha[:10]}"):
+            proc = subprocess.Popen([sys.executable, "-m", "lanefather", "promote", sha, "--ship"], cwd=self.repo,
+                                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(proc.communicate)
+            self.addCleanup(proc.kill)
+            assert proc.stdout is not None
+            self.assertTrue(select.select([proc.stdout], [], [], 15.0)[0], "the ship did not wait for the lock")
+            self.assertIn("waiting for another promote", proc.stdout.readline())
+            stamped = self.run_cli("stamp", "record", sha, "--file", config.FAST_STAMP_FILE)
+            self.assertEqual(stamped.returncode, 0, stamped.stderr)
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, out + err)
+        self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+
+    def test_a_repository_with_one_promoted_branch_runs_the_full_gate(self) -> None:
+        sha = self._fast_repo('fast = ["types"]\n[promote]\nbranches = ["main"]\n')
+        self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+        self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+        self.assertEqual(self._remote_main(), sha)
+
     def _slot_gate(self, *args: str, config_text: str = "", **fake: str) -> tuple[list[str], str, dict[str, object]]:
         """Promote a commit with a custom verifier through the fake queue: the slots each `slotfather run` asked for,
         the `--jobs` the verifier got, and the details of the `gate.finished` event."""

@@ -62,6 +62,7 @@ COMMANDS: dict[str, Command] = {
     "stamp": Command("verified-tree, review-tree and UI-review-tree stamp ledgers: record, review, review-ui, "
                      "check, list, lifecycle",
                      "record|review|review-ui|check [REV] [--kind verify|review|review-ui] [--review] "
+                     "(check also: --kind full) "
                      "[--token HEX32] [--file NAME] [--json] | "
                      "review [REV] [--report FILE [--label NAME]] "
                      "[--disposition [LABEL/]ID=fixed:SHA|ticket:URL|rejected:REASON]... | "
@@ -184,7 +185,7 @@ def build_parser() -> _Parser:
         choices=("record", "review", "review-ui", "check", "list", "start", "finish", "abort", "complete"),
     )
     p.add_argument("target", nargs="?")
-    p.add_argument("--kind", choices=stamp.KINDS)
+    p.add_argument("--kind", choices=(*stamp.KINDS, stamp.KIND_FULL))
     p.add_argument("--review", action="store_true")
     p.add_argument("--token")
     p.add_argument("--file")

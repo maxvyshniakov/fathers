@@ -43,7 +43,8 @@ admission, slot, lease) are in the [fathers glossary](../GLOSSARY.md).
 | Finding | A review issue requiring a recorded fix or rejection with a reason. |
 | Fix lane | A follow-up lane that addresses findings from another lane's review. |
 | Batch gate | Full verification of a candidate for promotion. |
-| Verified-tree stamp | Evidence that a tree passed the full verification required for promotion. _Avoid_: gate stamp. |
+| Short gate | The fixed part of the checks that opens `dev` alone. Its stamp is no verified-tree stamp. Wire: `[checks] fast`. |
+| Verified-tree stamp | Evidence that a tree passed the full verification required for promotion, and the platform it ran on; also full stamp. _Avoid_: gate stamp. |
 | Per-push step | A check of the commits a push adds to a remote, such as a secret scan. A verified-tree stamp says nothing about it, so it runs on every push. Wire: `per_push`. |
 | UI review stamp | Evidence that somebody looked at the screens of a tree; pre-push and promote ask for it when a push changes `[gate] review_ui_paths`. Not a verified-tree stamp and not a review. |
 | Ledger | The append-only log of every lane action and override (`ledger.log`, implemented in `lanefather/journal.py`). |

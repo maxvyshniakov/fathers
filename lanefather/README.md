@@ -8,7 +8,7 @@ barrier + `pre-push` gate), and atomic branch promotion (`dev` / `main`). Standa
 - `lanefather verify [--changed [--base REF] | --smoke | --checks A,B | --suites S,T] [--plan] [--keep-going] [--jobs N] [--json]`
   Run declarative `[[checks.steps]]` verification, print a changed-path plan, stamp clean full runs, and append check
   outcomes (with same-tree red→green flake flagging) to `<state>/verify-history.jsonl`.
-- `lanefather stamp record|review|review-ui|check [REV] [--kind verify|review|review-ui] [--file NAME] [--json]`
+- `lanefather stamp record|review|review-ui|check [REV] [--kind verify|review|review-ui|full] [--file NAME] [--json]`
   Manage the tree stamp ledgers in the Git common directory: `verified-trees` and `reviewed-trees` (the stamped
   tree, or one that differs only in `.md` files) and `reviewed-ui-trees` (the stamped tree, or one that differs in
   no `[gate] review_ui_paths` path). `stamp review --report FILE` also records the reviewer's `F*` and `W*` IDs and
@@ -17,7 +17,8 @@ barrier + `pre-push` gate), and atomic branch promotion (`dev` / `main`). Standa
   Install and sync the canonical `reference-transaction` one-writer hook and clean-worktree `pre-push` gate. With
   `[gate] review_ui_paths`, a push that changes one of those paths needs `lanefather stamp review-ui` first.
 - `lanefather promote <sha> [--ship] [--no-push] [--slots N] [--install [--deploy HOST]] [--skip-review REASON] [--skip-review-ui REASON] [--json]`
-  Run the batch gate (if `<sha>` is not stamped), check the review stamp when `[review] required = true`, atomically
+  Run the batch gate (if `<sha>` is not stamped; with `[checks] fast`, only that
+  [short gate](docs/reference.md#short-gate) for `dev`), check the review stamp when `[review] required = true`, atomically
   push `dev` (and `main` with `--ship`) under the landing lock (`LANDING_TOKEN`), fast-forward local branches, and run
   configured `[[promote.install]]` / `[[promote.deploy]]` steps.
 - `lanefather sync [--drop-local] [--remote NAME] [--wait SECONDS]`
