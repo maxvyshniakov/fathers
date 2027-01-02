@@ -771,6 +771,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather verify --keep-going` no longer ends with `scheduler deadlock`, and without a `report.json`, when a step that
+  others need, or the last canary, has a command that cannot be started: the steps that need it are `blocked`, the
+  others run (fathers#337).
+- `report.json` has `longest_wait` (`null`) also when `[checks] prepare` failed or no step was selected (fathers#338).
 - An interrupted `lanefather promote` or `lanefather perf` (Ctrl-C, SIGTERM, SIGHUP) stops everything its verifier
   started, waits up to 30 s for it to end and removes its worktree. A script's children used to run on under an outer
   lease or without Slotfather, and `perf` left its worktree.

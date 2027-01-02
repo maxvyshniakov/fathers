@@ -478,14 +478,30 @@ class SchedulerAndExecutionTests(BuiltinVerifyRepoCase):
                 )
                 cfg = config.load(self.repo / ".lanefather.toml")
                 store = state.Store(cfg, directory=self.state_dir)
-                rc, _rp, report = builtin_verify.run_steps(
+                rc, report_path, report = builtin_verify.run_steps(
                     self.repo, cfg, store, cfg.check_steps, granted_jobs=1, keep_going=True, is_full=True
                 )
                 self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(report_path.read_text(encoding="utf-8")), report)
+                self.assertIsNone(report["longest_wait"])
                 self.assertEqual(report["environment"]["class"], "prepare-failed")
                 self.assertEqual(report["environment"]["exit"], expected_exit)
                 self.assertTrue(Path(report["environment"]["log"]).is_file())
                 self.assertEqual(report["checks"][0]["status"], "unrun")
+
+    def test_a_run_that_selects_no_step_reports_no_longest_wait(self) -> None:
+        self.write_files({".lanefather.toml": """\
+            project = "empty"
+            [[checks.steps]]
+            name = "unit"
+            command = ["python3", "-c", "pass"]
+            """}, "init")
+        code, out, err = run_in_process_streams(["verify", "--changed", "--base", "HEAD"], self.repo, self.env)
+        self.assertEqual(code, 0, out + err)
+        report_path = Path(out.split("Verification report: ", 1)[1].splitlines()[0])
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["checks"], [])
+        self.assertIsNone(report["longest_wait"])
 
     def test_full_run_stamps_tree_and_lanefather_check_end_to_end_without_pythonpath_leak(self) -> None:
         pp_file = self.tmp / "step-pythonpath.txt"

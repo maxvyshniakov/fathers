@@ -199,6 +199,19 @@ class NotWithSchedulingTests(SchedulerCase):
         _, status = self.run_steps(steps, missing=["gone"])
         self.assertEqual(status, {"before": "passed", "gone": "failed", "after": "passed"})
 
+    def test_keep_going_settles_what_a_missing_command_held_back(self) -> None:
+        cases: list[tuple[list[dict[str, object]], dict[str, Any], dict[str, str]]] = [
+            ([{"name": "gone"}, {"name": "child", "needs": ["gone"]}, {"name": "grandchild", "needs": ["child"]}], {},
+             {"gone": "failed", "child": "blocked", "grandchild": "blocked"}),
+            ([{"name": "gone"}, {"name": "free"}], {"canary": ["gone"]}, {"gone": "failed", "free": "passed"}),
+        ]
+        for steps, checks, expected in cases:
+            with self.subTest(expected=expected):
+                _, status = self.run_steps(steps, missing=["gone"], **checks)
+                self.assertEqual(status, expected)
+                written = json.loads(self.report_path.read_text(encoding="utf-8"))
+                self.assertEqual({row["id"]: row["status"] for row in written["checks"]}, expected)
+
     def test_any_mix_of_limits_keeps_each_limit_the_order_and_never_waits_without_a_reason(self) -> None:
         for seed in range(600):
             with self.subTest(seed=seed):

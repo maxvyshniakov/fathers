@@ -496,6 +496,32 @@ def _make_run_dir(store: state.Store) -> Path:
     return run_dir
 
 
+def _write_report(
+    run_dir: Path,
+    checks: list[dict[str, Any]],
+    *,
+    jobs: int,
+    longest_wait: dict[str, Any] | None = None,
+    stopped_by: int | None = None,
+    environment: dict[str, Any] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Write and name `<run_dir>/report.json`, with every key however early the run ended."""
+    report: dict[str, Any] = {
+        "v": 1,
+        "checks": checks,
+        "longest_wait": longest_wait,
+        "jobs": jobs,
+        "lease": os.environ.get("SLOTFATHER_LEASE") or None,
+        "stopped": {"signal": stopped_by} if stopped_by is not None else None,
+        "environment": environment,
+        "capabilities": list(CAPABILITIES),
+    }
+    report_path = run_dir / "report.json"
+    state.atomic_write(report_path, json.dumps(report, indent=2) + "\n")
+    print(f"Verification report: {report_path}", flush=True)
+    return report_path, report
+
+
 def _yield_slots(received_signal: list[int]) -> bool:
     """Give the lease's slots to the waiter that asked and wait until they are back. False when a signal ended the wait
     or the lease is gone."""
@@ -537,8 +563,6 @@ def run_steps(
     child_env = step_env()
     range_env = {**child_env, **push_env()} if any(s.per_push for s in selected) else child_env
     run_dir = _make_run_dir(store)
-    report_path = run_dir / "report.json"
-    lease_id = os.environ.get("SLOTFATHER_LEASE") or None
     received_signal: list[int] = []
 
     def _on_signal(signum: int, _frame: FrameType | None) -> None:
@@ -561,17 +585,10 @@ def run_steps(
             )
             if prep_rc != 0:
                 rows = [_step_result_row(s, "unrun", 0.0, "") for s in selected]
-                report: dict[str, Any] = {
-                    "v": 1,
-                    "checks": rows,
-                    "jobs": granted_jobs,
-                    "lease": lease_id,
-                    "stopped": {"signal": received_signal[0]} if received_signal else None,
-                    "environment": {"class": "prepare-failed", "exit": prep_rc, "log": str(prep_log)},
-                    "capabilities": list(CAPABILITIES),
-                }
-                state.atomic_write(report_path, json.dumps(report, indent=2) + "\n")
-                print(f"Verification report: {report_path}", flush=True)
+                report_path, report = _write_report(
+                    run_dir, rows, jobs=granted_jobs, stopped_by=received_signal[0] if received_signal else None,
+                    environment={"class": "prepare-failed", "exit": prep_rc, "log": str(prep_log)},
+                )
                 return (128 + received_signal[0] if received_signal else 1), report_path, report
 
         active_names = {s.name for s in selected}
@@ -661,6 +678,7 @@ def run_steps(
 
             # 4. Launch ready steps, canaries first and then cheap ones. A step that a limit holds back is passed over,
             # not waited for; `not_with` and memory hold none back while nothing runs.
+            unstarted = False
             if not stop_dispatching and not yield_asked:
                 ready = sorted(
                     ready_steps(),
@@ -693,6 +711,7 @@ def run_steps(
                             _step_result_row(step, "failed", 0.0, str(log_path)), step, root, before
                         )
                         failed_or_blocked.add(step.name)
+                        unstarted = True
                         print(f"[FAIL] {step.name} (0.0s)", flush=True)
                         if not keep_going:
                             stop_dispatching = True
@@ -712,7 +731,8 @@ def run_steps(
             waits.mark(held_steps(yielding=yield_asked))
 
             if not running:
-                if pending and not stop_dispatching:
+                # After a command that did not start, the next round blocks the steps that need it and frees the others.
+                if pending and not stop_dispatching and not unstarted:
                     raise LaneError(
                         f"verify: scheduler deadlock — no runnable steps among {', '.join(sorted(pending))}"
                     )
@@ -764,18 +784,10 @@ def run_steps(
         longest_wait = waits.longest()
         if longest_wait is not None and longest_wait["seconds"] >= _LONG_WAIT_SECONDS:
             print(_longest_wait_line(longest_wait), flush=True)
-        report = {
-            "v": 1,
-            "checks": ordered_rows,
-            "longest_wait": longest_wait,
-            "jobs": granted_jobs,
-            "lease": lease_id,
-            "stopped": {"signal": received_signal[0]} if received_signal else None,
-            "environment": None,
-            "capabilities": list(CAPABILITIES),
-        }
-        state.atomic_write(report_path, json.dumps(report, indent=2) + "\n")
-        print(f"Verification report: {report_path}", flush=True)
+        report_path, report = _write_report(
+            run_dir, ordered_rows, jobs=granted_jobs, longest_wait=longest_wait,
+            stopped_by=received_signal[0] if received_signal else None,
+        )
 
         if received_signal:
             exit_code = 128 + received_signal[0]
@@ -1019,20 +1031,8 @@ def command(args: Any, store: state.Store) -> int:
     archive_label = "verify" if mode == "full" else f"verify-{mode}"
 
     if not selected:
-        run_dir = _make_run_dir(active_store)
-        report_path = run_dir / "report.json"
         empty_jobs = args.jobs or project.check_slots or 1
-        empty_report: dict[str, Any] = {
-            "v": 1,
-            "checks": [],
-            "jobs": empty_jobs,
-            "lease": os.environ.get("SLOTFATHER_LEASE") or None,
-            "stopped": None,
-            "environment": None,
-            "capabilities": list(CAPABILITIES),
-        }
-        state.atomic_write(report_path, json.dumps(empty_report, indent=2) + "\n")
-        print(f"Verification report: {report_path}", flush=True)
+        report_path, empty_report = _write_report(_make_run_dir(active_store), [], jobs=empty_jobs)
         if not os.environ.get(SKIP_REPORT_ARCHIVE_ENV):
             from . import verify as _verify
             empty_tree, empty_state = stamp.snapshot(str(root))

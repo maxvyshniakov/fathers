@@ -754,7 +754,7 @@ held it (fathers#334). Nothing is printed for less than 30 s:
 verify: longest wait: e2e, 95 s after its needs passed: 60 s for test-pg (not_with), 35 s for a free job
 ```
 
-`report.json` has the same numbers as `longest_wait`, also for a shorter wait, and `null` when no step waited:
+`report.json` has the same numbers as `longest_wait`, also for a shorter wait, and `null` when no step waited or ran:
 `{"id": "e2e", "seconds": 95.0, "reasons": [{"reason": "not_with", "step": "test-pg", "seconds": 60.0}, {"reason": "jobs",
 "seconds": 35.0}]}`. The reasons, the longest first:
 
