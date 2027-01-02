@@ -59,9 +59,9 @@ COMMANDS: dict[str, Command] = {
                       "[--changed [--base REF] | --smoke | --checks A,B [--base REF] | --suites S,T] "
                       "[--plan] [--keep-going] [--jobs N] [--json]",
                       "--changed --plan --json"),
-    "stamp": Command("verified-tree, review-tree and UI-review-tree stamp ledgers: record, review, ui-review, "
+    "stamp": Command("verified-tree, review-tree and UI-review-tree stamp ledgers: record, review, review-ui, "
                      "check, list, lifecycle",
-                     "record|review|ui-review|check [REV] [--kind verify|review|ui-review] [--review] "
+                     "record|review|review-ui|check [REV] [--kind verify|review|review-ui] [--review] "
                      "[--token HEX32] [--file NAME] [--json] | "
                      "review [REV] [--report FILE [--label NAME]] "
                      "[--disposition [LABEL/]ID=fixed:SHA|ticket:URL|rejected:REASON]... | "
@@ -73,7 +73,7 @@ COMMANDS: dict[str, Command] = {
                      "install"),
     "promote": Command("run the batch gate on a SHA, check review and UI review stamps, and move dev (and main)",
                        "<sha> [--ship] [--no-push] [--slots N] [--remote NAME] [--wait SECONDS] "
-                       "[--install [--deploy HOST]] [--skip-review REASON] [--skip-ui-review REASON] "
+                       "[--install [--deploy HOST]] [--skip-review REASON] [--skip-review-ui REASON] "
                        "[--force-reason REASON] [--json]",
                        "1a2b3c4 --no-push"),
     "sync": Command("fast-forward local dev and main to the remote",
@@ -181,7 +181,7 @@ def build_parser() -> _Parser:
     p.add_argument(
         "action",
         nargs="?",
-        choices=("record", "review", "ui-review", "check", "list", "start", "finish", "abort", "complete"),
+        choices=("record", "review", "review-ui", "check", "list", "start", "finish", "abort", "complete"),
     )
     p.add_argument("target", nargs="?")
     p.add_argument("--kind", choices=stamp.KINDS)
@@ -214,7 +214,7 @@ def build_parser() -> _Parser:
     p.add_argument("--install", action="store_true")
     p.add_argument("--deploy")
     p.add_argument("--skip-review")
-    p.add_argument("--skip-ui-review")
+    p.add_argument("--skip-review-ui")
     p.add_argument("--force-reason")
     p.add_argument("--json", action="store_true")
 
@@ -371,7 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "stamp":
             if not args.action:
                 raise LaneUsageError(
-                    "stamp requires an action (record, review, ui-review, check, list, start, finish, abort, "
+                    "stamp requires an action (record, review, review-ui, check, list, start, finish, abort, "
                     "complete)"
                 )
             return stamp.command(args, project)

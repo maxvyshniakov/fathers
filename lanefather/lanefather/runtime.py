@@ -22,7 +22,7 @@ CAPABILITIES = (
     "verified-tree.stamp",
     "review-tree.stamp",
     "review.dispositions",
-    "ui-review-tree.stamp",
+    "review-ui-tree.stamp",
     "verify.history",
     "checks.per-push",
     "checks.steps.not-with",
@@ -94,7 +94,7 @@ def policy_summary(project: config.Config | None = None) -> dict[str, Any]:
         "review_required": cfg.review_required,
         "review_dispositions": cfg.review_dispositions,
         "review_ticket_repos": list(cfg.review_ticket_repos),
-        "ui_review_paths": list(cfg.ui_review_paths),
+        "review_ui_paths": list(cfg.review_ui_paths),
         "min_slots": dict(cfg.min_slots),
         "pre_push_slots": cfg.pre_push_slots,
     }

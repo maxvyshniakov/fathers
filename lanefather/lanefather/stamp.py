@@ -5,8 +5,8 @@ One ledger per stamp kind (`KINDS`), so a stamp of one kind never stands in for 
 - `verify`, verified trees: `<git common dir>/<stamp_file>` (default `verified-trees`); a stamp also covers a tree
   that differs from the stamped one only in `.md` files
 - `review`, reviewed trees: `<git common dir>/<review_stamp_file>` (default `reviewed-trees`); `.md`-only as above
-- `ui-review`, UI-reviewed trees: `<git common dir>/<ui_review_stamp_file>` (default `ui-reviewed-trees`); with
-  `[gate] ui_review_paths` a stamp covers every tree that differs from the stamped one in none of those paths, and
+- `review-ui`, UI-reviewed trees: `<git common dir>/<review_ui_stamp_file>` (default `reviewed-ui-trees`); with
+  `[gate] review_ui_paths` a stamp covers every tree that differs from the stamped one in none of those paths, and
   the `.md`-only rule is not used
 
 Row format (at most 50 entries retained, oldest evicted first):
@@ -41,13 +41,13 @@ VERSION = 1
 BUILTIN = "builtin"
 DEFAULT_STAMP_FILE = "verified-trees"
 REVIEW_STAMP_FILE = "reviewed-trees"
-UI_REVIEW_STAMP_FILE = "ui-reviewed-trees"
+REVIEW_UI_STAMP_FILE = "reviewed-ui-trees"
 KIND_VERIFY = "verify"
 KIND_REVIEW = "review"
-KIND_UI_REVIEW = "ui-review"
-KINDS = (KIND_VERIFY, KIND_REVIEW, KIND_UI_REVIEW)
-_STAMPED_LABEL = {KIND_VERIFY: "Verified", KIND_REVIEW: "Reviewed", KIND_UI_REVIEW: "UI-reviewed"}
-_NOT_STAMPED = {KIND_VERIFY: "stamped", KIND_REVIEW: "reviewed", KIND_UI_REVIEW: "UI-reviewed"}
+KIND_REVIEW_UI = "review-ui"
+KINDS = (KIND_VERIFY, KIND_REVIEW, KIND_REVIEW_UI)
+_STAMPED_LABEL = {KIND_VERIFY: "Verified", KIND_REVIEW: "Reviewed", KIND_REVIEW_UI: "UI-reviewed"}
+_NOT_STAMPED = {KIND_VERIFY: "stamped", KIND_REVIEW: "reviewed", KIND_REVIEW_UI: "UI-reviewed"}
 MAX_ENTRIES = 50
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TREE_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -103,8 +103,8 @@ def stamp_command(kind: str, sha: str, commit_cfg: config.Config, checkout: conf
     """`stamp <kind>` writes to the checkout's ledger: the commit's is named when it is another file."""
     if kind == KIND_REVIEW:
         ledger, checkout_ledger = commit_cfg.review_stamp_file, checkout.review_stamp_file
-    elif kind == KIND_UI_REVIEW:
-        ledger, checkout_ledger = commit_cfg.ui_review_stamp_file, checkout.ui_review_stamp_file
+    elif kind == KIND_REVIEW_UI:
+        ledger, checkout_ledger = commit_cfg.review_ui_stamp_file, checkout.review_ui_stamp_file
     else:
         raise ValueError(f"unsupported stamp command kind: {kind!r}")
     command = f"{commit_cfg.command} stamp {kind} {sha[:10]}"
@@ -380,31 +380,31 @@ def check_review(
     return check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=md_source)
 
 
-def record_ui_review(
+def record_review_ui(
     cwd: str,
     common: Path | str,
     rev: str = "HEAD",
     *,
-    stamp_file: str = UI_REVIEW_STAMP_FILE,
+    stamp_file: str = REVIEW_UI_STAMP_FILE,
 ) -> Entry:
-    """Record `rev`'s tree in `<common>/<stamp_file>` (default `ui-reviewed-trees`)."""
+    """Record `rev`'s tree in `<common>/<stamp_file>` (default `reviewed-ui-trees`)."""
     return record_review(cwd, common, rev, stamp_file=stamp_file)
 
 
-def check_ui_review(
+def check_review_ui(
     cwd: str,
     common: Path | str,
     rev: str = "HEAD",
     *,
-    stamp_file: str = UI_REVIEW_STAMP_FILE,
+    stamp_file: str = REVIEW_UI_STAMP_FILE,
     ui_paths: Sequence[str] = (),
     md_source: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
 ) -> CheckResult:
     """Check whether the screens of `rev`'s tree were looked at.
 
-    True when the tree is recorded in `ui-reviewed-trees`, or differs from a recorded tree in no path `ui_paths`
-    names (`[gate] ui_review_paths`). Without `ui_paths` the ledger reads like the others: exact, or `.md`-only.
+    True when the tree is recorded in `reviewed-ui-trees`, or differs from a recorded tree in no path `ui_paths`
+    names (`[gate] review_ui_paths`). Without `ui_paths` the ledger reads like the others: exact, or `.md`-only.
     """
     return check_tree(cwd, common, rev, stamp_file=stamp_file, md_source=md_source, ui_paths=ui_paths, env=env)
 
@@ -424,7 +424,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     as_json: bool = bool(args.json)
     review_flag: bool = bool(getattr(args, "review", False))
     flag_kind: str | None = getattr(args, "kind", None)
-    action_kind = action if action in (KIND_REVIEW, KIND_UI_REVIEW) else None
+    action_kind = action if action in (KIND_REVIEW, KIND_REVIEW_UI) else None
     if action_kind and flag_kind not in (None, action_kind):
         raise LaneUsageError(f"--kind {flag_kind} does not go with {action}")
     # The kind the command names; a bare `--review` only ever chose the ledger file.
@@ -438,8 +438,8 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         raw_file = args.file
     elif kind == KIND_REVIEW:
         raw_file = project.review_stamp_file or REVIEW_STAMP_FILE
-    elif kind == KIND_UI_REVIEW:
-        raw_file = project.ui_review_stamp_file or UI_REVIEW_STAMP_FILE
+    elif kind == KIND_REVIEW_UI:
+        raw_file = project.review_ui_stamp_file or REVIEW_UI_STAMP_FILE
     else:
         raw_file = project.stamp_file or DEFAULT_STAMP_FILE
     try:
@@ -455,7 +455,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     if label is not None and report is None:
         raise LaneUsageError("--label goes with --report")
 
-    if action in ("check", "list", "start", KIND_REVIEW, KIND_UI_REVIEW) and token is not None:
+    if action in ("check", "list", "start", KIND_REVIEW, KIND_REVIEW_UI) and token is not None:
         raise LaneUsageError(f"--token does not go with {action}")
     if action in ("list", "start") and target is not None:
         raise LaneUsageError(f"{action} takes no positional argument")
@@ -470,7 +470,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
 
     common = _require_common_dir(cwd)
 
-    if action in ("record", KIND_REVIEW, KIND_UI_REVIEW):
+    if action in ("record", KIND_REVIEW, KIND_REVIEW_UI):
         rev = target or "HEAD"
         tree = git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}", check=False)
         if not tree:
@@ -542,7 +542,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         rev = target or "HEAD"
         result = check_tree(
             cwd, common, rev, stamp_file=stamp_file, md_source=project.md_source,
-            ui_paths=project.ui_review_paths if kind == KIND_UI_REVIEW else (),
+            ui_paths=project.review_ui_paths if kind == KIND_REVIEW_UI else (),
         )
         label = _STAMPED_LABEL[kind]
         if as_json:

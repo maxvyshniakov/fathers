@@ -3,8 +3,8 @@
 `promote <sha>` checks that the pushed commits name an outcome for each ticket (`[tickets] outcomes`), runs the
 commit's `per_push` steps on the commits the remote lacks, runs the batch gate (if `<sha>`'s tree is not stamped),
 checks the review stamp when `[review] required = true` and that every recorded review finding has a disposition
-(unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes `[gate] ui_review_paths`
-(unless `--skip-ui-review <reason>` is given), runs the perf suite on `--ship`,
+(unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes `[gate] review_ui_paths`
+(unless `--skip-review-ui <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
 promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps.
 
@@ -259,7 +259,7 @@ class PromoteRun:
     install: bool = False
     deploy: str | None = None
     skip_review: str | None = None
-    skip_ui_review: str | None = None
+    skip_review_ui: str | None = None
     force_reason: str | None = None
     as_json: bool = False
     branches: list[str] = field(default_factory=lambda: [])
@@ -397,17 +397,17 @@ def _print_flakes(run: PromoteRun) -> list[dict[str, Any]]:
     return flakes
 
 
-def _check_ui_review_stamp(run: PromoteRun) -> None:
-    """Hold a promote that changes `[gate] ui_review_paths` on a remote branch until its screens were looked at.
+def _check_review_ui_stamp(run: PromoteRun) -> None:
+    """Hold a promote that changes `[gate] review_ui_paths` on a remote branch until its screens were looked at.
 
-    The rule of `lanefather hooks pre-push` (`hooks.ui_reviews`), which the `--no-verify` push does not run.
+    The rule of `lanefather hooks pre-push` (`hooks.review_ui_stamps`), which the `--no-verify` push does not run.
     """
     checkout = run.store.project
     # Git lists a tree from the folder it runs in: read the commit's config and paths from the top.
     top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
     ranges = [(run.sha, tracking(run.cwd, run.remote, branch)[1] or "") for branch in run.branches]
     try:
-        reviews = hooks.ui_reviews(Path(top), run.common, checkout, ranges, run.remote, os.environ)
+        reviews = hooks.review_ui_stamps(Path(top), run.common, checkout, ranges, run.remote, os.environ)
     except LaneError as error:
         problem, remedy = str(error), "fix that"
     else:
@@ -418,17 +418,17 @@ def _check_ui_review_stamp(run: PromoteRun) -> None:
             return
         problem = missing.missing_line()
         remedy = f"look at the changed screens, then run `{missing.stamp_command(checkout)}`"
-    if not run.skip_ui_review:
-        raise LaneError(f"promote refused: {problem}; {remedy}, or pass `--skip-ui-review <reason>`")
+    if not run.skip_review_ui:
+        raise LaneError(f"promote refused: {problem}; {remedy}, or pass `--skip-review-ui <reason>`")
     journal.ledger(
-        f"promote {run.sha[:10]} skipped UI review stamp: {run.skip_ui_review}",
+        f"promote {run.sha[:10]} skipped UI review stamp: {run.skip_review_ui}",
         kind="override",
         level="warn",
         subject={"type": "commit", "id": run.sha},
-        details={"command": "promote", "reason": run.skip_ui_review, "flag": "--skip-ui-review", "skipped": problem},
+        details={"command": "promote", "reason": run.skip_review_ui, "flag": "--skip-review-ui", "skipped": problem},
         store=run.store,
     )
-    print(f"lane: UI review stamp skipped ({run.skip_ui_review})")
+    print(f"lane: UI review stamp skipped ({run.skip_review_ui})")
 
 
 def _replaces_push_steps(run: PromoteRun, top: Path, tips: list[str], env: dict[str, str]) -> bool:
@@ -630,8 +630,8 @@ def promote_sha(run: PromoteRun) -> int:
     _check_review_stamp(run)
     _check_dispositions(run)
 
-    # UI review gate when the commit changes `[gate] ui_review_paths`.
-    _check_ui_review_stamp(run)
+    # UI review gate when the commit changes `[gate] review_ui_paths`.
+    _check_review_ui_stamp(run)
 
     # Optional perf suite on --ship.
     if run.ship:
@@ -710,7 +710,7 @@ def promote(args: Any, store: state.Store) -> int:
         install=bool(args.install),
         deploy=args.deploy,
         skip_review=args.skip_review,
-        skip_ui_review=args.skip_ui_review,
+        skip_review_ui=args.skip_review_ui,
         force_reason=args.force_reason,
         as_json=bool(args.json),
     )

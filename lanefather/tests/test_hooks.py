@@ -480,13 +480,13 @@ class PerPushStepTests(HooksTestCase):
         self.assertEqual(leases, [(4, {"phase": "pre-push", "min_slots": 3}), (1, {"phase": "pre-push"})])
 
 
-class UiReviewPrePushTests(HooksTestCase):
-    """`[gate] ui_review_paths`: a push that changes a UI path needs a `ui-review` stamp for the pushed tree."""
+class ReviewUiPrePushTests(HooksTestCase):
+    """`[gate] review_ui_paths`: a push that changes a UI path needs a `review-ui` stamp for the pushed tree."""
 
     UI_CONFIG = """\
         project = "ui-demo"
         [gate]
-        ui_review_paths = ["apps/web/**", "packages/ui"]
+        review_ui_paths = ["apps/web/**", "packages/ui"]
 
         [[checks.steps]]
         name = "ok"
@@ -525,15 +525,15 @@ class UiReviewPrePushTests(HooksTestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def ui_stamp(self, sha: str) -> None:
-        stamp.record_ui_review(str(self.repo), self.common(), sha)
+        stamp.record_review_ui(str(self.repo), self.common(), sha)
 
-    def test_repository_without_ui_review_paths_pushes_ui_files_as_before(self) -> None:
+    def test_repository_without_review_ui_paths_pushes_ui_files_as_before(self) -> None:
         base = self.verified(self.write_files({".lanefather.toml": self.PLAIN_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
         tip = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
         rc, out, err = self.push(tip, base)
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual(out, f"pre-push: {tip[:10]} already verified (stamped)\n")
-        self.assertFalse((Path(self.common()) / "ui-reviewed-trees").exists())
+        self.assertFalse((Path(self.common()) / "reviewed-ui-trees").exists())
 
     def test_push_that_changes_no_ui_path_needs_no_stamp(self) -> None:
         base = self.verified(self.write_files(
@@ -556,9 +556,9 @@ class UiReviewPrePushTests(HooksTestCase):
             self.assertEqual(rc, 1)
             verify_run.assert_not_called()  # the refusal comes before the verification run
             self.assertIn(f"pre-push: {tip[:10]} changes UI paths (apps/web/a.tsx, packages/ui/button.css)", err)
-            self.assertIn("no ui-review stamp", err)
+            self.assertIn("no review-ui stamp", err)
             self.assertIn("nothing was pushed", err)
-            self.assertIn(f"`tools/lane stamp ui-review {tip[:10]}`", err)
+            self.assertIn(f"`tools/lane stamp review-ui {tip[:10]}`", err)
             self.assertNotIn("server/api.py", err)
 
             # The command the refusal names lets the same push through, and only then is the tree verified.
@@ -568,7 +568,7 @@ class UiReviewPrePushTests(HooksTestCase):
             self.assertIn(f"pre-push: {tip[:10]} UI review stamped", out_ok)
             verify_run.assert_called_once()
 
-    def test_verified_tree_still_needs_its_ui_review_and_other_stamp_kinds_do_not_count(self) -> None:
+    def test_verified_tree_still_needs_its_review_ui_and_other_stamp_kinds_do_not_count(self) -> None:
         base = self.verified(self.write_files({".lanefather.toml": self.UI_CONFIG, "apps/web/a.tsx": "a\n"}, "base"))
         tip = self.verified(self.write_files({"apps/web/a.tsx": "b\n"}, "screen"))
         # A verified-tree stamp and a blind-review stamp are there; neither is a look at the screens.
@@ -576,7 +576,7 @@ class UiReviewPrePushTests(HooksTestCase):
         self.assertTrue(stamp.check_review(str(self.repo), self.common(), tip).verified)
         rc, _out, err = self.push(tip, base)
         self.assertEqual(rc, 1)
-        self.assertIn(f"stamp ui-review {tip[:10]}", err)
+        self.assertIn(f"stamp review-ui {tip[:10]}", err)
 
         self.ui_stamp(tip)
         self.assertEqual(self.push(tip, base)[0], 0)
@@ -601,7 +601,7 @@ class UiReviewPrePushTests(HooksTestCase):
         stale = self.verified(self.write_files({"apps/web/a.tsx": "c\n"}, "screen again"))
         rc_stale, _out, err_stale = self.push(stale, base)
         self.assertEqual(rc_stale, 1)
-        self.assertIn(f"stamp ui-review {stale[:10]}", err_stale)
+        self.assertIn(f"stamp review-ui {stale[:10]}", err_stale)
         # Also when the push itself only carries that one commit.
         self.assertEqual(self.push(stale, server)[0], 1)
 
@@ -655,28 +655,28 @@ class UiReviewPrePushTests(HooksTestCase):
         ui_config = """\
             command = "tools/lane"
             [gate]
-            ui_review_paths = ["apps/web/**"]
-            ui_review_stamp_file = "screens-seen"
+            review_ui_paths = ["apps/web/**"]
+            review_ui_stamp_file = "screens-seen"
 
             [[checks.steps]]
             name = "ok"
             command = ["python3", "-c", "pass"]
             """
         feat = self.verified(self.write_files({".lanefather.toml": ui_config, "apps/web/a.tsx": "b\n"}, "screen"))
-        self.assertEqual(config.load(self.repo / ".lanefather.toml").ui_review_stamp_file, "screens-seen")
+        self.assertEqual(config.load(self.repo / ".lanefather.toml").review_ui_stamp_file, "screens-seen")
         _git(self.repo, self.env, "checkout", "-q", "dev")
-        self.assertEqual(config.load(self.repo / ".lanefather.toml").ui_review_paths, ())
+        self.assertEqual(config.load(self.repo / ".lanefather.toml").review_ui_paths, ())
 
         rc, _out, err = self.push(feat, ref="refs/heads/feat/ui")
         self.assertEqual(rc, 1)
         self.assertIn("changes UI paths (apps/web/a.tsx)", err)
-        self.assertIn("no ui-review stamp in screens-seen", err)
+        self.assertIn("no review-ui stamp in screens-seen", err)
         # The checkout's own ledger is another file, so the command names the pushed commit's.
-        self.assertIn(f"`tools/lane stamp ui-review {feat[:10]} --file screens-seen`", err)
+        self.assertIn(f"`tools/lane stamp review-ui {feat[:10]} --file screens-seen`", err)
         # A stamp in the checkout's ledger is not the one the pushed commit asks for.
         self.ui_stamp(feat)
         self.assertEqual(self.push(feat, ref="refs/heads/feat/ui")[0], 1)
-        stamp.record_ui_review(str(self.repo), self.common(), feat, stamp_file="screens-seen")
+        stamp.record_review_ui(str(self.repo), self.common(), feat, stamp_file="screens-seen")
         self.assertEqual(self.push(feat, ref="refs/heads/feat/ui")[0], 0)
 
         # The reverse: the checkout names UI paths (uncommitted), the pushed commit does not.
@@ -690,9 +690,9 @@ class UiReviewPrePushTests(HooksTestCase):
         (self.repo / ".lanefather.toml").write_text(textwrap.dedent(self.UI_CONFIG), encoding="utf-8")
         rc, _out, err = self.push(tip, base)
         self.assertEqual(rc, 1)
-        self.assertIn(f"`lanefather stamp ui-review {tip[:10]}`", err)
+        self.assertIn(f"`lanefather stamp review-ui {tip[:10]}`", err)
 
-        for broken, why in (("[gate\n", "not TOML"), ("[gate]\nui_review_paths = 3\n", "a refused value")):
+        for broken, why in (("[gate\n", "not TOML"), ("[gate]\nreview_ui_paths = 3\n", "a refused value")):
             with self.subTest(why=why):
                 bad = self.verified(self.write_files({".lanefather.toml": broken, "apps/web/a.tsx": why}, why))
                 (self.repo / ".lanefather.toml").write_text(textwrap.dedent(self.UI_CONFIG), encoding="utf-8")
@@ -730,7 +730,7 @@ class UiReviewPrePushTests(HooksTestCase):
         rc, _out, err = run(tip, base)
         self.assertEqual(rc, 1)
         self.assertIn(f"pre-push: {tip[:10]} changes UI paths (apps/web/a.tsx)", err)
-        self.assertIn(f"tree {self.tree(tip)[:10]} has no ui-review stamp", err)
+        self.assertIn(f"tree {self.tree(tip)[:10]} has no review-ui stamp", err)
 
         self.ui_stamp(tip)
         self.assertEqual(run(tip, base), (0, f"pre-push: {tip[:10]} UI review stamped (tree {self.tree(tip)[:10]})\n"
@@ -793,8 +793,8 @@ class UiReviewPrePushTests(HooksTestCase):
                          (0, ""))
         rc, err = run(f"refs/heads/a {one} refs/heads/a {base}\nrefs/heads/b {two} refs/heads/b {base}\n")
         self.assertEqual(rc, 1)
-        self.assertIn(f"stamp ui-review {one[:10]}", err)
-        self.assertIn(f"stamp ui-review {two[:10]}", err)
+        self.assertIn(f"stamp review-ui {one[:10]}", err)
+        self.assertIn(f"stamp review-ui {two[:10]}", err)
         # Long lists of changed paths are cut short.
         many = self.verified(self.write_files({f"apps/web/p{i}.tsx": "x\n" for i in range(9)}, "many"))
         rc_many, err_many = run(f"refs/heads/dev {many} refs/heads/dev {two}\n")
@@ -815,8 +815,8 @@ class UiReviewPrePushTests(HooksTestCase):
 
         refused = hook()
         self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertIn(f"`lanefather stamp ui-review {tip[:10]}`", refused.stderr)
-        stamped = subprocess.run([sys.executable, "-m", "lanefather", "stamp", "ui-review", tip[:10]],
+        self.assertIn(f"`lanefather stamp review-ui {tip[:10]}`", refused.stderr)
+        stamped = subprocess.run([sys.executable, "-m", "lanefather", "stamp", "review-ui", tip[:10]],
                                  cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(stamped.returncode, 0, stamped.stderr)
         self.assertEqual(hook().returncode, 0)

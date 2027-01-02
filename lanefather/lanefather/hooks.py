@@ -6,7 +6,7 @@ Generates and maintains:
 
 `lanefather hooks pre-push` executes each pushed branch commit's verification in a clean detached worktree, with a
 zero-lease fast path for already-stamped trees. It first refuses a push that changes one of the pushed commit's
-`[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp. The `per_push` steps run on every push, stamped
+`[gate] review_ui_paths` while the pushed tree has no `review-ui` stamp. The `per_push` steps run on every push, stamped
 tree or not, with the pushed commit range (fathers#330). With `[tickets] outcomes`, it also reads the pushed commits'
 messages first: each ticket they mention needs an outcome.
 """
@@ -380,7 +380,7 @@ def _pushed_paths(
 
 
 @dataclass(frozen=True)
-class UiReview:
+class ReviewUi:
     """A commit whose push changes UI paths: which ones, by whose rules, and whether its screens were looked at."""
 
     sha: str
@@ -398,23 +398,23 @@ class UiReview:
         shown = ", ".join(self.paths[:_UI_PATHS_SHOWN])
         if len(self.paths) > _UI_PATHS_SHOWN:
             shown += f", ... {len(self.paths) - _UI_PATHS_SHOWN} more"
-        return (f"{self.sha[:10]} changes UI paths ({shown}) and tree {self.checked.tree[:10]} has no ui-review stamp "
-                f"in {self.project.ui_review_stamp_file}")
+        return (f"{self.sha[:10]} changes UI paths ({shown}) and tree {self.checked.tree[:10]} has no review-ui stamp "
+                f"in {self.project.review_ui_stamp_file}")
 
     def stamp_command(self, checkout: config.Config) -> str:
-        """`stamp ui-review` writes to the checkout's ledger: the commit's is named when it is another file."""
-        return stamp.stamp_command(stamp.KIND_UI_REVIEW, self.sha, self.project, checkout)
+        """`stamp review-ui` writes to the checkout's ledger: the commit's is named when it is another file."""
+        return stamp.stamp_command(stamp.KIND_REVIEW_UI, self.sha, self.project, checkout)
 
 
-def ui_reviews(
+def review_ui_stamps(
     root: Path,
     common: str,
     checkout: config.Config,
     ranges: Sequence[tuple[str, str]],
     remote: str,
     env: Mapping[str, str],
-) -> list[UiReview]:
-    """The UI review state of each commit in `ranges` (`(sha, remote_sha)`) that changes `[gate] ui_review_paths`.
+) -> list[ReviewUi]:
+    """The UI review state of each commit in `ranges` (`(sha, remote_sha)`) that changes `[gate] review_ui_paths`.
 
     The one rule of the pre-push hook and `promote`. Each commit is held to the `.lanefather.toml` it commits;
     `checkout` stands in for a commit without one. `root` is the top of the working tree. Raises `LaneError` when a
@@ -426,25 +426,25 @@ def ui_reviews(
         if sha not in configs:
             configs[sha] = commit_config(root, sha, checkout, env)
         project = configs[sha]
-        if not project.ui_review_paths:
+        if not project.review_ui_paths:
             continue
         changed = _pushed_paths(root, project, sha, remote_sha, remote, env)
         if changed is None:
             raise LaneError(f"cannot list the paths {sha[:10]} changes")
-        found = stamp.named_paths(changed, project.ui_review_paths)
+        found = stamp.named_paths(changed, project.review_ui_paths)
         if found:
             seen = ui_paths.setdefault(sha, [])
             seen.extend(path for path in found if path not in seen)
     return [
-        UiReview(sha, tuple(paths), configs[sha], stamp.check_ui_review(
-            str(root), common, sha, stamp_file=configs[sha].ui_review_stamp_file,
-            ui_paths=configs[sha].ui_review_paths, md_source=configs[sha].md_source, env=env,
+        ReviewUi(sha, tuple(paths), configs[sha], stamp.check_review_ui(
+            str(root), common, sha, stamp_file=configs[sha].review_ui_stamp_file,
+            ui_paths=configs[sha].review_ui_paths, md_source=configs[sha].md_source, env=env,
         ))
         for sha, paths in ui_paths.items()
     ]
 
 
-def _check_ui_review(
+def _check_review_ui(
     root: Path,
     common: str,
     checkout: config.Config,
@@ -452,10 +452,10 @@ def _check_ui_review(
     remote_args: Sequence[str],
     env: Mapping[str, str],
 ) -> int:
-    """Refuse (1) a push that changes `[gate] ui_review_paths` while the pushed tree has no `ui-review` stamp."""
+    """Refuse (1) a push that changes `[gate] review_ui_paths` while the pushed tree has no `review-ui` stamp."""
     remote = remote_args[0] if remote_args else "origin"
     try:
-        reviews = ui_reviews(root, common, checkout, parse_pushed_ranges(stdin_text), remote, env)
+        reviews = review_ui_stamps(root, common, checkout, parse_pushed_ranges(stdin_text), remote, env)
     except LaneError as error:
         print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
         return 1
@@ -573,9 +573,9 @@ def push_ranges(
 
     A push that adds no commit to its ref (a new branch at `origin/dev`, a move back) has none.
 
-    The one rule of the pre-push hook and `promote`; each commit's own `.lanefather.toml` decides, as in `ui_reviews`.
-    A base is only what `remote` itself is known to have, never what `origin` has: a commit can be private there and
-    new here. Raises `LaneError` when a config cannot be read.
+    The one rule of the pre-push hook and `promote`; each commit's own `.lanefather.toml` decides, as in
+    `review_ui_stamps`. A base is only what `remote` itself is known to have, never what `origin` has: a commit can be
+    private there and new here. Raises `LaneError` when a config cannot be read.
     """
     found: list[PushRange] = []
     seen: set[tuple[str, str | None]] = set()
@@ -931,7 +931,7 @@ def run_pre_push(
     if not pushed:
         return 0
 
-    ui_rc = _check_ui_review(root, common, local_project, stdin_text, remote_args, cleaned)
+    ui_rc = _check_review_ui(root, common, local_project, stdin_text, remote_args, cleaned)
     if ui_rc != 0:
         return ui_rc
     tickets_rc = _check_ticket_outcomes(root, common, local_project, stdin_text, remote_args, cleaned)

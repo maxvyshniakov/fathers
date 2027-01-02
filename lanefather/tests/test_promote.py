@@ -427,7 +427,7 @@ class PromoteAndSyncTests(unittest.TestCase):
     UI_CONFIG = (
         'project = "demo"\n'
         '[gate]\n'
-        'ui_review_paths = ["apps/web/**"]\n'
+        'review_ui_paths = ["apps/web/**"]\n'
         '[[checks.steps]]\n'
         'name = "ok"\n'
         'command = ["python3", "-c", "print(1)"]\n'
@@ -455,8 +455,8 @@ class PromoteAndSyncTests(unittest.TestCase):
                 refused = self.run_cli(*args, cwd=cwd)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn("apps/web/page.tsx", refused.stderr)
-                self.assertIn(f"lanefather stamp ui-review {screen[:10]}", refused.stderr)
-                self.assertIn("--skip-ui-review", refused.stderr)
+                self.assertIn(f"lanefather stamp review-ui {screen[:10]}", refused.stderr)
+                self.assertIn("--skip-review-ui", refused.stderr)
                 self.assertEqual(self._remote_dev(), base)
 
         # Neither another kind of stamp nor the blind review's escape hatch answers for the screens.
@@ -464,7 +464,7 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertNotEqual(self.run_cli("promote", screen, "--skip-review", "docs").returncode, 0)
         self.assertEqual(self._remote_dev(), base)
 
-        self.assertEqual(self.run_cli("stamp", "ui-review", screen).returncode, 0)
+        self.assertEqual(self.run_cli("stamp", "review-ui", screen).returncode, 0)
         ok = self.run_cli("promote", screen)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertEqual(self._remote_dev(), screen)
@@ -536,7 +536,7 @@ class PromoteAndSyncTests(unittest.TestCase):
         bad = self._commit({".lanefather.toml": "[review\n"}, "bad config")
         _git(self.repo, "checkout", "--detach", plain)
         self.assertEqual(self.run_cli("stamp", "record", bad).returncode, 0)
-        refused = self.run_cli("promote", bad, "--skip-review", "hotfix", "--skip-ui-review", "hotfix")
+        refused = self.run_cli("promote", bad, "--skip-review", "hotfix", "--skip-review-ui", "hotfix")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("promote refused: cannot read .lanefather.toml", refused.stderr)
         self.assertEqual(self._remote_dev(), base)
@@ -549,22 +549,22 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(self.run_cli("promote", screen).returncode, 0)
         refused = self.run_cli("promote", screen, "--ship")
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("ui-review", refused.stderr)
+        self.assertIn("review-ui", refused.stderr)
         self.assertNotEqual(_git(self.bare, "rev-parse", "refs/heads/main"), screen)
 
-    def test_skip_ui_review_promotes_and_records_the_reason_only_when_it_overrode_the_gate(self) -> None:
+    def test_skip_review_ui_promotes_and_records_the_reason_only_when_it_overrode_the_gate(self) -> None:
         _git(self.repo, "checkout", "dev")
         screen = self._commit({".lanefather.toml": self.UI_CONFIG, "apps/web/page.tsx": "a\n"}, "screen")
-        skipped = self.run_cli("promote", screen, "--skip-ui-review", "copy fix, no layout")
+        skipped = self.run_cli("promote", screen, "--skip-review-ui", "copy fix, no layout")
         self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
         self.assertEqual(self._remote_dev(), screen)
         overrides = self._overrides()
         self.assertEqual(len(overrides), 1, overrides)
         self.assertIn("copy fix, no layout", json.dumps(overrides[0]))
-        self.assertIn("--skip-ui-review", json.dumps(overrides[0]))
+        self.assertIn("--skip-review-ui", json.dumps(overrides[0]))
 
         server = self._commit({"server.py": "x = 2\n"}, "server")
-        self.assertEqual(self.run_cli("promote", server, "--skip-ui-review", "not needed").returncode, 0)
+        self.assertEqual(self.run_cli("promote", server, "--skip-review-ui", "not needed").returncode, 0)
         self.assertEqual(len(self._overrides()), 1)
 
     def test_promoted_commit_brings_its_own_ui_rules(self) -> None:
@@ -646,10 +646,10 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertIn("--skip-review", refused.stderr)
         self.assertEqual(self._remote_dev(), base)
 
-        # With --skip-review (and --skip-ui-review for the UI gate reading the same unreadable config), promote succeeds
+        # With --skip-review (and --skip-review-ui for the UI gate reading the same unreadable config), promote succeeds
         # and logs audited overrides.
         skipped = self.run_cli(
-            "promote", bad_sha, "--skip-review", "broken config hotfix", "--skip-ui-review", "broken config hotfix"
+            "promote", bad_sha, "--skip-review", "broken config hotfix", "--skip-review-ui", "broken config hotfix"
         )
         self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
         self.assertEqual(self._remote_dev(), bad_sha)

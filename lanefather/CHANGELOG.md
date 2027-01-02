@@ -8,7 +8,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Breaking
 
-- `.lanefather.toml` is refused when two of `[gate] stamp_file`, `review_stamp_file` and `ui_review_stamp_file` name
+- The UI review has one name, `review-ui`, as mastack's skill and role: `lanefather stamp review-ui`, `--kind review-ui`,
+  `promote --skip-review-ui`, `[gate] review_ui_paths` and `review_ui_stamp_file`, the ledger `reviewed-ui-trees` and the
+  capability `review-ui-tree.stamp`. The old names (`ui-review`, `ui_review_paths`) are refused; rename the keys in
+  `.lanefather.toml` in the first commit promoted with this version.
+- `.lanefather.toml` is refused when two of `[gate] stamp_file`, `review_stamp_file` and `review_ui_stamp_file` name
   the same file, also when they differ only in case (`Seen` and `seen` are one file on macOS): one kind of stamp would
   stand in for another (fathers#318). Before, only an exact repeat of the UI review ledger was refused.
 - Shrunk `lanefather` to its harness-agnostic core (`verify`, `stamp`, `hooks`, `promote`, `sync`, `perf`, `shipped`,
@@ -77,19 +81,19 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 - `lanefather verify` and `lanefather promote` end with a `lane: flake:` line for each check that failed and then
   passed on the same tree; `promote` also names the ones an earlier run recorded for that tree, and lists them in
   `--json` as `flakes` (fathers#316).
-- `lanefather promote` asks for the `ui-review` stamp too (fathers#318): a commit that changes `[gate]
-  ui_review_paths` on `dev`, or on `main` with `--ship`, is refused until its screens were looked at, by the rule of
-  `lanefather hooks pre-push`. `--skip-ui-review <reason>` promotes anyway and records the reason.
-- UI review stamp in the managed pre-push hook: with `[gate] ui_review_paths = [...]` in `.lanefather.toml`,
-  `lanefather hooks pre-push` refuses a push that changes one of those paths until the pushed tree has a `ui-review`
-  stamp, and prints the command to run after looking at the screens (`lanefather stamp ui-review <sha>`). The stamp
-  lives in its own ledger (`<git common dir>/ui-reviewed-trees`, `[gate] ui_review_stamp_file`) and covers every tree
+- `lanefather promote` asks for the `review-ui` stamp too (fathers#318): a commit that changes `[gate]
+  review_ui_paths` on `dev`, or on `main` with `--ship`, is refused until its screens were looked at, by the rule of
+  `lanefather hooks pre-push`. `--skip-review-ui <reason>` promotes anyway and records the reason.
+- UI review stamp in the managed pre-push hook: with `[gate] review_ui_paths = [...]` in `.lanefather.toml`,
+  `lanefather hooks pre-push` refuses a push that changes one of those paths until the pushed tree has a `review-ui`
+  stamp, and prints the command to run after looking at the screens (`lanefather stamp review-ui <sha>`). The stamp
+  lives in its own ledger (`<git common dir>/reviewed-ui-trees`, `[gate] review_ui_stamp_file`) and covers every tree
   that differs from the stamped one in no UI path. Each pushed commit is held to the `.lanefather.toml` it commits,
   not to the checkout's. Unset, pre-push is unchanged.
-- Stamp kinds: `lanefather stamp ui-review [REV]`, and `--kind verify|review|ui-review` on `record`, `finish`,
+- Stamp kinds: `lanefather stamp review-ui [REV]`, and `--kind verify|review|review-ui` on `record`, `finish`,
   `check` and `list`; `record` and `finish` name the kind in their line and in `--json`. `stamp review` and
-  `--review` work as before. Capability `ui-review-tree.stamp`; `capabilities --json` reports
-  `policy.ui_review_paths`.
+  `--review` work as before. Capability `review-ui-tree.stamp`; `capabilities --json` reports
+  `policy.review_ui_paths`.
 - Dead-simple review tree stamping (`lanefather stamp review [REF]` / `lanefather stamp check --review [REF]`) stored
   in `<git common dir>/reviewed-trees` with `.md`-only equivalence, enforced by `lanefather promote` when
   `[review] required = true` (with `--skip-review <reason>` as an audited escape hatch).
@@ -759,7 +763,7 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   of different commits or repositories now enter Slotfather / Godfather immediately rather than blocking invisibly
   behind another repository's promote.
 - `lanefather promote` now reads `[review]` policy (`required`, `dispositions`, and review stamp settings) from the
-  promoted commit's `.lanefather.toml` rather than the current checkout's, matching `[gate] ui_review_paths`; and
+  promoted commit's `.lanefather.toml` rather than the current checkout's, matching `[gate] review_ui_paths`; and
   `lanefather.verify` checks `status`, `id`, and `timed_out` types strictly instead of coercing non-strings
   (fathers#321).
 - A `[gate] md_source` glob with square brackets and no wildcard, such as `notes/[draft]`, named only a file of

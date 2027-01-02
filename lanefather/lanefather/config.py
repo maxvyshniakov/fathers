@@ -115,8 +115,8 @@ class Config:
     stamp_tool: str = "builtin"
     stamp_file: str = "verified-trees"
     review_stamp_file: str = "reviewed-trees"
-    ui_review_stamp_file: str = "ui-reviewed-trees"
-    ui_review_paths: tuple[str, ...] = ()
+    review_ui_stamp_file: str = "reviewed-ui-trees"
+    review_ui_paths: tuple[str, ...] = ()
     md_source: tuple[str, ...] = ()
     pre_push_hook: str = ".githooks/pre-push"
     promoted: tuple[str, ...] = ("dev", "main")
@@ -285,7 +285,7 @@ _STEP_KEYS = (
 TABLE_KEYS = {
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
                "slot_env", "gate_only", "min_slots", *DECLARATIVE_CHECK_KEYS),
-    "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "ui_review_stamp_file", "ui_review_paths",
+    "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "review_ui_stamp_file", "review_ui_paths",
              "md_source", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
     "tickets": ("outcomes", "release_comment", "repo", "umbrella", *DEAD_TICKET_KEYS),
@@ -546,7 +546,7 @@ def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
     files = {
         "stamp_file": _stamp_file(gate, "stamp_file", default.stamp_file),
         "review_stamp_file": _stamp_file(gate, "review_stamp_file", default.review_stamp_file),
-        "ui_review_stamp_file": _stamp_file(gate, "ui_review_stamp_file", default.ui_review_stamp_file),
+        "review_ui_stamp_file": _stamp_file(gate, "review_ui_stamp_file", default.review_ui_stamp_file),
     }
     seen: dict[str, str] = {}
     for key, value in files.items():
@@ -732,8 +732,8 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
         stamp_file=stamp_files["stamp_file"],
         review_stamp_file=stamp_files["review_stamp_file"],
-        ui_review_stamp_file=stamp_files["ui_review_stamp_file"],
-        ui_review_paths=_path_globs(gate, "ui_review_paths", "apps/web/**"),
+        review_ui_stamp_file=stamp_files["review_ui_stamp_file"],
+        review_ui_paths=_path_globs(gate, "review_ui_paths", "apps/web/**"),
         md_source=_path_globs(gate, "md_source", "release-notes/**"),
         pre_push_hook=_string(gate, "pre_push_hook", default.pre_push_hook),
         promoted=_promoted(promote, default.promoted),
