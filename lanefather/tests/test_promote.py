@@ -690,6 +690,59 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(shipped.returncode, 0, shipped.stdout + shipped.stderr)
         self.assertEqual(_git(self.bare, "rev-parse", "refs/heads/main"), free)
 
+    def _new_rules(self, rules: str, steps: str = '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n',
+                   ) -> str:
+        """A commit with `rules` in its config on a branch of its own, while the checkout stays at one without them."""
+        _git(self.repo, "checkout", "-b", "work", "dev")
+        old = self._commit({".lanefather.toml": f'project = "demo"\n{steps}', "notes.md": "one\n"}, "old rules")
+        new = self._commit({".lanefather.toml": f'project = "demo"\n{steps}{rules}'}, "new rules")
+        _git(self.repo, "checkout", "--detach", old)
+        return new
+
+    def test_ship_moves_the_branches_the_commit_names(self) -> None:
+        main = self._remote_main()
+        sha = self._new_rules('[promote]\nbranches = ["dev", "prod"]\n')
+        shipped = self.run_cli("promote", sha, "--ship", "--json")
+        self.assertEqual(shipped.returncode, 0, shipped.stdout + shipped.stderr)
+        self.assertEqual(json.loads(shipped.stdout)["branches"], ["dev", "prod"])
+        self.assertEqual((self._remote_dev(), _git(self.bare, "rev-parse", "refs/heads/prod"), self._remote_main()),
+                         (sha, sha, main))
+
+    def test_gate_writes_and_reads_the_ledger_the_commit_names(self) -> None:
+        for steps in (None, ""):  # with a verifier, and without one
+            with self.subTest(steps=steps):
+                rules = '[gate]\nstamp_file = "own-trees"\n'
+                sha = self._new_rules(rules) if steps is None else self._new_rules(rules, steps)
+                done = self.run_cli("promote", sha)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                ledger = self.repo / ".git" / "own-trees"
+                self.assertIn(_git(self.repo, "rev-parse", f"{sha}^{{tree}}"), ledger.read_text(encoding="utf-8"))
+                self.assertFalse((self.repo / ".git" / "verified-trees").exists())
+                again = self.run_cli("promote", sha)
+                self.assertIn("batch gate skipped", again.stdout)
+                _git(self.repo, "branch", "-D", "work")
+                ledger.unlink()
+
+    def test_markdown_the_commit_names_as_source_needs_a_gate(self) -> None:
+        sha = self._new_rules('[gate]\nmd_source = ["notes.md"]\n')
+        self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+        old = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "checkout", "work")
+        edited = self._commit({"notes.md": "two\n"}, "a source")
+        _git(self.repo, "checkout", "--detach", old)
+        done = self.run_cli("promote", edited)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("batch gate skipped", done.stdout)
+        self.assertIn("batch gate green", done.stdout)
+
+    def test_steps_after_a_promote_are_those_of_the_commit(self) -> None:
+        after, installed = self.tmp / "after", self.tmp / "installed"
+        sha = self._new_rules(f'[promote]\nafter = ["touch", "{after}"]\n'
+                              f'[[promote.install]]\nname = "tool"\nargv = ["touch", "{installed}"]\n')
+        done = self.run_cli("promote", sha, "--install")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual((after.exists(), installed.exists()), (True, True))
+
     def test_perf_suite_is_the_one_the_commit_has_not_the_checkout(self) -> None:
         steps = '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
         speed = '[[checks.steps]]\nname = "speed"\nsuite = "perf"\ncommand = ["python3", "-c", "pass"]\n'

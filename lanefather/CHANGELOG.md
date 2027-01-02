@@ -775,9 +775,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
   others need, or the last canary, has a command that cannot be started: the steps that need it are `blocked`, the
   others run (fathers#337).
 - `report.json` has `longest_wait` (`null`) also when `[checks] prepare` failed or no step was selected (fathers#338).
-- `[promote] ship_refuses` and the perf suite of `lanefather promote --ship` and `lanefather perf`, and the slots, stamp
-  file, `md_source` and promoted branches of `lanefather hooks pre-push`, come from the `.lanefather.toml` of the commit,
-  not of the checkout, which may be on another branch (fathers#339).
+- `lanefather promote` and `lanefather perf` take every rule from the `.lanefather.toml` of the commit, not of the
+  checkout, which may be on another branch: `[promote]` branches, `ship_refuses`, install, deploy and `after`, the stamp
+  file, `md_source`, the perf suite and release comments. So do the slots, stamp file, `md_source` and promoted branches
+  of `lanefather hooks pre-push` (fathers#339).
 - An interrupted `lanefather promote` or `lanefather perf` (Ctrl-C, SIGTERM, SIGHUP) stops everything its verifier
   started, waits up to 30 s for it to end and removes its worktree. A script's children used to run on under an outer
   lease or without Slotfather, and `perf` left its worktree.

@@ -125,10 +125,10 @@ def verified(
     return subprocess.run([str(script), "check", sha], cwd=top, capture_output=True).returncode == 0
 
 
-def verified_why(store: state.Store, cwd: str, sha: str, *, full: bool = True) -> str:
+def verified_why(cwd: str, sha: str, project: config.Config, *, full: bool = True) -> str:
     tree = git(cwd, "rev-parse", sha + "^{tree}")
-    if store.project.stamp_tool in ("", stamp.BUILTIN):
-        checked = find_stamp(cwd, common_dir(cwd), sha, store.project, full=full)
+    if project.stamp_tool in ("", stamp.BUILTIN):
+        checked = find_stamp(cwd, common_dir(cwd), sha, project, full=full)
         if checked.ledger is not None and checked.ledger.name == config.FAST_STAMP_FILE:
             return f"tree {tree[:10]} passed the short gate"
         if checked.verified and checked.match == "md-only" and checked.matched_tree is not None:
@@ -248,7 +248,7 @@ def run_batch_gate(
             if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit and not tree_cfg.check_fast \
                     and not (wt / tree_cfg.verify).is_file():
                 tree = git(cwd, "rev-parse", sha + "^{tree}")
-                stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
+                stamp.add(common, tree, sha, stamp_file=tree_cfg.stamp_file)
                 print(f"lane: no verifier configured in {short}; stamped tree {tree[:10]}")
                 return None
             fast = not full and bool(tree_cfg.check_fast)
@@ -284,7 +284,7 @@ def run_batch_gate(
             os.close(held)
 
     passed = (_passed(outcome, again) if again
-              else bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project, full=not fast))
+              else bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, tree_cfg, full=not fast))
     green = outcome.exit == 0 and passed and not outcome.blocked_checks and not outcome.report_errors
     gate_details: dict[str, Any] = {
         "status": "green" if green else "red",
@@ -310,7 +310,7 @@ def run_batch_gate(
     )
     if green:
         told = ("no stamp, the first run was red" if again
-                else f"{' or '.join(store.project.released)} still needs the full gate" if fast
+                else f"{' or '.join(tree_cfg.released)} still needs the full gate" if fast
                 else "verified tree stamped")
         print(f"lane: {name} green in {outcome.seconds:.0f} s; {told}", flush=True)
         return outcome
@@ -352,14 +352,15 @@ def background_gate(
 
 
 def batch_gate(
-    store: state.Store, cwd: str, common: str, sha: str, jobs: int | None, *, full: bool = True
+    store: state.Store, cwd: str, common: str, sha: str, project: config.Config, jobs: int | None, *, full: bool = True
 ) -> None:
-    """`run_batch_gate`, one at a time for a commit, unless another run stamped the tree as `full` asks meanwhile."""
+    """`run_batch_gate`, one at a time for a commit, unless another run stamped the tree as `full` asks meanwhile, by
+    the rules of `project`, the commit's config."""
     short = _short_oid(sha)
     lock_name = f"promote-{short}"
     waiting = f"lane: waiting for another promote of {short} (lock {store.directory / f'.{lock_name}.lock'})"
     with store.locked(lock_name, waiting):
-        if verified(cwd, common, sha, store.project, full=full):
+        if verified(cwd, common, sha, project, full=full):
             print(f"lane: {short}'s tree was verified while this promote waited; no batch gate needed")
             return
         run_batch_gate(store, cwd, common, sha, jobs, full=full)

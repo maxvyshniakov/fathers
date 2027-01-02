@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import datetime
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -88,6 +89,7 @@ def _run_config_step(
     common: str,
     sha: str,
     step: config.Step,
+    project: config.Config,
     *,
     host: str = "",
 ) -> None:
@@ -95,13 +97,13 @@ def _run_config_step(
     values = {"sha": sha, "short": sha[:10], "host": host, "package": store.project.project}
     argv = [substitute(part, values) for part in step.argv]
     env = normalize_tmpdir(dict(os.environ))
-    for dropped in store.project.install_env_drop:
+    for dropped in project.install_env_drop:
         env.pop(dropped, None)
     for key, value in step.env:
         env[key] = substitute(value, values)
 
     if step.lease is not None:
-        priority, source = step_priority(step, store.project)
+        priority, source = step_priority(step, project)
         meta = {**slots.priority_meta(priority, source), "phase": "promote", "step": step.name, "sha": sha[:10]}
         try:
             argv = slots.wrap(
@@ -240,10 +242,10 @@ def sync(args: Any, store: state.Store) -> int:
     return 0
 
 
-def after_promote(cwd: str, sha: str, project: config.Config = config.DEFAULT) -> None:
+def after_promote(cwd: str, sha: str, project: config.Config, *, package: str) -> None:
     if not project.after_promote:
         return
-    values = {"sha": sha, "short": sha[:10], "package": project.project}
+    values = {"sha": sha, "short": sha[:10], "package": package}
     argv = [substitute(part, values) for part in project.after_promote]
     proc = subprocess.run(argv, cwd=cwd)
     if proc.returncode != 0:
@@ -275,11 +277,20 @@ class PromoteRun:
     steps_run: list[str] = field(default_factory=lambda: [])
     rejected_follow_ups: list[dict[str, str]] = field(default_factory=lambda: [])
 
+    @cached_property
+    def rules(self) -> config.Config:
+        """The config the promoted commit is held to: its own, or the checkout's when that is unreadable, which the
+        review gates hold. `store.project` is this checkout: its name, state and ledger commands, no rule."""
+        try:
+            return _commit_config(self)
+        except LaneError:
+            return self.store.project
+
 
 def _target_branches(run: PromoteRun) -> list[str]:
     """The branches this promote moves. A ship leaves out each one that holds the commit on the remote and has moved
     past it, there or here; the last branch stays, and never goes back."""
-    cfg = run.store.project
+    cfg = run.rules
     if not run.ship:
         return [cfg.promoted[0]]
 
@@ -294,7 +305,7 @@ def _target_branches(run: PromoteRun) -> list[str]:
 
 
 def _needs_full(run: PromoteRun) -> bool:
-    return any(branch in run.store.project.released for branch in run.branches)
+    return any(branch in run.rules.released for branch in run.branches)
 
 
 def _commit_config(run: PromoteRun) -> config.Config:
@@ -407,8 +418,7 @@ def _has_report(run: PromoteRun, recorded: list[dispositions.Review], cfg: confi
 
 def _tree_flakes(run: PromoteRun) -> list[dict[str, Any]]:
     """The flakes recorded for the promoted tree, also by an earlier run whose stamp this promote used."""
-    cfg = run.store.project
-    checked = find_stamp(run.cwd, run.common, run.sha, cfg, full=_needs_full(run))
+    checked = find_stamp(run.cwd, run.common, run.sha, run.rules, full=_needs_full(run))
     return verify.tree_flakes(run.store, {checked.tree, checked.matched_tree or checked.tree})
 
 
@@ -483,7 +493,7 @@ def _check_push_steps(run: PromoteRun) -> None:
     if not pending:
         return
     try:
-        priority, source = slots.phase_priority("gate", project=run.store.project)
+        priority, source = slots.phase_priority("gate", project=run.rules)
         meta: dict[str, Any] = {**slots.priority_meta(priority, source), "phase": "gate", "sha": run.sha[:10]}
         for pushed in pending:
             queue = slots.queue_environment(
@@ -499,18 +509,10 @@ def _check_push_steps(run: PromoteRun) -> None:
         raise LaneError(f"promote refused: {error}; nothing moved") from None
 
 
-def _readable_config(run: PromoteRun) -> config.Config:
-    """The promoted commit's config; the checkout's when it is unreadable, which the review gates hold."""
-    try:
-        return _commit_config(run)
-    except LaneError:
-        return run.store.project
-
-
 def _ticket_outcomes(run: PromoteRun, branch: str) -> hooks.TicketOutcomes:
     top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
     upstream = tracking(run.cwd, run.remote, branch)[1] or ""
-    return hooks.ticket_outcomes(Path(top), run.common, _readable_config(run), run.sha, f"refs/heads/{branch}",
+    return hooks.ticket_outcomes(Path(top), run.common, run.rules, run.sha, f"refs/heads/{branch}",
                                  upstream, run.remote, hooks.clean_git_env())
 
 
@@ -519,7 +521,7 @@ def _check_tickets(run: PromoteRun) -> None:
 
     The rule of `lanefather hooks pre-push` (`hooks.ticket_outcomes`), which the `--no-verify` push does not run.
     """
-    rule = _readable_config(run).tickets
+    rule = run.rules.tickets
     deprecation = rule.deprecation()
     if deprecation:
         print(f"lane: warning: {deprecation}", file=sys.stderr)
@@ -547,7 +549,7 @@ def _ticket_summary(run: PromoteRun) -> str | None:
 
 
 def _check_ship_refusal(run: PromoteRun) -> None:
-    cfg = _readable_config(run)
+    cfg = run.rules
     if not run.ship or not cfg.ship_refuses:
         return
     if git_ok(run.cwd, "cat-file", "-e", f"{run.sha}:{cfg.ship_refuses}"):
@@ -578,21 +580,21 @@ def _check_fast_forward(run: PromoteRun) -> None:
 
 def _leaves_full_run(run: PromoteRun) -> bool:
     """Whether this push is opened by the short gate alone."""
-    return not run.no_push and not _needs_full(run) and bool(_readable_config(run).check_fast)
+    return not run.no_push and not _needs_full(run) and bool(run.rules.check_fast)
 
 
 def _admit(run: PromoteRun, *, reserve: bool) -> None:
-    fullrun.admit(run.common, run.remote, run.branches[0], run.sha, reserve=reserve, project=_readable_config(run))
+    fullrun.admit(run.common, run.remote, run.branches[0], run.sha, reserve=reserve, project=run.rules)
 
 
 def _publish(run: PromoteRun) -> None:
     """Push, and see to the full run of what was pushed."""
     if not _leaves_full_run(run):
         _publish_refs(run)
-        promoted = run.store.project.promoted
+        promoted = run.rules.promoted
         # Also without a short gate, when one was there before and left a result.
         if run.pushed and len(promoted) > 1 and promoted[0] in run.branches and (
-                _readable_config(run).check_fast or fullrun.book_path(run.common).exists()):
+                run.rules.check_fast or fullrun.book_path(run.common).exists()):
             fullrun.record_green(run.store, run.cwd, run.common, run.sha)
         return
     _admit(run, reserve=True)
@@ -603,7 +605,7 @@ def _publish(run: PromoteRun) -> None:
             fullrun.withdraw(run.cwd, run.common, run.remote, run.branches[0], run.sha)
     try:
         run.full_run_pid = fullrun.let_go(
-            fullrun.start(run.common, run.remote, run.branches[0], _readable_config(run)))
+            fullrun.start(run.common, run.remote, run.branches[0], run.rules))
     except OSError as error:  # the push is done; the next promote starts the run that this one could not
         print(f"lane: warning: the full run did not start: {error}; start it with "
               f"`{run.store.project.command} full run`", file=sys.stderr)
@@ -616,7 +618,6 @@ def _publish_refs(run: PromoteRun) -> None:
     if run.no_push:
         print(f"lane: --no-push: {run.sha[:10]} passed checks; nothing pushed")
         return
-    cfg = run.store.project
     with landing(run.common, f"promote {run.sha[:10]}", run.wait, store=run.store) as env:
         if run.ship:  # the gate may have taken long, and `dev` moved on
             fetch(run.cwd, run.remote, "promote")
@@ -627,7 +628,7 @@ def _publish_refs(run: PromoteRun) -> None:
             if local and local != run.sha and not git_ok(run.cwd, "merge-base", "--is-ancestor", local, run.sha):
                 raise LaneError(
                     f"promote refused: local {branch} ({local[:10]}) has commits not in {run.sha[:10]}; "
-                    f"merge, rebase, or run `{cfg.command} sync --drop-local` before promoting"
+                    f"merge, rebase, or run `{run.store.project.command} sync --drop-local` before promoting"
                 )
         refspecs = [f"{run.sha}:refs/heads/{branch}" for branch in run.branches]
         push_argv = ["git", "push", "--atomic", "--no-verify", run.remote, *refspecs]
@@ -660,11 +661,10 @@ def _publish_refs(run: PromoteRun) -> None:
     if run.local_errors:
         print("lane: warning: could not fast-forward local branch(es):\n  " + "\n  ".join(run.local_errors),
               file=sys.stderr)
-    _ = cfg
 
 
 def promote_sha(run: PromoteRun) -> int:
-    cfg = run.store.project
+    cfg = run.rules
     if not run.no_push:
         if not has_remote(run.cwd, run.remote):
             raise LaneError(f"promote refused: remote {run.remote!r} does not exist (pass --no-push to verify only)")
@@ -691,9 +691,9 @@ def promote_sha(run: PromoteRun) -> int:
     # Batch gate: verify & stamp tree if not already verified, in full for a released branch.
     full = _needs_full(run)
     if verified(run.cwd, run.common, run.sha, cfg, full=full):
-        print(f"lane: batch gate skipped ({verified_why(run.store, run.cwd, run.sha, full=full)})")
+        print(f"lane: batch gate skipped ({verified_why(run.cwd, run.sha, cfg, full=full)})")
     else:
-        batch_gate(run.store, run.cwd, run.common, run.sha, run.jobs, full=full)
+        batch_gate(run.store, run.cwd, run.common, run.sha, cfg, run.jobs, full=full)
 
     # Review stamp gate when [review] required = true.
     _check_review_stamp(run)
@@ -704,7 +704,7 @@ def promote_sha(run: PromoteRun) -> int:
 
     # Optional perf suite on --ship.
     if run.ship:
-        perf_suite(run.store, run.cwd, run.common, run.sha, _readable_config(run), ship=True, remote=run.remote)
+        perf_suite(run.store, run.cwd, run.common, run.sha, cfg, ship=True, remote=run.remote)
 
     # Record previous main tip for release comments before moving refs.
     prev_main = main_base(run.cwd, run.remote, project=cfg) if run.ship else None
@@ -717,22 +717,22 @@ def promote_sha(run: PromoteRun) -> int:
 
     # Post-promote hooks & release comments.
     if run.pushed:
-        after_promote(run.cwd, run.sha, cfg)
+        after_promote(run.cwd, run.sha, cfg, package=run.store.project.project)
         if run.ship and prev_main and prev_main != run.sha:
-            github.release_comments(run.store, run.cwd, run.common, prev_main, run.sha)
+            github.release_comments(run.store, run.cwd, run.common, prev_main, run.sha, rule=cfg.tickets)
 
     # Configured install / deploy steps.
     if run.install:
         if not cfg.install:
             raise LaneError(f"promote --install refused: no [[promote.install]] steps in {config.CONFIG_NAME}")
         for step in cfg.install:
-            _run_config_step(run.store, run.common, run.sha, step)
+            _run_config_step(run.store, run.common, run.sha, step, cfg)
             run.steps_run.append(step.name)
     if run.deploy:
         if not cfg.deploy:
             raise LaneError(f"promote --deploy refused: no [[promote.deploy]] steps in {config.CONFIG_NAME}")
         for step in cfg.deploy:
-            _run_config_step(run.store, run.common, run.sha, step, host=run.deploy)
+            _run_config_step(run.store, run.common, run.sha, step, cfg, host=run.deploy)
             run.steps_run.append(step.name)
 
     journal.ledger(

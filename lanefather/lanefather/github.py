@@ -301,9 +301,10 @@ def release_comments(
     base: str,
     head: str,
     version: str | None = None,
+    *,
+    rule: config.Tickets,
 ) -> int:
-    """Comment on each issue fixed in `base..head` when `[tickets] release_comment = true`."""
-    rule = store.project.tickets
+    """Comment on each issue fixed in `base..head` when `rule` has `release_comment = true`."""
     if not rule.release_comment:
         return 0
     repo = repository(common, rule)
@@ -352,7 +353,7 @@ def shipped(args: Any, store: state.Store) -> int:
         return 0
     head = git(cwd, "rev-parse", "--verify", args.head + "^{commit}")
     base = git(cwd, "rev-parse", "--verify", args.since + "^{commit}")
-    release_comments(store, cwd, common_dir(cwd), base, head, args.version)
+    release_comments(store, cwd, common_dir(cwd), base, head, args.version, rule=store.project.tickets)
     return 0
 
 
