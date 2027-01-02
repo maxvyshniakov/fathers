@@ -599,8 +599,9 @@ After a push that only the short gate opened, `lanefather promote` starts `lanef
 (fathers#335, capability `checks.full-run`) and returns. It belongs to no agent session and no lease.
 
 - It verifies the newest `<remote>/dev` with everything, and goes on with the newest tip until that has a result. At most
-  one full run goes on per machine and user, all repositories together; the others wait. It leases 2 slots (the highest
-  `[checks.min_slots]` when that is more) at `batch` priority, yieldable, whatever `[slots.priority]` says.
+  one full run goes on per machine and user, all repositories together; the others wait. It leases 2 slots (1 when
+  `[checks] slots` is 1, the highest `[checks.min_slots]` when that is more) at `batch` priority, yieldable, whatever
+  `[slots.priority]` says.
 - **green**: everything passed at the first run. The tree has its full stamp, which opens `main`.
 - **unstable**: something failed, and passed when it was run once more on the same tree, with what it had blocked. `dev`
   goes on; the tree gets no stamp.
@@ -1056,8 +1057,9 @@ history (`history.py`). The post-merge smoke (`land`, `recheck`, `smoke --rerun`
 and a minimum of 1 (fathers#255), so a smoke launched while the machine is busy still takes the slots that are free
 when its lease is granted instead of the one slot `advise` named at launch; its `<id>.post-merge.json` records
 `jobs_decision.advised_jobs` (when lower than the maximum), `min_jobs`, `max_jobs` and `granted`. The batch gate
-(`promote`) takes its lease itself, around the verifier, for 2 slots up to `[checks] slots` (4 when unset), and passes
-the number granted as `--jobs`: an idle machine gives it 4, a neighbour that holds 2 of 4 does not make it wait. It
+(`promote`) takes its lease itself, around the verifier, for 2 slots up to `[checks] slots` (4 when unset;
+exactly 1 when it is 1), and passes the number granted as `--jobs`: an idle machine gives it 4, a neighbour that holds
+2 of 4 does not make it wait. It
 queues at the gate's priority (`interactive` by default) until it is granted, or gives up after `<slot_env>_WAIT`
 seconds. It never asks for fewer slots than the highest `[checks.min_slots]`, nor for more than the machine has, when
 Slotfather tells its total (fathers#334); `--slots N` asks for exactly N. Where that floor takes every slot of a machine
@@ -1065,6 +1067,11 @@ with more than two, `promote` prints `lane: [checks.min_slots] "<pattern>" = N t
 gate starts only when nothing else holds a slot. The
 promoted commit's own `.lanefather.toml` decides. When Slotfather does not advertise `slot-range`, the command arguments
 and receipts of the other runs stay unchanged, and the batch gate leases `[checks] slots`, or 2, or that floor.
+
+The numbers are the repository's own, not sized from past runs as `slotfather run --cores auto` is: cores used say nothing
+of memory. Set `[checks] slots = 1` where `slotfather stats` shows that the checks use no more than a slot's cores
+(fathers#336). Do not lower it, or a `[checks.min_slots]` floor, for a gate with browser checks by the memory measured on
+macOS, which misses most of WebKit's.
 
 `lanefather verify` outside a lease takes one that is yieldable: when a run of a higher class waits for its slots, it
 starts no further step, lets the running ones end, hands the slots over with `slotfather yield` and goes on when it holds

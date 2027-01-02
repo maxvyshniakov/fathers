@@ -1279,6 +1279,34 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(self._full_run()["result"]["status"], "unstable")
         self.assertFalse(self._has_full_stamp(sha))
 
+    def test_full_run_leases_the_fewest_slots_its_gate_would(self) -> None:
+        calls, bin_dir, script = self.tmp / "calls.jsonl", self.tmp / "fake", "#!/bin/sh\n"
+        bin_dir.mkdir()
+        shutil.copy(PACKAGE / "tests" / "fixtures" / "slotfather", bin_dir / "slotfather")
+        self.env.update(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}", FAKE_SLOTFATHER_LOG=str(calls))
+        _git(self.repo, "checkout", "dev")
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        self._let_full_runs_go()
+        for config_text, slot_range, asked in (
+            ("slots = 1\n", "1", "1"),
+            ("slots = 1\n", "", "1"),
+            ("slots = 3\n", "1", "2"),
+            ("slots = 3\n", "", "2"),
+            ('[checks.min_slots]\n"verify:unit" = 3\n', "1", "3"),
+        ):
+            with self.subTest(config=config_text, slot_range=slot_range):
+                self.env["FAKE_SLOTFATHER_RANGE"] = slot_range
+                self._commit({".lanefather.toml": f'project = "demo"\n[checks]\nverify = "verify.sh"\n{config_text}',
+                              "verify.sh": script, "nonce": str(time.monotonic_ns())}, "full run slots")
+                _git(self.repo, "push", "-q", "origin", "dev")
+                calls.unlink(missing_ok=True)
+                ran = self.run_cli("full", "run")
+                self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+                rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+                runs = [row["args"] for row in rows if row["command"] == "run"]
+                self.assertEqual([run[run.index("-n") + 1] for run in runs], [asked])
+
     def test_an_unreadable_full_run_state_holds_a_promote_and_is_shown(self) -> None:
         sha = self._fast_repo()
         self.assertEqual(self.run_cli("promote", sha).returncode, 0)

@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import checks  # tools/checks.py, beside this file
 import hygiene  # tools/hygiene.py, beside this file
+import prepush  # tools/prepush.py, beside this file
 import verify  # tools/verify.py, beside this file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -290,8 +291,8 @@ class PlanTests(unittest.TestCase):
     def test_a_run_knows_every_check_by_its_plan_id(self) -> None:
         # The catalog tools/lane-check builds: every check, under the id the plan names it by.
         ids = [f"verify:{checks.encode(check.name)}" for check in checks.CHECKS]
-        selection, _ = verify.lane_selection(verify.lane_arguments(["--checks", ",".join(ids)]),
-                                             [(i, checks.step(c)) for i, c in zip(ids, checks.CHECKS, strict=True)])
+        selection = verify.lane_selection(verify.lane_arguments(["--checks", ",".join(ids)]),
+                                          [(i, checks.step(c)) for i, c in zip(ids, checks.CHECKS, strict=True)])
         self.assertEqual(ids, [check_id for check_id, _ in selection])
 
     def test_ids_are_encoded_as_encode_uri_component_encodes_names(self) -> None:
@@ -1707,6 +1708,23 @@ class RepositoryRuleTests(unittest.TestCase):
         text = (ROOT / ".lanefather.toml").read_text()
         self.assertIn(f'slot_env = "{verify.SLOT_ENV}"', text)
         self.assertIn('verify = "tools/lane-check"', text)
+
+    def test_every_run_of_this_repositorys_checks_asks_for_the_configured_slots(self) -> None:
+        configured = tomllib.loads((ROOT / ".lanefather.toml").read_text(encoding="utf-8"))["checks"]["slots"]
+        asked: list[str | int] = []
+
+        def lease(slots: str | int, *_: object, **__: object) -> int:
+            asked.append(slots)
+            return 0
+
+        tip = "refs/heads/dev " + "a" * 40 + " refs/heads/dev " + "0" * 40 + "\n"
+        environment = {key: value for key, value in os.environ.items() if key != "FATHERS_VERIFY_SLOTS"}
+        with mock.patch.object(verify, "lease_self", lease), mock.patch.object(prepush, "pending", return_value=None), \
+                mock.patch.dict(os.environ, environment, clear=True):
+            checks.verify([])
+            prepush.main(tip, ["pre-push"])
+            verify.lane(["--jobs", "4"], [("verify:a", verify.Step("a", ["true"]))], root=ROOT, command=["lane-check"])
+        self.assertEqual([configured] * 3, [int(slots) for slots in asked])
 
     def test_lanefather_config_wires_promote_install_and_deploy_steps(self) -> None:
         data = tomllib.loads((ROOT / ".lanefather.toml").read_text(encoding="utf-8"))

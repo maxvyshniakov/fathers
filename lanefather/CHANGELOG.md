@@ -610,6 +610,8 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 - A `[[checks.steps]]` entry without `timeout` is stopped after 900 s; before, it could run for ever. A step that needs
   longer says so with its own `timeout` (fathers#334).
+- The full run in the background leases 1 slot where `[checks] slots = 1`, as the batch gate does; it always took 2
+  (fathers#336).
 - The batch gate of `lanefather promote` never asks for more slots than the machine has, also when `[checks] slots` or
   `[checks.min_slots]` is higher. A Slotfather that does not tell its total leaves the numbers as they were (fathers#334).
 - `[checks]` path globs (`inert`, `runner`, a step's `inputs`) and `[gate]` ones now go through one matcher

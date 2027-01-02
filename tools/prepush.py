@@ -153,7 +153,7 @@ def main(stdin: str, argv: Sequence[str], environment: Mapping[str, str] | None 
             left.append(sha)
     if not left:
         return 0
-    slots = env.get("FATHERS_VERIFY_SLOTS") or "2"
+    slots = env.get("FATHERS_VERIFY_SLOTS") or verify.SLOTS
     leased = verify.lease_self(slots, "pre-push", [sys.executable, *argv], root=root, environment=env,
                                input=stdin.encode())
     if leased is not None:

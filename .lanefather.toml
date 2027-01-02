@@ -11,6 +11,8 @@ report_doc = "docs/agents/orchestration.md"
 # FATHERS_SLOT_LABEL, _PRIORITY, _TICKET, _META and _YIELDABLE.
 verify = "tools/lane-check"
 slot_env = "FATHERS_SLOT"
+# The checks keep 2.6-2.9 cores busy, and a slot is 3 (fathers#336). tools/verify.py's SLOTS says the same.
+slots = 1
 
 [admission]
 provider = "slotfather"

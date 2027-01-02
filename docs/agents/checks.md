@@ -23,7 +23,8 @@ only.
   `common/` and `install.py`, and always `tools` and `test hygiene`. A path no rule knows selects everything, and so
   does a tree without changes. `FATHERS_CHECKS=all python3 tools/checks.py verify` runs every check;
   `FATHERS_CHECK_BASE=<ref>` names another base; `--keep-going` lets the others finish after a failure.
-- It leases two slots itself (`fathers verify`) and runs the checks side by side
+- It leases one slot itself (`fathers verify`; `SLOTS` in tools/verify.py, `[checks] slots` in `.lanefather.toml`, and
+  `FATHERS_VERIFY_SLOTS=N` for another number) and runs the checks side by side
   ([tools/verify.py](../../tools/verify.py)). Every check took 2026-11-13: lint gates 2 to 14 s, Godfather's tests
   1.5 min, Spawnfather's 2, Slotfather's 4-5, Lanefather's 13-18 (the whole run: as long as Lanefather's).
 - A check that passed on a clean tree is recorded in `.git/fathers-verified` (per tree, Python and platform) and

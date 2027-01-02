@@ -203,16 +203,21 @@ def last_full_green(
     return None
 
 
+def fewest_slots(project: config.Config) -> int:
+    """The fewest slots a batch gate or a full run asks for: 2, or 1 when `[checks] slots` is 1, and never fewer than
+    the highest `[checks.min_slots]`."""
+    return max(min(GATE_MIN_SLOTS, project.check_slots or GATE_MIN_SLOTS), project.min_slots_floor)
+
+
 def gate_slots(project: config.Config, pinned: int | None, total: int | None) -> tuple[int, int]:
-    """The fewest and the most slots a batch gate leases: `pinned` (`--slots`) exactly, else from 2 to `[checks] slots`
-    or 4, so that it starts beside a neighbour and takes an idle machine. Never fewer than the highest
-    `[checks.min_slots]`, and a fixed count without Slotfather's `slot-range`. Never more than the machine's `total`,
-    when it is known (fathers#334)."""
+    """The fewest and the most slots a batch gate leases: `pinned` (`--slots`) exactly, else from `fewest_slots`
+    to `[checks] slots` or 4, so that it starts beside a neighbour and takes an idle machine. A fixed count without
+    Slotfather's `slot-range`. Never more than the machine's `total`, when it is known (fathers#334)."""
     if pinned:
         return pinned, pinned
     if slots.supports_range():
         most = max(project.check_slots or GATE_MAX_SLOTS, project.min_slots_floor)
-        least = min(max(GATE_MIN_SLOTS, project.min_slots_floor), most)
+        least = fewest_slots(project)
     else:
         least = most = project.pre_push_slots
     return (least, most) if total is None else (min(least, total), min(most, total))
@@ -256,7 +261,7 @@ def run_batch_gate(
             total = slots.known_total()
             least, most = gate_slots(tree_cfg, jobs, total)
             if background:
-                most = least = min(max(GATE_MIN_SLOTS, tree_cfg.min_slots_floor), total or least)
+                most = least = min(fewest_slots(tree_cfg), total or least)
             if again and tree_cfg.uses_builtin_verify:
                 again = builtin_verify.with_needs(tree_cfg, again)
             whole_machine = whole_machine_line(tree_cfg, total)

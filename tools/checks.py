@@ -293,7 +293,7 @@ def verify(arguments: list[str]) -> int:
         raise ValueError(f"verify takes --keep-going and --fresh, not {' '.join(unknown)}")
     environment = dict(os.environ)
     checks, full_tree = _selected_with_full_tree(environment)
-    slots = environment.get("FATHERS_VERIFY_SLOTS") or "2"
+    slots = environment.get("FATHERS_VERIFY_SLOTS") or runner.SLOTS
     leased = runner.lease_self(slots, "verify", [sys.executable, str(ROOT / "tools/checks.py"), "verify", *arguments],
                                root=ROOT, environment=environment)
     if leased is not None:

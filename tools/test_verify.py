@@ -371,13 +371,12 @@ class LaneTests(unittest.TestCase):
         return verify.lane_selection(verify.lane_arguments(list(argv)), self.CATALOG)
 
     def test_the_selection_by_ids_or_suite(self) -> None:
-        self.assertEqual((["verify:b%20c"], None), ([i for i, _ in self.selection("--checks", "verify:b%20c")[0]],
-                                                    None))
-        scoped_checks, scoped_jobs = self.selection("--checks", "verify:a", "--base", "main")
-        self.assertEqual((["verify:a"], None), ([i for i, _ in scoped_checks], scoped_jobs))
-        self.assertEqual(2, len(self.selection("--suites", "verify")[0]))
-        self.assertEqual(2, len(self.selection()[0]))
-        self.assertEqual(3, self.selection("--jobs=3", "--keep-going")[1])
+        every = ["verify:a", "verify:b%20c"]
+        for argv, ids in ((["--checks", "verify:b%20c"], ["verify:b%20c"]),
+                          (["--checks", "verify:a", "--base", "main"], ["verify:a"]),
+                          (["--suites", "verify"], every), ([], every), (["--jobs=3", "--keep-going"], every)):
+            with self.subTest(argv=argv):
+                self.assertEqual(ids, [check_id for check_id, _ in self.selection(*argv)])
 
     def test_refusals(self) -> None:
         for argv, message in ((["--checks", "verify:nope"], "unknown check selection"),

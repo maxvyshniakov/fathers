@@ -40,6 +40,7 @@ import threading
 import time
 from typing import Any, TextIO
 
+SLOTS = 1  # of 3 cores: the checks keep 2.6-2.9 busy (fathers#336); .lanefather.toml [checks] slots is the same
 SLOT_ENV = "FATHERS_SLOT"  # .lanefather.toml [checks] slot_env: Lanefather names a lane's lease with these
 VERIFIED_RECORD = "fathers-verified"  # in the Git common directory: one line per check that passed on a tree
 VERIFICATION_DIR = "fathers-verification"  # git rev-parse --git-path: each lane run's logs and report.json
@@ -714,8 +715,9 @@ def lane_arguments(argv: Sequence[str]) -> dict[str, str | bool]:
 
 
 def lane_selection(arguments: Mapping[str, str | bool],
-                   catalog: Sequence[tuple[str, Step]]) -> tuple[list[tuple[str, Step]], int | None]:
-    """The checks a run selects (`catalog`: id -> step, in order) and its --jobs, or LaneError for a refusal."""
+                   catalog: Sequence[tuple[str, Step]]) -> list[tuple[str, Step]]:
+    """The checks a run selects (`catalog`: id -> step, in order), or LaneError for a refusal. `--jobs` is taken, as
+    Lanefather passes it, and changes nothing: the steps start by their memory, in a lease of SLOTS."""
     if "--plan" in arguments:
         raise LaneError("a plan takes --changed --base REF --plan --json")
     if any(name in arguments for name in ("--changed", "--json")) or (
@@ -724,12 +726,10 @@ def lane_selection(arguments: Mapping[str, str | bool],
         raise LaneError("plan flags require --plan")
     if "--checks" in arguments and "--suites" in arguments:
         raise LaneError("choose --checks or --suites")
-    jobs: int | None = None
     if "--jobs" in arguments:
         text = str(arguments["--jobs"])
         if not text.isdigit() or int(text) < 1:
             raise LaneError("--jobs must be a positive integer")
-        jobs = int(text)
     selected = list(catalog)
     if "--checks" in arguments:
         ids = str(arguments["--checks"]).split(",")
@@ -743,7 +743,7 @@ def lane_selection(arguments: Mapping[str, str | bool],
             raise LaneError("unknown suite selection")
     if not selected:
         raise LaneError("no configured checks selected")
-    return selected, jobs
+    return selected
 
 
 def lane_phase(environment: Mapping[str, str]) -> str:
@@ -768,8 +768,8 @@ def lane(argv: Sequence[str], catalog: Sequence[tuple[str, Step]], *, root: Path
         if arguments.get("--help"):
             stream.write(USAGE + "\n")
             return 0
-        selected, jobs = lane_selection(arguments, catalog)
-        slots = environment.get("FATHERS_VERIFY_SLOTS") or str(min(2, jobs) if jobs else 2)
+        selected = lane_selection(arguments, catalog)
+        slots = environment.get("FATHERS_VERIFY_SLOTS") or SLOTS
         leased = lease_self(slots, lane_phase(environment), [*command, *argv], root=root, environment=environment)
         if leased is not None:
             return leased
