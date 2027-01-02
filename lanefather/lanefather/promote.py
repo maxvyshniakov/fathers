@@ -499,7 +499,7 @@ def _check_push_steps(run: PromoteRun) -> None:
         raise LaneError(f"promote refused: {error}; nothing moved") from None
 
 
-def _ticket_config(run: PromoteRun) -> config.Config:
+def _readable_config(run: PromoteRun) -> config.Config:
     """The promoted commit's config; the checkout's when it is unreadable, which the review gates hold."""
     try:
         return _commit_config(run)
@@ -510,7 +510,7 @@ def _ticket_config(run: PromoteRun) -> config.Config:
 def _ticket_outcomes(run: PromoteRun, branch: str) -> hooks.TicketOutcomes:
     top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
     upstream = tracking(run.cwd, run.remote, branch)[1] or ""
-    return hooks.ticket_outcomes(Path(top), run.common, _ticket_config(run), run.sha, f"refs/heads/{branch}",
+    return hooks.ticket_outcomes(Path(top), run.common, _readable_config(run), run.sha, f"refs/heads/{branch}",
                                  upstream, run.remote, hooks.clean_git_env())
 
 
@@ -519,7 +519,7 @@ def _check_tickets(run: PromoteRun) -> None:
 
     The rule of `lanefather hooks pre-push` (`hooks.ticket_outcomes`), which the `--no-verify` push does not run.
     """
-    rule = _ticket_config(run).tickets
+    rule = _readable_config(run).tickets
     deprecation = rule.deprecation()
     if deprecation:
         print(f"lane: warning: {deprecation}", file=sys.stderr)
@@ -547,7 +547,7 @@ def _ticket_summary(run: PromoteRun) -> str | None:
 
 
 def _check_ship_refusal(run: PromoteRun) -> None:
-    cfg = run.store.project
+    cfg = _readable_config(run)
     if not run.ship or not cfg.ship_refuses:
         return
     if git_ok(run.cwd, "cat-file", "-e", f"{run.sha}:{cfg.ship_refuses}"):
@@ -578,11 +578,11 @@ def _check_fast_forward(run: PromoteRun) -> None:
 
 def _leaves_full_run(run: PromoteRun) -> bool:
     """Whether this push is opened by the short gate alone."""
-    return not run.no_push and not _needs_full(run) and bool(_ticket_config(run).check_fast)
+    return not run.no_push and not _needs_full(run) and bool(_readable_config(run).check_fast)
 
 
 def _admit(run: PromoteRun, *, reserve: bool) -> None:
-    fullrun.admit(run.common, run.remote, run.branches[0], run.sha, reserve=reserve, project=_ticket_config(run))
+    fullrun.admit(run.common, run.remote, run.branches[0], run.sha, reserve=reserve, project=_readable_config(run))
 
 
 def _publish(run: PromoteRun) -> None:
@@ -592,7 +592,7 @@ def _publish(run: PromoteRun) -> None:
         promoted = run.store.project.promoted
         # Also without a short gate, when one was there before and left a result.
         if run.pushed and len(promoted) > 1 and promoted[0] in run.branches and (
-                _ticket_config(run).check_fast or fullrun.book_path(run.common).exists()):
+                _readable_config(run).check_fast or fullrun.book_path(run.common).exists()):
             fullrun.record_green(run.store, run.cwd, run.common, run.sha)
         return
     _admit(run, reserve=True)
@@ -603,7 +603,7 @@ def _publish(run: PromoteRun) -> None:
             fullrun.withdraw(run.cwd, run.common, run.remote, run.branches[0], run.sha)
     try:
         run.full_run_pid = fullrun.let_go(
-            fullrun.start(run.common, run.remote, run.branches[0], _ticket_config(run)))
+            fullrun.start(run.common, run.remote, run.branches[0], _readable_config(run)))
     except OSError as error:  # the push is done; the next promote starts the run that this one could not
         print(f"lane: warning: the full run did not start: {error}; start it with "
               f"`{run.store.project.command} full run`", file=sys.stderr)
@@ -704,7 +704,7 @@ def promote_sha(run: PromoteRun) -> int:
 
     # Optional perf suite on --ship.
     if run.ship:
-        perf_suite(run.store, run.cwd, run.common, run.sha, ship=True, remote=run.remote)
+        perf_suite(run.store, run.cwd, run.common, run.sha, _readable_config(run), ship=True, remote=run.remote)
 
     # Record previous main tip for release comments before moving refs.
     prev_main = main_base(run.cwd, run.remote, project=cfg) if run.ship else None

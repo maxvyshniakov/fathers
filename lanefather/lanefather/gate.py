@@ -381,10 +381,11 @@ def _has_perf_suite(project: config.Config) -> bool:
 
 
 def perf_suite(
-    store: state.Store, cwd: str, common: str, sha: str, ship: bool, remote: str = "origin"
+    store: state.Store, cwd: str, common: str, sha: str, project: config.Config, ship: bool, remote: str = "origin"
 ) -> dict[str, Any] | None:
+    """Run the perf suite of `sha`, when `project`, the commit's config, has one."""
     short = _short_oid(sha)
-    if not _has_perf_suite(store.project):
+    if not _has_perf_suite(project):
         print(f"lane: {short} has no perf suite configured; nothing to measure")
         return None
     tree = git(cwd, "rev-parse", sha + "^{tree}")
@@ -445,5 +446,6 @@ def perf(args: Any, store: state.Store) -> int:
     sha = git(cwd, "rev-parse", "--verify", "--quiet", args.sha + "^{commit}", check=False)
     if not sha:
         raise LaneError(f"perf refused: {args.sha} is not a commit here")
-    perf_suite(store, cwd, common_dir(cwd), sha, ship=False, remote=args.remote)
+    project = commit_config(cwd, sha, store.project)
+    perf_suite(store, cwd, common_dir(cwd), sha, project, ship=False, remote=args.remote)
     return 0

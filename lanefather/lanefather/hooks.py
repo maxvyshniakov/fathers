@@ -699,12 +699,16 @@ def _lease_pre_push(
     stdin_text: str,
     remote_args: Sequence[str],
     env: Mapping[str, str],
-    per_push_jobs: int | None = None,
+    verifies: Sequence[config.Config],
+    per_push_jobs: int = 0,
 ) -> int | None:
-    """Run the hook again under a lease. `per_push_jobs` sizes one that verifies no tree, so needs no tree's floor."""
+    """Run the hook again under a lease for the commits whose configs are `verifies`, sized by the one that asks most.
+
+    `per_push_jobs` sizes one that verifies no tree, so needs no tree's floor."""
     if slots.leased() or slots.command() is None:
         return None
-    requested = project.pre_push_slots if per_push_jobs is None else per_push_jobs
+    requested = max((pushed.pre_push_slots for pushed in verifies), default=per_push_jobs)
+    floor = max((pushed.min_slots_floor for pushed in verifies), default=0)
     capacity = slots.known_total()
     if capacity is not None:
         requested = min(requested, capacity)
@@ -713,8 +717,8 @@ def _lease_pre_push(
         inner.extend(["--config", str(project.path)])
     inner.extend(["hooks", "pre-push", *remote_args])
     meta: dict[str, Any] = {"phase": "pre-push"}
-    if project.min_slots_floor and per_push_jobs is None:
-        meta["min_slots"] = project.min_slots_floor
+    if floor:
+        meta["min_slots"] = floor
     wrapped = slots.wrap(
         requested,
         f"{project.project} pre-push",
@@ -938,15 +942,16 @@ def run_pre_push(
     remote = remote_args[0] if remote_args else "origin"
     try:
         to_scan = push_ranges(root, local_project, parse_pushed_ranges(stdin_text), remote, cleaned)
+        configs = {sha: commit_config(root, sha, local_project, cleaned) for sha, _ in pushed}
     except LaneError as error:
         print(f"pre-push: {error}; nothing was pushed.", file=sys.stderr)
         return 1
 
     remaining: list[tuple[str, set[str]]] = []
-    released = {f"refs/heads/{branch}" for branch in local_project.released}
     for sha, target_refs in pushed:
-        checked = stamp.check_tree(str(root), common, sha, stamp_file=local_project.stamp_file,
-                                   md_source=local_project.md_source,
+        rules = configs[sha]
+        released = {f"refs/heads/{branch}" for branch in rules.released}
+        checked = stamp.check_tree(str(root), common, sha, stamp_file=rules.stamp_file, md_source=rules.md_source,
                                    platform=stamp.PLATFORM if target_refs & released else None, env=cleaned)
         if checked.verified:
             print(f"pre-push: {sha[:10]} already verified (stamped)", flush=True)
@@ -956,8 +961,10 @@ def run_pre_push(
     if not remaining and not to_scan:
         return 0
 
-    per_push_jobs = None if remaining else max(pushed_range.jobs() for pushed_range in to_scan)
-    leased_rc = _lease_pre_push(root, local_project, stdin_text, remote_args, cleaned, per_push_jobs)
+    leased_rc = _lease_pre_push(
+        root, local_project, stdin_text, remote_args, cleaned, [configs[sha] for sha, _ in remaining],
+        max((pushed_range.jobs() for pushed_range in to_scan), default=0),
+    )
     if leased_rc is not None:
         return leased_rc
 

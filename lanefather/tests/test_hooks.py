@@ -297,7 +297,9 @@ class HooksTests(HooksTestCase):
             mock.patch.object(slots, "total", return_value=6),
             mock.patch.object(slots, "wrap", side_effect=fake_wrap),
         ):
-            rc = hooks._lease_pre_push(self.repo, sid_cfg, "", ["origin", "url"], self.env)  # pyright: ignore[reportPrivateUsage]
+            rc = hooks._lease_pre_push(  # pyright: ignore[reportPrivateUsage]
+                self.repo, sid_cfg, "", ["origin", "url"], self.env, [sid_cfg]
+            )
         self.assertEqual(rc, 0)
         self.assertEqual(captured[-1], (4, {"phase": "pre-push", "min_slots": 4}))
 
@@ -318,7 +320,9 @@ class HooksTests(HooksTestCase):
             mock.patch.object(slots, "total", return_value=6),
             mock.patch.object(slots, "wrap", side_effect=fake_wrap),
         ):
-            rc_six = hooks._lease_pre_push(self.repo, cfg_six, "", ["origin", "url"], self.env)  # pyright: ignore[reportPrivateUsage]
+            rc_six = hooks._lease_pre_push(  # pyright: ignore[reportPrivateUsage]
+                self.repo, cfg_six, "", ["origin", "url"], self.env, [cfg_six]
+            )
         self.assertEqual(rc_six, 0)
         self.assertEqual(captured[-1], (6, {"phase": "pre-push", "min_slots": 4}))
 
@@ -329,7 +333,9 @@ class HooksTests(HooksTestCase):
             mock.patch.object(slots, "total", return_value=3),
             mock.patch.object(slots, "wrap", side_effect=fake_wrap),
         ):
-            rc_clamped = hooks._lease_pre_push(self.repo, sid_cfg, "", ["origin", "url"], self.env)  # pyright: ignore[reportPrivateUsage]
+            rc_clamped = hooks._lease_pre_push(  # pyright: ignore[reportPrivateUsage]
+                self.repo, sid_cfg, "", ["origin", "url"], self.env, [sid_cfg]
+            )
         self.assertEqual(rc_clamped, 0)
         self.assertEqual(captured[-1], (3, {"phase": "pre-push", "min_slots": 4}))
 
@@ -506,6 +512,63 @@ class StampKindPrePushTests(HooksTestCase):
                                                     env=self.env), 0)
                 self.assertEqual(gate.called, gated)
                 (common / ledger).unlink()
+
+
+class CommitRulesPrePushTests(HooksTestCase):
+    """A push is held to the `.lanefather.toml` of the pushed commit, whatever the checkout has (fathers#339)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        step = '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
+        self.old = self.write_files({".lanefather.toml": step, "notes.md": "one\n"}, "old rules")
+        self.new = self.write_files({".lanefather.toml": (
+            f'[checks]\nslots = 5\nmin_slots = {{ ok = 3 }}\n{step}'
+            '[gate]\nstamp_file = "own-trees"\nmd_source = ["notes.md"]\n'
+            '[promote]\nbranches = ["dev", "prod"]\n'
+        )}, "new rules")
+        self.edited = self.write_files({"notes.md": "two\n"}, "a source")
+        _git(self.repo, self.env, "checkout", "-q", "--detach", self.old)
+        self.common = Path(_git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+    def gated(self, sha: str, branch: str) -> bool:
+        ref = f"refs/heads/{branch}"
+        with (mock.patch.object(slots, "command", return_value=None), contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(hooks, "_verify_sha_in_worktree", return_value=0) as gate):
+            self.assertEqual(hooks.run_pre_push(f"{ref} {sha} {ref} {ZERO}\n", ["origin", "url"],
+                                                config.load(self.repo / ".lanefather.toml"), cwd=self.repo,
+                                                env=self.env), 0)
+        return gate.called
+
+    def test_stamps_are_judged_by_the_ledger_branches_and_sources_of_the_commit(self) -> None:
+        row = f"{_git(self.repo, self.env, 'rev-parse', f'{self.new}^{{tree}}')} {self.new} 2027-01-02T00:00:00Z"
+        for ledger, platform, sha, branch, gated in (
+            ("own-trees", "", self.new, "dev", False),
+            ("verified-trees", "", self.new, "dev", True),
+            ("own-trees", " plan9-mips", self.new, "prod", True),
+            ("own-trees", " plan9-mips", self.new, "main", False),
+            ("own-trees", "", self.edited, "dev", True),
+        ):
+            with self.subTest(ledger=ledger, platform=platform, sha=sha, branch=branch):
+                (self.common / ledger).write_text(f"{row}{platform}\n", encoding="utf-8")
+                self.assertEqual(self.gated(sha, branch), gated)
+                (self.common / ledger).unlink()
+
+    def test_lease_has_the_slots_the_commit_asks_for(self) -> None:
+        asked: list[tuple[object, object]] = []
+
+        def fake_wrap(count: object, *_args: object, meta: object = None, **_kwargs: object) -> list[str]:
+            asked.append((count, meta))
+            return [sys.executable, "-c", "import sys; sys.stdin.read()"]
+
+        ref = "refs/heads/dev"
+        with (mock.patch.object(slots, "command", return_value="/usr/bin/slotfather"),
+              mock.patch.object(slots, "leased", return_value=False),
+              mock.patch.object(slots, "total", return_value=8),
+              mock.patch.object(slots, "wrap", side_effect=fake_wrap)):
+            rc = hooks.run_pre_push(f"{ref} {self.new} {ref} {ZERO}\n", ["origin", "url"],
+                                    config.load(self.repo / ".lanefather.toml"), cwd=self.repo, env=self.env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(asked, [(5, {"phase": "pre-push", "min_slots": 3})])
 
 
 class ReviewUiPrePushTests(HooksTestCase):

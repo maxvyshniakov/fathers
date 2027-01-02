@@ -675,6 +675,37 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertIn("broken config hotfix", json.dumps(review_overrides))
         self.assertIn("cannot read .lanefather.toml", json.dumps(review_overrides))
 
+    def test_ship_follows_the_ship_refuses_of_the_commit_not_of_the_checkout(self) -> None:
+        steps = '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
+        plain = f'project = "demo"\n{steps}'
+        holding = f'project = "demo"\n[promote]\nship_refuses = "HOLD"\nship_refusal = "finish it"\n{steps}'
+        _git(self.repo, "checkout", "-b", "work", "dev")
+        held = self._commit({".lanefather.toml": holding, "HOLD": "wait\n"}, "held")
+        free = self._commit({".lanefather.toml": plain}, "no rule, same file")
+        refused = self.run_cli("promote", held, "--ship")  # the checkout has no rule
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"promote --ship refused: HOLD exists in {held[:10]}; finish it", refused.stderr)
+        _git(self.repo, "checkout", "--detach", held)  # and here only the checkout has one
+        shipped = self.run_cli("promote", free, "--ship")
+        self.assertEqual(shipped.returncode, 0, shipped.stdout + shipped.stderr)
+        self.assertEqual(_git(self.bare, "rev-parse", "refs/heads/main"), free)
+
+    def test_perf_suite_is_the_one_the_commit_has_not_the_checkout(self) -> None:
+        steps = '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
+        speed = '[[checks.steps]]\nname = "speed"\nsuite = "perf"\ncommand = ["python3", "-c", "pass"]\n'
+        _git(self.repo, "checkout", "-b", "work", "dev")
+        without = self._commit({".lanefather.toml": f'project = "demo"\n{steps}'}, "no perf")
+        measured = self._commit({".lanefather.toml": f'project = "demo"\n{steps}{speed}'}, "perf")
+        nothing = self.run_cli("perf", without)
+        self.assertEqual(nothing.returncode, 0, nothing.stdout + nothing.stderr)
+        self.assertIn("has no perf suite configured", nothing.stdout)
+        _git(self.repo, "checkout", "--detach", without)
+        for args in (("perf", measured), ("promote", measured, "--ship")):
+            with self.subTest(args=args[0]):
+                done = self.run_cli(*args)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("lane: perf suite green", done.stdout)
+
     def test_promote_review_remedy_names_commit_ledger_and_runs_verbatim(self) -> None:
         _git(self.repo, "checkout", "dev")
         base_cfg = (
