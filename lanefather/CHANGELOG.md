@@ -773,6 +773,9 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Fixed
 
+- `lanefather hooks pre-push` of a feature branch works with a custom `[checks] verify` that holds to the check contract:
+  it asks for the plan (`--changed --base B --plan --json`) and runs the checks the plan names, or the full gate without
+  a usable plan. It used to pass `--changed --base B` without `--plan`, which such a script refuses (fathers#341).
 - `lanefather verify --keep-going` no longer ends with `scheduler deadlock`, and without a `report.json`, when a step that
   others need, or the last canary, has a command that cannot be started: the steps that need it are `blocked`, the
   others run (fathers#337).

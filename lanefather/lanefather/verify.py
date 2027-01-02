@@ -512,7 +512,7 @@ def exit_on_signal() -> Generator[None]:
             signal.signal(signum, handler)
 
 
-def _run_captured(
+def run_captured(
     argv: Sequence[str], root: Path, env: dict[str, str], pass_fds: Sequence[int] = (),
 ) -> tuple[int, str, str]:
     """Run `argv` in a process group of its own: its exit code, stdout and stderr. An interrupted run stops the group,
@@ -611,7 +611,7 @@ def run_verify(
     started = _utc_now()
     t0 = time.monotonic()
     try:
-        returncode, stdout, stderr = _run_captured(argv, root, env, pass_fds)
+        returncode, stdout, stderr = run_captured(argv, root, env, pass_fds)
     except OSError as error:
         raise LaneError(f"failed to run verify command {argv[0]}: {error}") from None
     seconds = time.monotonic() - t0

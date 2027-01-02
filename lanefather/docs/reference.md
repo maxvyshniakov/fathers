@@ -996,6 +996,11 @@ found; the command also exits 1 when `gh` or Git cannot answer. JSON: [api.md](a
 <verify> --keep-going --jobs N               the full gate; prints `Verified tree <tree> stamped`
 ```
 
+`lanefather hooks pre-push` uses the same three forms for a custom `[checks] verify` (fathers#341). A push to a branch
+outside `[promote] branches` asks for the plan since the merge-base with the first of them on `origin`, then runs the
+checks it names with `--checks` (and `--base`, when the plan advertises `"base"`), or nothing when it names none. The
+full gate runs for a full plan, a verifier that answers no such plan, and a push to a promoted branch.
+
 The plan module (`plan_module`) answers `SUITES`, `checks(...)` and `smoke(root)`; `PERF = "<suite>"` names the perf
 suite, and `CAPABILITIES` may advertise `"only"`, `"base"`, and `"no-reuse"` (`SUPPORTS_NO_REUSE` / report or plan
 `capabilities` containing `"no-reuse"`). When `"no-reuse"` is advertised, `lanefather check --rerun` and red-check

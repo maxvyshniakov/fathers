@@ -1020,6 +1020,50 @@ class ReviewUiPrePushTests(HooksTestCase):
             ],
         )
 
+    def test_feature_push_asks_a_custom_verifier_for_its_plan_and_runs_what_it_selects(self) -> None:
+        """fathers#341: `--changed` goes only with `--plan --json`, as tools/lane-check holds its callers to."""
+        calls, plan = self.tmp / "calls.jsonl", self.tmp / "plan.json"
+        script = self.repo / "verify.sh"
+        script.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os, pathlib, sys
+            argv = sys.argv[1:]
+            if "--plan" in argv:
+                if argv != ["--changed", "--base", argv[2], "--plan", "--json"]:
+                    sys.exit("a plan takes --changed --base REF --plan --json")
+                print(pathlib.Path({str(plan)!r}).read_text())
+                sys.exit(0)
+            if "--changed" in argv or ("--base" in argv and "--checks" not in argv):
+                sys.exit("plan flags require --plan")
+            with open({str(calls)!r}, "a") as out:
+                out.write(json.dumps([argv, {stamp.PARTIAL_RUN_ENV!r} in os.environ]) + "\\n")
+            """), encoding="utf-8")
+        script.chmod(0o755)
+        base = self.write_files({".lanefather.toml": '[checks]\nslots = 2\nverify = "verify.sh"\n'}, "base")
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", base)
+        sha = self.write_files({"src/a.txt": "a\n"}, "feature")
+        rows = [{"id": "lint", "suite": "verify", "paths": ["src/a.txt"], "producer": False},
+                {"id": "unit", "suite": "verify", "paths": ["src/a.txt"], "producer": False}]
+        full = [[["--keep-going", "--jobs", "2"], False]]
+        for name, answer, expected in (
+            ("selected", json.dumps({"full": False, "checks": rows}),
+             [[["--checks", "lint,unit", "--keep-going", "--jobs", "2"], True]]),
+            ("takes a base", json.dumps({"full": False, "checks": rows, "capabilities": ["base"]}),
+             [[["--checks", "lint,unit", "--base", base, "--keep-going", "--jobs", "2"], True]]),
+            ("nothing selected", json.dumps({"full": False, "checks": []}), []),
+            ("full", json.dumps({"full": True, "checks": rows}), full),
+            ("whole suites", json.dumps({"full": False, "suites": ["verify"]}), full),
+            ("no plan", "all tests passed", full),
+        ):
+            with (self.subTest(name), mock.patch.object(slots, "command", return_value=None),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                calls.write_text("", encoding="utf-8")
+                plan.write_text(answer, encoding="utf-8")
+                rc = hooks.run_pre_push(f"refs/heads/feat {sha} refs/heads/feat {ZERO}\n", ["origin", "url"],
+                                        config.load(self.repo / ".lanefather.toml"), cwd=self.repo, env=self.env)
+                self.assertEqual(rc, 0)
+                self.assertEqual([json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

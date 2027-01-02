@@ -833,6 +833,26 @@ def run_push_steps(
         return 128 + received_sig if received_sig is not None else rc
 
 
+def _scoped_verify_argv(verifier: str, base: str, cwd: Path, env: Mapping[str, str]) -> list[str] | None:
+    """What a custom verifier runs for the changes since `base`, by its own plan: `--checks ...`, nothing when the plan
+    selects no check, or None for the full gate, which a verifier that answers no plan gets too."""
+    rc, out, err = verify.run_captured([verifier, "--changed", "--base", base, "--plan", "--json"], cwd, dict(env))
+    try:
+        plan: Any = json.loads(out) if rc == 0 else None
+        checks = [str(row["id"]) for row in plan["checks"]]
+        full = bool(plan["full"])
+        scope = ["--base", base] if "base" in plan.get("capabilities", ()) else []
+    except (ValueError, KeyError, TypeError):
+        print(f"pre-push: the verifier gave no plan of checks (exit {rc}), so the full gate runs\n{err}".rstrip(),
+              file=sys.stderr, flush=True)
+        return None
+    if full:
+        return None
+    if not checks:
+        return []
+    return ["--checks", ",".join(checks), *scope]
+
+
 def _verify_sha_in_worktree(
     root: Path,
     common: str,
@@ -861,11 +881,17 @@ def _verify_sha_in_worktree(
             run_env = builtin_verify.python_module_env(env)
         else:
             verify_argv = [str(tmp / tree_cfg.verify)]
-            if not full_run and merge_base is not None:
-                verify_argv.extend(["--changed", "--base", merge_base, "--keep-going"])
-            else:
-                verify_argv.append("--keep-going")
             run_env = dict(env)
+            if not full_run and merge_base is not None:
+                scope = _scoped_verify_argv(verify_argv[0], merge_base, tmp, env)
+                if scope == []:
+                    print(f"pre-push: no check covers what {sha[:10]} changes", flush=True)
+                    return 0
+                full_run = scope is None
+                if scope is not None:
+                    verify_argv.extend(scope)
+                    run_env[stamp.PARTIAL_RUN_ENV] = common
+            verify_argv.append("--keep-going")
         if tree_cfg.check_slots:  # the lease may be another commit's, which asked for more
             jobs = tree_cfg.pre_push_slots
             verify_argv.extend(["--jobs", str(min(jobs, slots.lease_count() or jobs))])
