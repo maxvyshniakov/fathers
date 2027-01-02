@@ -635,8 +635,8 @@ def run_steps(
             holds = {step.name: held_by(step) or (_Hold("yield") if yielding else None) for step in ready_steps()}
             return {name: hold for name, hold in holds.items() if hold is not None}
 
-        while pending or running:
-            # 1. Propagate dependency-blocked steps to a fixed point.
+        def block_dependents() -> None:
+            """Take every pending step that needs a failed or blocked one out of the run, to a fixed point."""
             propagated = True
             while propagated:
                 propagated = False
@@ -648,6 +648,10 @@ def run_steps(
                         failed_or_blocked.add(name)
                         print(f"[BLOCKED] {name} (blocked by {', '.join(blockers)})", flush=True)
                         propagated = True
+
+        while pending or running:
+            # 1. Block what needs a step that ended red in the last round.
+            block_dependents()
 
             # 2. Handle signals or fail-fast cancellation.
             if received_signal:
@@ -678,7 +682,6 @@ def run_steps(
 
             # 4. Launch ready steps, canaries first and then cheap ones. A step that a limit holds back is passed over,
             # not waited for; `not_with` and memory hold none back while nothing runs.
-            unstarted = False
             if not stop_dispatching and not yield_asked:
                 ready = sorted(
                     ready_steps(),
@@ -711,8 +714,8 @@ def run_steps(
                             _step_result_row(step, "failed", 0.0, str(log_path)), step, root, before
                         )
                         failed_or_blocked.add(step.name)
-                        unstarted = True
                         print(f"[FAIL] {step.name} (0.0s)", flush=True)
+                        block_dependents()  # before the next step: a blocked canary holds nothing back
                         if not keep_going:
                             stop_dispatching = True
                             break
@@ -731,8 +734,7 @@ def run_steps(
             waits.mark(held_steps(yielding=yield_asked))
 
             if not running:
-                # After a command that did not start, the next round blocks the steps that need it and frees the others.
-                if pending and not stop_dispatching and not unstarted:
+                if pending and not stop_dispatching:
                     raise LaneError(
                         f"verify: scheduler deadlock — no runnable steps among {', '.join(sorted(pending))}"
                     )

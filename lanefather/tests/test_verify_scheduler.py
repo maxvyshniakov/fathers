@@ -321,6 +321,11 @@ class LongestWaitTests(SchedulerCase):
                 self.assertEqual(lines, [f"verify: longest wait: e2e, 40 s after its needs passed: {said}"])
                 self.assertEqual(reported, {"id": "e2e", "seconds": 40.0, "reasons": [{**reason, "seconds": 40.0}]})
 
+    def test_a_canary_blocked_by_a_missing_command_holds_nothing(self) -> None:
+        lines, reported = self.waited(
+            [{"name": "c1"}, {"name": "c2", "needs": ["c1"]}, {"name": "free"}], canary=["c2"], missing=["c1"])
+        self.assertEqual((lines, reported), ([], None))
+
     def test_a_wait_counts_from_the_last_of_its_needs_and_splits_by_what_held_it(self) -> None:
         lines, reported = self.waited([
             {"name": "build"}, {"name": "lint"}, {"name": "pg"},
