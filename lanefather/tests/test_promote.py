@@ -1012,6 +1012,18 @@ class PromoteAndSyncTests(unittest.TestCase):
             self.assertIn("is not a fast-forward of", back.stderr)
         self.assertEqual((self._remote_dev(), self._remote_main()), (newer, newer))
 
+    def test_ship_of_a_passed_commit_does_not_depend_on_the_config_of_the_checkout(self) -> None:
+        for fast in ('fast = ["types"]\n', ""):
+            with self.subTest(fast=fast):
+                older = self._fast_repo(fast + f"# {time.monotonic_ns()}\n")
+                self.assertEqual(self.run_cli("promote", older).returncode, 0)
+                newer = self._commit({"app.py": f"{time.monotonic_ns()}\n"}, "newer")
+                self.assertEqual(self.run_cli("promote", newer).returncode, 0)
+                _git(self.repo, "checkout", "main")
+                ship = self.run_cli("promote", older, "--ship")
+                self.assertEqual(ship.returncode, 0, ship.stdout + ship.stderr)
+                self.assertEqual((self._remote_dev(), self._remote_main()), (newer, older))
+
     def _ship_held_at_its_gate(self, sha: str, meanwhile: Callable[[], None]) -> tuple[int, str]:
         """Ship `sha`, do `meanwhile` once it has come to its batch gate, and let it finish: exit code and output."""
         store = state.Store(config.Config(state_dir=str(self.state)), directory=self.state)
@@ -1037,6 +1049,39 @@ class PromoteAndSyncTests(unittest.TestCase):
         code, output = self._ship_held_at_its_gate(sha, short_stamp)
         self.assertEqual(code, 0, output)
         self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+
+    def test_dev_moving_on_during_a_ship_leaves_main_to_it_and_a_rewritten_dev_stops_it(self) -> None:
+        sha = self._fast_repo()
+        self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+        child = self._commit({"app.py": "x = 2\n"}, "child")
+        code, output = self._ship_held_at_its_gate(
+            sha, lambda: self.assertEqual(self.run_cli("promote", child).returncode, 0))
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"promoted {sha[:10]} to origin (main)", output)
+        self.assertEqual((self._remote_dev(), self._remote_main()), (child, sha))
+        self.assertEqual(_git(self.repo, "rev-parse", "dev", "main").split(), [child, sha])
+
+        tip = self._commit({"app.py": "x = 3\n"}, "tip")
+        fork = _git(self.repo, "commit-tree", "-p", child, "-m", "fork", f"{child}^{{tree}}")
+        code, output = self._ship_held_at_its_gate(
+            tip, lambda: self.assertEqual(_git(self.repo, "push", "origin", f"{fork}:refs/heads/dev"), ""))
+        self.assertEqual(code, 1, output)
+        self.assertIn("is not a fast-forward of origin/dev", output)
+        self.assertEqual((self._remote_dev(), self._remote_main()), (fork, sha))
+
+    def test_ship_keeps_unpushed_work_on_local_dev(self) -> None:
+        """Local dev is ahead: main may take what the remote dev has, and nothing it lacks."""
+        sha = self._fast_repo()
+        self._commit({"app.py": "x = 2\n"}, "unpushed")
+        refused = self.run_cli("promote", sha, "--ship")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("has commits not in", refused.stderr)
+        self.assertNotEqual(self._remote_main(), sha)
+
+        _git(self.repo, "push", "--no-verify", "origin", f"{sha}:refs/heads/dev")
+        ship = self.run_cli("promote", sha, "--ship")
+        self.assertEqual(ship.returncode, 0, ship.stdout + ship.stderr)
+        self.assertEqual((self._remote_dev(), self._remote_main()), (sha, sha))
 
     def test_a_verify_script_cannot_stamp_its_short_run(self) -> None:
         _git(self.repo, "checkout", "dev")

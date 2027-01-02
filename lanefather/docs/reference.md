@@ -581,12 +581,15 @@ fast = ["typecheck", "lint"]   # [[checks.steps]]: names of steps or suites; the
   the same tree (or one that differs only in Markdown) a second short gate. `--ship`, `lanefather hooks pre-push` and
   `stamp check` do not read it.
 - `lanefather promote <sha> --ship` runs the full gate unless the tree has a full stamp made on this platform. When
-  `dev` has already moved past `<sha>`, it moves the last branch alone.
+  `dev` has already moved past `<sha>`, or does so while the gate runs, it moves the last branch alone, with or without
+  `fast`.
 - Nothing runs the full gate in the background yet: run `lanefather promote <sha> --ship --no-push`, or ship.
-- A `verify` script must stamp only a run without `--suites`. `fast` needs the built-in `[gate] stamp_tool`, and does
-  nothing in a repository with one promoted branch. `gate.finished` events say `"gate": "short"` or `"full"`.
+- In a run with `--suites` a `verify` script cannot stamp its repository: `stamp record`, `finish`, `review` and
+  `review-ui` refuse there, and the gate itself stamps a green run.
+- `fast` needs a verifier and the built-in `[gate] stamp_tool`, and does nothing in a repository with one promoted
+  branch. `gate.finished` events say `"gate": "short"` or `"full"`.
 
-Without `fast`, every gate is a full one, and `--ship` of a commit that `dev` has passed is refused as before.
+Without `fast` in the promoted commit, every gate is a full one and no short stamp counts.
 
 ### UI review stamp
 

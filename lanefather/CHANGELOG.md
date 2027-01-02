@@ -26,9 +26,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 ### Added
 
 - `[checks] fast = [...]` names the steps or suites of a short gate: `lanefather promote <sha>` then runs only those and
-  moves `dev`, while `--ship` still needs every check green. `--ship` of a commit that `dev` has already passed moves
-  `main` alone. Unset, gates run as before. The full run in the background is not built yet, so do not set it before
+  moves `dev`, while `--ship` still needs every check green. Unset, gates run as before. The full run in the background is not built yet, so do not set it before
   that (fathers#335, [reference](docs/reference.md#short-gate)).
+- `lanefather promote <sha> --ship` of a commit that `dev` has passed, before it or while its gate ran, moves `main`
+  alone instead of being refused (fathers#335).
 - A stamp names the platform it was made on, and `lanefather stamp check <sha> --kind full --json` says whether a tree
   has a full one made here. Only such a stamp opens `main`; rows without a platform count as made here (fathers#335).
 - The batch gate of `lanefather promote` leases 2 slots up to `[checks] slots` (4 when unset) instead of a fixed count,

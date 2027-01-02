@@ -7,8 +7,8 @@ checks the review stamp when `[review] required = true` and that every recorded 
 (unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes `[gate] review_ui_paths`
 (unless `--skip-review-ui <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
-promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps. With `[checks] fast`,
-`--ship` of a commit that `dev` has already passed moves `main` alone.
+promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps. `--ship` of a commit that
+`dev` has passed, before the promote or during its gate, moves `main` alone.
 
 `sync` fetches and fast-forwards local promoted branches to the remote under the landing lock; a branch with commits
 the remote lacks is refused unless `--drop-local` is passed (which saves a `backup/<branch>-<date>[-N]` branch first).
@@ -275,17 +275,18 @@ class PromoteRun:
 
 
 def _target_branches(run: PromoteRun) -> list[str]:
-    """The branches this promote moves. With `[checks] fast` a commit gets its full stamp after `dev` took it, so a
-    ship leaves out each branch that has moved past it; the last branch stays, and never goes back."""
+    """The branches this promote moves. A ship leaves out each one that holds the commit on the remote and has moved
+    past it, there or here; the last branch stays, and never goes back."""
     cfg = run.store.project
     if not run.ship:
         return [cfg.promoted[0]]
-    if not cfg.check_fast:
-        return list(cfg.promoted)
+
+    def holds(tip: str | None) -> bool:
+        return tip is not None and git_ok(run.cwd, "merge-base", "--is-ancestor", run.sha, tip)
 
     def passed(branch: str) -> bool:
-        tip = tracking(run.cwd, run.remote, branch)[1]
-        return bool(tip) and tip != run.sha and git_ok(run.cwd, "merge-base", "--is-ancestor", run.sha, tip)
+        local, upstream = tracking(run.cwd, run.remote, branch)
+        return holds(upstream) and any(tip != run.sha and holds(tip) for tip in (local, upstream))
 
     return [branch for branch in cfg.promoted if branch == cfg.promoted[-1] or not passed(branch)]
 
@@ -578,8 +579,11 @@ def _publish_refs(run: PromoteRun) -> None:
         print(f"lane: --no-push: {run.sha[:10]} passed checks; nothing pushed")
         return
     cfg = run.store.project
-    refspecs = [f"{run.sha}:refs/heads/{branch}" for branch in run.branches]
     with landing(run.common, f"promote {run.sha[:10]}", run.wait, store=run.store) as env:
+        if run.ship:  # the gate may have taken long, and `dev` moved on
+            fetch(run.cwd, run.remote, "promote")
+            run.branches = _target_branches(run)
+            _check_fast_forward(run)
         for branch in run.branches:
             local, _ = tracking(run.cwd, run.remote, branch)
             if local and local != run.sha and not git_ok(run.cwd, "merge-base", "--is-ancestor", local, run.sha):
@@ -587,6 +591,7 @@ def _publish_refs(run: PromoteRun) -> None:
                     f"promote refused: local {branch} ({local[:10]}) has commits not in {run.sha[:10]}; "
                     f"merge, rebase, or run `{cfg.command} sync --drop-local` before promoting"
                 )
+        refspecs = [f"{run.sha}:refs/heads/{branch}" for branch in run.branches]
         push_argv = ["git", "push", "--atomic", "--no-verify", run.remote, *refspecs]
         pushed = subprocess.run(push_argv, cwd=run.cwd, env=env, capture_output=True, text=True)
         if pushed.returncode != 0:
