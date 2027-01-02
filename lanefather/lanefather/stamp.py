@@ -61,6 +61,9 @@ MAX_ENTRIES = 50
 _ARCHITECTURES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}
 _MACHINE = host.machine().lower()
 PLATFORM = f"{sys.platform}-{_ARCHITECTURES.get(_MACHINE, _MACHINE)}"  # such as darwin-arm64 or linux-x64
+# Set for a verifier that runs only some suites, to the Git common directory it checks: nothing in it stamps there. A
+# suite that tests stamping in repositories of its own is left alone.
+PARTIAL_RUN_ENV = "_LANEFATHER_PARTIAL_RUN"
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TREE_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
@@ -495,6 +498,8 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         return 0
 
     common = _require_common_dir(cwd)
+    if action in ("record", "finish", KIND_REVIEW, KIND_REVIEW_UI) and os.environ.get(PARTIAL_RUN_ENV) == str(common):
+        raise LaneError(f"stamp {action} refused: this verification runs only some suites, which stamps nothing")
 
     if action in ("record", KIND_REVIEW, KIND_REVIEW_UI):
         rev = target or "HEAD"

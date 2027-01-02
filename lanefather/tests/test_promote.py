@@ -1038,6 +1038,38 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
 
+    def test_a_verify_script_cannot_stamp_its_short_run(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        cfg = 'project = "demo"\n[checks]\nverify = "verify.sh"\nfast = ["verify"]\n'
+        record = f"{shlex.quote(sys.executable)} -m lanefather stamp"
+        for name, command in (("record", f"{record} record HEAD"),
+                              ("finish", f'{record} finish "$({record} start)"'),
+                              ("short ledger", f"{record} record HEAD --file {config.FAST_STAMP_FILE}")):
+            for handled, code in (("", 1), (" || true", 0)):
+                with self.subTest(name=name, handled=handled):
+                    script = f"#!/bin/sh\n{command}{handled}\n"
+                    (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+                    (self.repo / "verify.sh").chmod(0o755)
+                    sha = self._commit({".lanefather.toml": cfg, "verify.sh": script}, "script")
+                    res = self.run_cli("promote", sha, "--no-push")
+                    self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+                    self.assertFalse(self._has_full_stamp(sha))
+                    # Only a green run is stamped, and by the gate.
+                    short = self.run_cli("stamp", "check", sha, "--file", config.FAST_STAMP_FILE)
+                    self.assertEqual(short.returncode, code)
+
+    def test_a_short_run_may_stamp_another_repository(self) -> None:
+        """A suite that tests stamping does so in repositories of its own."""
+        other, _ = _init_repo_with_remote(self.tmp / "other")
+        _git(self.repo, "checkout", "dev")
+        script = f"#!/bin/sh\ncd {shlex.quote(str(other))} && {shlex.quote(sys.executable)} -m lanefather stamp record\n"
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        cfg = 'project = "demo"\n[checks]\nverify = "verify.sh"\nfast = ["verify"]\n'
+        res = self.run_cli("promote", self._commit({".lanefather.toml": cfg, "verify.sh": script}, "x"), "--no-push")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((other / ".git" / "verified-trees").exists())
+
     def test_short_stamp_counts_only_while_the_commit_has_a_short_gate(self) -> None:
         sha = self._fast_repo(fast="")
         self.assertEqual(self.run_cli("stamp", "record", sha, "--file", config.FAST_STAMP_FILE).returncode, 0)

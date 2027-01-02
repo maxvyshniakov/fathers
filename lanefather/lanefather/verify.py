@@ -581,6 +581,9 @@ def run_verify(
         argv.extend(["--checks", ",".join(builtin_verify.fast_step_names(project))])
     elif fast or suites:
         argv.extend(["--suites", ",".join(project.check_fast if fast else suites)])
+    env.pop(stamp.PARTIAL_RUN_ENV, None)
+    if fast or suites:
+        env[stamp.PARTIAL_RUN_ENV] = gitops.common_dir(root)
     argv.append("--keep-going")
     wait = slots.queue_wait(project)
     if jobs is not None and min_jobs is not None:
