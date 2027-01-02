@@ -11,7 +11,7 @@ from typing import Any
 
 from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
 
-from . import config, journal, slots, stamp, state, verify
+from . import config, hooks, journal, slots, stamp, state, verify
 from .errors import LaneError
 from .gitops import common_dir, git
 
@@ -71,15 +71,22 @@ def stamped_trees(common: str, project: config.Config = config.DEFAULT) -> set[s
     return stamp.stamped_trees(common, stamp_file=project.stamp_file)
 
 
+def commit_config(cwd: str, sha: str, project: config.Config) -> config.Config:
+    """`.lanefather.toml` as `sha` commits it, or `project` when it has none."""
+    # Git lists a tree from the folder it runs in: read the commit's config from the top.
+    top = git(cwd, "rev-parse", "--show-toplevel", check=False) or cwd
+    return hooks.commit_config(Path(top), sha, project, os.environ)
+
+
 def find_stamp(cwd: str, common: str, sha: str, project: config.Config, *, full: bool) -> stamp.CheckResult:
     """The stamp that spares `sha` a gate. `full` is the rule of the released branches: a full run on this platform.
-    The first promoted branch also takes a full run from elsewhere, or a short gate."""
+    The first promoted branch also takes a full run from elsewhere, or a short gate while the commit has one."""
     found = stamp.check_tree(cwd, common, sha, stamp_file=project.stamp_file, md_source=project.md_source,
                              platform=stamp.PLATFORM if full else None)
     if full or found.verified:
         return found
     short = stamp.check_tree(cwd, common, sha, stamp_file=config.FAST_STAMP_FILE, md_source=project.md_source)
-    return short if short.verified else found
+    return short if short.verified and commit_config(cwd, sha, project).check_fast else found
 
 
 def verified(
@@ -201,7 +208,7 @@ def run_batch_gate(
         wt = gate_worktree(store, common, sha)
         try:
             tree_cfg = verify.checkout_config(wt, store.project)
-            if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit \
+            if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit and not tree_cfg.check_fast \
                     and not (wt / tree_cfg.verify).is_file():
                 tree = git(cwd, "rev-parse", sha + "^{tree}")
                 stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)

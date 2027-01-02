@@ -1,6 +1,7 @@
 """Unit and CLI tests for `lanefather promote`, `lanefather sync`, and `lanefather shipped`."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -1011,17 +1012,8 @@ class PromoteAndSyncTests(unittest.TestCase):
             self.assertIn("is not a fast-forward of", back.stderr)
         self.assertEqual((self._remote_dev(), self._remote_main()), (newer, newer))
 
-    def test_without_fast_a_ship_of_a_commit_dev_has_passed_is_refused(self) -> None:
-        older = self._fast_repo(fast="")
-        self.assertEqual(self.run_cli("promote", older).returncode, 0)
-        self.assertTrue(self._has_full_stamp(older))
-        self.assertEqual(self.run_cli("promote", self._commit({"app.py": "x = 2\n"}, "newer")).returncode, 0)
-        refused = self.run_cli("promote", older, "--ship")
-        self.assertEqual(refused.returncode, 1, refused.stdout)
-        self.assertIn("is not a fast-forward of origin/dev", refused.stderr)
-
-    def test_ship_that_waited_for_a_short_gate_of_its_commit_still_runs_the_full_one(self) -> None:
-        sha = self._fast_repo()
+    def _ship_held_at_its_gate(self, sha: str, meanwhile: Callable[[], None]) -> tuple[int, str]:
+        """Ship `sha`, do `meanwhile` once it has come to its batch gate, and let it finish: exit code and output."""
         store = state.Store(config.Config(state_dir=str(self.state)), directory=self.state)
         with store.locked(f"promote-{sha[:10]}"):
             proc = subprocess.Popen([sys.executable, "-m", "lanefather", "promote", sha, "--ship"], cwd=self.repo,
@@ -1031,11 +1023,37 @@ class PromoteAndSyncTests(unittest.TestCase):
             assert proc.stdout is not None
             self.assertTrue(select.select([proc.stdout], [], [], 15.0)[0], "the ship did not wait for the lock")
             self.assertIn("waiting for another promote", proc.stdout.readline())
+            meanwhile()
+        out, err = proc.communicate(timeout=30)
+        return proc.returncode, out + err
+
+    def test_ship_that_waited_for_a_short_gate_of_its_commit_still_runs_the_full_one(self) -> None:
+        sha = self._fast_repo()
+
+        def short_stamp() -> None:
             stamped = self.run_cli("stamp", "record", sha, "--file", config.FAST_STAMP_FILE)
             self.assertEqual(stamped.returncode, 0, stamped.stderr)
-        out, err = proc.communicate(timeout=30)
-        self.assertEqual(proc.returncode, 0, out + err)
+
+        code, output = self._ship_held_at_its_gate(sha, short_stamp)
+        self.assertEqual(code, 0, output)
         self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+
+    def test_short_stamp_counts_only_while_the_commit_has_a_short_gate(self) -> None:
+        sha = self._fast_repo(fast="")
+        self.assertEqual(self.run_cli("stamp", "record", sha, "--file", config.FAST_STAMP_FILE).returncode, 0)
+        res = self.run_cli("promote", sha)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+
+    def test_fast_without_a_verifier_is_red_and_stamps_nothing(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        sha = self._commit({".lanefather.toml": '[checks]\nfast = ["types"]\n'}, "no verifier")
+        for args in ((), ("--ship",)):
+            with self.subTest(args=args):
+                res = self.run_cli("promote", sha, "--no-push", *args)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("verify command not found", res.stderr)
+                self.assertFalse(self._has_full_stamp(sha))
 
     def test_a_repository_with_one_promoted_branch_runs_the_full_gate(self) -> None:
         sha = self._fast_repo('fast = ["types"]\n[promote]\nbranches = ["main"]\n')

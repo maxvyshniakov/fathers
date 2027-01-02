@@ -29,6 +29,7 @@ from . import config, dispositions, github, hooks, journal, slots, stamp, state,
 from .errors import LaneError, LaneUsageError
 from .gate import (
     batch_gate,
+    commit_config,
     find_stamp,
     main_base,
     perf_suite,
@@ -295,9 +296,7 @@ def _needs_full(run: PromoteRun) -> bool:
 
 def _commit_config(run: PromoteRun) -> config.Config:
     """`.lanefather.toml` as `run.sha` commits it, falling back to the checkout's config when absent."""
-    # Git lists a tree from the folder it runs in: read the commit's config from the top.
-    top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
-    return hooks.commit_config(Path(top), run.sha, run.store.project, os.environ)
+    return commit_config(run.cwd, run.sha, run.store.project)
 
 
 def _check_review_stamp(run: PromoteRun) -> None:
