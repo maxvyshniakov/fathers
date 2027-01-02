@@ -705,11 +705,8 @@ def _lease_pre_push(
     if slots.leased() or slots.command() is None:
         return None
     requested = project.pre_push_slots if per_push_jobs is None else per_push_jobs
-    try:
-        capacity = slots.total()
-    except slots.Unavailable:
-        capacity = None
-    if capacity is not None and capacity > 0:
+    capacity = slots.known_total()
+    if capacity is not None:
         requested = min(requested, capacity)
     inner: list[str] = [sys.executable, "-P", "-m", "lanefather"]
     if project.path is not None:

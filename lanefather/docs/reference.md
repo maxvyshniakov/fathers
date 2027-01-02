@@ -446,6 +446,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[review]` `panel`, `panel_required` | the review panel (fathers#151): two or more model aliases of the models file that review every lane at once; `panel_required = true` holds the gate while a member gave no answer ([Reviewer configuration](#reviewer-configuration)) |
 | `[review.classes]` `none`, `evidence`, `full`, `double`, `max_lines`, `max_files`, `audit_every` | risk-based review classes decided at `start --review` (stored as `review_class` on the lane record) and checked at `land` (fathers#252): path globs per class (`double` and `steering` checked first, then `evidence`/`none`, then `full`), diff size bounds (`max_lines`, `max_files`; binary files escalate `none`/`evidence` when `max_lines` is set), and 1-in-N (`audit_every`, default `5`, `0` disables) non-blocking post-hoc audit sampling of `none`/`evidence` lanes at `promote` (emitting `review.audit_alert` on P0/P1 findings) |
 | `[[checks.steps]]` `not_with` | names of steps this one never runs beside; no prerequisite, unlike `needs` ([below](#steps-that-never-run-together)) |
+| `[[checks.steps]]` `timeout` | seconds after which the step is stopped with everything it started and is red (`timed_out`); 900 when unset |
 | `[[checks.steps]]` `per_push` | `true` runs the step on the commits of each push instead of on a tree ([below](#per-push-steps)) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
@@ -670,6 +671,31 @@ not_with = ["test-pg"]
   what a step needs, so they can select the two without the steps between them, and then only `not_with` counts.
 - **Per-push steps**: allowed between a [per-push step](#per-push-steps) and one that verifies the tree. It matters only
   in a run that names both, `verify --checks e2e,secrets`; no other run has the two together.
+
+### Why a step waited
+
+When a run of `[[checks.steps]]` ends, it names the step that waited longest although its `needs` had passed, and what
+held it (fathers#334). Nothing is printed for less than 30 s:
+
+```
+verify: longest wait: e2e, 95 s after its needs passed: 60 s for test-pg (not_with), 35 s for a free job
+```
+
+`report.json` has the same numbers as `longest_wait`, also for a shorter wait, and `null` when no step waited:
+`{"id": "e2e", "seconds": 95.0, "reasons": [{"reason": "not_with", "step": "test-pg", "seconds": 60.0}, {"reason": "jobs",
+"seconds": 35.0}]}`. The reasons, the longest first:
+
+| `reason` | The step waited for |
+| --- | --- |
+| `canary` | the `canary` steps, which run before all others |
+| `not_with` | `step`, which it [never runs beside](#steps-that-never-run-together) |
+| `jobs` | one of the run's jobs, which were all taken |
+| `memory` | room under `worker_memory` times the jobs |
+| `yield` | the slots that `lanefather verify` handed to a run of a higher class |
+
+Where several hold a step at once, the time counts for the first in this table, except that `yield` counts only when no
+other does. The wait for the lease itself is not in it: no step is ready before the run has its slots. In `lanefather
+promote` the line is in the batch gate's log.
 
 ### Review findings and dispositions
 
@@ -960,7 +986,10 @@ when its lease is granted instead of the one slot `advise` named at launch; its 
 (`promote`) takes its lease itself, around the verifier, for 2 slots up to `[checks] slots` (4 when unset), and passes
 the number granted as `--jobs`: an idle machine gives it 4, a neighbour that holds 2 of 4 does not make it wait. It
 queues at the gate's priority (`interactive` by default) until it is granted, or gives up after `<slot_env>_WAIT`
-seconds. It never asks for fewer slots than the highest `[checks.min_slots]`; `--slots N` asks for exactly N. The
+seconds. It never asks for fewer slots than the highest `[checks.min_slots]`, nor for more than the machine has, when
+Slotfather tells its total (fathers#334); `--slots N` asks for exactly N. Where that floor takes every slot of a machine
+with more than two, `promote` prints `lane: [checks.min_slots] "<pattern>" = N takes all N slots of this machine`: such a
+gate starts only when nothing else holds a slot. The
 promoted commit's own `.lanefather.toml` decides. When Slotfather does not advertise `slot-range`, the command arguments
 and receipts of the other runs stay unchanged, and the batch gate leases `[checks] slots`, or 2, or that floor.
 

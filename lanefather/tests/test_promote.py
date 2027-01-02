@@ -911,6 +911,7 @@ class PromoteAndSyncTests(unittest.TestCase):
                             "verify.sh": script, "nonce": str(time.monotonic_ns())}, "gate slots")
         res = self.run_cli("promote", sha, "--no-push", *args)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.gate_output = res.stdout
         rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
         runs = [row["args"] for row in rows if row["command"] == "run"]
         for run in runs:
@@ -934,6 +935,11 @@ class PromoteAndSyncTests(unittest.TestCase):
             ("[checks.min_slots] raises the fewest", (), floor.format(3), {"RANGE": "1", "HELD": "2"}, "3-4", 3),
             ("[checks.min_slots] above 4", (), floor.format(5), {"RANGE": "1", "TOTAL": "8"}, "5", 5),
             ("[checks.min_slots] without slot-range", (), floor.format(3), {}, "3", 3),
+            ("[checks.min_slots] above the machine", (), floor.format(5), {"RANGE": "1"}, "4", 4),
+            ("[checks.min_slots] above the machine without slot-range", (), floor.format(5), {}, "4", 4),
+            ("[checks] slots above the machine", (), "slots = 6\n", {"RANGE": "1"}, "2-4", 4),
+            ("a machine of one slot", (), "", {"RANGE": "1", "TOTAL": "1"}, "1", 1),
+            ("a Slotfather that does not tell its total", (), floor.format(5), {"RANGE": "1", "SLOTS_FAIL": "1"}, "5", 4),
             ("--slots below [checks.min_slots]", ("--slots", "1"), floor.format(3), {"RANGE": "1"}, "1", 1),
         ]
         for name, args, config_text, fake, asked, granted in cases:
@@ -942,6 +948,30 @@ class PromoteAndSyncTests(unittest.TestCase):
                 self.assertEqual(runs, [asked])
                 self.assertEqual(argv, f"--keep-going --jobs {granted}")
                 self.assertEqual(details["jobs"], granted)
+
+    def test_promote_names_the_floor_that_takes_the_whole_machine(self) -> None:
+        _git(self.repo, "checkout", "dev")
+        floors = '[checks.min_slots]\n"verify:lint" = 1\n"verify:unit" = {}\n'
+        cases: list[tuple[str, tuple[str, ...], int, dict[str, str], int | None]] = [
+            ("all of 4", (), 4, {}, 4),
+            ("more than the machine has", (), 6, {}, 4),
+            ("one slot is left", (), 3, {}, None),
+            ("a machine of two", (), 2, {"TOTAL": "2"}, None),
+            ("--slots overrides the floor", ("--slots", "1"), 4, {}, None),
+            ("the total is unknown", (), 4, {"SLOTS_FAIL": "1"}, None),
+            ("an outer lease waits for nothing", (), 4, {"SLOTFATHER_LEASE": "outer", "SLOTFATHER_SLOTS": "4"}, None),
+        ]
+        clean = dict(self.env)
+        for name, args, floor, settings, total in cases:
+            with self.subTest(case=name):
+                self.env = {**clean, **{key: value for key, value in settings.items() if key.startswith("SLOTFATHER_")}}
+                fake = {key: value for key, value in settings.items() if not key.startswith("SLOTFATHER_")}
+                self._slot_gate(*args, config_text=floors.format(floor), RANGE="1", **fake)
+                said = [line for line in self.gate_output.splitlines() if "min_slots" in line]
+                self.assertEqual(said, [] if total is None else [
+                    f'lane: [checks.min_slots] "verify:unit" = {floor} takes all {total} slots of this machine: '
+                    "the batch gate starts only when nothing else holds one",
+                ])
 
     def test_batch_gate_under_an_outer_lease_runs_with_the_slots_it_holds(self) -> None:
         _git(self.repo, "checkout", "dev")

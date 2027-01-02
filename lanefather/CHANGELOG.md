@@ -25,6 +25,11 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Added
 
+- A `lanefather verify` run ends with the step that waited longest although its `needs` had passed, how long, and what
+  held it: memory (`worker_memory`), a `not_with` step by name, the canary steps, no free job, or slots yielded to another
+  run. Nothing is printed below 30 s; `report.json` has the numbers as `longest_wait` (fathers#334).
+- `lanefather promote` says so when a `[checks.min_slots]` floor takes every slot of a machine with more than two, and
+  names the setting: such a gate starts only when nothing else holds a slot (fathers#334).
 - The batch gate of `lanefather promote` leases 2 slots up to `[checks] slots` (4 when unset) instead of a fixed count,
   and passes the number it was granted to the verifier as `--jobs`: it uses an idle machine and still starts beside a
   neighbour. The gate now takes this lease itself, also for a `[checks] verify` script, so `--slots N` is exactly N
@@ -590,6 +595,10 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 
 ### Changed
 
+- A `[[checks.steps]]` entry without `timeout` is stopped after 900 s; before, it could run for ever. A step that needs
+  longer says so with its own `timeout` (fathers#334).
+- The batch gate of `lanefather promote` never asks for more slots than the machine has, also when `[checks] slots` or
+  `[checks.min_slots]` is higher. A Slotfather that does not tell its total leaves the numbers as they were (fathers#334).
 - `[checks]` path globs (`inert`, `runner`, a step's `inputs`) and `[gate]` ones now go through one matcher
   (fathers#318). In `[checks]`, `{a,b}` is expanded and a name without `*` or `?` also names everything below that
   directory (`inert = ["docs"]` is `docs/**`); before, it named only a file. Square brackets stay a character class in

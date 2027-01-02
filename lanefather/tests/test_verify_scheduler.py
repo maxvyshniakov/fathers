@@ -1,5 +1,5 @@
 """Which steps the built-in verify scheduler runs side by side: `not_with` beside slots, memory and `needs`
-(fathers#332), on fake processes and a virtual clock, and once with real ones through the command line."""
+(fathers#332), and what it says of the longest wait (fathers#334), on fake processes and a virtual clock, and once with real ones through the command line."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -32,7 +32,7 @@ class _Machine:
                  missing: Sequence[str]) -> None:
         self.now = 0.0
         self.seconds = seconds
-        self.timeouts = {step.name: step.timeout for step in steps if step.timeout is not None}
+        self.timeouts = {step.name: step.timeout for step in steps}
         self.red = red
         self.missing = missing
         self.spans: dict[str, tuple[float, float]] = {}
@@ -64,7 +64,7 @@ class _Machine:
         return start < other_end and other_start < end
 
 
-class NotWithSchedulingTests(unittest.TestCase):
+class SchedulerCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="lanefather-scheduler-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -83,14 +83,16 @@ class NotWithSchedulingTests(unittest.TestCase):
             mock.patch.object(builtin_verify, "time", clock),
             mock.patch.object(builtin_verify, "_kill_process_group", machine.kill),
             mock.patch.object(builtin_verify, "kill_process_groups"),  # never a signal to a real process
-            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stdout(io.StringIO()) as self.output,
         ):
-            _rc, _path, report = builtin_verify.run_steps(
+            _rc, self.report_path, report = builtin_verify.run_steps(
                 self.tmp, cfg, state.Store(cfg, directory=self.tmp / "state"), selected,
                 granted_jobs=jobs, keep_going=keep_going,
             )
         return machine, {row["id"]: "timed out" if row["timed_out"] else row["status"] for row in report["checks"]}
 
+
+class NotWithSchedulingTests(SchedulerCase):
     def test_excluded_steps_take_turns_in_listed_order_whichever_side_names_the_other(self) -> None:
         for first, second in (("pg", "e2e"), ("e2e", "pg")):
             for naming in ({first}, {second}, {first, second}):
@@ -275,6 +277,94 @@ class NotWithSchedulingTests(unittest.TestCase):
                 running = machine.running(moment)
                 self.assertTrue(machine.spans[name][0] <= moment or held(name, running),
                                 f"{name} waits at {moment} beside {running} for nothing")
+
+
+class LongestWaitTests(SchedulerCase):
+    """A run ends by naming the step that waited longest with its `needs` passed, and what held it (fathers#334)."""
+
+    def waited(self, steps: Sequence[dict[str, object]], **run: Any) -> tuple[list[str], dict[str, Any] | None]:
+        """The lines a run prints about waiting, and what its report file says."""
+        self.run_steps(steps, **run)
+        lines = [line for line in self.output.getvalue().splitlines() if "longest wait" in line]
+        return lines, json.loads(self.report_path.read_text(encoding="utf-8"))["longest_wait"]
+
+    def test_each_limit_that_can_hold_a_ready_step_is_named(self) -> None:
+        cases: list[tuple[str, list[dict[str, object]], dict[str, Any], str, dict[str, object]]] = [
+            ("memory", [{"name": "pg", "memory": 2.0}, {"name": "e2e"}], {"jobs": 2, "worker_memory": 1.0},
+             "40 s for memory (worker_memory)", {"reason": "memory"}),
+            ("not_with", [{"name": "pg"}, {"name": "e2e", "not_with": ["pg"]}], {},
+             "40 s for pg (not_with)", {"reason": "not_with", "step": "pg"}),
+            ("not_with, named by the other side", [{"name": "pg", "not_with": ["e2e"]}, {"name": "e2e"}], {},
+             "40 s for pg (not_with)", {"reason": "not_with", "step": "pg"}),
+            ("canary", [{"name": "pg"}, {"name": "e2e"}], {"canary": ["pg"]},
+             "40 s for the canary steps", {"reason": "canary"}),
+            ("jobs", [{"name": "pg"}, {"name": "e2e"}], {"jobs": 1}, "40 s for a free job", {"reason": "jobs"}),
+            ("more jobs would not help", [{"name": "pg"}, {"name": "e2e", "not_with": ["pg"]}], {"jobs": 1},
+             "40 s for pg (not_with)", {"reason": "not_with", "step": "pg"}),
+        ]
+        for name, steps, run, said, reason in cases:
+            with self.subTest(case=name):
+                lines, reported = self.waited(steps, seconds={"pg": 40.0}, **run)
+                self.assertEqual(lines, [f"verify: longest wait: e2e, 40 s after its needs passed: {said}"])
+                self.assertEqual(reported, {"id": "e2e", "seconds": 40.0, "reasons": [{**reason, "seconds": 40.0}]})
+
+    def test_a_wait_counts_from_the_last_of_its_needs_and_splits_by_what_held_it(self) -> None:
+        lines, reported = self.waited([
+            {"name": "build"}, {"name": "lint"}, {"name": "pg"},
+            {"name": "e2e", "needs": ["build"], "not_with": ["lint", "pg"]},
+        ], seconds={"build": 100.0, "lint": 120.0, "pg": 180.0})
+        self.assertEqual(lines, [
+            "verify: longest wait: e2e, 80 s after its needs passed: 60 s for pg (not_with), 20 s for lint (not_with)",
+        ])
+        self.assertEqual(reported, {"id": "e2e", "seconds": 80.0, "reasons": [
+            {"reason": "not_with", "step": "pg", "seconds": 60.0},
+            {"reason": "not_with", "step": "lint", "seconds": 20.0},
+        ]})
+
+    def test_the_line_starts_at_30_seconds_and_the_report_has_shorter_waits(self) -> None:
+        steps: list[dict[str, object]] = [{"name": "pg"}, {"name": "e2e"}]
+        lines, reported = self.waited(steps, jobs=1, seconds={"pg": 29.9})
+        self.assertEqual((lines, (reported or {})["seconds"]), ([], 29.9))
+        self.assertEqual(len(self.waited(steps, jobs=1, seconds={"pg": 30.0})[0]), 1)
+
+    def test_a_step_that_waits_only_for_its_needs_did_not_wait(self) -> None:
+        self.assertEqual(
+            self.waited([{"name": "build"}, {"name": "e2e", "needs": ["build"]}], seconds={"build": 90.0}), ([], None),
+        )
+
+    def test_a_cancelled_step_still_names_its_wait(self) -> None:
+        lines, _ = self.waited([{"name": "pg"}, {"name": "e2e"}], jobs=1, seconds={"pg": 40.0}, red=["pg"],
+                               keep_going=False)
+        self.assertEqual(lines, ["verify: longest wait: e2e, 40 s after its needs passed: 40 s for a free job"])
+
+    def test_slots_given_to_another_run_are_no_limit_of_this_one(self) -> None:
+        request = self.tmp / "request"
+        request.touch()
+
+        popen = _Machine.popen
+
+        def start(machine: _Machine, command: Sequence[str], **_: object) -> SimpleNamespace:
+            if command == ["slotfather", "yield"]:
+                request.unlink()
+            return popen(machine, command)
+
+        with (
+            mock.patch.dict("os.environ", {builtin_verify.YIELD_ENV: str(request)}),
+            mock.patch.object(_Machine, "popen", start),
+        ):
+            lines, reported = self.waited([{"name": "unit"}], seconds={"slotfather": 50.0})
+        self.assertEqual(lines, [
+            "verify: longest wait: unit, 50 s after its needs passed: 50 s for the slots it yielded to another run",
+        ])
+        self.assertEqual((reported or {})["reasons"], [{"reason": "yield", "seconds": 50.0}])
+
+    def test_a_step_without_a_timeout_gets_15_minutes_and_its_own_wins(self) -> None:
+        machine, status = self.run_steps(
+            [{"name": "hangs"}, {"name": "long", "timeout": 2000}, {"name": "slow"}],
+            seconds={"hangs": 5000.0, "long": 1500.0, "slow": 899.0},
+        )
+        self.assertEqual(status, {"hangs": "timed out", "long": "passed", "slow": "passed"})
+        self.assertEqual(machine.spans["hangs"], (0.0, 900.0))
 
 
 class NotWithCommandTests(BuiltinVerifyRepoCase):

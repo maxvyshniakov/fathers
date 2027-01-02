@@ -4,7 +4,7 @@ Repositories without a custom `verify.sh` declare their verification steps direc
 This module implements (its path globs are `lanefather.globs`, with character classes):
 - Changed-path planning (`build_plan`) with `inert`, `runner`, fail-closed `unowned`, and transitive `needs` closure
 - Parallel DAG execution with wave-0 `canary` barrier, `cheap`-first ordering, `worker_memory` admission throttling,
-  `not_with` exclusion between steps (fathers#332),
+  `not_with` exclusion between steps (fathers#332), the longest wait of a ready step and its reason (fathers#334),
   per-step process-group timeouts, optional `prepare` command, Slotfather self-leasing, `report.json` output, and
   verified-tree stamping on full runs.
 """
@@ -33,6 +33,14 @@ from .globs import matches_any, normalize_relpath
 CAPABILITIES: tuple[str, ...] = ("base",)
 _POLL_INTERVAL = 0.02
 _KILL_GRACE_SECONDS = 5.0
+_LONG_WAIT_SECONDS = 30.0
+_HOLD_TEXT = {
+    "memory": "memory (worker_memory)",
+    "not_with": "{step} (not_with)",
+    "canary": "the canary steps",
+    "jobs": "a free job",
+    "yield": "the slots it yielded to another run",
+}
 YIELD_ENV = "SLOTFATHER_YIELD"
 _ADDED_PYTHONPATH_ENV = "_LANEFATHER_ADDED_PYTHONPATH"
 SKIP_REPORT_ARCHIVE_ENV = "_LANEFATHER_SKIP_REPORT_ARCHIVE"
@@ -354,6 +362,50 @@ class _RunningStep:
     report_before: step_reports.FileState | None = None
 
 
+@dataclass(frozen=True)
+class _Hold:
+    """What keeps a step whose `needs` have passed from starting: a key of `_HOLD_TEXT`, and the `not_with` step."""
+    reason: str
+    step: str | None = None
+
+
+class _Waits:
+    """How long each step waited after its `needs` had passed, by what held it (fathers#334)."""
+
+    def __init__(self) -> None:
+        self._seconds: dict[str, dict[_Hold, float]] = {}
+        self._held: Mapping[str, _Hold] = {}
+        self._since = 0.0
+
+    def mark(self, held: Mapping[str, _Hold]) -> None:
+        """Charge the time since the last mark to what held each step then; `held` holds them from now on."""
+        now = time.monotonic()
+        for name, hold in self._held.items():
+            by_hold = self._seconds.setdefault(name, {})
+            by_hold[hold] = by_hold.get(hold, 0.0) + now - self._since
+        self._held, self._since = held, now
+
+    def longest(self) -> dict[str, Any] | None:
+        """The report's `longest_wait`, or None when no step waited."""
+        if not self._seconds:
+            return None
+        name, by_hold = max(self._seconds.items(), key=lambda item: sum(item[1].values()))
+        return {
+            "id": name,
+            "seconds": round(sum(by_hold.values()), 3),
+            "reasons": [
+                {"reason": hold.reason, **({"step": hold.step} if hold.step else {}), "seconds": round(seconds, 3)}
+                for hold, seconds in sorted(by_hold.items(), key=lambda item: -item[1])
+            ],
+        }
+
+
+def _longest_wait_line(wait: Mapping[str, Any]) -> str:
+    parts = [f"{row['seconds']:.0f} s for {_HOLD_TEXT[row['reason']].format(step=row.get('step'))}"
+             for row in wait["reasons"] if row["seconds"] >= 0.5]
+    return f"verify: longest wait: {wait['id']}, {wait['seconds']:.0f} s after its needs passed: {', '.join(parts)}"
+
+
 def _run_prepare(
     root: Path,
     command: tuple[str, ...],
@@ -526,6 +578,32 @@ def run_steps(
         failed_or_blocked: set[str] = set()
         used_log_names: set[str] = set()
         stop_dispatching = False
+        waits = _Waits()
+
+        def ready_steps() -> list[config.VerifyStep]:
+            return [step for step in pending.values() if all(dep in passed for dep in active_needs[step.name])]
+
+        def step_memory(step: config.VerifyStep) -> float:
+            return step.memory if step.memory is not None else default_step_mem
+
+        def held_by(step: config.VerifyStep) -> _Hold | None:
+            """The limit that keeps ready `step` from starting now, one that more jobs would not lift before `jobs`."""
+            if step.name not in canary_set and not canary_set.isdisjoint([*pending, *running]):
+                return _Hold("canary")
+            partner = next((name for name in running if name in excluded[step.name]), None)
+            if partner is not None:
+                return _Hold("not_with", partner)
+            if len(running) >= granted_jobs:
+                return _Hold("jobs")
+            if running and mem_cap is not None:
+                used = sum(active.memory for active in running.values())
+                if used + step_memory(step) > mem_cap + 1e-9:
+                    return _Hold("memory")
+            return None
+
+        def held_steps(*, yielding: bool) -> dict[str, _Hold]:
+            holds = {step.name: held_by(step) or (_Hold("yield") if yielding else None) for step in ready_steps()}
+            return {name: hold for name, hold in holds.items() if hold is not None}
 
         while pending or running:
             # 1. Propagate dependency-blocked steps to a fixed point.
@@ -562,38 +640,25 @@ def run_steps(
             # 3. Answer a yield request once nothing runs; until then it holds the next steps back.
             yield_asked = bool(yield_request) and bool(pending) and os.path.exists(yield_request)
             if yield_asked and not running:
+                waits.mark(held_steps(yielding=True))
                 if not _yield_slots(received_signal):
                     stop_dispatching = True
                     continue
                 yield_asked = False
 
-            # 4. Launch ready steps under canary, cheap, slot, exclusion, and memory gates. A step that one of the last
-            # two holds back is passed over, not waited for, and neither holds a step back while nothing runs.
-            if not stop_dispatching and not yield_asked and pending and len(running) < granted_jobs:
-                canary_active = any(name in canary_set for name in pending) or any(
-                    name in canary_set for name in running
-                )
-                ready = [
-                    step
-                    for step in pending.values()
-                    if all(dep in passed for dep in active_needs[step.name])
-                    and (not canary_active or step.name in canary_set)
-                ]
-                ready.sort(
+            # 4. Launch ready steps, canaries first and then cheap ones. A step that a limit holds back is passed over,
+            # not waited for; `not_with` and memory hold none back while nothing runs.
+            if not stop_dispatching and not yield_asked:
+                ready = sorted(
+                    ready_steps(),
                     key=lambda s: (
                         0 if s.name in canary_set else 1,
                         0 if s.cheap else 1,
                         step_index[s.name],
-                    )
+                    ),
                 )
-                running_mem = sum(r.memory for r in running.values())
                 for step in ready:
-                    if len(running) >= granted_jobs:
-                        break
-                    if not excluded[step.name].isdisjoint(running):
-                        continue
-                    step_mem = step.memory if step.memory is not None else default_step_mem
-                    if running and mem_cap is not None and (running_mem + step_mem > mem_cap + 1e-9):
+                    if held_by(step) is not None:
                         continue
                     log_path = run_dir / _safe_log_name(step.name, used_log_names)
                     handle = open(log_path, "wb")  # noqa: SIM115 - closed when child exits or on error
@@ -627,11 +692,11 @@ def run_steps(
                         handle=handle,
                         log_path=log_path,
                         started=time.monotonic(),
-                        memory=step_mem,
+                        memory=step_memory(step),
                         report_before=before,
                     )
-                    running_mem += step_mem
                     print(f"Running check: {step.name}", flush=True)
+            waits.mark(held_steps(yielding=yield_asked))
 
             if not running:
                 if pending and not stop_dispatching:
@@ -662,7 +727,7 @@ def run_steps(
                         print(f"[FAIL] {name} ({elapsed:.1f}s)", flush=True)
                         if not keep_going:
                             stop_dispatching = True
-                elif active.step.timeout is not None and (now - active.started) >= active.step.timeout:
+                elif now - active.started >= active.step.timeout:
                     elapsed = now - active.started
                     _kill_process_group(active.proc)
                     active.handle.write(f"\nlanefather verify: timed out after {active.step.timeout:g}s\n".encode())
@@ -683,9 +748,13 @@ def run_steps(
 
         ordered_rows = [results[s.name] for s in selected]
         failures.name_failed_tests(ordered_rows, root)
+        longest_wait = waits.longest()
+        if longest_wait is not None and longest_wait["seconds"] >= _LONG_WAIT_SECONDS:
+            print(_longest_wait_line(longest_wait), flush=True)
         report = {
             "v": 1,
             "checks": ordered_rows,
+            "longest_wait": longest_wait,
             "jobs": granted_jobs,
             "lease": lease_id,
             "stopped": {"signal": received_signal[0]} if received_signal else None,

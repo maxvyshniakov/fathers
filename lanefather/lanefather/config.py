@@ -24,6 +24,7 @@ CONFIG_NAME = ".lanefather.toml"
 PRIORITIES = ("interactive", "normal", "batch")
 SLOT_PHASES = ("check", "gate", "perf")
 PRE_PUSH_DEFAULT_SLOTS = 2
+DEFAULT_STEP_TIMEOUT = 900.0
 REPORT_FORMATS = ("junit", "vitest-json")
 TICKET_OUTCOMES = ("off", "warn", "required")
 DEAD_TICKET_KEYS = ("integrated_label", "land_comment", "fixes_trailer", "preview")
@@ -81,7 +82,7 @@ class VerifyStep:
     not_with: tuple[str, ...] = ()
     cheap: bool = False
     memory: float | None = None
-    timeout: float | None = None
+    timeout: float = DEFAULT_STEP_TIMEOUT
     suite: str = ""
     per_push: bool = False
     report: StepReport | None = None
@@ -441,7 +442,7 @@ def _verify_steps(checks: dict[str, Any]) -> tuple[VerifyStep, ...]:
             raise LaneError(f"{CONFIG_NAME}: [[checks.steps]] {raw_name}: a per_push step takes no inputs: it runs on "
                             "every push, since a path changed and changed back is in no diff")
         memory = _positive_float(table, "memory", f"checks.steps:{raw_name}")
-        timeout = _positive_float(table, "timeout", f"checks.steps:{raw_name}")
+        timeout = _positive_float(table, "timeout", f"checks.steps:{raw_name}") or DEFAULT_STEP_TIMEOUT
         if "suite" in table:
             suite = _nonempty(table, "suite", "", f"checks.steps:{raw_name}")
             if not _STEP_NAME_RE.fullmatch(suite):

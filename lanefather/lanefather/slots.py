@@ -198,6 +198,14 @@ def total() -> int:
     return int(found.group(1))
 
 
+def known_total() -> int | None:
+    """The machine's slots, or None when Slotfather is missing, too old to say or has none."""
+    try:
+        return total() or None
+    except Unavailable:
+        return None
+
+
 def capabilities(timeout: float = 2.0) -> dict[str, Any] | None:
     found = command()
     if found is None:
