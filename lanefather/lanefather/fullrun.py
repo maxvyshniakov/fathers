@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any, TypeVar, cast
 
 from . import builtin_verify, config, events, gate, hooks, journal, slots, state, verify
@@ -40,7 +41,10 @@ GREEN, UNSTABLE, RED = "green", "unstable", "red"
 _SHOWN = 50  # commits kept with a red result
 _POLL = 2.0  # seconds between two looks of a waiting promote
 # What ties a process to the session or the lease it was started in, and a detached run has to leave behind.
-_SESSION_ENV = ("SLOTFATHER_LEASE", "SLOTFATHER_SLOTS", "SLOTFATHER_COUNT", builtin_verify.YIELD_ENV, "LANDING_TOKEN",
+_SESSION_ENV = ("SLOTFATHER_LEASE", "SLOTFATHER_SLOTS", "SLOTFATHER_COUNT", "SLOTFATHER_LEASE_CORES",
+                builtin_verify.YIELD_ENV, "LANDING_TOKEN", "LANEFATHER_LANE", "SPAWNFATHER_LANE", "JUNKFATHER_LANE",
+                "SPAWNFATHER_AGENT", "JUNKFATHER_AGENT", "GODFATHER_ACTOR", "CODEX_SESSION_ID", "CLAUDE_PID",
+                "ANTIGRAVITY_AGENT", "ANTIGRAVITY_PID", "T3_ACP_MCP_ENDPOINT", "T3_PID", "T3CODE_PID",
                 *(name for name, _ in events.AGENTS))
 
 
@@ -52,7 +56,7 @@ class Promote:
 
 @dataclass
 class Running:
-    """A run that was started; `failed` and `again` are its first red and what the rerun takes, once that is known."""
+    """A run that was started; `failed`, `log` and `again` are its first red and what the rerun takes, when known."""
     sha: str
     tree: str
     pid: int
@@ -60,6 +64,7 @@ class Running:
     failed: list[str] = field(default_factory=lambda: [])
     again: list[str] = field(default_factory=lambda: [])
     extra_args: list[str] = field(default_factory=lambda: [])
+    log: str | None = None
 
 
 @dataclass
@@ -74,6 +79,10 @@ class Result:
     log: str | None
     taken_by: str | None = None
     taken_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in (GREEN, UNSTABLE, RED):
+            raise ValueError(f"Result.status {self.status!r}")
 
 
 @dataclass
@@ -233,6 +242,14 @@ def start(common: str, remote: str, branch: str, project: config.Config) -> subp
         )
 
 
+def let_go(runner: subprocess.Popen[bytes]) -> int:
+    """Leave a runner to itself, and say its pid. It outlives this process on purpose: `Popen` reports that as a
+    `ResourceWarning`, unless it takes the process for ended."""
+    if runner.returncode is None:
+        runner.returncode = 0
+    return runner.pid
+
+
 def _stop_on_red(book: Book, branch: str, prog: str) -> None:
     found = book.result
     if found is None or found.status != RED or found.taken_by is not None:
@@ -250,25 +267,34 @@ def admit(common: str, remote: str, branch: str, sha: str, *, reserve: bool,
     """Let a promote of `sha` pass: refuse on a red nobody took, and wait while `LIMIT` others have no full result.
     With `reserve` it counts from here on, before its push, so that two promotes cannot both take the last place."""
     runner: subprocess.Popen[bytes] | None = None
-    while True:
-        ended = runner is not None and runner.poll() is not None  # before the book: a runner writes, then ends
-        with change(common) as book:
-            _stop_on_red(book, branch, project.command)
-            if len({one.sha for one in book.promotes} - {sha}) < LIMIT:
-                if reserve:
-                    book.promotes.append(Promote(sha, os.getpid()))
-                return
-            stopped = book.stopped
-        if ended:
-            raise LaneError(f"promote refused: {LIMIT} promotes have no full result, and the full run ended without "
-                            f"one: {stopped or 'it was killed'} (log {Path(common) / 'full-run.log'}). Promote again "
-                            "to start another")
-        if runner is None:
-            print(f"lane: {LIMIT} promotes have no full result yet; waiting for the full run of {branch} "
-                  f"(`{project.command} status`)", flush=True)
-            runner = start(common, remote, branch, project)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            runner.wait(timeout=_POLL)
+    try:
+        while True:
+            ended = runner.poll() if runner else None  # before the book: a runner writes, then ends
+            with change(common) as book:
+                _stop_on_red(book, branch, project.command)
+                if len({one.sha for one in book.promotes} - {sha}) < LIMIT:
+                    if reserve:
+                        book.promotes.append(Promote(sha, os.getpid()))
+                    return
+                stopped = book.stopped
+            if ended:
+                raise LaneError(
+                    f"promote refused: {LIMIT} promotes have no full result, and the full run ended without one: "
+                    f"{stopped or 'it was killed'} (log {Path(common) / 'full-run.log'}). Promote again to start "
+                    "another"
+                )
+            if runner is None:
+                print(f"lane: {LIMIT} promotes have no full result yet; waiting for the full run of {branch} "
+                      f"(`{project.command} status`)", flush=True)
+            elif ended == 0:  # the newest commit has its result: the others are still on their way to the push
+                time.sleep(_POLL)
+            if runner is None or ended == 0:
+                runner = start(common, remote, branch, project)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                runner.wait(timeout=_POLL)
+    finally:
+        if runner:
+            let_go(runner)
 
 
 def withdraw(cwd: str, common: str, remote: str, branch: str, sha: str) -> None:
@@ -348,6 +374,7 @@ def _run_newest(
         git(cwd, "fetch", "--prune", remote)
     except LaneError as error:  # a machine that just woke up has no network; each promote left its push here
         print(f"lane: warning: {error}; going on with {remote}/{branch} as last fetched", file=sys.stderr)
+        gone = []  # nothing tells whether their push arrived
     sha = tracking(cwd, remote, branch)[1]
     if sha is None:
         raise LaneError(f"full run refused: there is no {remote}/{branch}")
@@ -369,18 +396,18 @@ def _run_newest(
         before = book.running
         mine = Running(sha, tree, os.getpid(), journal.now())
         if before and before.tree == tree:
-            mine = dataclasses.replace(mine, failed=before.failed, again=before.again, extra_args=before.extra_args)
+            mine = dataclasses.replace(mine, failed=before.failed, again=before.again, extra_args=before.extra_args,
+                                       log=before.log)
         book.running, book.stopped = mine, None
-    log: str | None = None
     if not mine.failed:
         green, outcome = gate.background_gate(store, cwd, common, sha, pass_fds=locks)
         if green or outcome is None:
             _settle(store, cwd, common, GREEN, sha, tree, [], None)
             return True
         _refuse_cut_short(outcome, sha)
-        log = str(outcome.log)
+        mine.log = str(outcome.log)
         if not outcome.failed_checks or _never_again(outcome, project):
-            _settle(store, cwd, common, RED, sha, tree, outcome.failed_checks, log)
+            _settle(store, cwd, common, RED, sha, tree, outcome.failed_checks, mine.log)
             return True
         advertised = (outcome.report or {}).get("capabilities")
         mine.failed, mine.again = outcome.failed_checks, [*outcome.failed_checks, *outcome.blocked_checks]
@@ -389,7 +416,7 @@ def _run_newest(
             book.running = mine
     green, outcome = gate.background_gate(store, cwd, common, sha, mine.again, mine.extra_args, pass_fds=locks)
     if green or outcome is None:
-        _settle(store, cwd, common, UNSTABLE, sha, tree, mine.failed, log)
+        _settle(store, cwd, common, UNSTABLE, sha, tree, mine.failed, mine.log)
         return True
     _refuse_cut_short(outcome, sha)
     _settle(store, cwd, common, RED, sha, tree, outcome.failed_checks or mine.failed, str(outcome.log))
@@ -416,7 +443,8 @@ def record_green(store: state.Store, cwd: str, common: str, sha: str) -> None:
 
 
 def last_green(cwd: str, common: str, sha: str, project: config.Config) -> str | None:
-    return gate.bisect_list(cwd, common, sha, project=project)[0]
+    known = read(common).last_green
+    return gate.last_full_green(cwd, common, sha, project, known.sha if known else None)
 
 
 def _cover(cwd: str, common: str, sha: str) -> None:
@@ -432,18 +460,22 @@ def _drop_covered(book: Book, cwd: str, sha: str) -> None:
 def _settle(store: state.Store, cwd: str, common: str, status: str, sha: str, tree: str, failed: list[str],
             log: str | None) -> None:
     now = journal.now()
-    found = Result(status, sha, tree, now, failed, None, [], log)
-    if status == RED:
-        found.last_green = last_green(cwd, common, sha, store.project)
-        if found.last_green:
-            found.commits = git(cwd, "log", f"-n{_SHOWN}", "--format=%H", f"{found.last_green}..{sha}").splitlines()
     with change(common) as book:
+        # Under the lock: a ship stamps the tree before it writes its green here, so one of the two sees the other.
+        if status != GREEN and gate.find_stamp(cwd, common, sha, store.project, full=True).verified:
+            status, failed, log = GREEN, [], None  # the same commit was green in a full gate, and that is final
+        found = Result(status, sha, tree, now, failed, None, [], log)
+        if status == RED:
+            found.last_green = last_green(cwd, common, sha, store.project)
+            if found.last_green:
+                since = f"{found.last_green}..{sha}"
+                found.commits = git(cwd, "log", f"-n{_SHOWN}", "--format=%H", since).splitlines()
         before = book.result
         if before and before.sha != sha and git_ok(cwd, "merge-base", "--is-ancestor", sha, before.sha):
             return  # a ship brought a newer commit to `dev` during this run
         if before and before.status == status == GREEN and before.sha == sha:
             found = before  # said already: a runner that came too late adds nothing
-        elif before and before.status == status == RED and set(failed) <= set(before.failed_checks):
+        elif before and before.status == status == RED and failed and set(failed) <= set(before.failed_checks):
             found.taken_by, found.taken_at = before.taken_by, before.taken_at  # the same red, further on
         book.result, book.running, book.stopped = found, None, None
         if status == GREEN and found is not before:

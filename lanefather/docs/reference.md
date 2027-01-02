@@ -450,7 +450,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[[checks.steps]]` `per_push` | `true` runs the step on the commits of each push instead of on a tree ([below](#per-push-steps)) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
 | `[checks]` `fast` | the steps or suites of the short gate, which alone opens the first promoted branch ([below](#short-gate)) |
-| `[checks]` `no_rerun` | steps or suites that [the full run in the background](#the-full-run-in-the-background) never runs again after a failure, such as property tests with random seeds (capability `checks.no-rerun`) |
+| `[checks]` `no_rerun` | steps or suites, or for a `verify` script any check `id` or `suite` of its report (such as `verify:oracle%20tests`), that [the full run in the background](#the-full-run-in-the-background) never runs again after a failure, such as property tests with random seeds (capability `checks.no-rerun`) |
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
 | `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"required"` by default, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`, or `"optional"` to opt out; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
 | `[gate]` `stamp_tool`, `stamp_file`, `md_source`, `pre_push_hook` | the verified-tree stamp of the full gate (`stamp_tool = "builtin"` uses Lanefather's built-in `lanefather stamp`, fathers#48; a script path keeps custom adapter compatibility); `md_source` names Markdown that counts as source in the `.md`-only match (fathers#308, [below](#verified-tree-stamp)) |
@@ -608,12 +608,16 @@ After a push that only the short gate opened, `lanefather promote` starts `lanef
   report names no failed check. The next `lanefather promote` stops and shows the checks and the commits since the last
   full green.
 - `lanefather full take [--by NAME]` claims a red. Promotes then go on, the fix among them. Without `--by` the claim has
-  the agent session's or the user's name. A later red of the same checks keeps the claim; another check needs a new one.
+  the agent session's or the user's name. A later red of the same checks keeps the claim; another check, or a red that
+  names none, needs a new one.
 - At most 5 promotes go without a full result. The next one waits for the running full run, and starts one when none runs.
-- A `--ship` is held by neither: it runs the full gate itself, and its green is the result of the commit it brings to `dev`.
+  It is refused only on a red, or when the run it started fails.
+- A `--ship` is held by neither: it runs the full gate itself, also beside a full run of the same commit. Its green is the
+  result of the commit it brings to `dev`, whatever that other run finds. So is the gate of a commit without `fast`.
 - A run that was stopped or killed leaves no result. The next promote, or `lanefather full run` by hand, starts another; a
   first red that was recorded goes on with its rerun. The verifier a killed run leaves behind keeps the machine's place
-  until it ends.
+  and its worktree until it ends.
+- It reads `.lanefather.toml` of the commit it verifies. What the main checkout holds does not matter to it.
 
 ```toml
 [checks]

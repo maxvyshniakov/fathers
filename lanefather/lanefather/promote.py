@@ -589,8 +589,10 @@ def _publish(run: PromoteRun) -> None:
     """Push, and see to the full run of what was pushed."""
     if not _leaves_full_run(run):
         _publish_refs(run)
-        first = run.store.project.promoted[0]
-        if run.pushed and first in run.branches and _ticket_config(run).check_fast:
+        promoted = run.store.project.promoted
+        # Also without a short gate, when one was there before and left a result.
+        if run.pushed and len(promoted) > 1 and promoted[0] in run.branches and (
+                _ticket_config(run).check_fast or fullrun.book_path(run.common).exists()):
             fullrun.record_green(run.store, run.cwd, run.common, run.sha)
         return
     _admit(run, reserve=True)
@@ -600,7 +602,8 @@ def _publish(run: PromoteRun) -> None:
         if not run.pushed:
             fullrun.withdraw(run.cwd, run.common, run.remote, run.branches[0], run.sha)
     try:
-        run.full_run_pid = fullrun.start(run.common, run.remote, run.branches[0], _ticket_config(run)).pid
+        run.full_run_pid = fullrun.let_go(
+            fullrun.start(run.common, run.remote, run.branches[0], _ticket_config(run)))
     except OSError as error:  # the push is done; the next promote starts the run that this one could not
         print(f"lane: warning: the full run did not start: {error}; start it with "
               f"`{run.store.project.command} full run`", file=sys.stderr)

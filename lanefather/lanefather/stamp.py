@@ -165,7 +165,10 @@ def _validate_token(token: str | None) -> None:
         raise ValueError("invalid verification stamp token")
 
 
-def read_entries(common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE) -> list[Entry]:
+def read_entries(
+    common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE, platform: str | None = None,
+) -> list[Entry]:
+    """The stamps of a ledger, oldest first. With `platform`, only those made on it and those that name none."""
     path = ledger_path(common, stamp_file)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -181,11 +184,13 @@ def read_entries(common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE) ->
         timestamp = fields[2] if len(fields) > 2 else ""
         token, *rest = fields[3:] if TOKEN_RE.fullmatch("".join(fields[3:4])) else (None, *fields[3:])
         entries.append(Entry(tree, commit, timestamp, token, platform=rest[0] if rest else None))
-    return entries
+    return [entry for entry in entries if platform is None or entry.platform in (None, platform)]
 
 
-def stamped_trees(common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE) -> set[str]:
-    return {entry.tree for entry in read_entries(common, stamp_file=stamp_file)}
+def stamped_trees(
+    common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE, platform: str | None = None,
+) -> set[str]:
+    return {entry.tree for entry in read_entries(common, stamp_file=stamp_file, platform=platform)}
 
 
 def mutate(
@@ -348,8 +353,7 @@ def check_tree(
     if not tree:
         raise LaneUsageError(f"stamp: {rev} names no tree here")
     ledger = ledger_path(common, stamp_file)
-    entries = [entry for entry in read_entries(common, stamp_file=stamp_file)
-               if platform is None or entry.platform in (None, platform)]
+    entries = read_entries(common, stamp_file=stamp_file, platform=platform)
     newest_first = list(dict.fromkeys(reversed([entry.tree for entry in entries])))
     if tree in newest_first:
         return CheckResult(verified=True, tree=tree, match="exact", matched_tree=tree, ledger=ledger)

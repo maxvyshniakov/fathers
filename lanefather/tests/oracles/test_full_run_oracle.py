@@ -9,7 +9,9 @@ pushes, and docs/reference.md, "The full run in the background":
   green then is `unstable` and red is `red`, and neither is ever stamped;
 - a first red that was written down is never forgotten: a run killed after it goes on with the rerun;
 - once the runners are done and none was killed, the newest `dev` has a result;
-- `red` stops each promote until somebody takes it; a claim also covers a later red of the same checks;
+- a full stamp is final, whoever made it: a ship of the commit that is run or rerun makes it green for good;
+- `red` stops each promote until somebody takes it; a claim also covers a later red of the same checks, and never one
+  that names no check;
 - a result never gives way to one of an older commit, such as a run that a ship of a newer one has passed;
 - at most 5 promotes are on `dev` or on their way without a result, whoever died in between.
 
@@ -26,7 +28,7 @@ import io
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 import unittest
 from unittest import mock
 
@@ -45,16 +47,15 @@ settings.load_profile("ci")
 
 LIMIT = 5  # the ticket's number, not the module's
 CHECKS = ("lint", "unit")
-LAW = "laws"
+LAW = "verify:oracle%20tests"  # as a `verify` script names it, not as a step may be named
 AFTER = "e2e"  # needs `unit`: blocked while that is red
-PROJECT = config.parse({"checks": {"fast": ["lint"], "no_rerun": [LAW], "steps": [
-    {"name": "lint", "command": ["true"]}, {"name": "unit", "command": ["true"]},
-    {"name": AFTER, "command": ["true"], "needs": ["unit"]}, {"name": LAW, "command": ["true"]}]}})
+UNNAMED = ""  # the run fails, and its report names no check
+PROJECT = config.parse({"checks": {"verify": "verify.sh", "fast": ["lint"], "no_rerun": [LAW]}})
 NO_HEALTH: dict[str, str] = {}
 HEALTH = st.one_of(st.just(NO_HEALTH), st.just(NO_HEALTH), st.dictionaries(st.sampled_from((*CHECKS, LAW)), st.sampled_from(("broken", "flaky")),
-                                                min_size=1, max_size=2))
+                                                min_size=1, max_size=2), st.just({UNNAMED: "broken"}))
 # What happens during the first verification of a runner, the second, and so on.
-DURING = st.lists(st.sampled_from(("quiet", "promote", "promote", "push", "take", "kill", "stopped", "ship",
+DURING = st.lists(st.sampled_from(("quiet", "promote", "promote", "push", "take", "kill", "stopped", "ship", "ship",
                                    "ship a newer one")), max_size=3)
 KILL_AT = st.one_of(st.none(), st.none(), st.tuples(st.integers(1, 4), st.booleans()))
 
@@ -73,6 +74,7 @@ class Commit:
     tree: str
     health: dict[str, str]
     first_red: bool = False  # a full run of it was red, and the runner lived to write it down
+    shipped: bool = False  # the full gate of a ship was green on it
     rerun: bool = False  # its rerun ended, and the runner lived to write that down
 
 
@@ -124,18 +126,20 @@ class Child:
     """The detached runner a waiting promote started. It runs when the promote lets time pass."""
 
     def __init__(self, machine: FullRun) -> None:
-        self.machine, self.code = machine, None
+        self.machine = machine
+        self.pid, self.returncode = 1, cast(int | None, None)
 
     def poll(self) -> int | None:
-        return self.code
+        return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
         del timeout
         if self.machine.verifying:
             raise WouldWait
         self.machine.runners -= 1
-        self.code = self.machine.serve([], None, None)
-        return self.code
+        self.returncode = self.machine.child_code = self.machine.serve(
+            ["kill"] if self.machine.runner_dies else [], None, None)
+        return self.returncode
 
 
 class FullRun(RuleBasedStateMachine):
@@ -159,6 +163,11 @@ class FullRun(RuleBasedStateMachine):
         self.pid = 100
         self.alive: set[int] = set()
         self.claim: str | None = None
+        self.result: Commit | None = None  # the commit whose result counts
+        self.verified: list[str] = []  # by the runner that runs now
+        self.ship_late: Commit | None = None  # to ship between the end of its run and the result of that
+        self.runner_dies = False  # the one the next waiting promote starts
+        self.child_code: int | None = None
         self.unwritten: tuple[Commit, str] | None = None  # what a run found, lost if the process dies now
         self.write = state.atomic_write
         self.patches: list[Any] = [
@@ -170,8 +179,10 @@ class FullRun(RuleBasedStateMachine):
             mock.patch.object(fullrun, "pid_alive", self.alive.__contains__),
             mock.patch.object(fullrun.os, "getpid", lambda: self.pid),
             mock.patch.object(fullrun, "start", self.start),
+            mock.patch.object(fullrun.time, "sleep", self.nobody_moves),
             mock.patch.object(fullrun.gate, "background_gate", self.verifier),
             mock.patch.object(fullrun.journal, "ledger", return_value=None),
+            mock.patch.object(fullrun.journal, "now", self.now),
             mock.patch.object(fullrun.events, "machine_dir", return_value=self.tmp / "machine"),
             mock.patch.object(state, "atomic_write", self.atomic_write),
         ]
@@ -205,9 +216,41 @@ class FullRun(RuleBasedStateMachine):
         settled = self.settled()
         assert settled >= self.newest, "an older result replaced a newer one"
         self.newest = settled
+        self.observe()
         if self.unwritten is not None:
             setattr(*self.unwritten, True)
             self.unwritten = None
+
+    def now(self) -> str:
+        late, self.ship_late = self.ship_late, None
+        if late is not None and not self.dead:
+            self.ship_commit(late)
+            self.reached["a ship between a run and its result"] += 1
+        return "2027-01-02T00:00:00Z"
+
+    def nobody_moves(self, _seconds: float) -> None:
+        """A promote lets time pass: right only while the others are still on their way to dev."""
+        assert self.settled() == self.world.dev, "a promote waits without a runner"
+        self.reached["a promote waits for others to push"] += 1
+        raise WouldWait
+
+    def observe(self) -> None:
+        """Another commit has the result. What that does to the claim follows from the two commits alone."""
+        where = self.settled()
+        if where < 0 or self.world.commits[where] is self.result:
+            return
+        before, self.result = self.result, self.world.commits[where]
+        status, failed = self.expected(self.result)
+        if before is None or self.claim is None:
+            return
+        kept = status == "red" and bool(failed) and failed <= self.expected(before)[1]
+        if status == "red":
+            self.reached[f"a claim {'kept' if kept else 'ended'} at the next red"] += 1
+        if not kept:
+            self.claim = None
+
+    def is_red(self) -> bool:
+        return self.result is not None and self.expected(self.result)[0] == "red"
 
     def start(self, *_args: Any, **_named: Any) -> Child:
         self.runners += 1
@@ -232,12 +275,13 @@ class FullRun(RuleBasedStateMachine):
                 pass
             else:
                 raise AssertionError("a run without the lock of the machine")
+        self.verified.append(sha)
         broken = {name for name, how in commit.health.items() if not again or how == "broken"}
         blocked = {AFTER} if "unit" in broken else set[str]()
         if again:
             first = set(commit.health)
             assert commit.first_red, "a rerun without a red first run"
-            assert LAW not in first and LAW not in again, "a law suite was rerun"
+            assert not {LAW, UNNAMED} & (first | set(again)), "a law suite was rerun"
             assert set(again) == first | ({AFTER} if "unit" in first else set()), f"rerun of {again}"
             assert not commit.rerun, "a second rerun"
         else:
@@ -255,7 +299,7 @@ class FullRun(RuleBasedStateMachine):
                     raise Killed
                 if event == "stopped":
                     self.reached["the verifier was stopped"] += 1
-                    return False, self.outcome(143, set(), set())
+                    return False, self.outcome(143, set(), set(), "stopped")
                 if event == "promote":
                     self.promote_one({}, "a promote during a run")
                 elif event == "push":
@@ -264,8 +308,11 @@ class FullRun(RuleBasedStateMachine):
                     self.take_it("bob")
                 elif event == "ship a newer one":
                     self.ship()
-                elif event == "ship" and not commit.health:
-                    stamp.add(self.tmp, commit.tree, commit.sha)
+                elif event == "ship late":
+                    self.ship_late = commit
+                elif event == "ship":
+                    self.ship_commit(commit)
+                    self.reached["a ship of the commit in its rerun"] += bool(again)
         finally:
             self.verifying = None
         if again:
@@ -274,12 +321,12 @@ class FullRun(RuleBasedStateMachine):
             self.unwritten = (commit, "first_red")
         if not broken and not again and commit.tree not in self.stamped():
             stamp.add(self.tmp, commit.tree, commit.sha)
-        return not broken, self.outcome(1 if broken else 0, broken, blocked)
+        return not broken, self.outcome(1 if broken else 0, broken - {UNNAMED}, blocked, "rerun" if again else "full")
 
-    def outcome(self, code: int, failed: set[str], blocked: set[str]) -> verify.Outcome:
+    def outcome(self, code: int, failed: set[str], blocked: set[str], log: str) -> verify.Outcome:
         rows = [{"id": name, "suite": name, "status": "failed" if name in failed else "blocked" if name in blocked
                  else "passed"} for name in (*CHECKS, AFTER, LAW)]
-        return verify.Outcome(code, 1.0, self.tmp / "log", {"stamped": not code}, {"checks": rows}, sorted(failed),
+        return verify.Outcome(code, 1.0, self.tmp / log, {"stamped": not code}, {"checks": rows}, sorted(failed),
                               sorted(blocked), "")
 
     # ---- the reference ---------------------------------------------------------------------------------------------
@@ -299,8 +346,10 @@ class FullRun(RuleBasedStateMachine):
 
     @staticmethod
     def expected(commit: Commit) -> tuple[str, set[str]]:
-        if not commit.health:
+        if not commit.health or commit.shipped:
             return "green", set()
+        if UNNAMED in commit.health:
+            return "red", set()
         if LAW in commit.health:
             return "red", set(commit.health)
         again = {name for name, how in commit.health.items() if how == "broken"}
@@ -310,16 +359,20 @@ class FullRun(RuleBasedStateMachine):
         """What is shown is what the health of the commit says, and only green is stamped."""
         result = self.shown()["result"]
         for commit in self.world.commits:
-            assert not commit.health or commit.tree not in self.stamped(), "a red or unstable tree is stamped"
+            assert not commit.health or commit.shipped or commit.tree not in self.stamped(), "a red or unstable tree is stamped"
         if result is None:
             return
         commit = self.world.commits[self.world.at(result["sha"])]
         status, failed = self.expected(commit)
         assert (result["status"], set(result["failed_checks"])) == (status, failed)
+        if status == "unstable":
+            assert result["log"] == str(self.tmp / "full"), "the log of what failed is lost"
         if status == "red":
             green = result["last_green"]
             since = self.world.at(green) + 1 if green else None
             assert len(result["commits"]) == (self.world.at(commit.sha) + 1 - since if since is not None else 0)
+            taken = result["taken"]
+            assert (taken["by"] if taken else None) == self.claim, "the claim does not follow the checks"
         elif status == "green":
             assert commit.tree in self.stamped()
             assert self.shown()["last_green"]["sha"] == commit.sha
@@ -331,25 +384,26 @@ class FullRun(RuleBasedStateMachine):
         commit = self.world.add(health)
         self.pid += 1
         mine = self.pid
-        self.end_claim()
-        result = self.shown()["result"]
-        red = result is not None and result["status"] == "red" and self.claim is None
+        red = self.is_red() and self.claim is None
         full = len(self.without_result()) >= LIMIT
         self.alive.add(mine)
+        self.child_code = None
         said = io.StringIO()
         try:
             with contextlib.redirect_stdout(said):
                 fullrun.admit(str(self.tmp), "origin", "dev", commit.sha, reserve=True)
         except WouldWait:
-            assert full and not red, "a promote waited for nothing"
+            assert not (self.is_red() and self.claim is None), "a promote waited beside a red"
+            assert len(self.without_result()) >= LIMIT, "a promote waited for nothing"
             self.reached["a promote waits for the running run"] += 1
         except LaneError as error:
-            result = self.shown()["result"]
-            stopped = bool(result) and result["status"] == "red" and self.claim is None
-            assert stopped or full, f"a promote was refused for nothing: {error}"
-            if stopped:
-                assert all(name in str(error) for name in result["failed_checks"]), error
+            if self.is_red() and self.claim is None:
+                assert self.result and all(name in str(error) for name in self.expected(self.result)[1]), error
                 self.reached["a promote stopped on red"] += 1
+            else:
+                assert self.child_code, f"a promote was refused although its runner did not fail: {error}"
+                assert len(self.without_result()) >= LIMIT, f"a promote was refused for nothing: {error}"
+                self.reached["a promote refused because its runner died"] += 1
         else:
             assert not red, "a promote passed an unclaimed red"
             assert len(self.without_result()) < LIMIT, "a sixth promote without a result"
@@ -415,7 +469,10 @@ class FullRun(RuleBasedStateMachine):
     @rule(which=st.integers(0, 9), pushed=st.booleans())
     def kill_a_promote(self, which: int, pushed: bool) -> None:
         """Killed before its push, or after it and before it started a runner."""
-        flight = self.flights.pop(which % len(self.flights))
+        self.lose(self.flights[which % len(self.flights)], pushed)
+
+    def lose(self, flight: Flight, pushed: bool) -> None:
+        self.flights.remove(flight)
         self.alive.discard(flight.pid)
         if pushed and self.world.at(flight.sha) > self.world.dev:
             self.world.dev = self.world.at(flight.sha)
@@ -426,6 +483,39 @@ class FullRun(RuleBasedStateMachine):
             self.reached["a promote died before its push"] += 1
             # Counted until a runner has looked: the next rule that compares is after one.
             self.sweep()
+
+    @rule()
+    def a_promote_dies_before_its_push(self) -> None:
+        flight = self.reserve({})
+        if flight is not None:
+            self.lose(flight, False)
+            self.serve([], None, False)
+
+    @rule()
+    def a_push_nobody_saw_meets_a_runner_without_a_network(self) -> None:
+        self.promote_one({}, "a promote")
+        flight = self.reserve({})
+        if flight is not None:
+            self.lose(flight, True)
+            self.serve([], None, True)
+            self.reached["a dead promote outlived an offline runner"] += flight.sha in self.without_result()
+
+    @rule()
+    def a_sixth_promote_whose_runner_dies(self) -> None:
+        self.serve([], None, False)
+        for _ in range(LIMIT):
+            self.promote_one({}, "a promote")
+        self.runner_dies = True
+        self.promote_one({}, "a promote")
+        self.runner_dies = False
+
+    @rule()
+    def a_sixth_promote_beside_five_on_their_way(self) -> None:
+        self.serve([], None, False)
+        for _ in range(LIMIT + 1):
+            self.reserve({})
+        for flight in self.flights[:]:
+            self.land(flight)
 
     def sweep(self) -> None:
         self.start()
@@ -443,13 +533,22 @@ class FullRun(RuleBasedStateMachine):
     def ship(self) -> None:
         """The full gate of a ship: its stamp is the result of the commit it brings to dev, at once."""
         commit = self.world.add({})
-        stamp.add(self.tmp, commit.tree, commit.sha)
         self.world.dev = self.world.seen = len(self.world.commits) - 1
-        with contextlib.redirect_stdout(io.StringIO()):
-            fullrun.record_green(state.Store(PROJECT, self.tmp / "state"), str(self.tmp), str(self.tmp), commit.sha)
-        self.claim = None
+        self.ship_commit(commit)
         assert self.shown()["result"]["sha"] == commit.sha
         self.reached["a ship during a run"] += self.verifying is not None
+
+    def ship_commit(self, commit: Commit) -> None:
+        commit.shipped = True
+        stamp.add(self.tmp, commit.tree, commit.sha)
+        with contextlib.redirect_stdout(io.StringIO()):
+            fullrun.record_green(state.Store(PROJECT, self.tmp / "state"), str(self.tmp), str(self.tmp), commit.sha)
+        self.observe()
+
+    @rule(how=st.sampled_from(("broken", "flaky")), when=st.sampled_from(("ship", "ship late")))
+    def a_ship_during_the_rerun(self, how: str, when: str) -> None:
+        self.push_from_elsewhere({"unit": how})
+        self.serve(["quiet", when], None, False)
 
     # ---- runs ------------------------------------------------------------------------------------------------------
 
@@ -457,7 +556,7 @@ class FullRun(RuleBasedStateMachine):
         self.events, self.kill, self.dead = list(events), list(kill) if kill else None, False
         self.world.offline = bool(offline)
         caller, self.pid = self.pid, 99
-        before = self.shown()["result"]
+        self.verified = []
         try:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = fullrun.run(str(self.tmp), str(self.tmp), "origin", "dev", PROJECT)
@@ -470,36 +569,18 @@ class FullRun(RuleBasedStateMachine):
         self.pid = caller
         assert self.shown()["running"] is None, "a run is shown that nothing runs"
         self.check_result()
-        self.claims(before)
         if code == 0:
             result = self.shown()["result"]
             newest = self.world.commits[self.world.seen]
             assert result is not None and result["sha"] == newest.sha, "a runner left the newest dev without a result"
             self.reached[f"{result['status']}"] += 1
-            self.reached["went on with a newer dev"] += bool(events) and before != result
+            self.reached["went on with a newer dev"] += len(set(self.verified)) >= 2
             if not offline:
                 assert self.world.seen == self.world.dev
         else:
             self.crashed = True
         assert self.shown()["promotes"] == len(self.without_result())
         return code
-
-    def end_claim(self) -> None:
-        """Without this the reference would learn of a red inside a runner only when the runner is done."""
-        result = self.shown()["result"]
-        if result is None or result["status"] != "red" or result["taken"] is None:
-            self.claim = None
-
-    def claims(self, before: dict[str, Any] | None) -> None:
-        """A claim ends with its red, except before a red of no other check."""
-        result = self.shown()["result"]
-        self.end_claim()
-        if result is None or result["status"] != "red":
-            return
-        taken = result["taken"]
-        assert taken is None or taken["by"] == self.claim, "a claim nobody made"
-        if before and before["status"] == "red" and before["taken"] and before["sha"] != result["sha"]:
-            self.reached[f"a claim {'kept' if taken else 'ended'} at the next red"] += 1
 
     @precondition(lambda self: self.runners > 0)
     @rule(events=DURING, kill=KILL_AT, offline=st.sampled_from((False, False, True)))
@@ -542,9 +623,7 @@ class FullRun(RuleBasedStateMachine):
     # ---- claims ----------------------------------------------------------------------------------------------------
 
     def take_it(self, who: str) -> None:
-        self.end_claim()
-        result = self.shown()["result"]
-        red = result is not None and result["status"] == "red"
+        red = self.is_red()
         try:
             fullrun.take(str(self.tmp), who)
         except LaneError:
@@ -559,7 +638,7 @@ class FullRun(RuleBasedStateMachine):
     def take(self, who: str) -> None:
         self.take_it(who)
 
-    @rule(first=st.sampled_from(CHECKS), second=st.sampled_from(CHECKS))
+    @rule(first=st.sampled_from(CHECKS), second=st.sampled_from((*CHECKS, UNNAMED)))
     def take_a_red_and_promote_a_fix_that_is_red_too(self, first: str, second: str) -> None:
         self.push_from_elsewhere({first: "broken"})
         self.serve([], None, False)
@@ -581,6 +660,9 @@ class FullRunOracleTests(unittest.TestCase):
                        "a promote died before its push", "a red was taken", "a claim kept at the next red",
                        "a claim ended at the next red", "killed in a full run", "killed in a rerun",
                        "killed at a write", "the verifier was stopped", "went on with a newer dev", "a ship during a run",
+                       "a ship of the commit in its rerun", "a ship between a run and its result",
+                       "a promote waits for others to push",
+                       "a promote refused because its runner died", "a dead promote outlived an offline runner",
                        "every runner finished"):
             self.assertGreater(FullRun.reached[effect], 0, f"no history reached: {effect}; {FullRun.reached}")
 

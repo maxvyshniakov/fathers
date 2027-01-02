@@ -366,9 +366,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         cfg_path = Path(args.config) if args.config else config.find(os.getcwd())
-        project = config.load(cfg_path)
+        readable = True
+        try:
+            project = config.load(cfg_path)
+        except LaneError:
+            # The run in the background verifies a commit by the config in it, whatever the checkout holds by then.
+            if cmd != "full" or args.action != "run" or args.config:
+                raise
+            project, readable = config.DEFAULT, False
         store = state.Store(project)
-        if cmd not in registry.READ_ONLY:
+        if readable and cmd not in registry.READ_ONLY:
             registry.register(project, store)
 
         if cmd == "capabilities":

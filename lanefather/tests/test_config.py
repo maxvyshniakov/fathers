@@ -105,7 +105,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.parse({"checks": {"verify": "v.mjs", "fast": "verify"}}).check_fast, ("verify",))
         self.assertEqual(config.parse({"checks": {"steps": steps}}).check_fast, ())
         self.assertEqual(config.parse({"checks": {"steps": steps, "no_rerun": ["static"]}}).check_no_rerun, ("static",))
+        # A `verify` script reports whatever ids it likes, such as a URI-encoded suite or two words.
+        ids = ("verify:oracle%20tests", "slotfather tests")
+        self.assertEqual(config.parse({"checks": {"verify": "v.mjs", "no_rerun": list(ids)}}).check_no_rerun, ids)
         for checks, gate, why in (
+            ({"verify": "v.mjs", "no_rerun": [" "]}, {}, "no_rerun takes check ids or suites"),
+            ({"steps": steps, "no_rerun": ["verify:oracle%20tests"]}, {}, "no_rerun takes step or suite names"),
             ({"steps": steps, "no_rerun": ["laws"]}, {}, "no_rerun names no step or suite that verifies a tree: 'laws'"),
             ({"steps": steps, "fast": ["lint"]}, {}, "no step or suite that verifies a tree: 'lint'"),
             ({"steps": steps, "fast": ["secrets"]}, {}, "no step or suite that verifies a tree: 'secrets'"),

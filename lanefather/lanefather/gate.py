@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -39,8 +40,33 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def _hold(wt: Path) -> int:
+    """A lock on the folder of a gate worktree, for its verifier to inherit: it outlives a gate that is killed."""
+    held = os.open(wt, os.O_RDONLY)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    return held
+
+
+def _is_left_over(wt: str | Path) -> bool:
+    """Whether nobody uses a gate worktree: its gate is dead, and so is the verifier that gate started."""
+    match = _GATE_WORKTREE_RE.fullmatch(os.path.basename(wt))
+    if match is None or pid_alive(int(match.group(1))):
+        return False
+    try:
+        folder = os.open(wt, os.O_RDONLY)
+    except OSError:
+        return True
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(folder)
+    return True
+
+
 def _sweep_stale_gate_worktrees(store: state.Store, common: str) -> None:
-    """Remove leftover `gate-<sha>-<pid>` worktrees whose owning PID is no longer alive."""
+    """Remove leftover `gate-<sha>-<pid>` worktrees that neither their gate nor its verifier uses any more."""
     root = store.release_worktrees_dir
     if root.is_dir() and not root.is_symlink():
         try:
@@ -48,22 +74,13 @@ def _sweep_stale_gate_worktrees(store: state.Store, common: str) -> None:
         except OSError:
             entries = []
         for entry in entries:
-            if entry.is_symlink():
-                continue
-            match = _GATE_WORKTREE_RE.fullmatch(entry.name)
-            if match is None:
-                continue
-            if not pid_alive(int(match.group(1))):
+            if not entry.is_symlink() and _is_left_over(entry):
                 remove_gate_worktree(common, entry)
 
     root_resolved = os.path.realpath(root)
 
     def _is_dead_gate_admin(_admin_name: str, wt_path: str) -> bool:
-        parent = os.path.dirname(wt_path)
-        if os.path.realpath(parent) != root_resolved:
-            return False
-        match = _GATE_WORKTREE_RE.fullmatch(os.path.basename(wt_path))
-        return match is not None and not pid_alive(int(match.group(1)))
+        return os.path.realpath(os.path.dirname(wt_path)) == root_resolved and _is_left_over(wt_path)
 
     prune_worktree_admin_entries(common, _is_dead_gate_admin)
 
@@ -164,26 +181,26 @@ def remove_gate_worktree(common: str, wt: Path) -> None:
     prune_worktree_admin_for_paths(common, wt)
 
 
-def bisect_list(
-    cwd: str,
-    common: str,
-    sha: str,
-    depth: int = 500,
-    *,
-    project: config.Config = config.DEFAULT,
-) -> tuple[str | None, list[tuple[str, str]], list[tuple[str, str]]]:
-    stamped = stamped_trees(common, project)
-    green: str | None = None
-    merges: list[tuple[str, str]] = []
-    direct: list[tuple[str, str]] = []
-    for row in git(cwd, "log", "--first-parent", f"-n{depth}", "--format=%H %T %P%x1f%s", sha).splitlines():
-        head, _, subject = row.partition("\x1f")
-        commit, tree, *parents = head.split()
-        if tree in stamped:
-            green = commit
-            break
-        (merges if len(parents) > 1 else direct).append((commit, subject))
-    return green, merges[::-1], direct[::-1]
+def last_full_green(
+    cwd: str, common: str, sha: str, project: config.Config, known: str | None = None, *, depth: int = 500,
+) -> str | None:
+    """The newest commit of `sha`'s first-parent line that `find_stamp(full=True)` would take by a stamp on that line,
+    or by `known`, a commit that was green although the ledger may not hold its stamp any more."""
+    stamped = stamp.stamped_trees(common, stamp_file=project.stamp_file, platform=stamp.PLATFORM)
+    newer: list[str] = []
+    for row in git(cwd, "log", "--first-parent", f"-n{depth}", "--format=%H %T", sha).splitlines():
+        commit, tree = row.split()
+        if commit != known and tree not in stamped:
+            newer.append(commit)
+            continue
+        green = commit
+        for later in reversed(newer):
+            paths = git(cwd, "diff-tree", "-r", "--name-only", "-z", commit, later).split("\0")
+            if not all(stamp.is_md_path(path, project.md_source) for path in paths if path):
+                break
+            green = later
+        return green
+    return None
 
 
 def gate_slots(project: config.Config, pinned: int | None, total: int | None) -> tuple[int, int]:
@@ -221,9 +238,11 @@ def run_batch_gate(
     In the `background` it queues behind everything else for the fewest slots and yields them, and returns a red
     outcome too. `again` reruns only those checks, which stamps nothing."""
     short = _short_oid(sha)
-    label = f"promote-{short}"
+    # Each with a log of its own, which is named by the second: a ship and a rerun may start in the same one.
+    label = f"{'full-rerun' if again else 'full-run' if background else 'promote'}-{short}"
     with verify.exit_on_signal():
         wt = gate_worktree(store, common, sha)
+        held = _hold(wt)
         try:
             tree_cfg = verify.checkout_config(wt, store.project)
             if not tree_cfg.uses_builtin_verify and not tree_cfg.verify_explicit and not tree_cfg.check_fast \
@@ -256,12 +275,13 @@ def run_batch_gate(
                 fast=fast,
                 background=background,
                 extra_args=extra_args,
-                pass_fds=pass_fds,
+                pass_fds=(*pass_fds, held),
                 meta={"sha": short},
                 banner=f"lane: {name} on {short} in {wt} with {job_range} jobs (log {{log}})",
             )
         finally:
             remove_gate_worktree(common, wt)
+            os.close(held)
 
     passed = (_passed(outcome, again) if again
               else bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project, full=not fast))
@@ -318,14 +338,13 @@ def background_gate(
     *, pass_fds: Sequence[int] = (),
 ) -> tuple[bool, verify.Outcome | None]:
     """The full run of `sha`, or the rerun of its checks `again`: whether it is green, and the outcome, None when there
-    was nothing to run. One at a time with a promote's gate of the same commit, whose full stamp spares the run.
+    was nothing to run. A promote's full gate of the same commit may go on beside it, as it must not wait for a run that
+    everything else goes before; the stamp it leaves spares this one.
     The verifier keeps the locks `pass_fds` until it ends, also when this process is killed."""
-    short = _short_oid(sha)
-    with store.locked(f"promote-{short}", f"lane: waiting for a promote of {short}"):
-        if not again and verified(cwd, common, sha, store.project):
-            return True, None
-        outcome = run_batch_gate(store, cwd, common, sha, None, background=True, again=again, extra_args=extra_args,
-                                 pass_fds=pass_fds)
+    if verified(cwd, common, sha, store.project):
+        return True, None
+    outcome = run_batch_gate(store, cwd, common, sha, None, background=True, again=again, extra_args=extra_args,
+                             pass_fds=pass_fds)
     if outcome is None:
         return True, None
     green = outcome.exit == 0 and not (outcome.failed_checks or outcome.blocked_checks or outcome.report_errors)

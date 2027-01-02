@@ -512,7 +512,7 @@ def _step_refs(checks: dict[str, Any], key: str, known_names: set[str]) -> tuple
 
 
 def _check_names(checks: dict[str, Any], key: str, steps: Sequence[VerifyStep]) -> tuple[str, ...]:
-    """Steps or suites of `[[checks.steps]]`, or the names a `verify` script gives its own."""
+    """Steps or suites of `[[checks.steps]]`, or the suites a `verify` script takes as `--suites`."""
     names = tuple(dict.fromkeys(_strings(checks, key, ())))
     known = {name for step in steps if not step.per_push for name in (step.name, step.suite)}
     for name in names:
@@ -520,6 +520,16 @@ def _check_names(checks: dict[str, Any], key: str, steps: Sequence[VerifyStep]) 
             raise LaneError(f"{CONFIG_NAME}: [checks] {key} takes step or suite names, not {name!r}")
         if steps and name not in known:
             raise LaneError(f"{CONFIG_NAME}: [checks] {key} names no step or suite that verifies a tree: {name!r}")
+    return names
+
+
+def _no_rerun(checks: dict[str, Any], steps: Sequence[VerifyStep]) -> tuple[str, ...]:
+    """Steps or suites of `[[checks.steps]]`, or the ids and suites that a `verify` script reports, in any form."""
+    if steps:
+        return _check_names(checks, "no_rerun", steps)
+    names = tuple(dict.fromkeys(_strings(checks, "no_rerun", ())))
+    if any(name != name.strip() or not name for name in names):
+        raise LaneError(f"{CONFIG_NAME}: [checks] no_rerun takes check ids or suites, not blanks: {names!r}")
     return names
 
 
@@ -727,7 +737,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
                 f"{floor} ({pattern!r})"
             )
     check_fast = _check_names(checks, "fast", check_steps)
-    check_no_rerun = _check_names(checks, "no_rerun", check_steps)
+    check_no_rerun = _no_rerun(checks, check_steps)
     stamp_tool = _string(gate, "stamp_tool", default.stamp_tool)
     if check_fast and stamp_tool not in ("", default.stamp_tool):
         raise LaneError(f"{CONFIG_NAME}: [checks] fast needs the built-in [gate] stamp_tool, not {stamp_tool!r}")
