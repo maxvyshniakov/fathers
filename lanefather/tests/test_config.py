@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 PACKAGE = Path(__file__).resolve().parent.parent
@@ -93,6 +94,24 @@ class ConfigTests(unittest.TestCase):
             ]}})
         with self.assertRaisesRegex(LaneError, "without per_push"):
             config.parse({"checks": {"steps": [{"name": "scan", "command": ["gitleaks"], "per_push": True}]}})
+
+    def test_fast_names_steps_or_suites_that_verify_a_tree(self) -> None:
+        steps: list[dict[str, Any]] = [
+            {"name": "types", "command": ["true"], "suite": "static"}, {"name": "unit", "command": ["true"]},
+            {"name": "secrets", "command": ["true"], "per_push": True},
+        ]
+        for fast in (["types"], ["static", "unit"]):
+            self.assertEqual(config.parse({"checks": {"steps": steps, "fast": fast}}).check_fast, tuple(fast))
+        self.assertEqual(config.parse({"checks": {"verify": "v.mjs", "fast": "verify"}}).check_fast, ("verify",))
+        self.assertEqual(config.parse({"checks": {"steps": steps}}).check_fast, ())
+        for checks, gate, why in (
+            ({"steps": steps, "fast": ["lint"]}, {}, "no step or suite that verifies a tree: 'lint'"),
+            ({"steps": steps, "fast": ["secrets"]}, {}, "no step or suite that verifies a tree: 'secrets'"),
+            ({"verify": "v.mjs", "fast": ["a,b"]}, {}, "'a,b'"),
+            ({"verify": "v.mjs", "fast": ["verify"]}, {"stamp_tool": "scripts/stamp"}, "stamp_tool"),
+        ):
+            with self.subTest(why=why), self.assertRaisesRegex(LaneError, why):
+                config.parse({"checks": checks, "gate": gate})
 
     def test_not_with_names_other_known_steps_that_no_direct_need_keeps_apart(self) -> None:
         def parse(**extra: Mapping[str, object]) -> config.Config:

@@ -421,7 +421,7 @@ check's base checkout, a review's, the smoke's and the gate's) and the shared ca
   time: a second waits, then finds the lane green and has nothing to recheck.
 
 `promote <sha>` (without `--no-push`) fetches `<remote>` and verifies fast-forward ancestry against each target remote
-branch (`<remote>/dev`, and `<remote>/main` with `--ship`) before running the batch gate, failing fast and naming the
+branch (`<remote>/dev`, and `<remote>/main` with `--ship`; see [short gate](#short-gate) for a commit `dev` has passed) before running the batch gate, failing fast and naming the
 diverged ref(s) if `<sha>` is behind.
 
 `lanefather --help` describes the commands. The [glossary](../GLOSSARY.md) distinguishes lane states, receipts,
@@ -449,6 +449,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[[checks.steps]]` `timeout` | seconds after which the step is stopped with everything it started and is red (`timed_out`); 900 when unset |
 | `[[checks.steps]]` `per_push` | `true` runs the step on the commits of each push instead of on a tree ([below](#per-push-steps)) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
+| `[checks]` `fast` | the steps or suites of the short gate, which alone opens the first promoted branch ([below](#short-gate)) |
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
 | `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"required"` by default, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`, or `"optional"` to opt out; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
 | `[gate]` `stamp_tool`, `stamp_file`, `md_source`, `pre_push_hook` | the verified-tree stamp of the full gate (`stamp_tool = "builtin"` uses Lanefather's built-in `lanefather stamp`, fathers#48; a script path keeps custom adapter compatibility); `md_source` names Markdown that counts as source in the `.md`-only match (fathers#308, [below](#verified-tree-stamp)) |
@@ -511,8 +512,11 @@ commit-message edits, amends, or rebases that leave the tree identical stay veri
 - **Ledger format**: one space-separated row per stamp, retaining the latest 50 rows (oldest evicted first), written
   atomically under an exclusive `flock` on `<stamp_file>.lock`:
   ```text
-  <tree> <commit> <utc-iso8601-timestamp>[ <32-hex-token>]
+  <tree> <commit> <utc-iso8601-timestamp>[ <32-hex-token>] <platform>
   ```
+  The platform is the one the stamp was made on, such as `darwin-arm64` or `linux-x64`; a row without one is from an
+  older version and counts as made here. Only a stamp made here opens a released branch (`[promote] branches` after the
+  first, or the only one): `lanefather promote --ship` and a push of that branch verify the tree again otherwise.
   When a 32-hex transaction token is supplied (`--token`), rows evicted by that write are journaled in
   `<git common dir>/verified-tree-transaction-<token>.json` before publication so `lanefather stamp abort <token>`
   rolls back only that run's stamp and restores evicted rows in order; `lanefather stamp complete <token>` removes
@@ -543,6 +547,9 @@ commit-message edits, amends, or rebases that leave the tree identical stay veri
   - `lanefather stamp check [REV] [--file NAME] [--json]`: exits 0 if `REV` (default `HEAD`) is verified (exact or
     `.md`-only), 1 if not stamped, 2 if `REV` cannot be resolved or arguments are invalid. `--json` prints `{"v": 1,
     "verified", "rev", "tree", "match", "matched_tree", "md_paths", "ledger"}`.
+  - `lanefather stamp check [REV] --kind full [--json]` (capability `verified-tree.full`): the same, but only a stamp
+    made on this platform counts, as for `--ship`. A package script asks it before it publishes. `--json` has
+    `"kind": "full"` and the `"platform"` asked for; a short gate never answers it.
   - `lanefather stamp list [--file NAME] [--json]`: lists stamped rows (`--json` prints `{"v": 1, "ledger",
     "entries"}`).
   - `lanefather stamp start` / `finish STATE [--token HEX32] [--json]`: captures `HEAD`'s tree and clean/dirty state
@@ -557,6 +564,33 @@ commit-message edits, amends, or rebases that leave the tree identical stay veri
   (or `lanefather stamp record`) on green completion, emitting the standard stamp line for `lanefather.verify`. A
   repository's `.githooks/pre-push` hook enforces the rule by running `lanefather stamp check "$local_sha"` for each
   pushed ref. Projects that configure a custom script path in `[gate] stamp_tool` keep full backwards compatibility.
+
+### Short gate
+
+`[checks] fast` (fathers#335, capability `checks.fast`) is a fixed list of steps or suites, never a guess from the
+changed files:
+
+```toml
+[checks]
+fast = ["typecheck", "lint"]   # [[checks.steps]]: names of steps or suites; the steps they need run too
+# fast = ["verify"]            # with a `verify` script: the suites it takes as `--suites`
+```
+
+- `lanefather promote <sha>` runs only that list of the promoted commit and moves the first promoted branch. Reviews,
+  tickets, per-push steps and UI review stamps are asked for as before.
+- A green short gate is recorded in `<git common dir>/fast-verified-trees`, not in the verified-tree ledger. It spares
+  the same tree (or one that differs only in Markdown) a second short gate. `--ship`, `lanefather hooks pre-push` and
+  `stamp check` do not read it.
+- `lanefather promote <sha> --ship` runs the full gate unless the tree has a full stamp made on this platform. When
+  `dev` has already moved past `<sha>`, or does so while the gate runs, it moves the last branch alone, with or without
+  `fast`.
+- Nothing runs the full gate in the background yet: run `lanefather promote <sha> --ship --no-push`, or ship.
+- In a run with `--suites` a `verify` script cannot stamp its repository: `stamp record`, `finish`, `review` and
+  `review-ui` refuse there, and the gate itself stamps a green run.
+- `fast` needs a verifier and the built-in `[gate] stamp_tool`, and does nothing in a repository with one promoted
+  branch. `gate.finished` events say `"gate": "short"` or `"full"`.
+
+Without `fast` in the promoted commit, every gate is a full one and no short stamp counts.
 
 ### UI review stamp
 

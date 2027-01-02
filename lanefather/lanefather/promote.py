@@ -1,12 +1,14 @@
 """Promote and sync.
 
 `promote <sha>` checks that the pushed commits name an outcome for each ticket (`[tickets] outcomes`), runs the
-commit's `per_push` steps on the commits the remote lacks, runs the batch gate (if `<sha>`'s tree is not stamped),
+commit's `per_push` steps on the commits the remote lacks, runs the batch gate (if `<sha>`'s tree is not stamped;
+without `--ship` only the commit's `[checks] fast`, when it has one),
 checks the review stamp when `[review] required = true` and that every recorded review finding has a disposition
 (unless `--skip-review <reason>` is given), and the UI review stamp when the commit changes `[gate] review_ui_paths`
 (unless `--skip-review-ui <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
-promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps.
+promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps. `--ship` of a commit that
+`dev` has passed, before the promote or during its gate, moves `main` alone.
 
 `sync` fetches and fast-forwards local promoted branches to the remote under the landing lock; a branch with commits
 the remote lacks is refused unless `--drop-local` is passed (which saves a `backup/<branch>-<date>[-N]` branch first).
@@ -27,6 +29,8 @@ from . import config, dispositions, github, hooks, journal, slots, stamp, state,
 from .errors import LaneError, LaneUsageError
 from .gate import (
     batch_gate,
+    commit_config,
+    find_stamp,
     main_base,
     perf_suite,
     remove_gate_worktree,
@@ -270,11 +274,30 @@ class PromoteRun:
     rejected_follow_ups: list[dict[str, str]] = field(default_factory=lambda: [])
 
 
+def _target_branches(run: PromoteRun) -> list[str]:
+    """The branches this promote moves. A ship leaves out each one that holds the commit on the remote and has moved
+    past it, there or here; the last branch stays, and never goes back."""
+    cfg = run.store.project
+    if not run.ship:
+        return [cfg.promoted[0]]
+
+    def holds(tip: str | None) -> bool:
+        return tip is not None and git_ok(run.cwd, "merge-base", "--is-ancestor", run.sha, tip)
+
+    def passed(branch: str) -> bool:
+        local, upstream = tracking(run.cwd, run.remote, branch)
+        return holds(upstream) and any(tip != run.sha and holds(tip) for tip in (local, upstream))
+
+    return [branch for branch in cfg.promoted if branch == cfg.promoted[-1] or not passed(branch)]
+
+
+def _needs_full(run: PromoteRun) -> bool:
+    return any(branch in run.store.project.released for branch in run.branches)
+
+
 def _commit_config(run: PromoteRun) -> config.Config:
     """`.lanefather.toml` as `run.sha` commits it, falling back to the checkout's config when absent."""
-    # Git lists a tree from the folder it runs in: read the commit's config from the top.
-    top = git(run.cwd, "rev-parse", "--show-toplevel", check=False) or run.cwd
-    return hooks.commit_config(Path(top), run.sha, run.store.project, os.environ)
+    return commit_config(run.cwd, run.sha, run.store.project)
 
 
 def _check_review_stamp(run: PromoteRun) -> None:
@@ -383,7 +406,7 @@ def _has_report(run: PromoteRun, recorded: list[dispositions.Review], cfg: confi
 def _tree_flakes(run: PromoteRun) -> list[dict[str, Any]]:
     """The flakes recorded for the promoted tree, also by an earlier run whose stamp this promote used."""
     cfg = run.store.project
-    checked = stamp.check_tree(run.cwd, run.common, run.sha, stamp_file=cfg.stamp_file, md_source=cfg.md_source)
+    checked = find_stamp(run.cwd, run.common, run.sha, cfg, full=_needs_full(run))
     return verify.tree_flakes(run.store, {checked.tree, checked.matched_tree or checked.tree})
 
 
@@ -556,8 +579,11 @@ def _publish_refs(run: PromoteRun) -> None:
         print(f"lane: --no-push: {run.sha[:10]} passed checks; nothing pushed")
         return
     cfg = run.store.project
-    refspecs = [f"{run.sha}:refs/heads/{branch}" for branch in run.branches]
     with landing(run.common, f"promote {run.sha[:10]}", run.wait, store=run.store) as env:
+        if run.ship:  # the gate may have taken long, and `dev` moved on
+            fetch(run.cwd, run.remote, "promote")
+            run.branches = _target_branches(run)
+            _check_fast_forward(run)
         for branch in run.branches:
             local, _ = tracking(run.cwd, run.remote, branch)
             if local and local != run.sha and not git_ok(run.cwd, "merge-base", "--is-ancestor", local, run.sha):
@@ -565,6 +591,7 @@ def _publish_refs(run: PromoteRun) -> None:
                     f"promote refused: local {branch} ({local[:10]}) has commits not in {run.sha[:10]}; "
                     f"merge, rebase, or run `{cfg.command} sync --drop-local` before promoting"
                 )
+        refspecs = [f"{run.sha}:refs/heads/{branch}" for branch in run.branches]
         push_argv = ["git", "push", "--atomic", "--no-verify", run.remote, *refspecs]
         pushed = subprocess.run(push_argv, cwd=run.cwd, env=env, capture_output=True, text=True)
         if pushed.returncode != 0:
@@ -600,14 +627,13 @@ def _publish_refs(run: PromoteRun) -> None:
 
 def promote_sha(run: PromoteRun) -> int:
     cfg = run.store.project
-    if not run.branches:
-        run.branches = list(cfg.promoted) if run.ship else [cfg.promoted[0]]
-
     if not run.no_push:
         if not has_remote(run.cwd, run.remote):
             raise LaneError(f"promote refused: remote {run.remote!r} does not exist (pass --no-push to verify only)")
         fetch(run.cwd, run.remote, "promote")
-        _check_fast_forward(run)
+    if not run.branches:
+        run.branches = _target_branches(run)
+    _check_fast_forward(run)
 
     for warning in ahead_lines(run.cwd, run.remote, project=cfg):
         print(f"lane: warning: {warning}", file=sys.stderr)
@@ -620,11 +646,12 @@ def promote_sha(run: PromoteRun) -> int:
     # Per-push steps before the batch gate: a stamp says nothing about them, and they are the cheaper refusal.
     _check_push_steps(run)
 
-    # Batch gate: verify & stamp tree if not already verified.
-    if verified(run.cwd, run.common, run.sha, cfg):
-        print(f"lane: batch gate skipped ({verified_why(run.store, run.cwd, run.sha)})")
+    # Batch gate: verify & stamp tree if not already verified, in full for a released branch.
+    full = _needs_full(run)
+    if verified(run.cwd, run.common, run.sha, cfg, full=full):
+        print(f"lane: batch gate skipped ({verified_why(run.store, run.cwd, run.sha, full=full)})")
     else:
-        batch_gate(run.store, run.cwd, run.common, run.sha, run.jobs)
+        batch_gate(run.store, run.cwd, run.common, run.sha, run.jobs, full=full)
 
     # Review stamp gate when [review] required = true.
     _check_review_stamp(run)

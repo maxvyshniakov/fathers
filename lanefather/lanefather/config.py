@@ -27,6 +27,8 @@ PRE_PUSH_DEFAULT_SLOTS = 2
 DEFAULT_STEP_TIMEOUT = 900.0
 REPORT_FORMATS = ("junit", "vitest-json")
 TICKET_OUTCOMES = ("off", "warn", "required")
+# The ledger of trees only the short gate passed: a name of its own, so that no reader of `stamp_file` finds them.
+FAST_STAMP_FILE = "fast-verified-trees"
 DEAD_TICKET_KEYS = ("integrated_label", "land_comment", "fixes_trailer", "preview")
 
 
@@ -104,6 +106,7 @@ class Config:
     check_runner: tuple[str, ...] = ()
     check_canary: tuple[str, ...] = ()
     check_smoke: tuple[str, ...] = ()
+    check_fast: tuple[str, ...] = ()
     check_slots: int | None = None
     check_worker_memory: float | None = None
     check_prepare: tuple[str, ...] = ()
@@ -171,6 +174,11 @@ class Config:
     def push_steps(self) -> tuple[VerifyStep, ...]:
         """The `per_push` steps: they check the commits of one push, which no tree stamp speaks for."""
         return tuple(step for step in self.check_steps if step.per_push)
+
+    @property
+    def released(self) -> tuple[str, ...]:
+        """The promoted branches that only a full stamp made on this platform opens: all but the first of several."""
+        return self.promoted[1:] or self.promoted
 
     @property
     def min_slots_floor(self) -> int:
@@ -285,7 +293,7 @@ _STEP_KEYS = (
 
 TABLE_KEYS = {
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
-               "slot_env", "gate_only", "min_slots", *DECLARATIVE_CHECK_KEYS),
+               "slot_env", "gate_only", "min_slots", "fast", *DECLARATIVE_CHECK_KEYS),
     "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "review_ui_stamp_file", "review_ui_paths",
              "md_source", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
@@ -502,6 +510,18 @@ def _step_refs(checks: dict[str, Any], key: str, known_names: set[str]) -> tuple
     return tuple(dict.fromkeys(refs))
 
 
+def _fast(checks: dict[str, Any], steps: Sequence[VerifyStep]) -> tuple[str, ...]:
+    """The short gate: steps or suites of `[[checks.steps]]`, or the suites a `verify` script takes as `--suites`."""
+    names = tuple(dict.fromkeys(_strings(checks, "fast", ())))
+    known = {name for step in steps if not step.per_push for name in (step.name, step.suite)}
+    for name in names:
+        if not _STEP_NAME_RE.fullmatch(name):
+            raise LaneError(f"{CONFIG_NAME}: [checks] fast takes step or suite names, not {name!r}")
+        if steps and name not in known:
+            raise LaneError(f"{CONFIG_NAME}: [checks] fast names no step or suite that verifies a tree: {name!r}")
+    return names
+
+
 def _min_slots(checks: dict[str, Any]) -> tuple[tuple[str, int], ...]:
     raw = checks.get("min_slots", {})
     if not isinstance(raw, dict):
@@ -543,7 +563,7 @@ def _folded(name: str) -> str:
 
 
 def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
-    """The ledger file of each stamp kind, all three different files: a stamp of one kind is never another's."""
+    """The ledger file of each stamp kind, all different files: a stamp of one kind is never another's."""
     files = {
         "stamp_file": _stamp_file(gate, "stamp_file", default.stamp_file),
         "review_stamp_file": _stamp_file(gate, "review_stamp_file", default.review_stamp_file),
@@ -552,6 +572,8 @@ def _stamp_files(gate: dict[str, Any], default: Config) -> dict[str, str]:
     seen: dict[str, str] = {}
     for key, value in files.items():
         folded = _folded(value)
+        if folded == _folded(FAST_STAMP_FILE):
+            raise LaneError(f"{CONFIG_NAME}: [gate] {key} ({value!r}) is the ledger of the short gate's stamps")
         if folded in seen:
             other = seen[folded]
             raise LaneError(
@@ -703,6 +725,10 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
                 f"{CONFIG_NAME}: [checks] slots = {check_slots} is below the [checks.min_slots] floor "
                 f"{floor} ({pattern!r})"
             )
+    check_fast = _fast(checks, check_steps)
+    stamp_tool = _string(gate, "stamp_tool", default.stamp_tool)
+    if check_fast and stamp_tool not in ("", default.stamp_tool):
+        raise LaneError(f"{CONFIG_NAME}: [checks] fast needs the built-in [gate] stamp_tool, not {stamp_tool!r}")
     check_worker_memory = _positive_float(checks, "worker_memory", "checks")
     check_prepare = _argv(checks, "prepare", "checks", allow_empty=True) if "prepare" in checks else ()
     stamp_files = _stamp_files(gate, default)
@@ -721,6 +747,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         check_runner=check_runner,
         check_canary=check_canary,
         check_smoke=check_smoke,
+        check_fast=check_fast,
         check_slots=check_slots,
         check_worker_memory=check_worker_memory,
         check_prepare=check_prepare,
@@ -730,7 +757,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         review_dispositions=review_dispositions,
         review_ticket_repos=review_ticket_repos,
         slot_priority=_slot_priority(slot_table),
-        stamp_tool=_string(gate, "stamp_tool", default.stamp_tool),
+        stamp_tool=stamp_tool,
         stamp_file=stamp_files["stamp_file"],
         review_stamp_file=stamp_files["review_stamp_file"],
         review_ui_stamp_file=stamp_files["review_ui_stamp_file"],

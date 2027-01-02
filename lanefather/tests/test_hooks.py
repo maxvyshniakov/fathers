@@ -480,6 +480,34 @@ class PerPushStepTests(HooksTestCase):
         self.assertEqual(leases, [(4, {"phase": "pre-push", "min_slots": 3}), (1, {"phase": "pre-push"})])
 
 
+class StampKindPrePushTests(HooksTestCase):
+    def test_short_stamp_passes_no_push_and_a_foreign_full_one_none_to_main(self) -> None:
+        sha = self.write_files({".lanefather.toml": """\
+            [checks]
+            fast = ["ok"]
+            [[checks.steps]]
+            name = "ok"
+            command = ["python3", "-c", "pass"]
+            """}, "base")
+        common = Path(_git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        row = f"{_git(self.repo, self.env, 'rev-parse', f'{sha}^{{tree}}')} {sha} 2027-01-02T00:00:00Z"
+        for ledger, platform, branch, gated in (
+            (config.FAST_STAMP_FILE, "", "dev", True), (config.FAST_STAMP_FILE, "", "main", True),
+            ("verified-trees", " plan9-mips", "dev", False), ("verified-trees", " plan9-mips", "main", True),
+            ("verified-trees", f" {stamp.PLATFORM}", "main", False), ("verified-trees", "", "main", False),
+        ):
+            with (self.subTest(ledger=ledger, platform=platform, branch=branch),
+                  mock.patch.object(slots, "command", return_value=None), contextlib.redirect_stdout(io.StringIO()),
+                  mock.patch.object(hooks, "_verify_sha_in_worktree", return_value=0) as gate):
+                (common / ledger).write_text(f"{row}{platform}\n", encoding="utf-8")
+                ref = f"refs/heads/{branch}"
+                self.assertEqual(hooks.run_pre_push(f"{ref} {sha} {ref} {ZERO}\n", ["origin", "url"],
+                                                    config.load(self.repo / ".lanefather.toml"), cwd=self.repo,
+                                                    env=self.env), 0)
+                self.assertEqual(gate.called, gated)
+                (common / ledger).unlink()
+
+
 class ReviewUiPrePushTests(HooksTestCase):
     """`[gate] review_ui_paths`: a push that changes a UI path needs a `review-ui` stamp for the pushed tree."""
 

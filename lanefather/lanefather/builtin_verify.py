@@ -208,6 +208,13 @@ def smoke_step_names(project: config.Config) -> list[str]:
     return [step.name for step in project.check_steps if step.name in closure]
 
 
+def fast_step_names(project: config.Config) -> list[str]:
+    """The steps of the short gate: those `[checks] fast` names by step or suite, and what they need."""
+    steps = project.tree_steps
+    closure = _needs_closure(steps, [s.name for s in steps if {s.name, s.suite} & set(project.check_fast)])
+    return [step.name for step in steps if step.name in closure]
+
+
 def runner_globs(project: config.Config) -> tuple[str, ...]:
     """Globs whose modification triggers a full verification run."""
     patterns: list[str] = [config.CONFIG_NAME]

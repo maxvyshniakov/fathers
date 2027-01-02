@@ -9,8 +9,14 @@ One ledger per stamp kind (`KINDS`), so a stamp of one kind never stands in for 
   `[gate] review_ui_paths` a stamp covers every tree that differs from the stamped one in none of those paths, and
   the `.md`-only rule is not used
 
+A full verification writes `verify`. The short gate of `[checks] fast` writes `<git common dir>/fast-verified-trees`,
+which only `lanefather promote` reads, and only for the first promoted branch. `stamp check --kind full` asks what the
+others need: a `verify` stamp made on this platform.
+
 Row format (at most 50 entries retained, oldest evicted first):
-  <tree> <commit> <timestamp>[ <token>]
+  <tree> <commit> <timestamp>[ <token>] <platform>
+
+Rows from before stamps named their platform have none and count as made here.
 
 When a 32-hex transaction token is supplied, evictions are journaled in
 `<git common dir>/verified-tree-transaction-<token>.json` before publication so `abort` can roll back only that
@@ -25,9 +31,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import platform as host
 import re
 import shlex
 import subprocess
+import sys
 from typing import Any
 
 from fathers_common.atomic import atomic_write
@@ -46,9 +54,16 @@ KIND_VERIFY = "verify"
 KIND_REVIEW = "review"
 KIND_REVIEW_UI = "review-ui"
 KINDS = (KIND_VERIFY, KIND_REVIEW, KIND_REVIEW_UI)
+KIND_FULL = "full"  # what `stamp check` alone asks of the `verify` ledger
 _STAMPED_LABEL = {KIND_VERIFY: "Verified", KIND_REVIEW: "Reviewed", KIND_REVIEW_UI: "UI-reviewed"}
 _NOT_STAMPED = {KIND_VERIFY: "stamped", KIND_REVIEW: "reviewed", KIND_REVIEW_UI: "UI-reviewed"}
 MAX_ENTRIES = 50
+_ARCHITECTURES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}
+_MACHINE = host.machine().lower()
+PLATFORM = f"{sys.platform}-{_ARCHITECTURES.get(_MACHINE, _MACHINE)}"  # such as darwin-arm64 or linux-x64
+# Set for a verifier that runs only some suites, to the Git common directory it checks: nothing in it stamps there. A
+# suite that tests stamping in repositories of its own is left alone.
+PARTIAL_RUN_ENV = "_LANEFATHER_PARTIAL_RUN"
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TREE_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
@@ -65,17 +80,22 @@ class Entry:
     commit: str = "-"
     timestamp: str = ""
     token: str | None = None
+    platform: str | None = None
 
     def format_row(self) -> str:
         parts = [self.tree, self.commit, self.timestamp]
         if self.token is not None:
             parts.append(self.token)
+        if self.platform is not None:
+            parts.append(self.platform)
         return " ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"tree": self.tree, "commit": self.commit, "timestamp": self.timestamp}
         if self.token is not None:
             data["token"] = self.token
+        if self.platform is not None:
+            data["platform"] = self.platform
         return data
 
 
@@ -137,7 +157,7 @@ def journal_path(common: Path | str, token: str) -> Path:
 
 def _owned(row: str, token: str) -> bool:
     fields = row.split()
-    return len(fields) == 4 and fields[3] == token
+    return len(fields) > 3 and fields[3] == token
 
 
 def _validate_token(token: str | None) -> None:
@@ -159,8 +179,8 @@ def read_entries(common: Path | str, *, stamp_file: str = DEFAULT_STAMP_FILE) ->
         tree = fields[0]
         commit = fields[1] if len(fields) > 1 else "-"
         timestamp = fields[2] if len(fields) > 2 else ""
-        token = fields[3] if len(fields) > 3 else None
-        entries.append(Entry(tree=tree, commit=commit, timestamp=timestamp, token=token))
+        token, *rest = fields[3:] if TOKEN_RE.fullmatch("".join(fields[3:4])) else (None, *fields[3:])
+        entries.append(Entry(tree, commit, timestamp, token, platform=rest[0] if rest else None))
     return entries
 
 
@@ -174,6 +194,7 @@ def mutate(
     arguments: Sequence[str],
     *,
     stamp_file: str = DEFAULT_STAMP_FILE,
+    platform: str | None = None,
 ) -> None:
     ledger = ledger_path(directory, stamp_file)
     token: str | None = (
@@ -192,7 +213,7 @@ def mutate(
         if operation == "add":
             if len(arguments) not in (3, 4):
                 raise ValueError("add requires tree, commit, timestamp and optional token")
-            record = " ".join(arguments)
+            record = " ".join([*arguments, *([platform] if platform else [])])
             keep = MAX_ENTRIES - 1
             if journal and token is not None:
                 if journal.exists() or any(_owned(row, token) for row in rows):
@@ -234,8 +255,8 @@ def add(
 ) -> Entry:
     ts = timestamp if timestamp is not None else utc_now()
     args = [tree, commit, ts] if token is None else [tree, commit, ts, token]
-    mutate(Path(directory), "add", args, stamp_file=stamp_file)
-    return Entry(tree=tree, commit=commit, timestamp=ts, token=token)
+    mutate(Path(directory), "add", args, stamp_file=stamp_file, platform=PLATFORM)
+    return Entry(tree=tree, commit=commit, timestamp=ts, token=token, platform=PLATFORM)
 
 
 def abort(directory: Path | str, token: str, *, stamp_file: str = DEFAULT_STAMP_FILE) -> None:
@@ -312,12 +333,14 @@ def check_tree(
     stamp_file: str = DEFAULT_STAMP_FILE,
     md_source: Sequence[str] = (),
     ui_paths: Sequence[str] = (),
+    platform: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> CheckResult:
     """Whether `rev`'s tree is in the ledger, or equivalent to a tree that is.
 
     Equivalent is `.md`-only: every differing path is Markdown that `md_source` does not name. With `ui_paths` (the
     UI review ledger) it is `ui-unchanged` instead: no differing path is one `ui_paths` names, Markdown included.
+    With `platform`, only stamps made on it count, and those that name none.
     `env` is the environment of the Git calls: a hook passes one without Git's own `GIT_DIR` and the like, which
     would point them at another repository or index than `cwd`'s.
     """
@@ -325,7 +348,8 @@ def check_tree(
     if not tree:
         raise LaneUsageError(f"stamp: {rev} names no tree here")
     ledger = ledger_path(common, stamp_file)
-    entries = read_entries(common, stamp_file=stamp_file)
+    entries = [entry for entry in read_entries(common, stamp_file=stamp_file)
+               if platform is None or entry.platform in (None, platform)]
     newest_first = list(dict.fromkeys(reversed([entry.tree for entry in entries])))
     if tree in newest_first:
         return CheckResult(verified=True, tree=tree, match="exact", matched_tree=tree, ledger=ledger)
@@ -424,6 +448,11 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
     as_json: bool = bool(args.json)
     review_flag: bool = bool(getattr(args, "review", False))
     flag_kind: str | None = getattr(args, "kind", None)
+    if flag_kind == KIND_FULL and (action != "check" or review_flag or args.file is not None):
+        raise LaneUsageError("--kind full goes with 'stamp check', without --review or --file")
+    platform = PLATFORM if flag_kind == KIND_FULL else None
+    if platform:
+        flag_kind = KIND_VERIFY
     action_kind = action if action in (KIND_REVIEW, KIND_REVIEW_UI) else None
     if action_kind and flag_kind not in (None, action_kind):
         raise LaneUsageError(f"--kind {flag_kind} does not go with {action}")
@@ -469,6 +498,8 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         return 0
 
     common = _require_common_dir(cwd)
+    if action in ("record", "finish", KIND_REVIEW, KIND_REVIEW_UI) and os.environ.get(PARTIAL_RUN_ENV) == str(common):
+        raise LaneError(f"stamp {action} refused: this verification runs only some suites, which stamps nothing")
 
     if action in ("record", KIND_REVIEW, KIND_REVIEW_UI):
         rev = target or "HEAD"
@@ -542,7 +573,7 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
         rev = target or "HEAD"
         result = check_tree(
             cwd, common, rev, stamp_file=stamp_file, md_source=project.md_source,
-            ui_paths=project.review_ui_paths if kind == KIND_REVIEW_UI else (),
+            ui_paths=project.review_ui_paths if kind == KIND_REVIEW_UI else (), platform=platform,
         )
         label = _STAMPED_LABEL[kind]
         if as_json:
@@ -550,7 +581,8 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
                 "v": VERSION,
                 "verified": result.verified,
                 "reviewed": result.verified if kind != KIND_VERIFY else None,
-                "kind": kind,
+                "kind": KIND_FULL if platform else kind,
+                **({"platform": platform} if platform else {}),
                 "rev": rev,
                 "tree": result.tree,
                 "match": result.match,
@@ -566,6 +598,8 @@ def command(args: Any, project: config.Config = config.DEFAULT) -> int:
                 print(f"{label} tree {result.tree} matches stamped tree {result.matched_tree} (no UI path differs).")
             else:
                 print(f"{label} tree {result.tree} is stamped.")
+        elif platform:
+            print(f"Tree {result.tree} has no full stamp made on {platform}.")
         else:
             print(f"Tree {result.tree} is not {_NOT_STAMPED[kind]}.")
         return 0 if result.verified else 1
