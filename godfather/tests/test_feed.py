@@ -237,6 +237,13 @@ class FormatterTests(unittest.TestCase):
                   ("+1 · 1 overlap", "warn")),
                  ("lane.done", {"freed_bytes": 3 * 2**30}, "done", ("freed 3.0 GB", "dim")),
                  ("review.finished", {"status": "failed", "seconds": 61}, "reviewed", ("failed · 1m", "warn")),
+                 ("full.finished", {"status": "red", "failed_checks": ["e2e", "unit"], "last_green": "4fd799c0",
+                                    "commits": 3, "log": "/x.log"}, "full run", ("red · 2 failed checks", "bad")),
+                 ("full.finished", {"status": "unstable", "failed_checks": ["e2e"]}, "full run",
+                  ("unstable · 1 failed check", "warn")),
+                 ("full.finished", {"status": "green"}, "full run", ("green", "dim")),
+                 ("full.taken", {"by": "ann", "failed_checks": ["e2e"]}, "full taken",
+                  ("by ann · 1 failed check", "dim")),
                  ("promote.step", {"step": "install", "exit": 2}, "promote", ("install · exit 2", "bad")),
                  ("sync.finished", {"moved": ["dev"], "failed": []}, "synced", ("1 moved", "dim")),
                  ("load.waited", {"seconds": 300, "gave_up": True}, "load wait", ("5m · gave up", "warn"))]

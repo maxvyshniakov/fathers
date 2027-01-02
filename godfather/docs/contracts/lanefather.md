@@ -37,11 +37,14 @@ v            1
 host         str
 time         RFC 3339 UTC
 projects     [project]
-project      {project, state_dir, config, repository, checkout, cap, cap_source, active, planned, gate, lanes, damaged}
+project      {project, state_dir, config, repository, checkout, cap, cap_source, active, planned, gate, full_run,
+              lanes, damaged}
              | {project, state_dir, error}        a project that cannot be read; the rest of the page works
   checkout   str | null                           the main checkout's real path, the project a Spawnfather lane
                                                   owner names (fathers#171); null from an older Lanefather
   gate       {sha, status, at} | null             the newest batch gate; status "red" puts 🔥 in the summary
+  full_run   {result: {status, sha, at} | null} | null
+                                                  the full run in the background; status green, unstable or red
   lanes      [lane]                               the lanes not done
 lane         id            str                    unique within its project only
              status        str                    planned, active, landed, …
@@ -65,7 +68,8 @@ row left out. That, another `v`, or no `projects` list leaves the last good snap
 ### What Godfather computes from it
 
 - The lanes summary: `active` and `planned` summed over readable projects; reviews: lanes whose review status is
-  `running` or that have `open` findings; `🔥 gate red` when any project's `gate.status` is `red`.
+  `running` or that have `open` findings; red when any project's `gate.status` or
+  `full_run.result.status` is `red`, also after `lanefather full take`; unstable when any `full_run.result.status` is.
 - request ↔ lane: the request's `meta.lane` in the project whose `state_dir` equals its `meta.lanefather.state`; with
   only `meta.lane`, the lane of that id whose `worktree` holds the request's working directory (else its holder's
   directory). Otherwise none.

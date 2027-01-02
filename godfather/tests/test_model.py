@@ -142,5 +142,37 @@ class OtherToolTests(unittest.TestCase):
         self.assertEqual(("j1", "running", []), (entry["id"], entry["state"], entry["argv"]))
 
 
+def lane_project(gate: str | None = None, full_run: dict[str, Any] | None = None, **extra: Any) -> dict[str, Any]:
+    return {"project": "demo", "state_dir": "/state/demo", "lanes": [], "gate": {"status": gate} if gate else None,
+            "full_run": full_run, **extra}
+
+
+def full_result(status: str, **extra: Any) -> dict[str, Any]:
+    return {"last_green": None, "running": None, "promotes": 1, "limit": 5, "stopped": None,
+            "result": {"status": status, "sha": "77e0", "at": "2027-01-02T08:40:00Z", "failed_checks": ["e2e"],
+                       "taken": None, **extra}}
+
+
+class LanefatherSummaryTests(unittest.TestCase):
+    def test_red_and_unstable_come_from_the_gate_and_the_full_run_of_any_project(self) -> None:
+        cases: list[tuple[str, list[dict[str, Any]], tuple[bool, bool]]] = [
+            ("an older Lanefather has no full_run", [{"project": "old", "state_dir": "/state/old"}], (False, False)),
+            ("never ran", [lane_project()], (False, False)),
+            ("no result yet", [lane_project(full_run={**full_result("red"), "result": None})], (False, False)),
+            ("green", [lane_project(full_run=full_result("green"))], (False, False)),
+            ("red full run", [lane_project(), lane_project(full_run=full_result("red"))], (True, False)),
+            ("taken, not fixed", [lane_project(full_run=full_result("red", taken={"by": "ann"}))], (True, False)),
+            ("unstable", [lane_project(full_run=full_result("unstable"))], (False, True)),
+            ("one of each", [lane_project(full_run=full_result(name)) for name in ("unstable", "red")], (True, True)),
+            ("red gate", [lane_project("red", full_result("green"))], (True, False)),
+            ("unreadable state", [lane_project(full_run={"error": "broken"})], (False, False)),
+            ("unreadable project", [lane_project(full_run=full_result("red"), error="gone")], (False, False)),
+        ]
+        for name, projects, expected in cases:
+            with self.subTest(case=name):
+                found = lanefather.summary(lanefather.decode({"v": 1, "projects": projects}))
+                self.assertEqual(expected, (found["red"], found["unstable"]))
+
+
 if __name__ == "__main__":
     unittest.main()

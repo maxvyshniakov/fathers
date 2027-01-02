@@ -571,6 +571,12 @@ def lanefather_shown(kind: str, details: dict[str, Any]) -> Shown | None:
         return Shown("marked", ((f"{details.get('fixed', 0)} fixed · {details.get('rejected', 0)} rejected", "dim"),))
     if kind in ("gate.finished", "perf.finished"):
         return Shown(kind.split(".", 1)[0], ((_words(status, _minutes(details.get("seconds"))), judged),))
+    if kind == "full.finished":
+        return Shown("full run", ((_words(status, counted("failed_checks", "failed check")),
+                                   "warn" if status == "unstable" else judged),))
+    if kind == "full.taken":
+        return Shown("full taken", ((_words(f"by {details.get('by') or '?'}", counted("failed_checks", "failed check")),
+                                     "dim"),))
     if kind == "promote.step":
         code = details.get("exit")
         return Shown("promote", ((_words(details.get("step"), f"exit {code}" if code else ""),

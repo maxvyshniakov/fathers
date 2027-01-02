@@ -438,8 +438,8 @@ First kinds per tool (each tool documents and owns its list):
   `order.changed`.
 - Lanefather: `lane.started`, `lane.adopted`, `claims.added`, `lane.checked`, `lane.landed`, `lane.conflict`,
   `lane.post_merge`, `lane.done`, `lane.parked`, `review.started`, `review.finished`, `review.marked`,
-  `gate.finished`, `promote.step`, `sync.finished`, `perf.finished`, `load.waited`, `landing.lock_taken`,
-  `override` (every `--force-reason`, level warn).
+  `gate.finished`, `full.finished`, `full.taken`, `promote.step`, `sync.finished`, `perf.finished`, `load.waited`,
+  `landing.lock_taken`, `override` (every `--force-reason`, level warn).
 - Spawnfather: `entry.owned`, `entry.adopted`, `entry.exited`, `entry.extended`, `entry.handed`, `entry.reaped`,
   `sweep.finished`, `unowned.reported`, `hook.failed`.
 - Tokenfather: `usage.collected`, `usage.daily`.

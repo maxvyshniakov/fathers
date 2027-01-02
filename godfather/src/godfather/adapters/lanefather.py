@@ -19,7 +19,7 @@ from typing import Any, cast
 
 from .. import sources as _sources
 from ..events import dashboard_block
-from ..model import Gate, Lane, LaneRow, Lanes, LaneTableRow, Project, ProjectRow
+from ..model import FullRun, Gate, Lane, LaneRow, Lanes, LaneTableRow, Project, ProjectRow
 from . import decoding as _decoding
 
 TAG = "lane"
@@ -127,8 +127,13 @@ def decode(snapshot: Any) -> Lanes:
         found_gate: Gate | None = {"status": _decoding.text(gate.get("status")),
                                       "sha": _decoding.text(gate.get("sha")),
                                       "at": parse_time(gate.get("at"))} if gate else None
+        result = _decoding.as_object(_decoding.as_object(item.get("full_run")).get("result"))
+        full_run: FullRun | None = {"status": _decoding.text(result.get("status")),
+                                    "sha": _decoding.text(result.get("sha")),
+                                    "at": parse_time(result.get("at"))} if result else None
         project.update(cap=cap if isinstance(cap, int) else None, active=_decoding.whole(item.get("active")),
-                       planned=_decoding.whole(item.get("planned")), gate=found_gate)
+                       planned=_decoding.whole(item.get("planned")), gate=found_gate,
+                       full_run=full_run)
         lanes: list[Lane] = []
         for value in _decoding.as_list(item.get("lanes")):
             lane = _decoding.as_object(value)
@@ -160,14 +165,17 @@ def reviewing(lane: Lane) -> bool:
 
 
 def summary(decoded: Decoded) -> dict[str, Any]:
-    """The lanes summary in SLOTS' bottom border: lanes active and planned, reviews, and whether any project's newest
-    batch gate is red."""
+    """The lanes summary in SLOTS' bottom border: lanes active and planned, reviews, whether any project's newest
+    batch gate or full run is red (also once somebody took it), and whether any full run is unstable."""
     readable = [project for project in projects(decoded) if "error" not in project]
     found = lanes(decoded)
+    gates = [(project.get("gate") or {}).get("status") for project in readable]
+    full_runs = [(project.get("full_run") or {}).get("status") for project in readable]
     return {"active": sum(project.get("active", 0) for project in readable),
             "planned": sum(project.get("planned", 0) for project in readable),
             "reviews": sum(1 for lane in found if reviewing(lane)),
-            "red": any((project.get("gate") or {}).get("status") == "red" for project in readable)}
+            "red": "red" in gates or "red" in full_runs,
+            "unstable": "unstable" in full_runs}
 
 
 # The joins (SPEC 19): never by a lane id alone across projects

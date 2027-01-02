@@ -181,6 +181,13 @@ class Gate(TypedDict):
     at: Moment
 
 
+class FullRun(TypedDict):
+    """The newest result of the full run in the background: green, unstable or red."""
+    status: str | None
+    sha: str | None
+    at: Moment
+
+
 class _Project(TypedDict):
     project: str
     state_dir: str
@@ -196,6 +203,7 @@ class Project(_Project, total=False):
     active: int
     planned: int
     gate: Gate | None
+    full_run: FullRun | None  # None without a result, and from an older Lanefather
 
 
 class Lanes(TypedDict):

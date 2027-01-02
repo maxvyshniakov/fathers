@@ -12,6 +12,10 @@ Versions and release rules: [README.md](README.md#versions).
 
 ### Added
 
+- EVENTS formats Lanefather's `full.finished` (`full run`, with its status and how many checks failed: red, yellow for
+  unstable) and `full.taken` (`full taken`, with who took it), and the lanes summary counts a red full run as red and
+  tells an unstable one (fathers#340).
+
 - MACHINE shows a read-only macOS WindowServer Mach port gauge (`ws`, against XNU's `305,834` / `0x4aaaa`
   `OS_REASON_PORT_SPACE` limit), sampled asynchronously on its own background thread every 180 s via `pgrep` and `top`
   (10 s timeout, keeping the last good reading across up to 3 consecutive misses): normal below `100k`, warning in
