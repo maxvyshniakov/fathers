@@ -512,11 +512,14 @@ def exit_on_signal() -> Generator[None]:
             signal.signal(signum, handler)
 
 
-def _run_captured(argv: Sequence[str], root: Path, env: dict[str, str]) -> tuple[int, str, str]:
+def _run_captured(
+    argv: Sequence[str], root: Path, env: dict[str, str], pass_fds: Sequence[int] = (),
+) -> tuple[int, str, str]:
     """Run `argv` in a process group of its own: its exit code, stdout and stderr. An interrupted run stops the group,
     and lets `slotfather run` pass the signal on and wait for the verifier, which has a session of its own."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(argv, cwd=root, env=env, stdout=out, stderr=err, start_new_session=True)
+        proc = subprocess.Popen(argv, cwd=root, env=env, stdout=out, stderr=err, start_new_session=True,
+                                pass_fds=pass_fds)
         try:
             proc.wait()
         except BaseException:
@@ -538,12 +541,20 @@ def run_verify(
     jobs: int | None = None,
     min_jobs: int | None = None,
     suites: Sequence[str] = (),
+    checks: Sequence[str] = (),
     fast: bool = False,
+    background: bool = False,
+    extra_args: Sequence[str] = (),
+    pass_fds: Sequence[int] = (),
     meta: dict[str, Any] | None = None,
     banner: str | None = None,
 ) -> Outcome:
     """Run verification (built-in or configured script) in `cwd`, capturing logs, stamping clean full runs, and
     recording verify-history.
+
+    `checks` runs only those check ids, which stamps nothing. `background` queues at batch priority and may yield its
+    slots, whatever priority the phase has. `extra_args` go to the verifier as they are, and
+    it keeps the locks `pass_fds` until it ends, also when this process is killed.
 
     `fast` runs only the `[checks] fast` of the checkout, which must have one, and stamps the ledger of short gates.
 
@@ -556,10 +567,11 @@ def run_verify(
     if banner:
         print(banner.format(log=log_path), flush=True)
 
-    priority, source = slots.phase_priority(phase, project=project)
+    priority, source = (("batch", "the full run in the background") if background
+                        else slots.phase_priority(phase, project=project))
     slot_meta: dict[str, Any] = {**slots.priority_meta(priority, source), "phase": phase, **(meta or {})}
     env = gitops.normalize_tmpdir(dict(os.environ))
-    env.update(slots.queue_environment(label, priority=priority, project=project, **slot_meta))
+    env.update(slots.queue_environment(label, priority=priority, yieldable=background, project=project, **slot_meta))
 
     if project.uses_builtin_verify:
         argv: list[str] = [sys.executable, "-P", "-m", "lanefather"]
@@ -579,16 +591,18 @@ def run_verify(
 
     if fast and project.uses_builtin_verify:
         argv.extend(["--checks", ",".join(builtin_verify.fast_step_names(project))])
+    elif checks:
+        argv.extend(["--checks", ",".join(checks)])
     elif fast or suites:
         argv.extend(["--suites", ",".join(project.check_fast if fast else suites)])
     env.pop(stamp.PARTIAL_RUN_ENV, None)
-    if fast or suites:
+    if fast or suites or checks:
         env[stamp.PARTIAL_RUN_ENV] = gitops.common_dir(root)
-    argv.append("--keep-going")
+    argv.extend(["--keep-going", *extra_args])
     wait = slots.queue_wait(project)
     if jobs is not None and min_jobs is not None:
         argv = slots.wrap(jobs, label, ["sh", "-c", _GRANTED_JOBS, "sh", str(min_jobs), str(jobs), *argv],
-                          wait=wait, meta=slot_meta, priority=priority, min_count=min_jobs)
+                          wait=wait, meta=slot_meta, priority=priority, yieldable=background, min_count=min_jobs)
     elif jobs is not None and jobs > 0:
         argv.extend(["--jobs", str(jobs)])
 
@@ -597,7 +611,7 @@ def run_verify(
     started = _utc_now()
     t0 = time.monotonic()
     try:
-        returncode, stdout, stderr = _run_captured(argv, root, env)
+        returncode, stdout, stderr = _run_captured(argv, root, env, pass_fds)
     except OSError as error:
         raise LaneError(f"failed to run verify command {argv[0]}: {error}") from None
     seconds = time.monotonic() - t0
@@ -625,7 +639,7 @@ def run_verify(
     if fast:
         stamp_info = {"stamped": False, "tree": None, "reason": "the short gate is red"}
     # Who stamps a green run: the built-in verifier and a custom stamp tool stamp their own full ones.
-    stamps_here = fast or (not suites and not project.uses_builtin_verify
+    stamps_here = fast or (not suites and not checks and not project.uses_builtin_verify
                            and project.stamp_tool in ("", stamp.BUILTIN))
     if report_errors:
         stamp_info = {
@@ -668,7 +682,7 @@ def run_verify(
             seconds=seconds,
             jobs=jobs,
             sha=raw_sha if isinstance(raw_sha, str) and raw_sha else None,
-            mode="fast" if fast else None,
+            mode="fast" if fast else "checks" if checks else None,
             log=log_path,
             report_errors=report_errors,
         )

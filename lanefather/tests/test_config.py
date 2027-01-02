@@ -104,7 +104,9 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.parse({"checks": {"steps": steps, "fast": fast}}).check_fast, tuple(fast))
         self.assertEqual(config.parse({"checks": {"verify": "v.mjs", "fast": "verify"}}).check_fast, ("verify",))
         self.assertEqual(config.parse({"checks": {"steps": steps}}).check_fast, ())
+        self.assertEqual(config.parse({"checks": {"steps": steps, "no_rerun": ["static"]}}).check_no_rerun, ("static",))
         for checks, gate, why in (
+            ({"steps": steps, "no_rerun": ["laws"]}, {}, "no_rerun names no step or suite that verifies a tree: 'laws'"),
             ({"steps": steps, "fast": ["lint"]}, {}, "no step or suite that verifies a tree: 'lint'"),
             ({"steps": steps, "fast": ["secrets"]}, {}, "no step or suite that verifies a tree: 'secrets'"),
             ({"verify": "v.mjs", "fast": ["a,b"]}, {}, "'a,b'"),

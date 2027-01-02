@@ -1,6 +1,7 @@
 """The batch gate, verified-tree stamps, and the perf suite."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ from typing import Any
 
 from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
 
-from . import config, hooks, journal, slots, stamp, state, verify
+from . import builtin_verify, config, hooks, journal, slots, stamp, state, verify
 from .errors import LaneError
 from .gitops import common_dir, git
 
@@ -26,7 +27,7 @@ def _short_oid(sha: str) -> str:
     return sha[:10].lower()
 
 
-def _pid_alive(pid: int) -> bool:
+def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
@@ -52,7 +53,7 @@ def _sweep_stale_gate_worktrees(store: state.Store, common: str) -> None:
             match = _GATE_WORKTREE_RE.fullmatch(entry.name)
             if match is None:
                 continue
-            if not _pid_alive(int(match.group(1))):
+            if not pid_alive(int(match.group(1))):
                 remove_gate_worktree(common, entry)
 
     root_resolved = os.path.realpath(root)
@@ -62,7 +63,7 @@ def _sweep_stale_gate_worktrees(store: state.Store, common: str) -> None:
         if os.path.realpath(parent) != root_resolved:
             return False
         match = _GATE_WORKTREE_RE.fullmatch(os.path.basename(wt_path))
-        return match is not None and not _pid_alive(int(match.group(1)))
+        return match is not None and not pid_alive(int(match.group(1)))
 
     prune_worktree_admin_entries(common, _is_dead_gate_admin)
 
@@ -210,10 +211,15 @@ def whole_machine_line(project: config.Config, total: int | None) -> str | None:
 
 
 def run_batch_gate(
-    store: state.Store, cwd: str, common: str, sha: str, jobs: int | None, *, full: bool = True
-) -> None:
+    store: state.Store, cwd: str, common: str, sha: str, jobs: int | None, *, full: bool = True,
+    background: bool = False, again: Sequence[str] = (), extra_args: Sequence[str] = (),
+    pass_fds: Sequence[int] = (),
+) -> verify.Outcome | None:
     """Verify `sha` in a clean worktree and stamp its tree: with everything, or unless `full` with the commit's own
-    `[checks] fast`, when it has one."""
+    `[checks] fast`, when it has one. The outcome, or None for a commit without a verifier; red raises.
+
+    In the `background` it queues behind everything else for the fewest slots and yields them, and returns a red
+    outcome too. `again` reruns only those checks, which stamps nothing."""
     short = _short_oid(sha)
     label = f"promote-{short}"
     with verify.exit_on_signal():
@@ -225,11 +231,15 @@ def run_batch_gate(
                 tree = git(cwd, "rev-parse", sha + "^{tree}")
                 stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
                 print(f"lane: no verifier configured in {short}; stamped tree {tree[:10]}")
-                return
+                return None
             fast = not full and bool(tree_cfg.check_fast)
-            name = "short gate" if fast else "batch gate"
+            name = "rerun" if again else "full run" if background else "short gate" if fast else "batch gate"
             total = slots.known_total()
             least, most = gate_slots(tree_cfg, jobs, total)
+            if background:
+                most = least = min(max(GATE_MIN_SLOTS, tree_cfg.min_slots_floor), total or least)
+            if again and tree_cfg.uses_builtin_verify:
+                again = builtin_verify.with_needs(tree_cfg, again)
             whole_machine = whole_machine_line(tree_cfg, total)
             if whole_machine and not jobs and not slots.leased():
                 print(whole_machine, flush=True)
@@ -242,29 +252,36 @@ def run_batch_gate(
                 store=store,
                 jobs=most,
                 min_jobs=least,
+                checks=again,
                 fast=fast,
+                background=background,
+                extra_args=extra_args,
+                pass_fds=pass_fds,
                 meta={"sha": short},
                 banner=f"lane: {name} on {short} in {wt} with {job_range} jobs (log {{log}})",
             )
         finally:
             remove_gate_worktree(common, wt)
 
-    stamped = bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project, full=not fast)
-    green = outcome.exit == 0 and stamped and not outcome.blocked_checks and not outcome.report_errors
+    passed = (_passed(outcome, again) if again
+              else bool(outcome.stamp["stamped"]) or verified(cwd, common, sha, store.project, full=not fast))
+    green = outcome.exit == 0 and passed and not outcome.blocked_checks and not outcome.report_errors
     gate_details: dict[str, Any] = {
         "status": "green" if green else "red",
-        "gate": "short" if fast else "full",
+        "gate": "rerun" if again else "short" if fast else "full",
+        "background": background,
         "jobs": outcome.jobs,
         "seconds": round(outcome.seconds, 2),
-        "stamped": bool(green),
+        "stamped": green and not again,
         "failed_checks": outcome.failed_checks,
         "log": str(outcome.log),
     }
     if outcome.report_summary is not None:
         gate_details["report_summary"] = str(outcome.report_summary)
     journal.ledger(
-        f"promote-{'short-' if fast else ''}gate {sha} {'green' if green else 'red'} jobs={outcome.jobs} "
-        f"seconds={outcome.seconds:.0f}{' stamped' if green else ''}",
+        f"{'full-run' if background else 'promote-short-gate' if fast else 'promote-gate'}{' rerun' if again else ''} "
+        f"{sha} {'green' if green else 'red'} jobs={outcome.jobs} "
+        f"seconds={outcome.seconds:.0f}{' stamped' if green and not again else ''}",
         kind="gate.finished",
         level="info" if green else "error",
         subject={"type": "commit", "id": sha},
@@ -272,17 +289,47 @@ def run_batch_gate(
         store=store,
     )
     if green:
-        told = f"{' or '.join(store.project.released)} still needs the full gate" if fast else "verified tree stamped"
-        print(f"lane: {name} green in {outcome.seconds:.0f} s; {told}")
-        return
+        told = ("no stamp, the first run was red" if again
+                else f"{' or '.join(store.project.released)} still needs the full gate" if fast
+                else "verified tree stamped")
+        print(f"lane: {name} green in {outcome.seconds:.0f} s; {told}", flush=True)
+        return outcome
     failed = ", ".join(outcome.failed_checks) or "(see the log)"
     blocked = f"; blocked checks: {', '.join(outcome.blocked_checks)}" if outcome.blocked_checks else ""
     malformed = f"; malformed report: {'; '.join(outcome.report_errors)}" if outcome.report_errors else ""
     print(
         f"lane: {name} red on {sha[:10]} after {outcome.seconds:.0f} s; "
-        f"failed checks: {failed}{blocked}{malformed}  {outcome.log}"
+        f"failed checks: {failed}{blocked}{malformed}  {outcome.log}", flush=True
     )
+    if background:
+        return outcome
     raise LaneError(f"promote refused: the {name} did not stamp {sha[:10]}; nothing moved")
+
+
+def _passed(outcome: verify.Outcome, names: Sequence[str]) -> bool:
+    """Whether the report says that each of `names` ran and passed: a verifier that skipped or reused one has not."""
+    rows = verify.parse_report_checks(outcome.report)[0]
+    ran = [row for row in rows if row.get("reused") is not True]
+    return set(names) <= {row.get("id") for row in ran if row.get("status") == "passed"}
+
+
+def background_gate(
+    store: state.Store, cwd: str, common: str, sha: str, again: Sequence[str] = (), extra_args: Sequence[str] = (),
+    *, pass_fds: Sequence[int] = (),
+) -> tuple[bool, verify.Outcome | None]:
+    """The full run of `sha`, or the rerun of its checks `again`: whether it is green, and the outcome, None when there
+    was nothing to run. One at a time with a promote's gate of the same commit, whose full stamp spares the run.
+    The verifier keeps the locks `pass_fds` until it ends, also when this process is killed."""
+    short = _short_oid(sha)
+    with store.locked(f"promote-{short}", f"lane: waiting for a promote of {short}"):
+        if not again and verified(cwd, common, sha, store.project):
+            return True, None
+        outcome = run_batch_gate(store, cwd, common, sha, None, background=True, again=again, extra_args=extra_args,
+                                 pass_fds=pass_fds)
+    if outcome is None:
+        return True, None
+    green = outcome.exit == 0 and not (outcome.failed_checks or outcome.blocked_checks or outcome.report_errors)
+    return green and (_passed(outcome, again) if again else verified(cwd, common, sha, store.project)), outcome
 
 
 def batch_gate(

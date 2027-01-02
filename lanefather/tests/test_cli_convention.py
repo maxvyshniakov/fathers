@@ -29,6 +29,7 @@ TOOL = cliconvention.Tool("lanefather", (sys.executable, "-m", "lanefather"), (
     Command("stamp"),
     Command("hooks"),
     Command("promote"),
+    Command("full"),
     Command("sync"),
     Command("perf"),
     Command("shipped"),

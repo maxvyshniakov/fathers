@@ -107,6 +107,7 @@ class Config:
     check_canary: tuple[str, ...] = ()
     check_smoke: tuple[str, ...] = ()
     check_fast: tuple[str, ...] = ()
+    check_no_rerun: tuple[str, ...] = ()
     check_slots: int | None = None
     check_worker_memory: float | None = None
     check_prepare: tuple[str, ...] = ()
@@ -293,7 +294,7 @@ _STEP_KEYS = (
 
 TABLE_KEYS = {
     "checks": ("verify", "plan_module", "triage", "toolchain", "toolchain_pin", "toolchain_name",
-               "slot_env", "gate_only", "min_slots", "fast", *DECLARATIVE_CHECK_KEYS),
+               "slot_env", "gate_only", "min_slots", "fast", "no_rerun", *DECLARATIVE_CHECK_KEYS),
     "gate": ("stamp_tool", "stamp_file", "review_stamp_file", "review_ui_stamp_file", "review_ui_paths",
              "md_source", "pre_push_hook"),
     "promote": ("branches", "ship_refuses", "ship_refusal", "install", "deploy", "install_env_drop", "after"),
@@ -510,15 +511,15 @@ def _step_refs(checks: dict[str, Any], key: str, known_names: set[str]) -> tuple
     return tuple(dict.fromkeys(refs))
 
 
-def _fast(checks: dict[str, Any], steps: Sequence[VerifyStep]) -> tuple[str, ...]:
-    """The short gate: steps or suites of `[[checks.steps]]`, or the suites a `verify` script takes as `--suites`."""
-    names = tuple(dict.fromkeys(_strings(checks, "fast", ())))
+def _check_names(checks: dict[str, Any], key: str, steps: Sequence[VerifyStep]) -> tuple[str, ...]:
+    """Steps or suites of `[[checks.steps]]`, or the names a `verify` script gives its own."""
+    names = tuple(dict.fromkeys(_strings(checks, key, ())))
     known = {name for step in steps if not step.per_push for name in (step.name, step.suite)}
     for name in names:
         if not _STEP_NAME_RE.fullmatch(name):
-            raise LaneError(f"{CONFIG_NAME}: [checks] fast takes step or suite names, not {name!r}")
+            raise LaneError(f"{CONFIG_NAME}: [checks] {key} takes step or suite names, not {name!r}")
         if steps and name not in known:
-            raise LaneError(f"{CONFIG_NAME}: [checks] fast names no step or suite that verifies a tree: {name!r}")
+            raise LaneError(f"{CONFIG_NAME}: [checks] {key} names no step or suite that verifies a tree: {name!r}")
     return names
 
 
@@ -725,7 +726,8 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
                 f"{CONFIG_NAME}: [checks] slots = {check_slots} is below the [checks.min_slots] floor "
                 f"{floor} ({pattern!r})"
             )
-    check_fast = _fast(checks, check_steps)
+    check_fast = _check_names(checks, "fast", check_steps)
+    check_no_rerun = _check_names(checks, "no_rerun", check_steps)
     stamp_tool = _string(gate, "stamp_tool", default.stamp_tool)
     if check_fast and stamp_tool not in ("", default.stamp_tool):
         raise LaneError(f"{CONFIG_NAME}: [checks] fast needs the built-in [gate] stamp_tool, not {stamp_tool!r}")
@@ -748,6 +750,7 @@ def parse(data: dict[str, Any], path: Path | None = None) -> Config:
         check_canary=check_canary,
         check_smoke=check_smoke,
         check_fast=check_fast,
+        check_no_rerun=check_no_rerun,
         check_slots=check_slots,
         check_worker_memory=check_worker_memory,
         check_prepare=check_prepare,

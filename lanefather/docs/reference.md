@@ -450,6 +450,7 @@ self-contained configuration in the README for a Repo-Kit consumer.
 | `[[checks.steps]]` `per_push` | `true` runs the step on the commits of each push instead of on a tree ([below](#per-push-steps)) |
 | `[checks]` `gate_only` | check-id patterns (fnmatch) the post-merge smoke leaves to the batch gate, such as tooling self-tests (fathers#94); a tree whose plan names whole suites has no check ids to match, so its smoke runs them |
 | `[checks]` `fast` | the steps or suites of the short gate, which alone opens the first promoted branch ([below](#short-gate)) |
+| `[checks]` `no_rerun` | steps or suites that [the full run in the background](#the-full-run-in-the-background) never runs again after a failure, such as property tests with random seeds (capability `checks.no-rerun`) |
 | `[checks.min_slots]` | table mapping check-id or suite fnmatch patterns (or the reserved `default` fallback key, not a literal suite/check name pattern, for checks/suites matched by no other pattern or declared floor) to positive integer minimum slot floors for lane checks, red-check reruns, and `lanefather hooks pre-push` (fathers#173, fathers#247, fathers#303); raises `<slot_env>_MIN_JOBS` and `--jobs` for matching selections (clamped at the machine's total slot capacity when known, while `--slots` still overrides), raises `hooks pre-push` leases to at least the highest floor (`policy.pre_push_slots` in `capabilities --json`, clamped to machine capacity), allows `[checks] slots` beside custom `[checks] verify` (refusing explicit `slots` below a declared floor), leaves unmatched selections at `default` (or `1` when `default` is omitted), and is reported under `policy.min_slots` in `capabilities --json` (capability `checks.min_slots.default`) |
 | `[lane]` `worktrees_root`, `targets`, `target_label`, `cache_partitions`, `cache_depfiles`, `specifier` | managed worktree root (default `.claude/worktrees`), per-lane build directories and label, shared cache partition depfile globs (default `debug/*.d`, `release/*.d`), and pre-lane specifier gate (`"required"` by default, requiring `--specifier PATH` or `--no-specifier REASON` on every non-fix `start` and `next --start`, or `"optional"` to opt out; `--fix-of` and `review --fix-lane` are exempt, `--force-reason` does not lift it) |
 | `[gate]` `stamp_tool`, `stamp_file`, `md_source`, `pre_push_hook` | the verified-tree stamp of the full gate (`stamp_tool = "builtin"` uses Lanefather's built-in `lanefather stamp`, fathers#48; a script path keeps custom adapter compatibility); `md_source` names Markdown that counts as source in the `.md`-only match (fathers#308, [below](#verified-tree-stamp)) |
@@ -584,13 +585,47 @@ fast = ["typecheck", "lint"]   # [[checks.steps]]: names of steps or suites; the
 - `lanefather promote <sha> --ship` runs the full gate unless the tree has a full stamp made on this platform. When
   `dev` has already moved past `<sha>`, or does so while the gate runs, it moves the last branch alone, with or without
   `fast`.
-- Nothing runs the full gate in the background yet: run `lanefather promote <sha> --ship --no-push`, or ship.
+- The push is followed by [the full run in the background](#the-full-run-in-the-background).
 - In a run with `--suites` a `verify` script cannot stamp its repository: `stamp record`, `finish`, `review` and
   `review-ui` refuse there, and the gate itself stamps a green run.
 - `fast` needs a verifier and the built-in `[gate] stamp_tool`, and does nothing in a repository with one promoted
   branch. `gate.finished` events say `"gate": "short"` or `"full"`.
 
 Without `fast` in the promoted commit, every gate is a full one and no short stamp counts.
+
+### The full run in the background
+
+After a push that only the short gate opened, `lanefather promote` starts `lanefather full run` as a process of its own
+(fathers#335, capability `checks.full-run`) and returns. It belongs to no agent session and no lease.
+
+- It verifies the newest `<remote>/dev` with everything, and goes on with the newest tip until that has a result. At most
+  one full run goes on per machine and user, all repositories together; the others wait. It leases 2 slots (the highest
+  `[checks.min_slots]` when that is more) at `batch` priority, yieldable, whatever `[slots.priority]` says.
+- **green**: everything passed at the first run. The tree has its full stamp, which opens `main`.
+- **unstable**: something failed, and passed when it was run once more on the same tree, with what it had blocked. `dev`
+  goes on; the tree gets no stamp.
+- **red**: it failed again. A check that `[checks] no_rerun` names is red at its first failure, and so is a run whose
+  report names no failed check. The next `lanefather promote` stops and shows the checks and the commits since the last
+  full green.
+- `lanefather full take [--by NAME]` claims a red. Promotes then go on, the fix among them. Without `--by` the claim has
+  the agent session's or the user's name. A later red of the same checks keeps the claim; another check needs a new one.
+- At most 5 promotes go without a full result. The next one waits for the running full run, and starts one when none runs.
+- A `--ship` is held by neither: it runs the full gate itself, and its green is the result of the commit it brings to `dev`.
+- A run that was stopped or killed leaves no result. The next promote, or `lanefather full run` by hand, starts another; a
+  first red that was recorded goes on with its rerun. The verifier a killed run leaves behind keeps the machine's place
+  until it ends.
+
+```toml
+[checks]
+fast = ["typecheck", "lint"]
+no_rerun = ["laws"]   # steps or suites with random seeds: a second run would hide what the first one found
+```
+
+A `verify` script gets the rerun as `--checks A,B --keep-going --jobs N`, with `--no-reuse` when its report advertises it,
+and its report must name each of them as `passed`.
+
+State: `<git common dir>/full-run.json`; output: `<git common dir>/full-run.log`. A state file that cannot be read holds
+promotes: it may say red. `lanefather status` shows both (`full_run` in [`--json`](#machine-wide-status)).
 
 ### UI review stamp
 
@@ -1294,7 +1329,7 @@ Kinds: `lane.started`, `lane.adopted`, `claims.added`, `lane.checked`, `landing.
 `lane.worktree_reaped`, `lane.dropped`,
 `lane.parked`, `lane.abandoned`, `lane.rechecked`, `lane.kept`, `lane.scope_changed`, `process.stopped`,
 `review.started`, `review.kept`, `review.exempted`, `review.finished`, `finding.marked`, `review.marked`,
-`review.handed_over`, `review.ticket_filed`, `gate.finished`, `perf.finished`, `promote.step`, `promote.finished`,
+`review.handed_over`, `review.ticket_filed`, `gate.finished`, `full.finished`, `full.taken`, `perf.finished`, `promote.step`, `promote.finished`,
 `sync.finished`, `load.waited`, `landing.lock_taken`, `ticket.marked`, `ticket.skipped`,
 `ticket.release_commented`, `ticket.failed`, `ticket.trailer_conflict`, `queue.updated` and `override`; `lanefather/events.py` describes each.
 
@@ -1338,6 +1373,21 @@ temporary directory — or an ad-hoc `LANEFATHER_STATE` override differing from 
                "outcome": null}]},
    {"project": "data-grid", "state_dir": "/...", "error": "config not found at /.../.lanefather.toml"}]}
 ```
+
+`full_run` is [the full run in the background](#the-full-run-in-the-background), null where there never was one:
+
+```json
+{"last_green": {"sha": "4fd799c0...", "at": "2027-01-02T08:00:00Z"},
+ "running": {"sha": "9ab1...", "pid": 4711, "started": "2027-01-02T09:00:00Z", "phase": "full", "failed_checks": []},
+ "result": {"status": "red", "sha": "77e0...", "tree": "...", "at": "2027-01-02T08:40:00Z", "failed_checks": ["e2e"],
+            "last_green": "4fd799c0...", "commits": ["77e0..."], "log": "/.../promote-77e0....log",
+            "taken": {"by": "ann", "at": "2027-01-02T08:45:00Z"}},
+ "promotes": 2, "limit": 5, "stopped": null}
+```
+
+`phase` is `rerun` once the first run was red. `commits` lists at most 50 commits since `last_green`. `promotes` counts
+those without a full result, and `stopped` says why the newest run ended without one. A state that cannot be read gives
+`{"error"}`.
 
 The lanes are those not done. `ticket` is the lane's primary ticket; `tickets` lists every ticket of its accepted
 scope in order, with `partial` for one it does only part of (`show --json` carries the same list).

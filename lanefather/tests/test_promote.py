@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 import unittest
 
 from support import path_without_slotfather
@@ -65,9 +68,18 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.env["LANEFATHER_REGISTRY"] = str(self.tmp / "projects.json")
         self.env["LANEFATHER_SETTINGS"] = str(self.tmp / "settings.json")
         self.env["HOME"] = str(self.tmp)
+        # The machine's one full run: held, each run that a promote leaves behind waits until a test wants it.
+        machine = self.tmp / ".local" / "state" / "lanefather" / "full-run.lock"
+        machine.parent.mkdir(parents=True)
+        self.full_runs = self.enterContext(open(machine, "a"))
+        fcntl.flock(self.full_runs, fcntl.LOCK_EX)
+
+    def _stop_full_run(self, pid: int) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
 
     def run_cli(self, *args: str, cwd: Path | None = None, timeout: float = 60) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        done = subprocess.run(
             [sys.executable, "-m", "lanefather", *args],
             cwd=cwd or self.repo,
             env=self.env,
@@ -75,6 +87,9 @@ class PromoteAndSyncTests(unittest.TestCase):
             text=True,
             timeout=timeout,
         )
+        for pid in re.findall(r"in the background \(pid (\d+),", done.stdout + done.stderr):
+            self.addCleanup(self._stop_full_run, int(pid))
+        return done
 
     def _commit(self, files: dict[str, str], msg: str) -> str:
         for rel, content in files.items():
@@ -893,13 +908,15 @@ class PromoteAndSyncTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, waiting_line + rest_out + err)
         self.assertIn("verified while this promote waited", rest_out)
 
-    def _fast_repo(self, fast: str = 'fast = ["types"]\n') -> str:
-        """A commit on dev whose steps write their names to `ran.txt`; its short gate is `types` and what that needs."""
+    def _fast_repo(self, fast: str = 'fast = ["types"]\n', more: str = "") -> str:
+        """A commit on dev whose steps run `more`, with their name as `$0`, and write their names to `ran.txt`; its
+        short gate is `types` and what that needs."""
         _git(self.repo, "checkout", "dev")
+        command = f'{more}echo $0 >> "{self.tmp}/ran.txt"; test ! -e "{self.tmp}/red-$0"'
         steps = "".join(
-            f'[[checks.steps]]\nname = "{name}"\nsuite = "{suite}"\n{more}'
-            f"command = ['sh', '-c', 'echo {name} >> \"{self.tmp}/ran.txt\"; test ! -e \"{self.tmp}/red-{name}\"']\n"
-            for name, suite, more in (("install", "setup", ""), ("types", "static", 'needs = ["install"]\n'),
+            f'[[checks.steps]]\nname = "{name}"\nsuite = "{suite}"\n{needs}'
+            f"command = {json.dumps(['sh', '-c', command, name])}\n"
+            for name, suite, needs in (("install", "setup", ""), ("types", "static", 'needs = ["install"]\n'),
                                       ("browser", "browser", "")))
         return self._commit({".lanefather.toml": f'project = "demo"\n[checks]\nslots = 1\n{fast}{steps}'}, "feat")
 
@@ -961,6 +978,160 @@ class PromoteAndSyncTests(unittest.TestCase):
         ship = self.run_cli("promote", sha, "--ship")
         self.assertEqual(ship.returncode, 1, ship.stdout + ship.stderr)
         self.assertEqual((self._remote_dev(), self._remote_main()), (sha, before[1]))
+
+    def _let_full_runs_go(self) -> None:
+        fcntl.flock(self.full_runs, fcntl.LOCK_UN)
+
+    def _until(self, done: Callable[[], bool], what: str) -> None:
+        deadline = time.monotonic() + 30
+        while not done():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.05)
+
+    def _full_run(self) -> dict[str, Any]:
+        shown = json.loads(self.run_cli("status", "--json").stdout)["projects"]
+        return next(one["full_run"] for one in shown if one["full_run"])
+
+    def _ended(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def test_full_run_goes_on_without_its_promote_and_opens_main(self) -> None:
+        sha = self._fast_repo(more="env > ENV;".replace("ENV", str(self.tmp / "env.txt")))
+        self.env.update(CLAUDE_CODE_SESSION_ID="an-agent", SLOTFATHER_LEASE="outer", SLOTFATHER_SLOTS="1")
+        promoted = self.run_cli("promote", sha, "--json")
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        pid = json.loads(promoted.stdout)["full_run"]["pid"]
+        self.assertEqual((self._remote_dev(), self._ran()), (sha, ["install", "types"]))
+        self.assertEqual(self._full_run()["promotes"], 1)
+        self._let_full_runs_go()
+        self._until(lambda: self._ended(pid), "the full run did not end")
+        self.assertEqual(sorted(self._ran()), ["browser", "install", "types"])
+        self.assertTrue(self._has_full_stamp(sha))
+        seen = (self.tmp / "env.txt").read_text(encoding="utf-8")
+        for name in ("CLAUDE_CODE_SESSION_ID", "SLOTFATHER_LEASE", "SLOTFATHER_SLOTS"):
+            self.assertNotIn(name, seen)
+        shown = self._full_run()
+        self.assertEqual((shown["last_green"]["sha"], shown["result"]["status"], shown["promotes"]), (sha, "green", 0))
+        self.assertIn(f"last full green: {sha[:10]}", self.run_cli("status").stdout)
+        ship = self.run_cli("promote", sha, "--ship")
+        self.assertEqual((ship.returncode, self._ran(), self._remote_main()), (0, [], sha), ship.stderr)
+
+    def test_red_full_run_holds_promotes_until_it_is_taken(self) -> None:
+        sha = self._fast_repo()
+        self._let_full_runs_go()
+        (self.tmp / "red-browser").touch()
+        pid = json.loads(self.run_cli("promote", sha, "--json").stdout)["full_run"]["pid"]
+        self._until(lambda: self._ended(pid), "the full run did not end")
+        self.assertEqual(sorted(self._ran()), ["browser", "browser", "install", "install", "types", "types"])
+        self.assertFalse(self._has_full_stamp(sha))
+
+        fix = self._commit({"app.py": "fixed\n"}, "fix")
+        held = self.run_cli("promote", fix)
+        self.assertEqual(held.returncode, 1, held.stdout)
+        for said in ("dev is red", "failed: browser", "lanefather full take"):
+            self.assertIn(said, held.stderr)
+        self.assertEqual((self._ran(), self._remote_dev()), ([], sha))
+        self.assertIn(f"red: {sha[:10]}, browser; nobody has taken it", self.run_cli("status").stdout)
+
+        self.assertEqual(self.run_cli("full", "take", "--by", "ann").returncode, 0)
+        again = self.run_cli("full", "take", "--by", "bob")
+        self.assertEqual(again.returncode, 1, again.stdout)
+        self.assertIn("ann took it", again.stderr)
+        self.assertIn("taken by ann", self.run_cli("status").stdout)
+        (self.tmp / "red-browser").unlink()
+        self.assertEqual(self.run_cli("promote", fix).returncode, 0)
+        self.assertEqual(self.run_cli("full", "run").returncode, 0)
+        self.assertEqual(self._full_run()["result"]["status"], "green")
+        self.assertTrue(self._has_full_stamp(fix))
+
+    def test_a_check_that_fails_once_is_unstable_unless_it_is_never_rerun(self) -> None:
+        for never, status, ran in (("", "unstable", 2), ('no_rerun = ["browser"]\n', "red", 1)):
+            with self.subTest(never=never):
+                once = self.tmp / f"failed-once-{status}"
+                sha = self._fast_repo('fast = ["types"]\n' + never, more=f'[ $0 != browser ] || [ -e "{once}" ] || '
+                                      f'{{ touch "{once}"; echo browser >> "{self.tmp}/ran.txt"; exit 1; }};')
+                self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+                self._ran()
+                self._let_full_runs_go()
+                self.assertEqual(self.run_cli("full", "run").returncode, 0)
+                shown = self._full_run()["result"]
+                self.assertEqual((shown["sha"], shown["status"], shown["failed_checks"]), (sha, status, ["browser"]))
+                self.assertEqual(self._ran().count("browser"), ran)
+                self.assertFalse(self._has_full_stamp(sha))
+                fcntl.flock(self.full_runs, fcntl.LOCK_EX)
+
+    def test_what_a_killed_full_run_leaves_behind_keeps_the_machine_until_it_ends(self) -> None:
+        hold = self.tmp / "hold"
+        hold.touch()
+        sha = self._fast_repo(more=f'[ $0 != browser ] || {{ echo up > "{self.tmp}/up"; '
+                                   f'while [ -e "{hold}" ]; do sleep 0.05; done; }};')
+        self._let_full_runs_go()
+        pid = json.loads(self.run_cli("promote", sha, "--json").stdout)["full_run"]["pid"]
+        self._until((self.tmp / "up").exists, "the full run did not start")
+        running = self._full_run()["running"]
+        self.assertEqual((running["sha"], running["pid"], running["phase"]), (sha, pid, "full"))
+        os.kill(pid, signal.SIGKILL)
+        self._until(lambda: self._ended(pid), "the full run was not killed")
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(self.full_runs, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(self._full_run()["promotes"], 1)
+        hold.unlink()
+        # The next run finds the stamp its predecessor's verifier left, and says what it means.
+        self.assertEqual(self.run_cli("full", "run").returncode, 0)
+        shown = self._full_run()
+        self.assertEqual((shown["running"], shown["result"]["status"], shown["promotes"]), (None, "green", 0))
+        self.assertEqual(self._ran().count("browser"), 1)
+
+    def test_full_run_of_a_verify_script_leases_two_yieldable_batch_slots_and_reruns_by_check(self) -> None:
+        calls, argv = self.tmp / "calls.jsonl", self.tmp / "argv.txt"
+        bin_dir = self.tmp / "fake"
+        bin_dir.mkdir()
+        shutil.copy(PACKAGE / "tests" / "fixtures" / "slotfather", bin_dir / "slotfather")
+        self.env.update(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}", FAKE_SLOTFATHER_LOG=str(calls),
+                        FAKE_SLOTFATHER_RANGE="1")
+        _git(self.repo, "checkout", "dev")
+        red = json.dumps({"capabilities": ["no-reuse"], "checks": [
+            {"id": "e2e:a", "suite": "e2e", "status": "failed"}, {"id": "e2e:b", "suite": "e2e", "status": "blocked"},
+            {"id": "unit", "suite": "unit", "status": "passed"}]})
+        green = json.dumps({"checks": [{"id": name, "suite": "e2e", "status": "passed"} for name in ("e2e:a", "e2e:b")]})
+        script = (f"#!/bin/sh\necho \"$@\" >> {shlex.quote(str(argv))}\nreport={shlex.quote(str(self.tmp))}/r.json\n"
+                  f"case $1 in --suites) exit 0 ;; --checks) echo '{green}' > $report; code=0 ;;\n"
+                  f"*) echo '{red}' > $report; code=1 ;; esac\necho \"Verification report: $report\"\nexit $code\n")
+        (self.repo / "verify.sh").write_text(script, encoding="utf-8")
+        (self.repo / "verify.sh").chmod(0o755)
+        cfg = 'project = "demo"\n[checks]\nverify = "verify.sh"\nfast = ["unit"]\n'
+        sha = self._commit({".lanefather.toml": cfg, "verify.sh": script}, "feat")
+        self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+        for old in (calls, argv):
+            old.unlink()
+        self._let_full_runs_go()
+        ran = self.run_cli("full", "run")
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertEqual(argv.read_text(encoding="utf-8").splitlines(),
+                         ["--keep-going --jobs 2", "--checks e2e:a,e2e:b --keep-going --no-reuse --jobs 2"])
+        rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+        runs = [row["args"] for row in rows if row["command"] == "run"]
+        self.assertEqual(len(runs), 2)
+        for run in runs:
+            self.assertEqual((run[run.index("-n") + 1], run[run.index("--priority") + 1]), ("2", "batch"))
+            self.assertIn("--yieldable", run)
+        self.assertEqual(self._full_run()["result"]["status"], "unstable")
+        self.assertFalse(self._has_full_stamp(sha))
+
+    def test_an_unreadable_full_run_state_holds_a_promote_and_is_shown(self) -> None:
+        sha = self._fast_repo()
+        self.assertEqual(self.run_cli("promote", sha).returncode, 0)
+        for text in ("{", '{"v": 2}', '{"v": 1, "promotes": [{"sha": 1, "pid": 2}]}'):
+            with self.subTest(text=text):
+                (self.repo / ".git" / "full-run.json").write_text(text, encoding="utf-8")
+                held = self.run_cli("promote", self._commit({"app.py": text}, "next"))
+                self.assertEqual(held.returncode, 1, held.stdout)
+                self.assertIn("cannot read the state of the full run", held.stderr)
+                self.assertIn("full-run.json", self._full_run()["error"])
 
     def test_short_gate_of_a_verify_script_runs_its_suites_and_is_not_its_full_run(self) -> None:
         _git(self.repo, "checkout", "dev")

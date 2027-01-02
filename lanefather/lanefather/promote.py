@@ -8,7 +8,8 @@ checks the review stamp when `[review] required = true` and that every recorded 
 (unless `--skip-review-ui <reason>` is given), runs the perf suite on `--ship`,
 atomically pushes to `origin/dev` (and `origin/main` with `--ship`) under the landing lock, fast-forwards local
 promoted branches, and runs configured `[[promote.install]]` / `[[promote.deploy]]` steps. `--ship` of a commit that
-`dev` has passed, before the promote or during its gate, moves `main` alone.
+`dev` has passed, before the promote or during its gate, moves `main` alone. A push that only the short gate opened is
+followed by the full run in the background (`fullrun`), whose red, or five promotes without a result, hold the next one.
 
 `sync` fetches and fast-forwards local promoted branches to the remote under the landing lock; a branch with commits
 the remote lacks is refused unless `--drop-local` is passed (which saves a `backup/<branch>-<date>[-N]` branch first).
@@ -25,7 +26,7 @@ import subprocess
 import sys
 from typing import Any
 
-from . import config, dispositions, github, hooks, journal, slots, stamp, state, verify
+from . import config, dispositions, fullrun, github, hooks, journal, slots, stamp, state, verify
 from .errors import LaneError, LaneUsageError
 from .gate import (
     batch_gate,
@@ -268,6 +269,7 @@ class PromoteRun:
     as_json: bool = False
     branches: list[str] = field(default_factory=lambda: [])
     pushed: bool = False
+    full_run_pid: int | None = None
     moved_local: list[str] = field(default_factory=lambda: [])
     local_errors: list[str] = field(default_factory=lambda: [])
     steps_run: list[str] = field(default_factory=lambda: [])
@@ -574,6 +576,39 @@ def _check_fast_forward(run: PromoteRun) -> None:
             )
 
 
+def _leaves_full_run(run: PromoteRun) -> bool:
+    """Whether this push is opened by the short gate alone."""
+    return not run.no_push and not _needs_full(run) and bool(_ticket_config(run).check_fast)
+
+
+def _admit(run: PromoteRun, *, reserve: bool) -> None:
+    fullrun.admit(run.common, run.remote, run.branches[0], run.sha, reserve=reserve, project=_ticket_config(run))
+
+
+def _publish(run: PromoteRun) -> None:
+    """Push, and see to the full run of what was pushed."""
+    if not _leaves_full_run(run):
+        _publish_refs(run)
+        first = run.store.project.promoted[0]
+        if run.pushed and first in run.branches and _ticket_config(run).check_fast:
+            fullrun.record_green(run.store, run.cwd, run.common, run.sha)
+        return
+    _admit(run, reserve=True)
+    try:
+        _publish_refs(run)
+    finally:
+        if not run.pushed:
+            fullrun.withdraw(run.cwd, run.common, run.remote, run.branches[0], run.sha)
+    try:
+        run.full_run_pid = fullrun.start(run.common, run.remote, run.branches[0], _ticket_config(run)).pid
+    except OSError as error:  # the push is done; the next promote starts the run that this one could not
+        print(f"lane: warning: the full run did not start: {error}; start it with "
+              f"`{run.store.project.command} full run`", file=sys.stderr)
+        return
+    print(f"lane: the full run of {run.branches[0]} goes on in the background (pid {run.full_run_pid}, "
+          f"`{run.store.project.command} status`; log {Path(run.common) / 'full-run.log'})", flush=True)
+
+
 def _publish_refs(run: PromoteRun) -> None:
     if run.no_push:
         print(f"lane: --no-push: {run.sha[:10]} passed checks; nothing pushed")
@@ -643,6 +678,10 @@ def promote_sha(run: PromoteRun) -> int:
     # Ticket outcomes first: they read only commit messages, and the remedy changes no tree.
     _check_tickets(run)
 
+    # A red full run, or too many promotes without one, before anything that costs time.
+    if _leaves_full_run(run):
+        _admit(run, reserve=False)
+
     # Per-push steps before the batch gate: a stamp says nothing about them, and they are the cheaper refusal.
     _check_push_steps(run)
 
@@ -669,7 +708,7 @@ def promote_sha(run: PromoteRun) -> int:
 
     # Atomic push + local branch fast-forward under landing lock.
     summary = _ticket_summary(run)
-    _publish_refs(run)
+    _publish(run)
     if run.pushed and summary:
         print(f"lane: {summary}")
 
@@ -757,6 +796,7 @@ def promote(args: Any, store: state.Store) -> int:
             "local_errors": run.local_errors,
             "steps_run": run.steps_run,
             "rejected_follow_ups": run.rejected_follow_ups,
+            "full_run": {"pid": run.full_run_pid} if run.full_run_pid else None,
             "flakes": [{"cause": None, **{key: entry[key] for key in _FLAKE_KEYS if key in entry}} for entry in flakes],
         }, sort_keys=True))
         return rc

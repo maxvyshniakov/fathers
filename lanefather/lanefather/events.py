@@ -32,6 +32,8 @@ LOCK_WAIT = _common_events.LOCK_WAIT
 
 KINDS: dict[str, str] = {
     "gate.finished": "the batch gate finished (error when red)",
+    "full.finished": "the full run of dev has a result (warn when unstable, error when red)",
+    "full.taken": "somebody took a red full run",
     "perf.finished": "the perf suite finished (error when red)",
     "promote.step": "an install or deploy step finished (error on a non-zero exit)",
     "promote.finished": "promote moved dev (and main) (warn when a local branch did not move)",

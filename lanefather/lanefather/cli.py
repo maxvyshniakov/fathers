@@ -19,6 +19,7 @@ from . import (
     builtin_verify,
     changelog,
     config,
+    fullrun,
     gate,
     gc,
     github,
@@ -77,6 +78,8 @@ COMMANDS: dict[str, Command] = {
                        "[--install [--deploy HOST]] [--skip-review REASON] [--skip-review-ui REASON] "
                        "[--force-reason REASON] [--json]",
                        "1a2b3c4 --no-push"),
+    "full": Command("the full run in the background: take a red one, or run it here",
+                    "take [--by NAME] [--json] | run [--remote NAME] [--branch NAME]", "take --by ann"),
     "sync": Command("fast-forward local dev and main to the remote",
                     "[--drop-local] [--remote NAME] [--wait SECONDS]", ""),
     "perf": Command("run the perf suite on a SHA, alone on the machine", "<sha> [--remote NAME]", "1a2b3c4"),
@@ -98,7 +101,7 @@ COMMANDS: dict[str, Command] = {
 
 HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("verify & hooks", ("verify", "stamp", "hooks")),
-    ("release", ("promote", "sync", "perf", "shipped", "tickets")),
+    ("release", ("promote", "full", "sync", "perf", "shipped", "tickets")),
     ("system", ("gc", "settings", "status", "capabilities", "changelog", "help", "version")),
 )
 
@@ -217,6 +220,15 @@ def build_parser() -> _Parser:
     p.add_argument("--skip-review")
     p.add_argument("--skip-review-ui")
     p.add_argument("--force-reason")
+    p.add_argument("--json", action="store_true")
+
+    # full
+    p = sub.add_parser("full", add_help=False)
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("action", nargs="?", choices=("take", "run"))
+    p.add_argument("--by")
+    p.add_argument("--remote")
+    p.add_argument("--branch")
     p.add_argument("--json", action="store_true")
 
     # sync
@@ -386,6 +398,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.sha:
                 raise LaneUsageError("promote requires a commit SHA")
             return promote.promote(args, store)
+        if cmd == "full":
+            if not args.action:
+                raise LaneUsageError("full requires an action (take, run)")
+            return fullrun.command(args, store)
         if cmd == "sync":
             return promote.sync(args, store)
         if cmd == "perf":

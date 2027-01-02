@@ -55,7 +55,9 @@ only.
   (the folder needs its `__init__.py`, or discovery passes over it): the queue's admission, yields and ageing
   (`slotfather/tests/oracles/test_schedule_oracle.py`, for `slotfather/src/slotfather/schedule.py`) and the review
   stamp, finding dispositions and promote refusal (`lanefather/tests/oracles/test_review_gate_oracle.py`, for
-  `lanefather/lanefather/dispositions.py`, `stamp.py` and `promote.py`). There is no gap command.
+  `lanefather/lanefather/dispositions.py`, `stamp.py` and `promote.py`), and the full run in the background with its
+  limit and its stop on red (`lanefather/tests/oracles/test_full_run_oracle.py`, for `lanefather/lanefather/fullrun.py`).
+  There is no gap command.
 - Adding the first one to a package or `common/`: pin the same `hypothesis==` version in its `requirements-dev.txt` and call
   `settings.load_profile("ci")` below the imports, Hypothesis's own fixed profile: derandomized, no example database, no
   deadline. `tools/test_checks.py` holds every property test to both, and installed code to importing none of it.

@@ -21,6 +21,9 @@ barrier + `pre-push` gate), and atomic branch promotion (`dev` / `main`). Standa
   [short gate](docs/reference.md#short-gate) for `dev`), check the review stamp when `[review] required = true`, atomically
   push `dev` (and `main` with `--ship`) under the landing lock (`LANDING_TOKEN`), fast-forward local branches, and run
   configured `[[promote.install]]` / `[[promote.deploy]]` steps.
+- `lanefather full take [--by NAME] [--json] | run [--remote NAME] [--branch NAME]`
+  Claim a red [full run](docs/reference.md#the-full-run-in-the-background), so that promotes go on, or run it here. With
+  `[checks] fast`, `promote` starts it in the background.
 - `lanefather sync [--drop-local] [--remote NAME] [--wait SECONDS]`
   Fetch and fast-forward local promoted branches to the remote under the landing lock.
 - `lanefather perf <sha>`

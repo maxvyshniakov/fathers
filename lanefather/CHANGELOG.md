@@ -31,8 +31,14 @@ installed as 0.1.0 and is told apart by its commit. State compatibility: [README
 - `lanefather promote` says so when a `[checks.min_slots]` floor takes every slot of a machine with more than two, and
   names the setting: such a gate starts only when nothing else holds a slot (fathers#334).
 - `[checks] fast = [...]` names the steps or suites of a short gate: `lanefather promote <sha>` then runs only those and
-  moves `dev`, while `--ship` still needs every check green. Unset, gates run as before. The full run in the background is not built yet, so do not set it before
-  that (fathers#335, [reference](docs/reference.md#short-gate)).
+  moves `dev`, while `--ship` still needs every check green. Unset, gates run as before (fathers#335,
+  [reference](docs/reference.md#short-gate)).
+- After such a promote the full run goes on in the background, one at a time on the machine, and stamps the newest `dev`
+  when it is green. What fails is run once more: then it is `unstable`, or `red`, which stops the next promote until
+  somebody runs `lanefather full take`. At most 5 promotes go without a full result. `[checks] no_rerun = [...]` names
+  checks that are red at their first failure, such as property tests with random seeds. `lanefather status` shows the last
+  full green, what runs, and what is red or unstable and who took it (fathers#335,
+  [reference](docs/reference.md#the-full-run-in-the-background)).
 - `lanefather promote <sha> --ship` of a commit that `dev` has passed, before it or while its gate ran, moves `main`
   alone instead of being refused (fathers#335).
 - A stamp names the platform it was made on, and `lanefather stamp check <sha> --kind full --json` says whether a tree

@@ -26,6 +26,8 @@ CAPABILITIES = (
     "review-ui-tree.stamp",
     "verify.history",
     "checks.fast",
+    "checks.full-run",
+    "checks.no-rerun",
     "checks.per-push",
     "checks.steps.not-with",
     "checks.steps.report",

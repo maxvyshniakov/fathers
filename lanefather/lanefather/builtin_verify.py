@@ -211,7 +211,13 @@ def smoke_step_names(project: config.Config) -> list[str]:
 def fast_step_names(project: config.Config) -> list[str]:
     """The steps of the short gate: those `[checks] fast` names by step or suite, and what they need."""
     steps = project.tree_steps
-    closure = _needs_closure(steps, [s.name for s in steps if {s.name, s.suite} & set(project.check_fast)])
+    return with_needs(project, [s.name for s in steps if {s.name, s.suite} & set(project.check_fast)])
+
+
+def with_needs(project: config.Config, names: Sequence[str]) -> list[str]:
+    """The steps `names` and what they need, in step definition order."""
+    steps = project.tree_steps
+    closure = _needs_closure(steps, names)
     return [step.name for step in steps if step.name in closure]
 
 
