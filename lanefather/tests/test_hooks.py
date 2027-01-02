@@ -298,7 +298,7 @@ class HooksTests(HooksTestCase):
             mock.patch.object(slots, "wrap", side_effect=fake_wrap),
         ):
             rc = hooks._lease_pre_push(  # pyright: ignore[reportPrivateUsage]
-                self.repo, sid_cfg, "", ["origin", "url"], self.env, [sid_cfg]
+                self.repo, sid_cfg, "", ["origin", "url"], self.env, [sid_cfg], 0
             )
         self.assertEqual(rc, 0)
         self.assertEqual(captured[-1], (4, {"phase": "pre-push", "min_slots": 4}))
@@ -321,7 +321,7 @@ class HooksTests(HooksTestCase):
             mock.patch.object(slots, "wrap", side_effect=fake_wrap),
         ):
             rc_six = hooks._lease_pre_push(  # pyright: ignore[reportPrivateUsage]
-                self.repo, cfg_six, "", ["origin", "url"], self.env, [cfg_six]
+                self.repo, cfg_six, "", ["origin", "url"], self.env, [cfg_six], 0
             )
         self.assertEqual(rc_six, 0)
         self.assertEqual(captured[-1], (6, {"phase": "pre-push", "min_slots": 4}))
@@ -334,7 +334,7 @@ class HooksTests(HooksTestCase):
             mock.patch.object(slots, "wrap", side_effect=fake_wrap),
         ):
             rc_clamped = hooks._lease_pre_push(  # pyright: ignore[reportPrivateUsage]
-                self.repo, sid_cfg, "", ["origin", "url"], self.env, [sid_cfg]
+                self.repo, sid_cfg, "", ["origin", "url"], self.env, [sid_cfg], 0
             )
         self.assertEqual(rc_clamped, 0)
         self.assertEqual(captured[-1], (3, {"phase": "pre-push", "min_slots": 4}))
@@ -569,6 +569,53 @@ class CommitRulesPrePushTests(HooksTestCase):
                                     config.load(self.repo / ".lanefather.toml"), cwd=self.repo, env=self.env)
         self.assertEqual(rc, 0)
         self.assertEqual(asked, [(5, {"phase": "pre-push", "min_slots": 3})])
+
+    def test_push_of_several_commits_leases_the_most_and_gives_each_its_own_jobs(self) -> None:
+        step = '[[checks.steps]]\nname = "ok"\ncommand = ["python3", "-c", "pass"]\n'
+        scans = "".join(f'[[checks.steps]]\nname = "scan{n}"\nper_push = true\ncommand = ["python3", "-c", "pass"]\n'
+                        for n in range(4))
+        _git(self.repo, self.env, "checkout", "-q", "-b", "sizes", self.old)
+        small = self.write_files({".lanefather.toml": f"[checks]\nslots = 2\n{step}"}, "small")
+        script = self.write_files({".lanefather.toml": '[checks]\nslots = 3\nverify = "verify.sh"\n', "verify.sh": ""},
+                                  "script")
+        scanned = self.write_files({".lanefather.toml": f"[checks]\nslots = 6\n{step}{scans}"}, "scanned")
+        common = Path(_git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        (common / "verified-trees").write_text(
+            f"{_git(self.repo, self.env, 'rev-parse', f'{scanned}^{{tree}}')} {scanned} 2027-01-02T00:00:00Z\n",
+            encoding="utf-8")
+        pushed = "".join(f"refs/heads/b{n} {sha} refs/heads/b{n} {ZERO}\n"
+                         for n, sha in enumerate((small, script, scanned)))
+        project = config.load(self.repo / ".lanefather.toml")
+        asked: list[object] = []
+
+        def fake_wrap(count: object, *_args: object, **_kwargs: object) -> list[str]:
+            asked.append(count)
+            return [sys.executable, "-c", "import sys; sys.stdin.read()"]
+
+        with (mock.patch.object(slots, "command", return_value="/usr/bin/slotfather"),
+              mock.patch.object(slots, "total", return_value=8),
+              mock.patch.object(slots, "wrap", side_effect=fake_wrap)):
+            self.assertEqual(hooks.run_pre_push(pushed, ["origin", "url"], project, cwd=self.repo, env=self.env), 0)
+        self.assertEqual(asked, [4], "the 4 per-push steps of one commit, not the 3 slots of another")
+
+        jobs: dict[str, str] = {}
+
+        def built_in(argv: list[str], *, cwd: Path, env: dict[str, str]) -> tuple[int, None]:
+            jobs[_git(cwd, env, "rev-parse", "HEAD")] = argv[argv.index("--jobs") + 1]
+            return 0, None
+
+        def scripted(argv: list[str], *, cwd: Path, env: dict[str, str]) -> tuple[int, None, str]:
+            return (*built_in(argv, cwd=cwd, env=env), "")
+
+        for granted, expected in (("6", {small: "2", script: "3", scanned: "4"}),
+                                  ("2", {small: "2", script: "2", scanned: "4"})):
+            with (self.subTest(granted=granted),
+                  mock.patch.dict(os.environ, {"SLOTFATHER_LEASE": "x", "SLOTFATHER_SLOTS": granted}),
+                  mock.patch.object(hooks, "_run_subprocess_forwarding", side_effect=built_in),
+                  mock.patch.object(hooks, "_run_subprocess_tee", side_effect=scripted),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(hooks.run_pre_push(pushed, ["origin", "url"], project, cwd=self.repo, env=self.env), 0)
+                self.assertEqual(jobs, expected)
 
 
 class ReviewUiPrePushTests(HooksTestCase):

@@ -700,14 +700,13 @@ def _lease_pre_push(
     remote_args: Sequence[str],
     env: Mapping[str, str],
     verifies: Sequence[config.Config],
-    per_push_jobs: int = 0,
+    per_push_jobs: int,
 ) -> int | None:
-    """Run the hook again under a lease for the commits whose configs are `verifies`, sized by the one that asks most.
-
-    `per_push_jobs` sizes one that verifies no tree, so needs no tree's floor."""
+    """Run the hook again under one lease for all it runs in turn, sized by what asks most: the commits to verify,
+    whose configs are `verifies`, or the per-push steps, which use `per_push_jobs` and need no tree's floor."""
     if slots.leased() or slots.command() is None:
         return None
-    requested = max((pushed.pre_push_slots for pushed in verifies), default=per_push_jobs)
+    requested = max([per_push_jobs, *(pushed.pre_push_slots for pushed in verifies)])
     floor = max((pushed.min_slots_floor for pushed in verifies), default=0)
     capacity = slots.known_total()
     if capacity is not None:
@@ -867,6 +866,9 @@ def _verify_sha_in_worktree(
             else:
                 verify_argv.append("--keep-going")
             run_env = dict(env)
+        if tree_cfg.check_slots:  # the lease may be another commit's, which asked for more
+            jobs = tree_cfg.pre_push_slots
+            verify_argv.extend(["--jobs", str(min(jobs, slots.lease_count() or jobs))])
 
         if tree_cfg.uses_builtin_verify:
             rc, received_sig = _run_subprocess_forwarding(verify_argv, cwd=tmp, env=run_env)
