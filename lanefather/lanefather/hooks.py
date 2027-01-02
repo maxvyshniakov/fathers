@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 from types import FrameType
-from typing import IO, Any
+from typing import IO, Any, cast
 
 from fathers_common.atomic import atomic_write
 from fathers_common.worktrees import prune_worktree_admin_entries, prune_worktree_admin_for_paths
@@ -833,24 +833,57 @@ def run_push_steps(
         return 128 + received_sig if received_sig is not None else rc
 
 
+def _plan_names(value: object, what: str) -> list[str]:
+    """`value` as names that can be joined with commas, or ValueError."""
+    if not isinstance(value, list):
+        raise ValueError(f"{what} is not a list")
+    names: list[str] = []
+    for name in cast(list[object], value):
+        if not isinstance(name, str) or not name or "," in name:
+            raise ValueError(f"{what} has {name!r}, not a name")
+        names.append(name)
+    return names
+
+
+def _plan_selection(text: str, base: str) -> list[str] | None:
+    """The run that the plan `text` (the check contract's JSON) selects: `--checks` or `--suites` with its names,
+    nothing when it names neither, or None for the full gate. ValueError when it is no such plan."""
+    data: object = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("the plan is not an object")
+    plan = cast(dict[str, object], data)
+    full, rows = plan.get("full"), plan.get("checks")
+    if not isinstance(full, bool):
+        raise ValueError("full is not true or false")
+    if not isinstance(rows, list):
+        raise ValueError("checks is not a list")
+    checks = _plan_names([cast(dict[str, object], row).get("id") if isinstance(row, dict) else None
+                          for row in cast(list[object], rows)], "checks")
+    suites = _plan_names(plan.get("suites", []), "suites")
+    unowned = plan.get("unowned", [])
+    if not isinstance(unowned, list):
+        raise ValueError("unowned is not a list")
+    capabilities = plan.get("capabilities")
+    takes_base = capabilities is not None and "base" in _plan_names(capabilities, "capabilities")
+    if full or unowned:
+        return None
+    if checks:
+        return ["--checks", ",".join(checks), *(["--base", base] if takes_base else [])]
+    return ["--suites", ",".join(suites)] if suites else []
+
+
 def _scoped_verify_argv(verifier: str, base: str, cwd: Path, env: Mapping[str, str]) -> list[str] | None:
-    """What a custom verifier runs for the changes since `base`, by its own plan: `--checks ...`, nothing when the plan
-    selects no check, or None for the full gate, which a verifier that answers no plan gets too."""
+    """What a custom verifier runs for the changes since `base`, by its own plan (`_plan_selection`). A verifier that
+    answers no usable plan gets the full gate, as for a full plan."""
     rc, out, err = verify.run_captured([verifier, "--changed", "--base", base, "--plan", "--json"], cwd, dict(env))
     try:
-        plan: Any = json.loads(out) if rc == 0 else None
-        checks = [str(row["id"]) for row in plan["checks"]]
-        full = bool(plan["full"])
-        scope = ["--base", base] if "base" in plan.get("capabilities", ()) else []
-    except (ValueError, KeyError, TypeError):
-        print(f"pre-push: the verifier gave no plan of checks (exit {rc}), so the full gate runs\n{err}".rstrip(),
+        if rc != 0:
+            raise ValueError(f"exit {rc}")
+        return _plan_selection(out, base)
+    except ValueError as error:
+        print(f"pre-push: the verifier gave no usable plan ({error}), so the full gate runs\n{err}".rstrip(),
               file=sys.stderr, flush=True)
         return None
-    if full:
-        return None
-    if not checks:
-        return []
-    return ["--checks", ",".join(checks), *scope]
 
 
 def _verify_sha_in_worktree(
@@ -883,16 +916,19 @@ def _verify_sha_in_worktree(
             verify_argv = [str(tmp / tree_cfg.verify)]
             run_env = dict(env)
             if not full_run and merge_base is not None:
-                scope = _scoped_verify_argv(verify_argv[0], merge_base, tmp, env)
+                partial_env = {**env, stamp.PARTIAL_RUN_ENV: common}
+                scope = _scoped_verify_argv(verify_argv[0], merge_base, tmp, partial_env)
                 if scope == []:
                     print(f"pre-push: no check covers what {sha[:10]} changes", flush=True)
                     return 0
                 full_run = scope is None
                 if scope is not None:
                     verify_argv.extend(scope)
-                    run_env[stamp.PARTIAL_RUN_ENV] = common
+                    run_env = partial_env
             verify_argv.append("--keep-going")
-        if tree_cfg.check_slots:  # the lease may be another commit's, which asked for more
+        # A custom verifier always gets its `--jobs`: without it a script may take the run for one by hand.
+        # The lease may be another commit's, which asked for more.
+        if tree_cfg.check_slots or not tree_cfg.uses_builtin_verify:
             jobs = tree_cfg.pre_push_slots
             verify_argv.extend(["--jobs", str(min(jobs, slots.lease_count() or jobs))])
 

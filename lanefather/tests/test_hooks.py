@@ -1020,49 +1020,112 @@ class ReviewUiPrePushTests(HooksTestCase):
             ],
         )
 
-    def test_feature_push_asks_a_custom_verifier_for_its_plan_and_runs_what_it_selects(self) -> None:
-        """fathers#341: `--changed` goes only with `--plan --json`, as tools/lane-check holds its callers to."""
-        calls, plan = self.tmp / "calls.jsonl", self.tmp / "plan.json"
+
+class CustomVerifierPrePushTests(HooksTestCase):
+    """A custom `[checks] verify` gets only the forms of the check contract (fathers#341)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.calls, self.plan = self.tmp / "calls.jsonl", self.tmp / "plan.json"
+        common = os.path.realpath(_git(self.repo, self.env, "rev-parse", "--path-format=absolute", "--git-common-dir"))
         script = self.repo / "verify.sh"
+        # Refuses what tools/lane-check refuses, and a plan run that could stamp the tree.
         script.write_text(textwrap.dedent(f"""\
             #!{sys.executable}
             import json, os, pathlib, sys
             argv = sys.argv[1:]
+            partial = os.environ.get({stamp.PARTIAL_RUN_ENV!r}) == {common!r}
             if "--plan" in argv:
                 if argv != ["--changed", "--base", argv[2], "--plan", "--json"]:
                     sys.exit("a plan takes --changed --base REF --plan --json")
-                print(pathlib.Path({str(plan)!r}).read_text())
+                if not partial:
+                    sys.exit("a plan run must not be able to stamp")
+                print(pathlib.Path({str(self.plan)!r}).read_text())
                 sys.exit(0)
             if "--changed" in argv or ("--base" in argv and "--checks" not in argv):
                 sys.exit("plan flags require --plan")
-            with open({str(calls)!r}, "a") as out:
-                out.write(json.dumps([argv, {stamp.PARTIAL_RUN_ENV!r} in os.environ]) + "\\n")
+            with open({str(self.calls)!r}, "a") as out:
+                out.write(json.dumps([argv, partial]) + "\\n")
             """), encoding="utf-8")
         script.chmod(0o755)
-        base = self.write_files({".lanefather.toml": '[checks]\nslots = 2\nverify = "verify.sh"\n'}, "base")
-        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", base)
-        sha = self.write_files({"src/a.txt": "a\n"}, "feature")
-        rows = [{"id": "lint", "suite": "verify", "paths": ["src/a.txt"], "producer": False},
-                {"id": "unit", "suite": "verify", "paths": ["src/a.txt"], "producer": False}]
-        full = [[["--keep-going", "--jobs", "2"], False]]
-        for name, answer, expected in (
-            ("selected", json.dumps({"full": False, "checks": rows}),
-             [[["--checks", "lint,unit", "--keep-going", "--jobs", "2"], True]]),
-            ("takes a base", json.dumps({"full": False, "checks": rows, "capabilities": ["base"]}),
-             [[["--checks", "lint,unit", "--base", base, "--keep-going", "--jobs", "2"], True]]),
-            ("nothing selected", json.dumps({"full": False, "checks": []}), []),
-            ("full", json.dumps({"full": True, "checks": rows}), full),
-            ("whole suites", json.dumps({"full": False, "suites": ["verify"]}), full),
-            ("no plan", "all tests passed", full),
+
+    def configure(self, checks: str) -> None:
+        """Commit `checks` as the `[checks]` of `origin/dev`, and a feature commit on it to push."""
+        self.base = self.write_files({".lanefather.toml": f'[checks]\nverify = "verify.sh"\n{checks}'}, "base")
+        _git(self.repo, self.env, "update-ref", "refs/remotes/origin/dev", self.base)
+        self.sha = self.write_files({"src/a.txt": f"{self.base}\n"}, "feature")
+
+    def push(self, answer: str) -> list[object]:
+        """Push the feature commit to a verifier that plans `answer`: each run as [argv, partial]."""
+        self.calls.write_text("", encoding="utf-8")
+        self.plan.write_text(answer, encoding="utf-8")
+        with (mock.patch.object(slots, "command", return_value=None), contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO())):
+            rc = hooks.run_pre_push(f"refs/heads/feat {self.sha} refs/heads/feat {ZERO}\n", ["origin", "url"],
+                                    config.load(self.repo / ".lanefather.toml"), cwd=self.repo, env=self.env)
+        self.assertEqual(rc, 0)
+        return [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
+
+    def test_feature_push_runs_what_the_plan_selects(self) -> None:
+        self.configure("slots = 2\n")
+        rows = [{"id": "lint"}, {"id": "unit"}]
+        for name, plan, selection in (
+            ("checks", {"full": False, "checks": rows, "suites": ["verify"], "unowned": []}, ["--checks", "lint,unit"]),
+            ("no capabilities", {"full": False, "checks": rows, "capabilities": None}, ["--checks", "lint,unit"]),
+            ("takes a base", {"full": False, "checks": rows, "capabilities": ["base"]},
+             ["--checks", "lint,unit", "--base", self.base]),
+            ("whole suites", {"full": False, "checks": [], "suites": ["verify", "browser"], "capabilities": ["base"]},
+             ["--suites", "verify,browser"]),
         ):
-            with (self.subTest(name), mock.patch.object(slots, "command", return_value=None),
-                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
-                calls.write_text("", encoding="utf-8")
-                plan.write_text(answer, encoding="utf-8")
-                rc = hooks.run_pre_push(f"refs/heads/feat {sha} refs/heads/feat {ZERO}\n", ["origin", "url"],
-                                        config.load(self.repo / ".lanefather.toml"), cwd=self.repo, env=self.env)
-                self.assertEqual(rc, 0)
-                self.assertEqual([json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()], expected)
+            with self.subTest(name):
+                self.assertEqual(self.push(json.dumps(plan)), [[[*selection, "--keep-going", "--jobs", "2"], True]])
+
+    def test_feature_push_runs_nothing_only_for_a_plan_that_names_nothing(self) -> None:
+        self.configure("slots = 2\n")
+        for answer in ('{"full": false, "checks": []}',
+                       '{"full": false, "checks": [], "suites": [], "unowned": []}'):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.push(answer), [])
+
+    def test_feature_push_runs_the_full_gate_for_a_full_or_unusable_plan(self) -> None:
+        self.configure("slots = 2\n")
+        rows = [{"id": "lint"}]
+        plans: list[object] = [
+            [],
+            {"full": True, "checks": rows},
+            {"full": False, "checks": rows, "unowned": ["new.txt"]},
+            {"full": False, "checks": [], "unowned": ["new.txt"]},
+            {"full": False, "checks": [], "unowned": "new.txt"},
+            {"checks": rows},
+            {"full": None, "checks": []},
+            {"full": 0, "checks": rows},
+            {"full": False, "suites": ["verify"]},
+            {"full": False, "checks": {}},
+            {"full": False, "checks": ["lint"]},
+            {"full": False, "checks": [{"id": 7}]},
+            {"full": False, "checks": [{"id": ""}]},
+            {"full": False, "checks": [{"id": "lint,unit"}]},
+            {"full": False, "checks": [], "suites": "verify"},
+            {"full": False, "checks": [], "suites": [""]},
+            {"full": False, "checks": rows, "capabilities": "rebase"},
+            {"full": False, "checks": rows, "capabilities": [1]},
+        ]
+        for answer in ("all tests passed", *map(json.dumps, plans)):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.push(answer), [[["--keep-going", "--jobs", "2"], False]])
+
+    def test_jobs_are_named_without_configured_slots(self) -> None:
+        """Without `--jobs`, a script may take the full gate for a run by hand and leave suites out."""
+        self.configure("")
+        self.assertEqual(self.push("no plan"), [[["--keep-going", "--jobs", "2"], False]])
+        self.configure("min_slots = { unit = 3 }\n")
+        for name, answer, leased, selection, jobs in (
+            ("full", "no plan", {}, [], "3"),
+            ("selected", '{"full": false, "checks": [{"id": "unit"}]}', {}, ["--checks", "unit"], "3"),
+            ("smaller lease", "no plan", {"SLOTFATHER_LEASE": "x", "SLOTFATHER_SLOTS": "1"}, [], "1"),
+        ):
+            with self.subTest(name), mock.patch.dict(os.environ, leased):
+                self.assertEqual(self.push(answer), [[[*selection, "--keep-going", "--jobs", jobs], bool(selection)]])
 
 
 if __name__ == "__main__":
