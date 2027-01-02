@@ -163,16 +163,28 @@ def bisect_list(
     return green, merges[::-1], direct[::-1]
 
 
-def gate_slots(project: config.Config, pinned: int | None) -> tuple[int, int]:
+def gate_slots(project: config.Config, pinned: int | None, total: int | None) -> tuple[int, int]:
     """The fewest and the most slots a batch gate leases: `pinned` (`--slots`) exactly, else from 2 to `[checks] slots`
     or 4, so that it starts beside a neighbour and takes an idle machine. Never fewer than the highest
-    `[checks.min_slots]`, and a fixed count without Slotfather's `slot-range`."""
+    `[checks.min_slots]`, and a fixed count without Slotfather's `slot-range`. Never more than the machine's `total`,
+    when it is known (fathers#334)."""
     if pinned:
         return pinned, pinned
-    if not slots.supports_range():
-        return project.pre_push_slots, project.pre_push_slots
-    most = max(project.check_slots or GATE_MAX_SLOTS, project.min_slots_floor)
-    return min(max(GATE_MIN_SLOTS, project.min_slots_floor), most), most
+    if slots.supports_range():
+        most = max(project.check_slots or GATE_MAX_SLOTS, project.min_slots_floor)
+        least = min(max(GATE_MIN_SLOTS, project.min_slots_floor), most)
+    else:
+        least = most = project.pre_push_slots
+    return (least, most) if total is None else (min(least, total), min(most, total))
+
+
+def whole_machine_line(project: config.Config, total: int | None) -> str | None:
+    """What `promote` says of a `[checks.min_slots]` floor that takes every slot of a machine with more than two."""
+    if total is None or total <= 2 or project.min_slots_floor < total:
+        return None
+    pattern, floor = max(project.min_slots, key=lambda item: item[1])
+    return (f'lane: [checks.min_slots] "{pattern}" = {floor} takes all {total} slots of this machine: '
+            "the batch gate starts only when nothing else holds one")
 
 
 def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: int | None) -> None:
@@ -188,7 +200,11 @@ def run_batch_gate(store: state.Store, cwd: str, common: str, sha: str, jobs: in
                 stamp.add(common, tree, sha, stamp_file=store.project.stamp_file)
                 print(f"lane: no verifier configured in {short}; stamped tree {tree[:10]}")
                 return
-            least, most = gate_slots(tree_cfg, jobs)
+            total = slots.known_total()
+            least, most = gate_slots(tree_cfg, jobs, total)
+            whole_machine = whole_machine_line(tree_cfg, total)
+            if whole_machine and not jobs and not slots.leased():
+                print(whole_machine, flush=True)
             job_range = str(most) if least == most else f"{least}-{most}"
             slots.warn_outer_lease("promote", least, prog=store.prog)
             outcome = verify.run_verify(
